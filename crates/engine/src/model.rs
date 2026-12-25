@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::error::EngineError;
+
 /// Lifecycle of one **Download Job**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,14 +28,6 @@ impl JobStatus {
 pub struct JobProgress {
     pub completed: u32,
     pub total: Option<u32>,
-}
-
-/// A failure surfaced to the user. Every failed **Download Job** carries one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobError {
-    pub code: String,
-    pub message: String,
 }
 
 /// A named site metadata value together with the numeric id carried by its href.
@@ -81,7 +75,7 @@ pub struct DownloadJob {
     pub progress: JobProgress,
     pub metadata: Option<ArticleMetadata>,
     pub output_folder: Option<PathBuf>,
-    pub error: Option<JobError>,
+    pub error: Option<EngineError>,
 }
 
 /// A complete, ordered view of the engine's **Download Jobs**.

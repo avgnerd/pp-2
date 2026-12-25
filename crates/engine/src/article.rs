@@ -20,9 +20,7 @@ pub(crate) fn parse_article_metadata(
         .next()
         .map(|element| collapse_whitespace(&element.text().collect::<String>()))
         .filter(|title| !title.is_empty())
-        .ok_or_else(|| {
-            SiteLayoutError("Article title (#article-details h1) was not found".to_string())
-        })?;
+        .ok_or_else(|| SiteLayoutError::new("Article title (#article-details h1) was not found"))?;
 
     let cover_selector = selector("#article-details img[src]");
     let cover_src = document
@@ -31,23 +29,21 @@ pub(crate) fn parse_article_metadata(
         .and_then(|element| element.value().attr("src"))
         .map(str::trim)
         .filter(|src| !src.is_empty())
-        .ok_or_else(|| SiteLayoutError("Article cover image was not found".to_string()))?;
+        .ok_or_else(|| SiteLayoutError::new("Article cover image was not found"))?;
     let cover_url = site_base_url.join(cover_src).map_err(|error| {
-        SiteLayoutError(format!(
+        SiteLayoutError::new(format!(
             "Article cover URL {cover_src:?} is invalid: {error}"
         ))
     })?;
     if !matches!(cover_url.scheme(), "http" | "https") {
-        return Err(SiteLayoutError(format!(
+        return Err(SiteLayoutError::new(format!(
             "Article cover URL {cover_src:?} is not an http(s) URL"
         )));
     }
 
     let container_selector = selector("#article-tag-information");
     let container = document.select(&container_selector).next().ok_or_else(|| {
-        SiteLayoutError(
-            "Article metadata block (#article-tag-information) was not found".to_string(),
-        )
+        SiteLayoutError::new("Article metadata block (#article-tag-information) was not found")
     })?;
     let heading_selector = selector("h3");
     let anchor_selector = selector("a[href]");
@@ -111,9 +107,8 @@ pub(crate) fn parse_article_metadata(
     }
 
     if recognized_sections == 0 {
-        return Err(SiteLayoutError(
-            "Article metadata (#article-tag-information) did not contain any recognized fields"
-                .to_string(),
+        return Err(SiteLayoutError::new(
+            "Article metadata (#article-tag-information) did not contain any recognized fields",
         ));
     }
 
@@ -139,13 +134,13 @@ fn read_values(
     for anchor in block.select(anchor_selector) {
         let name = collapse_whitespace(&anchor.text().collect::<String>());
         if name.is_empty() {
-            return Err(SiteLayoutError(
-                "Article metadata contains a link without a name".to_string(),
+            return Err(SiteLayoutError::new(
+                "Article metadata contains a link without a name",
             ));
         }
         let href = anchor.value().attr("href").unwrap_or_default();
         let id = numeric_id_from_href(href).ok_or_else(|| {
-            SiteLayoutError(format!(
+            SiteLayoutError::new(format!(
                 "Article metadata link {href:?} does not end in a numeric id"
             ))
         })?;

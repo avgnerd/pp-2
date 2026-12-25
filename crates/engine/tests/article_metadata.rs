@@ -1,6 +1,6 @@
 mod support;
 
-use hentaipaw_engine::{ClearanceOutcome, JobStatus, Language};
+use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 use support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse};
 
 const MAPPED_LANGUAGES: &[(&str, &str)] = &[
@@ -152,7 +152,8 @@ async fn fails_explicitly_when_article_metadata_layout_is_missing() {
 
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.expect("explicit layout failure");
-    assert_eq!(error.code, "site_layout_changed");
+    assert_eq!(error.code, ErrorCode::SiteLayoutChanged);
+    assert_eq!(error.slide_index, None);
     assert!(
         error.message.to_lowercase().contains("metadata"),
         "message should explain which layout block is missing: {}",

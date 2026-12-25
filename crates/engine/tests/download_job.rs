@@ -2,7 +2,8 @@ mod support;
 
 use std::time::Duration;
 
-use hentaipaw_engine::{ClearanceOutcome, JobStatus, Language, TagRef};
+use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef};
+use serde_json::json;
 use support::{
     collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
     EngineHarness, TestArticle, TestResponse, TestSite,
@@ -320,12 +321,12 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
     for (outcome, expected_code, expected_word) in [
         (
             ClearanceOutcome::Dismissed,
-            "clearance_rejected",
+            ErrorCode::ClearanceRejected,
             "dismissed",
         ),
         (
             ClearanceOutcome::Unavailable,
-            "clearance_unavailable",
+            ErrorCode::ClearanceUnavailable,
             "unavailable",
         ),
     ] {
@@ -351,6 +352,10 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
         assert_eq!(job.status, JobStatus::Failed);
         let error = job.error.expect("explicit job failure");
         assert_eq!(error.code, expected_code);
+        assert_eq!(error.status, None);
+        assert_eq!(error.path, None);
+        assert_eq!(error.retry_after_seconds, None);
+        assert_eq!(error.slide_index, None);
         let lower = error.message.to_lowercase();
         assert!(
             lower.contains("clearance"),
@@ -427,7 +432,11 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.expect("explicit job failure");
-    assert_eq!(error.code, "not_found");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(error.status, Some(404));
+    assert_eq!(error.slide_index, None);
+    assert_eq!(error.path, None);
+    assert_eq!(error.retry_after_seconds, None);
     assert!(error.message.contains("404"), "{}", error.message);
     assert!(job.metadata.is_none());
     assert!(job.output_folder.is_none());
@@ -449,7 +458,9 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.expect("explicit job failure");
-    assert_eq!(error.code, "access_denied");
+    assert_eq!(error.code, ErrorCode::AccessDenied);
+    assert_eq!(error.status, Some(403));
+    assert_eq!(error.slide_index, None);
     assert!(error.message.contains("403"), "{}", error.message);
     assert_eq!(
         harness.clearance.calls(),
@@ -491,7 +502,11 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
         "a failed Download Job must never be reported as Completed"
     );
     let error = job.error.expect("explicit job failure");
-    assert_eq!(error.code, "http_error");
+    assert_eq!(error.code, ErrorCode::HttpError);
+    assert_eq!(error.status, Some(500));
+    assert_eq!(error.slide_index, Some(2));
+    assert_eq!(error.path, None);
+    assert_eq!(error.retry_after_seconds, None);
     assert!(error.message.contains("500"), "{}", error.message);
     assert_eq!(job.progress.completed, 1);
     assert_eq!(job.progress.total, Some(2));
@@ -541,7 +556,14 @@ async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
 
         assert_eq!(job.status, JobStatus::Failed, "{label}");
         let error = job.error.expect("explicit viewer failure");
-        assert_eq!(error.code, "site_layout_changed", "{label}: {error:?}");
+        assert_eq!(
+            error.code,
+            ErrorCode::SiteLayoutChanged,
+            "{label}: {error:?}"
+        );
+        assert_eq!(error.slide_index, None, "{label}");
+        assert_eq!(error.status, None, "{label}");
+        assert_eq!(error.path, None, "{label}");
         assert!(
             error.message.contains("Slide Sequence"),
             "{label}: message should name the Slide Sequence: {}",
@@ -583,7 +605,13 @@ async fn rejects_input_that_is_not_one_article_url() {
     for case in &cases {
         let result = harness.engine.submit_article_url(case).await;
         assert!(result.is_err(), "should reject input {case:?}");
-        let message = result.expect_err("rejected input").to_string();
+        let error = result.expect_err("rejected input");
+        assert_eq!(error.code, ErrorCode::InvalidArticleUrl, "input {case:?}");
+        assert_eq!(error.status, None, "input {case:?}");
+        assert_eq!(error.path, None, "input {case:?}");
+        assert_eq!(error.retry_after_seconds, None, "input {case:?}");
+        assert_eq!(error.slide_index, None, "input {case:?}");
+        let message = error.message;
         assert!(
             message.to_lowercase().contains("article"),
             "rejection of {case:?} should mention the Article URL: {message}"
@@ -596,5 +624,203 @@ async fn rejects_input_that_is_not_one_article_url() {
     assert!(
         harness.site.request_paths().is_empty(),
         "rejected input must not touch the network"
+    );
+
+    let rejected = harness
+        .engine
+        .submit_article_url("not a url")
+        .await
+        .expect_err("rejected input");
+    let json = serde_json::to_value(&rejected).expect("serialize rejection error");
+    assert_eq!(
+        json,
+        json!({"code": "invalid_article_url", "message": rejected.message}),
+        "a rejected submit_article_url must serialize as a structured error with no detail fields"
+    );
+}
+
+#[tokio::test]
+async fn reports_rate_limits_with_status_and_retry_after_fields() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.site.serve(
+        "/articles/9999997",
+        TestResponse::status(429).with_header("retry-after", "7"),
+    );
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url("/articles/9999997"))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit job failure");
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert_eq!(error.status, Some(429));
+    assert_eq!(error.retry_after_seconds, Some(7));
+    assert_eq!(error.slide_index, None);
+    assert_eq!(error.path, None);
+    assert!(error.message.contains("429"), "{}", error.message);
+    assert_eq!(
+        serde_json::to_value(&error).expect("serialize rate limit error"),
+        json!({
+            "code": "rate_limited",
+            "message": error.message.clone(),
+            "status": 429,
+            "retryAfterSeconds": 7
+        }),
+        "HTTP details must be structured fields, not only message text"
+    );
+    assert_eq!(
+        harness.site.request_paths(),
+        vec!["/articles/9999997".to_string()],
+        "this walking skeleton does not retry a rate-limited request"
+    );
+}
+
+#[tokio::test]
+async fn reports_io_errors_with_the_failing_path() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_800_001;
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(vec![1, 2, 3]));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness.site.publish(&article);
+
+    // A plain file where the Article output folder must be created makes
+    // create_dir_all fail before any Slide is downloaded.
+    let folder = harness.download_root().join(article_id.to_string());
+    std::fs::create_dir_all(harness.download_root()).expect("create download root");
+    std::fs::write(&folder, b"not a directory").expect("create blocking file");
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit job failure");
+    assert_eq!(error.code, ErrorCode::IoError);
+    let expected_path = folder.to_string_lossy().into_owned();
+    assert_eq!(error.path.as_deref(), Some(expected_path.as_str()));
+    assert_eq!(error.slide_index, None);
+    assert_eq!(error.status, None);
+    assert_eq!(error.retry_after_seconds, None);
+    assert!(error.message.contains("output folder"), "{}", error.message);
+    assert!(job.output_folder.is_none());
+}
+
+#[tokio::test]
+async fn reports_slide_layout_errors_with_the_slide_index() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_800_002;
+    let good = harness.site.url(&format!("/cdn/{article_id}/1.webp"));
+    let no_extension = harness.site.url(&format!("/cdn/{article_id}/no-extension"));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![good, no_extension];
+    harness.site.publish(&article);
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit job failure");
+    assert_eq!(error.code, ErrorCode::SiteLayoutChanged);
+    assert_eq!(error.slide_index, Some(2));
+    assert_eq!(error.status, None);
+    assert_eq!(error.path, None);
+    assert_eq!(error.retry_after_seconds, None);
+    assert!(error.message.contains("extension"), "{}", error.message);
+    assert!(job.output_folder.is_none());
+    assert!(!harness.download_root().exists());
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![
+            format!("/articles/{article_id}"),
+            format!("/viewer?articleId={article_id}&page=1"),
+        ],
+        "filename validation should fail before any Slide request or folder creation"
+    );
+}
+
+#[tokio::test]
+async fn reports_unexpected_content_for_non_utf8_documents() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.site.serve(
+        "/articles/9999996",
+        TestResponse::bytes(vec![0xff, 0xfe, 0xfd]),
+    );
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url("/articles/9999996"))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit job failure");
+    assert_eq!(error.code, ErrorCode::UnexpectedContent);
+    assert_eq!(error.status, None);
+    assert_eq!(error.path, None);
+    assert_eq!(error.retry_after_seconds, None);
+    assert_eq!(error.slide_index, None);
+    assert!(error.message.contains("UTF-8"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge() {
+    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let article_id = 9_800_003;
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(vec![1]));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness.site.publish(&article);
+    harness.site.challenge_path_next(&slide_path, 2);
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit job failure");
+    assert_eq!(error.code, ErrorCode::ChallengeRequired);
+    assert_eq!(error.slide_index, Some(1));
+    assert_eq!(error.status, None);
+    assert_eq!(error.path, None);
+    assert_eq!(error.retry_after_seconds, None);
+    assert_eq!(
+        harness.clearance.calls(),
+        1,
+        "retry once, then stop; no looping"
+    );
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == slide_path)
+            .count(),
+        2,
+        "the challenged Slide request should be attempted exactly twice"
+    );
+    assert!(job.metadata.is_some());
+    assert_eq!(
+        job.output_folder,
+        Some(harness.download_root().join(article_id.to_string()))
     );
 }

@@ -20,10 +20,9 @@ mod viewer;
 
 pub use clearance::{ClearanceOutcome, ClearanceProvider};
 pub use engine::{DownloaderEngine, EngineConfig};
-pub use error::{ConfigError, SubmitError, TransportError, TransportInitError};
+pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
 pub use model::{
-    ArticleMetadata, DownloadJob, EngineSnapshot, JobError, JobProgress, JobStatus, Language,
-    TagRef,
+    ArticleMetadata, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Language, TagRef,
 };
 pub use transport::{ReqwestSiteTransport, ResourceKind, SiteRequest, SiteResponse, SiteTransport};
 pub use url::Url;

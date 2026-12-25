@@ -30,7 +30,7 @@ pub(crate) fn parse_slide_sequence(
         saw_next_f = true;
         for argument in top_level_push_arguments(&source)? {
             let parsed: Value = serde_json::from_str(&argument).map_err(|error| {
-                SiteLayoutError(format!(
+                SiteLayoutError::new(format!(
                     "Could not decode a Next.js Flight push call: {error}"
                 ))
             })?;
@@ -41,18 +41,15 @@ pub(crate) fn parse_slide_sequence(
                 continue;
             }
             let payload = items.get(1).and_then(Value::as_str).ok_or_else(|| {
-                SiteLayoutError(
-                    "A Next.js Flight text chunk did not carry a string payload".to_string(),
-                )
+                SiteLayoutError::new("A Next.js Flight text chunk did not carry a string payload")
             })?;
             flight_text.push_str(payload);
         }
     }
 
     if !saw_next_f || flight_text.is_empty() {
-        return Err(SiteLayoutError(
+        return Err(SiteLayoutError::new(
             "Viewer document did not contain a Flight payload, so the Slide Sequence could not be found"
-                .to_string(),
         ));
     }
 
@@ -88,9 +85,8 @@ fn top_level_push_arguments(source: &str) -> Result<Vec<String>, SiteLayoutError
         }
         if bytes[index..].starts_with(NEEDLE) {
             let argument_start = index + NEEDLE.len();
-            let argument_end = find_matching_paren(bytes, argument_start).ok_or_else(|| {
-                SiteLayoutError("Unterminated Next.js Flight push call".to_string())
-            })?;
+            let argument_end = find_matching_paren(bytes, argument_start)
+                .ok_or_else(|| SiteLayoutError::new("Unterminated Next.js Flight push call"))?;
             arguments.push(source[argument_start..argument_end].to_string());
             index = argument_end + 1;
             continue;
@@ -179,47 +175,50 @@ fn find_slide_sequence(flight_text: &str, article_id: u64) -> Result<Vec<Url>, S
     }
 
     let Some((_, candidate)) = candidates.first() else {
-        return Err(SiteLayoutError(format!(
+        return Err(SiteLayoutError::new(format!(
             "The Slide Sequence for Article {article_id} was not found in the viewer Flight payload"
         )));
     };
     if candidates.len() > 1 {
-        return Err(SiteLayoutError(format!(
+        return Err(SiteLayoutError::new(format!(
             "The viewer Flight payload contains more than one Slide Sequence for Article {article_id}"
         )));
     }
 
     let slides_value = candidate.get("slides").ok_or_else(|| {
-        SiteLayoutError(format!(
+        SiteLayoutError::new(format!(
             "The Slide Sequence for Article {article_id} has no \"slides\" array"
         ))
     })?;
     let slides = slides_value.as_array().ok_or_else(|| {
-        SiteLayoutError(format!(
+        SiteLayoutError::new(format!(
             "The Slide Sequence for Article {article_id} has a non-array \"slides\" value"
         ))
     })?;
     if slides.is_empty() {
-        return Err(SiteLayoutError(format!(
+        return Err(SiteLayoutError::new(format!(
             "The Slide Sequence for Article {article_id} is empty"
         )));
     }
 
     let mut urls = Vec::with_capacity(slides.len());
     for (index, slide) in slides.iter().enumerate() {
-        let position = index + 1;
+        let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
         let src = slide.get("src").and_then(Value::as_str).ok_or_else(|| {
-            SiteLayoutError(format!(
+            SiteLayoutError::for_slide(
+                position,
+                format!(
                 "Slide Sequence entry {position} for Article {article_id} has no string \"src\""
-            ))
+            ),
+            )
         })?;
         let url = Url::parse(src).map_err(|error| {
-            SiteLayoutError(format!(
+            SiteLayoutError::for_slide(position, format!(
                 "Slide Sequence entry {position} for Article {article_id} is not an absolute URL ({src:?}): {error}"
             ))
         })?;
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(SiteLayoutError(format!(
+            return Err(SiteLayoutError::for_slide(position, format!(
                 "Slide Sequence entry {position} for Article {article_id} uses an unsupported URL scheme: {src:?}"
             )));
         }

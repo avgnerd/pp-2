@@ -6,8 +6,8 @@ use url::Url;
 
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
-use crate::error::{ConfigError, SiteLayoutError, SubmitError, TransportError};
-use crate::model::{DownloadJob, EngineSnapshot, JobError, JobProgress, JobStatus};
+use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
+use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
 
@@ -116,13 +116,14 @@ impl DownloaderEngine {
     /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
     /// start resolving and downloading it in the background.
     ///
-    /// Must be called from within a Tokio runtime.
-    pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, SubmitError> {
+    /// Rejected input is a structured [`EngineError`] with
+    /// [`ErrorCode::InvalidArticleUrl`]. Must be called from within a Tokio runtime.
+    pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
         let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
         let source_url = self
             .inner
             .article_url(article_id)
-            .map_err(SubmitError::new)?;
+            .map_err(configuration_error)?;
         let (job, job_id) = self.inner.create_job(article_id, source_url);
         tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
         Ok(job)
@@ -206,15 +207,15 @@ impl Inner {
     }
 }
 
-fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, SubmitError> {
+fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(SubmitError::new(
+        return Err(invalid_article_url(
             "Paste one Article URL to start a Download Job, for example https://hentaipaw.com/articles/123.",
         ));
     }
     let parsed = Url::parse(trimmed).map_err(|_| {
-        SubmitError::new(
+        invalid_article_url(
             "That is not a valid URL. Paste one Article URL such as https://hentaipaw.com/articles/123.",
         )
     })?;
@@ -226,7 +227,7 @@ fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, SubmitEr
         && parsed.host_str() == site_base_url.host_str()
         && parsed.port_or_known_default() == site_base_url.port_or_known_default();
     if !same_origin {
-        return Err(SubmitError::new(format!(
+        return Err(invalid_article_url(format!(
             "Only Article URLs on {} are supported. Paste one Article URL such as {example}.",
             site_base_url.host_str().unwrap_or("the configured site")
         )));
@@ -242,10 +243,14 @@ fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, SubmitEr
         _ => None,
     };
     article_id.ok_or_else(|| {
-        SubmitError::new(format!(
+        invalid_article_url(format!(
             "Only one Article URL in the form {example} is supported right now. Paste one Article URL such as {example}."
         ))
     })
+}
+
+fn invalid_article_url(message: impl Into<String>) -> EngineError {
+    EngineError::new(ErrorCode::InvalidArticleUrl, message)
 }
 
 async fn run_job(inner: Arc<Inner>, job_id: String) {
@@ -257,12 +262,12 @@ async fn run_job(inner: Arc<Inner>, job_id: String) {
     }
 }
 
-async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), JobError> {
+async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
     let Some(initial) = inner.job(job_id) else {
-        return Err(JobError {
-            code: "internal_error".to_string(),
-            message: format!("Download Job {job_id} disappeared before it started."),
-        });
+        return Err(EngineError::new(
+            ErrorCode::InternalError,
+            format!("Download Job {job_id} disappeared before it started."),
+        ));
     };
     let article_id = initial.article_id;
 
@@ -271,11 +276,14 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), JobError> {
         job.error = None;
     });
 
-    let article_url = inner
-        .article_url(article_id)
-        .map_err(configuration_job_error)?;
-    let article_response =
-        fetch_with_clearance(inner, SiteRequest::document(article_url), "Article page").await?;
+    let article_url = inner.article_url(article_id).map_err(configuration_error)?;
+    let article_response = fetch_with_clearance(
+        inner,
+        SiteRequest::document(article_url),
+        "Article page",
+        None,
+    )
+    .await?;
     let article_html = decode_html(&article_response.bytes, "Article page")?;
     let metadata = parse_article_metadata(&article_html, article_id, &inner.config.site_base_url)
         .map_err(site_layout_job_error)?;
@@ -283,29 +291,35 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), JobError> {
         job.metadata = Some(metadata);
     });
 
-    let viewer_url = inner
-        .viewer_url(article_id)
-        .map_err(configuration_job_error)?;
-    let viewer_response =
-        fetch_with_clearance(inner, SiteRequest::document(viewer_url), "viewer document").await?;
+    let viewer_url = inner.viewer_url(article_id).map_err(configuration_error)?;
+    let viewer_response = fetch_with_clearance(
+        inner,
+        SiteRequest::document(viewer_url),
+        "viewer document",
+        None,
+    )
+    .await?;
     let viewer_html = decode_html(&viewer_response.bytes, "viewer document")?;
     let slide_urls =
         parse_slide_sequence(&viewer_html, article_id).map_err(site_layout_job_error)?;
     let filenames = slide_filenames(&slide_urls)?;
-    let total = u32::try_from(slide_urls.len()).map_err(|_| JobError {
-        code: "site_layout_changed".to_string(),
-        message: format!(
-            "The Slide Sequence has too many Slides to number ({})",
-            slide_urls.len()
-        ),
+    let total = u32::try_from(slide_urls.len()).map_err(|_| {
+        EngineError::new(
+            ErrorCode::SiteLayoutChanged,
+            format!(
+                "The Slide Sequence has too many Slides to number ({})",
+                slide_urls.len()
+            ),
+        )
     })?;
 
     let folder = inner.config.download_root.join(article_id.to_string());
     std::fs::create_dir_all(&folder).map_err(|error| {
-        io_job_error(format!(
+        io_error(format!(
             "Could not create the output folder {}: {error}",
             folder.display()
         ))
+        .with_path(folder.to_string_lossy())
     })?;
     inner.update_job(job_id, |job| {
         job.status = JobStatus::Downloading;
@@ -317,17 +331,26 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), JobError> {
     });
 
     for (index, (url, filename)) in slide_urls.iter().zip(filenames.iter()).enumerate() {
-        let label = format!("Slide {} ({url})", index + 1);
-        let slide = fetch_with_clearance(inner, SiteRequest::slide(url.clone()), &label).await?;
+        let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let label = format!("Slide {position} ({url})");
+        let slide = fetch_with_clearance(
+            inner,
+            SiteRequest::slide(url.clone()),
+            &label,
+            Some(position),
+        )
+        .await?;
         let target = folder.join(filename);
         std::fs::write(&target, &slide.bytes).map_err(|error| {
-            io_job_error(format!(
+            io_error(format!(
                 "Could not write Slide {} to {}: {error}",
-                index + 1,
+                position,
                 target.display()
             ))
+            .with_path(target.to_string_lossy())
+            .with_slide_index(position)
         })?;
-        let completed = (index + 1) as u32;
+        let completed = position;
         inner.update_job(job_id, |job| {
             job.progress.completed = completed;
         });
@@ -346,7 +369,8 @@ async fn fetch_with_clearance(
     inner: &Inner,
     request: SiteRequest,
     label: &str,
-) -> Result<SiteResponse, JobError> {
+    slide_index: Option<u32>,
+) -> Result<SiteResponse, EngineError> {
     match inner.transport.fetch(request.clone()).await {
         Ok(response) => Ok(response),
         Err(TransportError::ChallengeRequired) => match inner.clearance.provide_clearance().await {
@@ -354,107 +378,113 @@ async fn fetch_with_clearance(
                 .transport
                 .fetch(request)
                 .await
-                .map_err(|error| transport_job_error(error, label)),
-            ClearanceOutcome::Dismissed => Err(JobError {
-                code: "clearance_rejected".to_string(),
-                message:
-                    "Clearance rejected: verification was dismissed before it completed. No Slides were saved for this Download Job."
-                        .to_string(),
-            }),
-            ClearanceOutcome::Unavailable => Err(JobError {
-                code: "clearance_unavailable".to_string(),
-                message:
-                    "Clearance unavailable: this Article needs a Clearance Session, and verification is not available yet."
-                        .to_string(),
-            }),
+                .map_err(|error| transport_engine_error(error, label, slide_index)),
+            ClearanceOutcome::Dismissed => Err(EngineError::new(
+                ErrorCode::ClearanceRejected,
+                "Clearance rejected: verification was dismissed before it completed.",
+            )
+            .with_optional_slide_index(slide_index)),
+            ClearanceOutcome::Unavailable => Err(EngineError::new(
+                ErrorCode::ClearanceUnavailable,
+                "Clearance unavailable: this Article needs a Clearance Session, and verification is not available yet.",
+            )
+            .with_optional_slide_index(slide_index)),
         },
-        Err(error) => Err(transport_job_error(error, label)),
+        Err(error) => Err(transport_engine_error(error, label, slide_index)),
     }
 }
 
-fn transport_job_error(error: TransportError, label: &str) -> JobError {
-    match error {
-        TransportError::ChallengeRequired => JobError {
-            code: "challenge_required".to_string(),
-            message: format!(
-                "The site requires a Clearance Session for the {label} (challenge response)."
-            ),
-        },
-        TransportError::AccessDenied => JobError {
-            code: "access_denied".to_string(),
-            message: format!("The site denied access to the {label} (HTTP 403)."),
-        },
-        TransportError::ConnectionResetExhausted => JobError {
-            code: "connection_reset_exhausted".to_string(),
-            message: format!(
+fn transport_engine_error(
+    error: TransportError,
+    label: &str,
+    slide_index: Option<u32>,
+) -> EngineError {
+    let error = match error {
+        TransportError::ChallengeRequired => EngineError::new(
+            ErrorCode::ChallengeRequired,
+            format!("The site requires a Clearance Session for the {label} (challenge response)."),
+        ),
+        TransportError::AccessDenied => EngineError::new(
+            ErrorCode::AccessDenied,
+            format!("The site denied access to the {label} (HTTP 403)."),
+        )
+        .with_status(403),
+        TransportError::ConnectionResetExhausted => EngineError::new(
+            ErrorCode::ConnectionResetExhausted,
+            format!(
                 "The connection was reset repeatedly while fetching the {label}. Check your network or proxy and try again."
             ),
-        },
-        TransportError::RateLimited { retry_after } => JobError {
-            code: "rate_limited".to_string(),
-            message: match retry_after {
-                Some(delay) => format!(
-                    "The site rate-limited the request for the {label} (HTTP 429; retry after {}s).",
-                    delay.as_secs()
-                ),
-                None => format!(
-                    "The site rate-limited the request for the {label} (HTTP 429)."
-                ),
-            },
-        },
-        TransportError::NotFound => JobError {
-            code: "not_found".to_string(),
-            message: format!("The {label} was not found (HTTP 404)."),
-        },
-        TransportError::UnexpectedContent(detail) => JobError {
-            code: "unexpected_content".to_string(),
-            message: format!("Unexpected content for the {label}: {detail}"),
-        },
-        TransportError::HttpError { status } => JobError {
-            code: "http_error".to_string(),
-            message: format!("The site returned HTTP {status} for the {label}."),
-        },
-        TransportError::RequestFailed(detail) => JobError {
-            code: "network_error".to_string(),
-            message: format!("Could not fetch the {label}: {detail}"),
-        },
-    }
+        ),
+        TransportError::RateLimited { retry_after } => {
+            let error = EngineError::new(
+                ErrorCode::RateLimited,
+                match retry_after {
+                    Some(delay) => format!(
+                        "The site rate-limited the request for the {label} (HTTP 429; retry after {}s).",
+                        delay.as_secs()
+                    ),
+                    None => format!("The site rate-limited the request for the {label} (HTTP 429)."),
+                },
+            )
+            .with_status(429);
+            match retry_after {
+                Some(delay) => error.with_retry_after_seconds(delay.as_secs()),
+                None => error,
+            }
+        }
+        TransportError::NotFound => EngineError::new(
+            ErrorCode::NotFound,
+            format!("The {label} was not found (HTTP 404)."),
+        )
+        .with_status(404),
+        TransportError::UnexpectedContent(detail) => EngineError::new(
+            ErrorCode::UnexpectedContent,
+            format!("Unexpected content for the {label}: {detail}"),
+        ),
+        TransportError::HttpError { status } => EngineError::new(
+            ErrorCode::HttpError,
+            format!("The site returned HTTP {status} for the {label}."),
+        )
+        .with_status(status),
+        TransportError::RequestFailed(detail) => EngineError::new(
+            ErrorCode::NetworkError,
+            format!("Could not fetch the {label}: {detail}"),
+        ),
+    };
+    error.with_optional_slide_index(slide_index)
 }
 
-fn configuration_job_error(message: String) -> JobError {
-    JobError {
-        code: "configuration_error".to_string(),
-        message,
-    }
+fn configuration_error(message: String) -> EngineError {
+    EngineError::new(ErrorCode::ConfigurationError, message)
 }
 
-fn site_layout_job_error(error: SiteLayoutError) -> JobError {
-    JobError {
-        code: "site_layout_changed".to_string(),
-        message: format!("The page layout could not be read: {}", error.0),
-    }
+fn site_layout_job_error(error: SiteLayoutError) -> EngineError {
+    EngineError::new(
+        ErrorCode::SiteLayoutChanged,
+        format!("The page layout could not be read: {}", error.message),
+    )
+    .with_optional_slide_index(error.slide_index)
 }
 
-fn io_job_error(message: String) -> JobError {
-    JobError {
-        code: "io_error".to_string(),
-        message,
-    }
+fn io_error(message: String) -> EngineError {
+    EngineError::new(ErrorCode::IoError, message)
 }
 
-fn decode_html(bytes: &[u8], label: &str) -> Result<String, JobError> {
+fn decode_html(bytes: &[u8], label: &str) -> Result<String, EngineError> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
-        .map_err(|error| JobError {
-            code: "unexpected_content".to_string(),
-            message: format!("The {label} was not valid UTF-8: {error}"),
+        .map_err(|error| {
+            EngineError::new(
+                ErrorCode::UnexpectedContent,
+                format!("The {label} was not valid UTF-8: {error}"),
+            )
         })
 }
 
-fn slide_filenames(slide_urls: &[Url]) -> Result<Vec<String>, JobError> {
+fn slide_filenames(slide_urls: &[Url]) -> Result<Vec<String>, EngineError> {
     if slide_urls.is_empty() {
-        return Err(site_layout_job_error(SiteLayoutError(
-            "The Slide Sequence is empty".to_string(),
+        return Err(site_layout_job_error(SiteLayoutError::new(
+            "The Slide Sequence is empty",
         )));
     }
     let width = slide_urls.len().to_string().len().max(3);
@@ -462,14 +492,17 @@ fn slide_filenames(slide_urls: &[Url]) -> Result<Vec<String>, JobError> {
         .iter()
         .enumerate()
         .map(|(index, url)| {
-            let extension = slide_extension(url).ok_or_else(|| JobError {
-                code: "site_layout_changed".to_string(),
-                message: format!(
-                    "The Slide Sequence entry {} has no usable source file extension: {url}",
-                    index + 1
-                ),
+            let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let extension = slide_extension(url).ok_or_else(|| {
+                EngineError::new(
+                    ErrorCode::SiteLayoutChanged,
+                    format!(
+                        "The Slide Sequence entry {position} has no usable source file extension: {url}"
+                    ),
+                )
+                .with_slide_index(position)
             })?;
-            Ok(format!("{:0width$}.{extension}", index + 1, width = width))
+            Ok(format!("{:0width$}.{extension}", position, width = width))
         })
         .collect()
 }
