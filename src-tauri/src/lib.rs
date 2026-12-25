@@ -1,8 +1,9 @@
 //! Thin Tauri v2 shell for HentaiPaw Downloader.
 //!
-//! Startup order matters: resolve one data root, create it, acquire the
-//! per-data-root instance lock, then prepare the WebView2 data directory and
-//! the injected download root before any window or job exists.
+//! Startup order matters: resolve and validate the whole configuration and
+//! build the transport, then create the data root, acquire the per-data-root
+//! instance lock, and prepare the WebView2 data directory and download root
+//! before any window or job exists.
 
 mod clearance;
 mod commands;
@@ -13,7 +14,7 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hentaipaw_engine::{DownloaderEngine, EngineConfig, ReqwestSiteTransport};
+use hentaipaw_engine::{DownloaderEngine, ReqwestSiteTransport};
 use tauri::{Emitter, Manager};
 
 use clearance::UnavailableClearanceProvider;
@@ -39,8 +40,6 @@ enum StartupError {
     },
     #[error(transparent)]
     Transport(#[from] hentaipaw_engine::TransportInitError),
-    #[error(transparent)]
-    EngineConfig(#[from] hentaipaw_engine::ConfigError),
     #[error("the main window could not be created: {0}")]
     Window(String),
     #[error("application error: {0}")]
@@ -72,6 +71,11 @@ fn neutralize_webview2_user_data_folder() {
 
 fn start() -> Result<(), StartupError> {
     let config = AppConfig::resolve(&ConfigInputs::from_process())?;
+    let transport = if config.loopback_only {
+        ReqwestSiteTransport::loopback_only()?
+    } else {
+        ReqwestSiteTransport::new()?
+    };
 
     // One data root, created before the lock file can live in it.
     ensure_dir(&config.data_root)?;
@@ -89,17 +93,9 @@ fn start() -> Result<(), StartupError> {
 
     // Only the lock holder prepares WebView2 data and the download root.
     ensure_dir(&config.webview_data_dir)?;
-    ensure_dir(&config.download_root)?;
-
-    let transport = if config.loopback_only {
-        ReqwestSiteTransport::loopback_only()?
-    } else {
-        ReqwestSiteTransport::new()?
-    };
-    let engine_config =
-        EngineConfig::new(config.site_base_url.clone(), config.download_root.clone())?;
+    ensure_dir(config.engine_config.download_root())?;
     let engine = DownloaderEngine::new(
-        engine_config,
+        config.engine_config,
         Arc::new(transport),
         Arc::new(UnavailableClearanceProvider),
     );

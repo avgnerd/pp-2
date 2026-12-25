@@ -1,7 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use hentaipaw_engine::{is_loopback_host, Url};
+use hentaipaw_engine::{is_loopback_host, EngineConfig, Url};
 use thiserror::Error;
 
 /// Folder under `%LOCALAPPDATA%` that holds all application state.
@@ -53,6 +53,8 @@ pub enum ConfigError {
     InvalidSiteBaseUrl(String),
     #[error("{SITE_BASE_URL_ENV} may only override the site origin with a loopback URL (127.0.0.1, ::1, or localhost)")]
     SiteBaseOverrideNotLoopback,
+    #[error(transparent)]
+    EngineConfig(#[from] hentaipaw_engine::ConfigError),
 }
 
 /// The process inputs that configuration resolution depends on.
@@ -102,12 +104,9 @@ pub struct AppConfig {
     pub data_root: PathBuf,
     /// `<data_root>\ui`, passed to the Rust-built main window as WebView2's data directory.
     pub webview_data_dir: PathBuf,
-    /// Injected download root; defaults to `<Downloads>\HentaiPaw Downloader`.
-    pub download_root: PathBuf,
-    /// Site origin serving Article and viewer documents. Defaults to
-    /// `https://hentaipaw.com/`; the smoke override may only point at loopback.
-    /// Origin shape validation belongs to `EngineConfig::new`.
-    pub site_base_url: Url,
+    /// Validated engine configuration (origin shape and download root). A
+    /// resolved `AppConfig` is always usable by `DownloaderEngine`.
+    pub engine_config: EngineConfig,
     /// True only when `HENTAIPAW_SITE_BASE_URL` is active. Selects the
     /// loopback-only `ReqwestSiteTransport`, which ignores every proxy and
     /// refuses non-loopback requests and redirect hops itself.
@@ -164,12 +163,13 @@ impl AppConfig {
                 (url, false)
             }
         };
+        let engine_config = EngineConfig::new(site_base_url, download_root)
+            .map_err(ConfigError::EngineConfig)?;
 
         Ok(Self {
             data_root,
             webview_data_dir,
-            download_root,
-            site_base_url,
+            engine_config,
             loopback_only,
         })
     }
@@ -236,10 +236,13 @@ mod tests {
         );
         assert_eq!(config.webview_data_dir, config.data_root.join("ui"));
         assert_eq!(
-            config.download_root,
+            config.engine_config.download_root(),
             downloads_dir.join("HentaiPaw Downloader")
         );
-        assert_eq!(config.site_base_url.as_str(), "https://hentaipaw.com/");
+        assert_eq!(
+            config.engine_config.site_base_url().as_str(),
+            "https://hentaipaw.com/"
+        );
         assert!(!config.loopback_only);
     }
 
@@ -257,9 +260,9 @@ mod tests {
             inputs.download_root = Some(override_downloads.clone());
 
             let config = AppConfig::resolve(&inputs).expect("loopback override accepted");
-            assert_eq!(config.site_base_url.as_str(), url);
+            assert_eq!(config.engine_config.site_base_url().as_str(), url);
             assert!(config.loopback_only, "{url} is the active smoke override");
-            assert_eq!(config.download_root, override_downloads);
+            assert_eq!(config.engine_config.download_root(), override_downloads);
             assert_eq!(
                 config.data_root,
                 temp.path()
@@ -298,21 +301,35 @@ mod tests {
     }
 
     #[test]
-    fn origin_shape_is_left_to_the_engine_config_constructor() {
+    fn validated_engine_config_is_built_while_resolving_configuration() {
         let temp = tempfile::tempdir().expect("tempdir");
+        for invalid in [
+            "http://127.0.0.1:48777/articles/not-an-origin",
+            "http://127.0.0.1:48777/?query=1",
+            "http://127.0.0.1:48777/#fragment",
+            "ftp://127.0.0.1:48777/",
+        ] {
+            let mut inputs = base_inputs(temp.path());
+            inputs.site_base_url = Some(invalid.to_string());
+            let error = AppConfig::resolve(&inputs).expect_err(invalid);
+            assert!(
+                matches!(error, ConfigError::EngineConfig(_)),
+                "{invalid}: origin validation must come from EngineConfig::new, got {error:?}"
+            );
+        }
+
         let mut inputs = base_inputs(temp.path());
-        inputs.site_base_url = Some("http://127.0.0.1:48777/articles/not-an-origin".to_string());
-        let config = AppConfig::resolve(&inputs)
-            .expect("the shell owns only the loopback rule, not the origin shape");
-        assert!(config.loopback_only);
-        assert!(
-            hentaipaw_engine::EngineConfig::new(
-                config.site_base_url.clone(),
-                config.download_root.clone()
-            )
-            .is_err(),
-            "EngineConfig::new must reject the non-origin URL"
+        inputs.site_base_url = Some("http://127.0.0.1:48777/".to_string());
+        let config = AppConfig::resolve(&inputs).expect("valid loopback origin resolves");
+        assert_eq!(
+            config.engine_config.site_base_url().as_str(),
+            "http://127.0.0.1:48777/"
         );
+        assert_eq!(
+            config.engine_config.download_root(),
+            temp.path().join("user-downloads").join("HentaiPaw Downloader")
+        );
+        assert!(config.loopback_only);
     }
 
     #[test]
@@ -334,7 +351,7 @@ mod tests {
         let config =
             AppConfig::resolve(&inside).expect("a not-yet-created child of temp is allowed");
         assert_eq!(
-            config.download_root,
+            config.engine_config.download_root(),
             temp.path().join("smoke-downloads").join("nested")
         );
 
@@ -361,7 +378,10 @@ mod tests {
 
         // Without an override the configured Downloads folder is used.
         assert_eq!(
-            AppConfig::resolve(&base).unwrap().download_root,
+            AppConfig::resolve(&base)
+                .unwrap()
+                .engine_config
+                .download_root(),
             downloads_dir.join("HentaiPaw Downloader")
         );
     }

@@ -63,6 +63,8 @@ $downloadsB = Join-Path $tempRoot 'downloads-b'
 $localC = Join-Path $tempRoot 'localappdata-c'
 $downloadsC = Join-Path $tempRoot 'downloads-c'
 $localD = Join-Path $tempRoot 'localappdata-d'
+$localE = Join-Path $tempRoot 'localappdata-e'
+$downloadsE = Join-Path $tempRoot 'downloads-e'
 $outsideDownloadRoot = Join-Path $repoRoot '.tmp\smoke-outside-download-root'
 $conflictingWebViewProfile = Join-Path $tempRoot 'conflicting-webview-profile'
 
@@ -275,6 +277,7 @@ try {
   #    download roots outside the OS temp directory must be refused at startup.
   Assert-RejectedStartup -Label 'remote HENTAIPAW_SITE_BASE_URL override' -LocalAppData $localC -DownloadRoot $downloadsC -SiteBase 'https://example.com/'
   Assert-RejectedStartup -Label 'HENTAIPAW_DOWNLOAD_ROOT outside the OS temp directory' -LocalAppData $localD -DownloadRoot $outsideDownloadRoot -SiteBase $siteBase
+  Assert-RejectedStartup -Label 'non-origin loopback HENTAIPAW_SITE_BASE_URL override' -LocalAppData $localE -DownloadRoot $downloadsE -SiteBase 'http://127.0.0.1:48777/articles/not-an-origin'
   if (Test-Path -LiteralPath $outsideDownloadRoot) {
     throw "outside-temp download root was created: $outsideDownloadRoot"
   }
