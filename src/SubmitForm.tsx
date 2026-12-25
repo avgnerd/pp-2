@@ -45,7 +45,7 @@ export function SubmitForm({ disabled, onSubmit }: SubmitFormProps) {
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (disabled || pending || !url) return
-    // The button is about to be disabled, which would drop its focus.
+    // Reached by keyboard, the button has the focus and is about to be disabled.
     input.current?.focus()
     setPending(true)
     try {
@@ -57,8 +57,6 @@ export function SubmitForm({ disabled, onSubmit }: SubmitFormProps) {
       setRefusal({ id: refusalCount.current, ...explain(reason) })
     } finally {
       setPending(false)
-      // Clicking the disabled button meanwhile leaves the focus nowhere.
-      if (document.activeElement === document.body) input.current?.focus()
     }
   }
 
@@ -74,7 +72,14 @@ export function SubmitForm({ disabled, onSubmit }: SubmitFormProps) {
       >
         {text['input.label']}
       </label>
-      <div className="flex gap-2">
+      <div
+        className="flex gap-2"
+        // A second click lands on the disabled button, which would drop the
+        // focus. Disabled buttons swallow the event, so they let it through.
+        onMouseDown={(event) => {
+          if (event.target !== input.current) event.preventDefault()
+        }}
+      >
         <input
           ref={input}
           id="article-url-input"
@@ -146,4 +151,4 @@ function explain(reason: unknown): Omit<Refusal, 'id'> {
 }
 
 export const primaryButton =
-  'inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md bg-accent px-4 text-body font-medium whitespace-nowrap text-accent-text transition-colors duration-(--duration-fast) hover:bg-accent-hover disabled:bg-disabled disabled:text-disabled-text'
+  'inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md bg-accent px-4 text-body font-medium whitespace-nowrap text-accent-text transition-colors duration-(--duration-fast) hover:bg-accent-hover disabled:pointer-events-none disabled:bg-disabled disabled:text-disabled-text'

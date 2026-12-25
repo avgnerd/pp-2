@@ -51,7 +51,6 @@ describe('submitting an Article URL', () => {
     expect(urlInput()).toHaveFocus()
 
     await user.keyboard('{Enter}')
-    await user.click(pending)
     expect(backend.submissions).toEqual([articleUrl])
 
     await settle(release)

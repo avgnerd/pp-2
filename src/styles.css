@@ -225,7 +225,7 @@
 }
 .progress > .indeterminate {
   width: 30%;
-  animation: slide var(--duration-indeterminate) var(--easing-standard) infinite;
+  animation: slide var(--duration-indeterminate) ease-in-out infinite;
 }
 @keyframes slide {
   from {

@@ -18,7 +18,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
 
   return (
     <div className="flex h-full flex-col font-sans text-body">
-      <header className="h-11 shrink-0 border-b border-divider bg-card">
+      <header className={`${bar} h-11 bg-card`}>
         <div className={`${column} flex h-full items-center px-4`}>
           <h1 className="text-title">{text['app.title']}</h1>
         </div>
@@ -26,7 +26,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
       <main className="flex min-h-0 flex-1 flex-col">
         <section
           aria-label={text['input.sectionAriaLabel']}
-          className="shrink-0 border-b border-divider"
+          className={bar}
         >
           <div className={`${column} px-4 py-3`}>
             <SubmitForm disabled={!ready} onSubmit={downloader.submit} />
@@ -66,8 +66,14 @@ export function App({ backend }: { backend: BackendAdapter }) {
   )
 }
 
-/** Keeps titles and badges close enough to scan on very wide windows. */
-const column = 'mx-auto w-full max-w-[1120px]'
+/**
+ * 1120px of content plus padding: keeps titles and badges close enough to scan
+ * on very wide windows.
+ */
+const column = 'mx-auto w-full max-w-[1152px]'
+
+/** The bars reserve the list's scrollbar space too, so that all edges line up. */
+const bar = 'shrink-0 overflow-hidden border-b border-divider [scrollbar-gutter:stable]'
 
 function Queue({ jobs }: { jobs: DownloadJob[] }) {
   const count = (...statuses: JobStatus[]) =>
@@ -115,7 +121,7 @@ function QueuePlaceholder({ downloader }: { downloader: Downloader }) {
     case 'ready':
       return (
         <Card title={text['empty.title']}>
-          <p className="mt-2 text-secondary">{text['empty.body']}</p>
+          <p className="mt-2 text-balance text-secondary">{text['empty.body']}</p>
         </Card>
       )
     case 'unreachable':
