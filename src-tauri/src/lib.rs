@@ -2,8 +2,10 @@
 //!
 //! Startup order matters: resolve and validate the whole configuration and
 //! build the transport, then create the data root, acquire the per-data-root
-//! instance lock, and prepare the WebView2 data directory and download root
-//! before any window or job exists.
+//! instance lock, prepare the WebView2 data directory, and open the SQLite
+//! database before any window or job exists. The download root is never
+//! created or validated at startup: a saved setting may point at a drive that
+//! is currently unavailable, and the app must still start.
 
 mod clearance;
 mod commands;
@@ -14,7 +16,7 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hentaipaw_engine::{DownloaderEngine, ReqwestSiteTransport};
+use hentaipaw_engine::{DownloaderEngine, EngineError, ReqwestSiteTransport};
 use tauri::{Emitter, Manager};
 
 use clearance::UnavailableClearanceProvider;
@@ -40,6 +42,8 @@ enum StartupError {
     },
     #[error(transparent)]
     Transport(#[from] hentaipaw_engine::TransportInitError),
+    #[error("could not open application storage: {0}")]
+    Storage(#[from] EngineError),
     #[error("the main window could not be created: {0}")]
     Window(String),
     #[error("application error: {0}")]
@@ -91,14 +95,16 @@ fn start() -> Result<(), StartupError> {
         }
     };
 
-    // Only the lock holder prepares WebView2 data and the download root.
+    // Only the lock holder prepares WebView2 data and opens the database. The
+    // download root is deliberately not touched: a saved root may be on an
+    // unavailable drive, and that must not stop the app from starting.
     ensure_dir(&config.webview_data_dir)?;
-    ensure_dir(config.engine_config.download_root())?;
-    let engine = DownloaderEngine::new(
-        config.engine_config,
+    let engine = tauri::async_runtime::block_on(DownloaderEngine::open(
+        config.engine_config.clone(),
+        config.data_root.clone(),
         Arc::new(transport),
         Arc::new(UnavailableClearanceProvider),
-    );
+    ))?;
     let webview_data_dir = config.webview_data_dir.clone();
     let state = AppState {
         engine,
@@ -106,6 +112,7 @@ fn start() -> Result<(), StartupError> {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -132,7 +139,10 @@ fn start() -> Result<(), StartupError> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::submit_article_url,
-            commands::list_jobs
+            commands::list_jobs,
+            commands::get_settings,
+            commands::update_settings,
+            commands::pick_download_root
         ])
         .run(tauri::generate_context!())
         .map_err(|error| StartupError::Tauri(error.to_string()))

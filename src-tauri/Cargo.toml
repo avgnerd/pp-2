@@ -22,7 +22,9 @@ dirs.workspace = true
 hentaipaw-engine = { path = "../crates/engine" }
 serde.workspace = true
 tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2.9"
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 url.workspace = true
 
 [dev-dependencies]
