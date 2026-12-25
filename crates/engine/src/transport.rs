@@ -161,7 +161,7 @@ fn is_challenge(headers: &HeaderMap) -> bool {
     headers
         .get("cf-mitigated")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("challenge"))
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {

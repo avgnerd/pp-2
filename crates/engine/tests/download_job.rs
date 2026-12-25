@@ -1214,3 +1214,81 @@ async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
         VALID_WEBP
     );
 }
+
+#[tokio::test]
+async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() {
+    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    for (index, value) in ["challenge-not", "challenges", "prechallenge"]
+        .into_iter()
+        .enumerate()
+    {
+        let article_id = 9_160_000 + index as u64;
+        let path = format!("/articles/{article_id}");
+        harness.site.serve(
+            &path,
+            TestResponse::status(403).with_header("cf-mitigated", value),
+        );
+        let submitted = harness
+            .engine
+            .submit_article_url(&harness.site.url(&path))
+            .await
+            .expect("submit Article URL");
+        let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+        assert_eq!(job.status, JobStatus::Failed, "{value:?}");
+        let error = job.error.expect("explicit failure");
+        assert_eq!(
+            error.code,
+            ErrorCode::AccessDenied,
+            "cf-mitigated {value:?} is not exactly challenge: {error:?}"
+        );
+        assert_eq!(error.status, Some(403), "{value:?}");
+        assert_eq!(
+            harness
+                .site
+                .request_paths()
+                .iter()
+                .filter(|requested| requested.as_str() == path)
+                .count(),
+            1,
+            "cf-mitigated {value:?} must not trigger a clearance retry"
+        );
+    }
+    assert_eq!(
+        harness.clearance.calls(),
+        0,
+        "values that merely contain challenge must not invoke the ClearanceProvider"
+    );
+
+    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let article_id = 9_160_001;
+    let path = format!("/articles/{article_id}");
+    harness.site.serve(
+        &path,
+        TestResponse::status(403).with_header("cf-mitigated", "  ChAlLeNgE  "),
+    );
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&path))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit failure");
+    assert_eq!(error.code, ErrorCode::ChallengeRequired);
+    assert_eq!(
+        harness.clearance.calls(),
+        1,
+        "a trimmed, differently-cased challenge value must be recognized"
+    );
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|requested| requested.as_str() == path)
+            .count(),
+        2
+    );
+}
