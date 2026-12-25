@@ -21,7 +21,12 @@ export type ErrorCode =
   | 'site_layout_changed'
   | 'io_error'
   | 'configuration_error'
+  | 'storage_error'
   | 'internal_error'
+  | 'download_root_not_absolute'
+  | 'download_root_not_a_folder'
+  | 'download_root_unavailable'
+  | 'download_root_not_writable'
 
 export interface EngineError {
   /** An `ErrorCode`, or a code added by an engine newer than this interface. */
@@ -100,6 +105,11 @@ export interface SubmissionResult {
   listings: { kind: ListingKind; url: string }[]
 }
 
+export interface Settings {
+  /** The folder that new Download Jobs are saved under. */
+  downloadRoot: string
+}
+
 export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
@@ -114,6 +124,12 @@ export interface BackendAdapter {
    * before calling `listJobs`.
    */
   onJobsChanged(listener: (snapshot: EngineSnapshot) => void): Promise<() => void>
+  /** Like every settings command, rejects in the same two ways as `submitText`. */
+  getSettings(): Promise<Settings>
+  /** Resolves with what was saved, or rejects and changes nothing. */
+  updateSettings(settings: Settings): Promise<Settings>
+  /** Lets the user choose a folder. `null` if they cancel. Saves nothing. */
+  pickDownloadRoot(): Promise<string | null>
 }
 
 export function isEngineError(reason: unknown): reason is EngineError {
