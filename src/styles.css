@@ -31,9 +31,11 @@
   --status-done-text: #136535;
   --status-warn-bg: #fef4e2;
   --status-warn-text: #8a4b00;
+  --status-warn-border: #b56200;
   --status-failed-bg: #fdecec;
   --status-failed-text: #b42318;
   --status-failed-border: #d92d20;
+  --danger-hover-bg: #fad8d8;
   --drop-scrim: rgba(243, 244, 246, 0.88);
   --disabled-bg: #e5e7eb;
   --disabled-text: #5b6472;
@@ -71,9 +73,11 @@
     --status-done-text: #6ee7a8;
     --status-warn-bg: #382914;
     --status-warn-text: #fcd34d;
+    --status-warn-border: #f59e0b;
     --status-failed-bg: #3b1b1e;
     --status-failed-text: #fca5a5;
     --status-failed-border: #f87171;
+    --danger-hover-bg: #4c2226;
     --drop-scrim: rgba(24, 26, 31, 0.88);
     --disabled-bg: #2b303a;
     --disabled-text: #949eae;
@@ -111,9 +115,11 @@
   --color-done-text: var(--status-done-text);
   --color-warn: var(--status-warn-bg);
   --color-warn-text: var(--status-warn-text);
+  --color-warn-border: var(--status-warn-border);
   --color-failed: var(--status-failed-bg);
   --color-failed-text: var(--status-failed-text);
   --color-failed-border: var(--status-failed-border);
+  --color-danger-hover: var(--danger-hover-bg);
   --color-drop-scrim: var(--drop-scrim);
   --color-disabled: var(--disabled-bg);
   --color-disabled-text: var(--disabled-text);
@@ -315,6 +321,10 @@
   }
   .settings-dialog {
     border: 2px solid CanvasText;
+  }
+  .discard-prompt {
+    border-top: 2px solid CanvasText;
+    background: Canvas;
   }
   .drop-overlay {
     background: Canvas;

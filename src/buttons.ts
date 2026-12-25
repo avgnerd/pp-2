@@ -5,5 +5,7 @@ const secondary = `${button} border border-control bg-card text-primary hover:bg
 
 export const primaryButton = `${button} ${fullSize} bg-accent text-accent-text hover:bg-accent-hover`
 export const secondaryButton = `${secondary} ${fullSize}`
+/** For an answer that loses something. */
+export const dangerButton = `${button} ${fullSize} border border-failed-border bg-failed text-failed-text hover:bg-danger-hover`
 /** Leaves room for the focus ring inside the header bar. */
 export const headerButton = `${secondary} h-7 min-w-[56px] px-3 text-meta`

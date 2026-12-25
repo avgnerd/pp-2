@@ -6,7 +6,16 @@ import { text } from './text'
 import type { Feedback, Intake } from './useIntake'
 
 /** The text field: typing, submitting, and what came of the last submission. */
-export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: Intake }) {
+export function SubmitForm({
+  disabled,
+  covered,
+  intake,
+}: {
+  disabled: boolean
+  /** A dialog is open above the form. */
+  covered: boolean
+  intake: Intake
+}) {
   const input = useRef<HTMLTextAreaElement>(null)
   const { draft, pending, feedback } = intake
 
@@ -15,7 +24,7 @@ export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: In
   }, [disabled])
 
   useEffect(() => {
-    if (disabled) return
+    if (disabled || covered) return
     function jumpToInput(event: globalThis.KeyboardEvent) {
       if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return
       if (event.key.toLowerCase() !== 'l') return
@@ -25,7 +34,7 @@ export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: In
     }
     window.addEventListener('keydown', jumpToInput)
     return () => window.removeEventListener('keydown', jumpToInput)
-  }, [disabled])
+  }, [disabled, covered])
 
   // A submission disables one button of this form and removes the other. Save
   // the focus if either had it.

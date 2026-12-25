@@ -8,7 +8,7 @@ import {
   useRef,
 } from 'react'
 import type { BackendAdapter } from './backend'
-import { primaryButton, secondaryButton } from './buttons'
+import { dangerButton, primaryButton, secondaryButton } from './buttons'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
 import type { Failure } from './failure'
 import { isComposing } from './keyboard'
@@ -33,6 +33,7 @@ export function SettingsDialog({
 }) {
   const settings = useSettings(backend, { onClose, onSaved })
   const { phase, focus, busy } = settings
+  const confirming = phase === 'confirming_discard'
   const dialog = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
@@ -48,7 +49,11 @@ export function SettingsDialog({
   // On the window, because a click can take the focus out of the dialog.
   const handleKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
     if (isComposing(event)) return
-    if (event.key === 'Escape') settings.dismiss()
+    if (event.key === 'Tab') keepTabInside(dialog.current!, event)
+    if (event.key === 'Escape') {
+      if (confirming) settings.keepEditing()
+      else settings.dismiss()
+    }
   })
   useEffect(() => {
     window.addEventListener('keydown', handleKey)
@@ -56,7 +61,12 @@ export function SettingsDialog({
   }, [])
 
   return (
-    <Backdrop onPress={settings.dismiss}>
+    <Backdrop
+      onPress={() => {
+        // The second click of a double-click is no answer to the question.
+        if (!confirming) settings.dismiss()
+      }}
+    >
       <div
         ref={dialog}
         role="dialog"
@@ -93,25 +103,7 @@ export function SettingsDialog({
             <StorageGroup settings={settings} />
           )}
         </div>
-        <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-divider bg-subtle px-4 py-3">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={settings.dismiss}
-            className={`${secondaryButton} min-w-[76px]`}
-          >
-            {text['settings.cancel']}
-          </button>
-          <button
-            type="submit"
-            form="settings-form"
-            disabled={!settings.canSave}
-            className={`${primaryButton} min-w-[88px]`}
-          >
-            {phase === 'saving' && <span aria-hidden="true" className="spinner" />}
-            {phase === 'saving' ? text['settings.saving'] : text['settings.save']}
-          </button>
-        </footer>
+        {confirming ? <DiscardPrompt settings={settings} /> : <Actions settings={settings} />}
       </div>
     </Backdrop>
   )
@@ -121,6 +113,73 @@ const focusIds: Record<Exclude<FocusTarget, 'dialog'>, string> = {
   retry: 'settings-retry',
   downloadRoot: 'settings-download-root-input',
   browse: 'settings-download-root-browse',
+  keepEditing: 'settings-keep-editing',
+}
+
+/**
+ * Lets Tab go round in the dialog instead of leaving the page at its ends.
+ * Between them the browser moves the focus.
+ */
+function keepTabInside(dialog: HTMLElement, event: globalThis.KeyboardEvent) {
+  const stops = [...dialog.querySelectorAll<HTMLElement>(':is(button, input):enabled')]
+  const focused = document.activeElement
+  const atEnd = focused === (event.shiftKey ? stops[0] : stops.at(-1))
+  if (!atEnd && focused !== dialog && dialog.contains(focused)) return
+  event.preventDefault()
+  stops.at(event.shiftKey ? -1 : 0)?.focus()
+}
+
+function Actions({ settings }: { settings: SettingsEditor }) {
+  const saving = settings.phase === 'saving'
+  return (
+    <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-divider bg-subtle px-4 py-3">
+      <button
+        type="button"
+        disabled={settings.busy}
+        onClick={settings.dismiss}
+        className={`${secondaryButton} min-w-[76px]`}
+      >
+        {text['settings.cancel']}
+      </button>
+      <button
+        type="submit"
+        form="settings-form"
+        disabled={!settings.canSave}
+        className={`${primaryButton} min-w-[88px]`}
+      >
+        {saving && <span aria-hidden="true" className="spinner" />}
+        {saving ? text['settings.saving'] : text['settings.save']}
+      </button>
+    </footer>
+  )
+}
+
+/** Takes the place of the actions, so that the changes stay in view. */
+function DiscardPrompt({ settings }: { settings: SettingsEditor }) {
+  return (
+    <footer className="discard-prompt flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-warn-border bg-warn px-4 py-3">
+      <p role="alert" className="text-meta font-medium text-warn-text">
+        {text['settings.discard.prompt']}
+      </p>
+      <div className="ml-auto flex shrink-0 gap-2">
+        <button
+          id="settings-keep-editing"
+          type="button"
+          onClick={settings.keepEditing}
+          className={`${secondaryButton} min-w-[88px]`}
+        >
+          {text['settings.discard.keepEditing']}
+        </button>
+        <button
+          type="button"
+          onClick={settings.discard}
+          className={`${dangerButton} min-w-[132px]`}
+        >
+          {text['settings.discard.confirm']}
+        </button>
+      </div>
+    </footer>
+  )
 }
 
 /** Dims the main window. A press counts only if it also began here. */

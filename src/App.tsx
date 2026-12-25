@@ -14,8 +14,9 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const downloader = useDownloader(backend)
   const intake = useIntake(downloader)
   const ready = downloader.phase === 'ready'
+  const [inSettings, setInSettings] = useState(false)
   const dragged = useWindowDrop({
-    accepting: ready && !intake.pending,
+    accepting: ready && !intake.pending && !inSettings,
     ownField: '#article-url-input',
     onDrop: intake.submitDropped,
   })
@@ -27,7 +28,6 @@ export function App({ backend }: { backend: BackendAdapter }) {
     if (queue.current) queue.current.scrollTop = 0
   }, [downloader.additionCount])
 
-  const [inSettings, setInSettings] = useState(false)
   const settingsButton = useRef<HTMLButtonElement>(null)
   const wasInSettings = useRef(false)
   // The button can take the focus only once the main window is no longer inert.
@@ -35,6 +35,16 @@ export function App({ backend }: { backend: BackendAdapter }) {
     if (wasInSettings.current && !inSettings) settingsButton.current?.focus()
     wasInSettings.current = inSettings
   }, [inSettings])
+
+  function openSettings() {
+    setInSettings(true)
+    downloader.pauseJobNews()
+  }
+
+  function closeSettings() {
+    setInSettings(false)
+    downloader.resumeJobNews()
+  }
 
   return (
     <div className="h-full font-sans text-body">
@@ -48,7 +58,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
                 type="button"
                 aria-haspopup="dialog"
                 disabled={!ready}
-                onClick={() => setInSettings(true)}
+                onClick={openSettings}
                 className={headerButton}
               >
                 {text['header.settings']}
@@ -62,7 +72,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
             className={bar}
           >
             <div className={`${column} px-4 py-3`}>
-              <SubmitForm disabled={!ready} intake={intake} />
+              <SubmitForm disabled={!ready} covered={inSettings} intake={intake} />
             </div>
           </section>
           <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
@@ -97,10 +107,10 @@ export function App({ backend }: { backend: BackendAdapter }) {
       {inSettings && (
         <SettingsDialog
           backend={backend}
-          onClose={() => setInSettings(false)}
+          onClose={closeSettings}
           onSaved={() => {
             downloader.tell(text['sr.settingsSaved'])
-            setInSettings(false)
+            closeSettings()
           }}
         />
       )}

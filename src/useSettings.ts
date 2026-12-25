@@ -3,10 +3,17 @@ import type { BackendAdapter, EngineError, Settings } from './backend'
 import { explain, type Failure } from './failure'
 import { settingsErrorText, text } from './text'
 
-type Phase = 'loading' | 'load_error' | 'retrying' | 'ready' | 'picking' | 'saving'
+type Phase =
+  | 'loading'
+  | 'load_error'
+  | 'retrying'
+  | 'ready'
+  | 'picking'
+  | 'saving'
+  | 'confirming_discard'
 
 /** Where the keyboard focus belongs after a change of phase. */
-export type FocusTarget = 'dialog' | 'retry' | 'downloadRoot' | 'browse'
+export type FocusTarget = 'dialog' | 'retry' | 'downloadRoot' | 'browse' | 'keepEditing'
 
 interface State {
   phase: Phase
@@ -33,6 +40,8 @@ type Action =
   | { type: 'pick_failed'; failure: Failure }
   | { type: 'save' }
   | { type: 'save_refused'; failure: Failure }
+  | { type: 'confirm_discard' }
+  | { type: 'keep_editing' }
 
 const initialState: State = {
   phase: 'loading',
@@ -75,6 +84,10 @@ function reduce(state: State, action: Action): State {
       }
     case 'save_refused':
       return { ...fail(state, action.failure), refused: true, focus: { target: 'downloadRoot' } }
+    case 'confirm_discard':
+      return { ...state, phase: 'confirming_discard', focus: { target: 'keepEditing' } }
+    case 'keep_editing':
+      return { ...state, phase: 'ready', focus: { target: 'downloadRoot' } }
   }
 }
 
@@ -95,8 +108,11 @@ export interface SettingsEditor extends State {
   edit(downloadRoot: string): void
   pickFolder(): void
   save(): void
-  /** Closes, unless `busy`. */
+  /** Closes, or asks first if that would lose changes. Does nothing while `busy`. */
   dismiss(): void
+  keepEditing(): void
+  /** Closes and forgets the changes. */
+  discard(): void
 }
 
 /** One visit to Settings, from loading them to closing the dialog. */
@@ -107,8 +123,9 @@ export function useSettings(
   const [state, dispatch] = useReducer(reduce, initialState)
   const downloadRoot = state.downloadRoot.trim()
   const busy = state.phase === 'picking' || state.phase === 'saving'
-  const dirty = downloadRoot !== state.saved.downloadRoot
-  const canSave = state.phase === 'ready' && dirty && downloadRoot !== ''
+  const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
+  const dirty = editing && downloadRoot !== state.saved.downloadRoot
+  const canSave = dirty && downloadRoot !== ''
 
   const [attempt, nextAttempt] = useReducer((count: number) => count + 1, 0)
   useEffect(() => {
@@ -157,8 +174,12 @@ export function useSettings(
       onSaved()
     },
     dismiss() {
-      if (!busy) onClose()
+      if (busy) return
+      if (dirty) dispatch({ type: 'confirm_discard' })
+      else onClose()
     },
+    keepEditing: () => dispatch({ type: 'keep_editing' }),
+    discard: onClose,
   }
 }
 
