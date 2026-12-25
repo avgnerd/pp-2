@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+.vitest/
+.tmp/
+*.log
+Thumbs.db
+.DS_Store
