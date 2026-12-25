@@ -83,7 +83,7 @@ const everyState: Partial<DownloadJob>[] = [
 ]
 
 function filled(jobs: Partial<DownloadJob>[]): MemoryBackend {
-  const backend = new MemoryBackend()
+  const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
   return backend
 }

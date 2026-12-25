@@ -3,10 +3,10 @@ import type {
   BackendAdapter,
   DownloadJob,
   EngineSnapshot,
-  ListingKind,
   SubmissionResult,
 } from '../backend'
 
+type Listing = SubmissionResult['listings'][number]
 type Command = 'listJobs' | 'submitText'
 
 /**
@@ -18,6 +18,8 @@ type Command = 'listJobs' | 'submitText'
 export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
   readonly #origin: string
+  /** What this engine recognises as Listings. */
+  readonly #listings: Listing[]
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
 
@@ -28,7 +30,11 @@ export class MemoryBackend implements BackendAdapter {
   #holds = new Map<Command, Promise<void>>()
   #heldEvents: EngineSnapshot[] | null = null
 
-  constructor({ origin = 'https://hentaipaw.com' } = {}) {
+  constructor({
+    origin = 'https://hentaipaw.com',
+    listings = [],
+  }: { origin?: string; listings?: Listing[] } = {}) {
+    this.#listings = listings
     this.#origin = new URL(origin).origin
   }
 
@@ -156,26 +162,21 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   /**
-   * Only what the interface needs to be driven. The real extraction, with its
-   * many ways of writing a URL, lives in the engine and is tested there.
+   * Understands the plainest way to write an Article URL and nothing else. What
+   * counts as a URL, an Article or a Listing is the engine's knowledge, and is
+   * tested there.
    */
   #extract(input: string) {
-    const articleIds: number[] = []
-    const listings = new Map<string, { kind: ListingKind; url: string }>()
-    for (const word of input.match(/https?:\/\/[^\s<>"']+/g) ?? []) {
-      const url = URL.parse(word)
-      if (url?.origin !== this.#origin) continue
-      const path = url.pathname.replace(/\/$/, '')
-      const articleId = Number(
-        path === '/viewer'
-          ? url.searchParams.get('articleId')
-          : /^\/articles\/(\d+)$/.exec(path)?.[1],
-      )
-      const kind = listingKind(path, url)
-      if (Number.isSafeInteger(articleId) && articleId > 0) articleIds.push(articleId)
-      else if (kind) listings.set(url.href, { kind, url: url.href })
+    const words = input.split(/\s+/)
+    const articlePrefix = `${this.#origin}/articles/`
+    return {
+      articleIds: words
+        .filter((word) => word.startsWith(articlePrefix))
+        .map((word) => word.slice(articlePrefix.length))
+        .filter((id) => /^[1-9]\d*$/.test(id))
+        .map(Number),
+      listings: this.#listings.filter(({ url }) => words.includes(url)),
     }
-    return { articleIds, listings: [...listings.values()] }
   }
 
   async #answer<T>(command: Command, work: () => T): Promise<T> {
@@ -197,23 +198,6 @@ export class MemoryBackend implements BackendAdapter {
 }
 
 const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
-
-const listingKinds: Record<string, ListingKind> = {
-  artists: 'artist',
-  tags: 'tag',
-  parodies: 'parody',
-  groups: 'group',
-  characters: 'character',
-  categories: 'category',
-}
-
-function listingKind(path: string, url: URL): ListingKind | undefined {
-  if (path === '/articles/search') return 'search'
-  if (path === '/articles/rank') return 'rank'
-  if (path === '') return url.searchParams.has('page') ? 'home' : undefined
-  const collection = /^\/(\w+)\/[^/]+$/.exec(path)?.[1]
-  return collection && Object.hasOwn(listingKinds, collection) ? listingKinds[collection] : undefined
-}
 
 /** Article metadata with placeholder values. */
 export function metadata(fields: Partial<ArticleMetadata> = {}): ArticleMetadata {

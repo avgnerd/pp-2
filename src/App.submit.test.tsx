@@ -44,12 +44,12 @@ describe('submitting text', () => {
     expect(urlInput()).toHaveAttribute('rows', '1')
 
     await user.keyboard('two for you{Shift>}{Enter}{/Shift}')
-    await user.paste(`${articleUrl}\n${origin}/viewer?articleId=2&page=1`)
+    await user.paste(`${articleUrl}\n${origin}/articles/2`)
     expect(backend.submissions).toEqual([])
 
     await user.keyboard('{Enter}')
     expect(backend.submissions).toEqual([
-      `two for you\n${articleUrl}\n${origin}/viewer?articleId=2&page=1`,
+      `two for you\n${articleUrl}\n${origin}/articles/2`,
     ])
     expect(rows()).toHaveLength(2)
   })
@@ -199,7 +199,7 @@ describe('submitting text', () => {
       says: '작품 1건을 추가했습니다. 중복 1건은 건너뛰었고, 목록 URL 1개는 아직 지원하지 않습니다.',
     },
   ])('sums up a text with $found', async ({ lines, says, keeps }) => {
-    const backend = new MemoryBackend({ origin })
+    const backend = new MemoryBackend({ origin, listings: [{ kind: 'artist', url: listing }] })
     backend.addJob({ articleId: 7 })
     const user = await start(backend)
     const heard = listen()
