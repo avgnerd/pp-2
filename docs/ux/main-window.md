@@ -60,7 +60,7 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 
 - **Wide windows (`> 1152px` viewport width):** Keep backgrounds full-bleed and keep the vertical scrollbar at the right edge of the Main queue region. Center the inner content column of the Header bar, Input bar, and Main queue region at `max-width: 1120px` (`margin-inline: auto`). Centering prevents titles on the left and status badges on the right from drifting too far apart to scan on ultrawide monitors.
 - **Narrow windows (`560px` to `680px`):** Keep the URL input and `다운로드` button on one horizontal line. Shrink the URL input (`min-width: 0`) while keeping the button at `108px` minimum width (`white-space: nowrap`). Inside each **Download Job** row, wrap the metadata line naturally (`flex-wrap: wrap`) and let the progress readout stack cleanly below the bar if needed, with zero horizontal overflow (`min-width: 0` on every flex child).
-- **Long lists:** Keep the Header bar and Input bar pinned at the top while only the Main queue region scrolls. Place newly created **Download Jobs** at the top of the list (newest first).
+- **Long lists and ordering:** Keep the Header bar and Input bar pinned at the top while only the Main queue region scrolls. Display **Download Jobs** newest first regardless of the array order in `EngineSnapshot.jobs` (see Section 9 for the sorting rule and the one remaining backend request).
 - **Scroll preservation:** When the user submits a new URL and the backend accepts it, scroll the Main queue region to `scrollTop = 0` so the new **Download Job** is immediately visible. When background snapshot events update existing rows, never reset scroll position so inspecting older rows remains stable.
 
 ---
@@ -102,16 +102,16 @@ While the submit command promise is unresolved:
   1. Clear `#article-url-input` to `""`.
   2. Clear any inline submission error and `aria-invalid`.
   3. Keep focus in `#article-url-input` so the user can paste another **Article** URL immediately.
-  4. Apply the returned state snapshot (ignoring it if a newer snapshot event arrived while submit was pending; see Backend requests).
+  4. Apply the returned `EngineSnapshot` only when its `revision` is strictly greater than the last applied revision (see Section 9).
   5. Scroll the Main queue region to `scrollTop = 0`.
   6. Trigger the screen-reader live announcement `sr.jobAdded` (`다운로드 작업이 추가되었습니다.`).
-- **On submit failure (rejected URL or backend error during submit):**
+- **On submit failure (backend `EngineError` rejection or frontend IPC failure):**
   1. Keep the user's exact typed text inside `#article-url-input` without wiping it.
   2. Keep focus in `#article-url-input` without altering cursor position so the user can edit a typo or press `Ctrl+A` then `Ctrl+V` to replace it.
   3. Set `aria-invalid="true"` on `#article-url-input` and style its border with `2px solid var(--status-failed-border)`.
   4. Replace the helper caption directly beneath the input with the inline error block (`role="alert"`):
-     - **Primary line (Korean):** Map the backend error code to its Korean message in Section 7 (`error.submit.*`), or display `error.submit.unknown` (`알 수 없는 오류로 URL을 추가하지 못했습니다.`) when the code is unknown or absent. Style in `--status-failed-text` (`text-meta`, weight `500`).
-     - **Secondary technical detail (optional, subordinate):** If the backend supplied an error code or English message, render one quiet line beneath the Korean message in `--font-mono`, `11px` (`line-height: 16px`), `--text-muted`, `lang="en"`, formatted as `{code} · {englishMessage}` (or whichever part is present), single-line ellipsis with the full string in `title`. Never show the raw English message as the primary error text.
+     - **Backend `EngineError` rejection:** Look up `error.code` in the 15-code `ErrorCode` table in Section 7 (for Issue #3 submission, `invalid_article_url` displays `올바른 작품 URL이 아닙니다.`). If the backend returns an unrecognized future code, display `error.submit.unknown` (`알 수 없는 오류로 URL을 추가하지 못했습니다.`). Style in `--status-failed-text` (`text-meta`, weight `500`). Below it, render one subordinate technical line in `text-tech` (`11px`, `--font-mono`, `--text-muted`, `lang="en"`, single-line ellipsis with full text in `title`) formatted as `{code} · {message}`.
+     - **Frontend IPC transport failure (not an `ErrorCode`):** If invoking `submit_article_url` fails to reach the backend and throws without an `EngineError`, display `error.ipc.unavailable` (`다운로더 서비스가 응답하지 않습니다.`) in `--status-failed-text` and, when an underlying error string exists, show it beneath in `text-tech` (`lang="en"`). Never show raw English text as the primary error message.
 
 ---
 
@@ -124,30 +124,30 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | Window state | When active | What is shown | What the user can do next |
 | --- | --- | --- | --- |
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
-| **Backend unreachable at start** (`startup_error`) | Initial list command fails or rejects. | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `--font-mono`, `11px`, `--text-muted`, `lang="en"`) containing the backend code and English message when provided, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
-| **Empty queue** (`empty`) | Initial load succeeded and snapshot contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.` If the backend supplies a default download root (see Backend request 1), show one muted line beneath it: `저장 폴더: {path}` (path in `--font-mono`). | Paste an **Article** URL and press `Enter` or select `다운로드`. |
-| **Populated queue** (`populated`) | Snapshot contains 1 or more **Download Jobs**. | Header bar and enabled Input bar. Inside the Main queue region: a `32px` section header strip showing `다운로드 작업` (`<h2>`) plus total count (such as `6`) on the left and non-zero status counts joined by `, ` on the right (`진행 중 {count}건` for `queued`, `resolving`, and `downloading` combined; `완료 {count}건`; `실패 {count}건`), directly above a rounded card container (`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) holding `<ul role="list">` of **Download Job** rows separated by `1px solid var(--border-subtle)`. | Watch progress, copy saved folder paths from completed rows, scroll the list, or submit another **Article** URL. |
+| **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
+| **Empty queue** (`empty`) | Initial load succeeded and `EngineSnapshot.jobs` contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.` Do not display a default download root here (see Section 9). | Paste an **Article** URL and press `Enter` or select `다운로드`. |
+| **Populated queue** (`populated`) | `EngineSnapshot.jobs` contains 1 or more **Download Jobs**. | Header bar and enabled Input bar. Inside the Main queue region: a `32px` section header strip showing `다운로드 작업` (`<h2>`) plus total count (such as `6`) on the left and non-zero status counts joined by `, ` on the right (`진행 중 {count}건` for `queued`, `resolving`, and `downloading` combined; `완료 {count}건`; `실패 {count}건`), directly above a rounded card container (`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) holding `<ul role="list">` of **Download Job** rows separated by `1px solid var(--border-subtle)`, keyed by `job.id` and ordered newest first. | Watch progress, copy saved folder paths from completed rows, scroll the list, or submit another **Article** URL. |
 
 #### Download Job row layout and metadata selection
 
-Each **Download Job** renders as a `<li role="listitem">` with `padding: 12px 16px` and three compact vertical rows:
+Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) with `padding: 12px 16px` and three compact vertical rows:
 
-1. **Row 1 (Title and status):** Left side holds the **Article** title (`text-row-title`, `flex: 1`, `min-width: 0`). Title priority is: (1) trimmed `metadata.title` shown verbatim as received from the site, (2) `작품 #{id}` if `articleId` is known, (3) submitted URL if known, (4) the status fallback title from the wording table. Right side holds the explicit Korean status badge (`text-badge`, `flex-shrink: 0`, `white-space: nowrap`).
-2. **Row 2 (Secondary metadata):** Horizontal wrapping strip (`gap: 6px 8px`, `margin-top: 4px`, `text-meta`) showing artist text (site names verbatim), a middot separator (`·`, `aria-hidden="true"`), the compact Korean language pill, and the numeric **Article** ID (`#123456`, tabular numerals) when available.
+1. **Row 1 (Title and status):** Left side holds the **Article** title (`text-row-title`, `flex: 1`, `min-width: 0`). Title priority is: (1) trimmed `metadata.title` shown verbatim as received from the site when `metadata` is present and non-empty, (2) `작품 #{articleId}` (`row.articleIdFallback`, with `sourceUrl` in the HTML `title` tooltip). Because `articleId` is always present on `DownloadJob`, no other title fallback exists. Right side holds the explicit Korean status badge (`text-badge`, `flex-shrink: 0`, `white-space: nowrap`).
+2. **Row 2 (Secondary metadata):** Horizontal wrapping strip (`gap: 6px 8px`, `margin-top: 4px`, `text-meta`) showing artist text (each `TagRef.name` verbatim from `metadata.artists` or `metadata.groups`), a middot separator (`·`, `aria-hidden="true"`), the compact language pill (`mapped`, `unrecognized`, or `missing`), and the numeric **Article** ID (`#{articleId}`, tabular numerals).
    - **Displayed metadata:** Show `title`, `artists` (falling back to `groups`), and `language`.
-   - **Omitted metadata:** Do not show `parodies`, `characters`, `tags`, `category`, or `groups` (when `artists` is non-empty) inside queue rows. Issue #3 parses those fields for naming templates and **Metadata Sidecars** in later issues; omitting them from queue rows keeps rows dense and scannable.
+   - **Omitted metadata:** Do not show `parodies`, `characters`, `tags`, `category`, `coverUrl`, or `groups` (when `artists` is non-empty) inside queue rows. Issue #3 parses those fields for naming templates, thumbnails, and **Metadata Sidecars** in later issues; omitting them from queue rows keeps rows dense and scannable.
 3. **Row 3 (Progress or outcome):** Full-width strip (`margin-top: 8px`) tailored to the job status.
 
 #### All five Download Job row states
 
 | Status | Status badge (colors) | Row 1 (Title) | Row 2 (Metadata) | Row 3 (Progress or outcome) | What the user can do next |
 | --- | --- | --- | --- | --- | --- |
-| **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | Resolved **Article** title verbatim if already present; otherwise `작품 #{id}`, submitted URL, or `대기 중인 작품`. | Resolved metadata if present; otherwise `작품 정보 확인 대기 중` (`--text-muted`). | Empty `4px` progress track (`--progress-track`, 0% fill) paired with right-aligned text `대기 중` (`--text-muted`). | Wait for the job to start, or submit another URL. |
-| **`resolving`** | `확인 중` (`--status-active-bg` / `--status-active-text`) | Resolved title verbatim if present; otherwise `작품 #{id}`, submitted URL, or `확인 중인 작품`. | Resolved metadata if present; otherwise `작품 정보와 이미지 구성을 확인하는 중...` (`--text-secondary`). | `4px` indeterminate progress bar (sliding `--progress-fill` on `--progress-track`; static stripe under reduced motion) paired with right-aligned text `작품 확인 중...`. | Wait while metadata and the **Slide Sequence** resolve, or submit another URL. |
-| **`downloading` (total unknown)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | Resolved **Article** title verbatim (or pre-resolution fallback `다운로드 중인 작품`). | Artist, language pill, and `#<id>`. | `4px` indeterminate progress bar paired with right-aligned tabular text: `다운로드 시작 중...` when 0 **Slides** completed, or `이미지 {completed}장 다운로드됨` when 1 or more. Never show `0 / 0`, `0%`, or `NaN%`. | Watch **Slides** increment, or submit another URL. |
-| **`downloading` (total known)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | Resolved **Article** title verbatim. | Artist, language pill, and `#<id>`. | `4px` determinate progress bar (`width: {percent}%`, `--progress-fill` on `--progress-track`) paired with right-aligned tabular text (`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. Clamp `completed` to `[0, total]` and compute `percent = Math.floor((completed / total) * 100)` so `99 / 100` never displays `100%` prematurely. | Watch live progress toward completion, or submit another URL. |
-| **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | Resolved **Article** title verbatim (or fallback `완료된 작품`). | Artist, language pill, and `#<id>`. | Replace the progress bar with a two-part outcome strip. Left side (`flex: 1`, `min-width: 0`): `저장 위치:` label (`--text-secondary`) plus full unmodified folder path inside `<code class="saved-path">` (`--bg-subtle`, `padding: 2px 6px`, `--radius-sm`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) so one click selects the exact path for `Ctrl+C`. Fallback if backend omits destination path: `기본 다운로드 폴더에 저장되었습니다.` in `--text-secondary`. Right side (`flex-shrink: 0`, `white-space: nowrap`): `이미지 {count}장`, tabular numerals, `--text-secondary`. | Click the path and press `Ctrl+C` to open it in File Explorer, or submit another URL. |
-| **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | Resolved **Article** title verbatim if available; otherwise `작품 #{id}`, submitted URL, or `확인되지 않은 작품`. | Resolved metadata if available; otherwise submitted URL (if different from Row 1) or omitted. | Inline callout box (`background: var(--status-failed-bg)`, `border-left: 3px solid var(--status-failed-border)`, `padding: 8px 10px`, `--radius-sm`): (1) primary Korean message mapped from backend error code (`error.job.*`, falling back to `알 수 없는 오류로 다운로드에 실패했습니다.`) in `--status-failed-text` (`text-meta`, weight `500`), (2) partial progress note in `--text-secondary` when `completed > 0` (`이미지 {total}장 중 {completed}장 저장 후 중단됨` when total known; `이미지 {completed}장 저장 후 중단됨` when unknown), and (3) secondary technical detail line in `--font-mono`, `11px`, `--text-muted`, `lang="en"`, `overflow-wrap: anywhere`, displaying `{code} · {englishMessage}` (omitted only if both code and English message are empty). | Read the failure reason and submit the URL again later if the cause is transient. (No Retry or Remove buttons in Part 1.) |
+| **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Resolved metadata if present; otherwise `작품 정보 확인 대기 중` (`--text-muted`). | Empty `4px` progress track (`--progress-track`, 0% fill) paired with right-aligned text `대기 중` (`--text-muted`). | Wait for the job to start, or submit another URL. |
+| **`resolving`** | `확인 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Resolved metadata if present; otherwise `작품 정보와 이미지 구성을 확인하는 중...` (`--text-secondary`). | `4px` indeterminate progress bar (sliding `--progress-fill` on `--progress-track`; static stripe under reduced motion) paired with right-aligned text `작품 확인 중...`. | Wait while metadata and the **Slide Sequence** resolve, or submit another URL. |
+| **`downloading` (total unknown)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Artist, language pill, and `#{articleId}`. | `4px` indeterminate progress bar paired with right-aligned tabular text: `다운로드 시작 중...` when 0 **Slides** completed, or `이미지 {completed}장 다운로드됨` when 1 or more. Never show `0 / 0`, `0%`, or `NaN%`. | Watch **Slides** increment, or submit another URL. |
+| **`downloading` (total known)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Artist, language pill, and `#{articleId}`. | `4px` determinate progress bar (`width: {percent}%`, `--progress-fill` on `--progress-track`) paired with right-aligned tabular text (`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. Clamp `completed` to `[0, total]` and compute `percent = Math.floor((completed / total) * 100)` so `99 / 100` never displays `100%` prematurely. | Watch live progress toward completion, or submit another URL. |
+| **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Artist, language pill, and `#{articleId}`. | Replace the progress bar with a two-part outcome strip. When `outputFolder` is non-null, left side (`flex: 1`, `min-width: 0`) shows `저장 위치:` (`--text-secondary`) plus the unmodified `outputFolder` path inside `<code class="saved-path">` (`--bg-subtle`, `padding: 2px 6px`, `--radius-sm`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) so one click selects the exact path. If `outputFolder` is `null`, omit the `저장 위치:` element. Right side (`flex-shrink: 0`, `white-space: nowrap`): `이미지 {count}장`, tabular numerals, `--text-secondary`. | Click the path and press `Ctrl+C` to copy it to the clipboard, then paste it into File Explorer's address bar, or submit another URL. |
+| **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Resolved metadata if `metadata` is present; otherwise `sourceUrl` in muted monospace (`--text-muted`, `word-break: break-all`). | Inline callout box (`background: var(--status-failed-bg)`, `border-left: 3px solid var(--status-failed-border)`, `padding: 8px 10px`, `--radius-sm`): (1) primary Korean message looked up from `error.code` in Section 7 (using `retryAfterSeconds` on `rate_limited` and `status` on `http_error`, falling back to `error.job.unknown` for unrecognized future codes) in `--status-failed-text` (`text-meta`, weight `500`), (2) optional Korean context lines in `--text-secondary` (`text-meta`): `오류 위치: 이미지 #{slideIndex}` when `error.slideIndex` is present, joined with ` · ` to partial progress (`이미지 {total}장 중 {completed}장 저장 후 중단됨` or `이미지 {completed}장 저장 후 중단됨`) when `progress.completed > 0`, and a separate `문제 경로:` line with `<code>` (`user-select: all`, `word-break: break-all`) when `error.path` is present, and (3) secondary technical detail line in `text-tech` (`11px`, `--font-mono`, `--text-muted`, `lang="en"`, `overflow-wrap: anywhere`) displaying `{code} · {message}`. | Read the failure reason and submit the URL again later if the cause is transient. (No Retry or Remove buttons in Part 1.) |
 
 ---
 
@@ -159,17 +159,17 @@ Each **Download Job** renders as a `<li role="listitem">` with `padding: 12px 16
   - Set `word-break: keep-all; overflow-wrap: break-word;` on `:root` (`<html lang="ko">`) so all Korean interface text (helper copy, empty state, startup error, inline validation errors, failure descriptions) breaks strictly at Korean word boundaries (어절) rather than splitting syllables mid-word, while still breaking overlong unbroken tokens safely.
   - On **Article** titles and artist names, inherit `word-break: keep-all; overflow-wrap: anywhere;` so Korean titles wrap at word boundaries without overflowing on unbroken strings, and apply `word-break: normal; overflow-wrap: anywhere;` on `:lang(ja), :lang(zh)` title elements so space-free Japanese and Chinese titles wrap cleanly at character boundaries.
   - On file paths (`.saved-path`) and raw URL fallbacks, use `word-break: break-all; overflow-wrap: anywhere;` so long paths never cause horizontal scrolling.
-- **Missing or many artists:** Follow the spec hierarchy (`Artists` to `Groups` to `Unknown`) while keeping artist and group names verbatim:
-  1. Filter empty or whitespace-only names.
+- **Missing or many artists:** Read `.name` from each `TagRef` entry in `metadata.artists` and `metadata.groups`, following the spec hierarchy (`Artists` to `Groups` to `Unknown`) while keeping site names verbatim:
+  1. Extract each entry's `name` and filter empty or whitespace-only values.
   2. If `artists` has 1 or 2 names, join with `, `.
   3. If `artists` has more than 2 names, show the first 2 joined by `, ` followed by ` 외 {remaining}명` (for example, `Artist A, Artist B 외 3명`, matching Issue #1 US 21), and place the full comma-separated list in the `title` attribute.
   4. If `artists` is empty and `groups` is non-empty, display `groups` using the same rule, with `title="그룹: <full list>"`.
   5. If both `artists` and `groups` are empty, display `작가 미상` in `--text-muted`.
-- **Language mapping and unrecognized language:** Normalize language codes case-insensitively before lookup:
-  1. Map the 12 core BCP 47 primary codes from Issue #1 directly to natural Korean names: `ja` to `일본어`, `en` to `영어`, `zh` to `중국어`, `ko` to `한국어`, `es` to `스페인어`, `ru` to `러시아어`, `pt` to `포르투갈어`, `fr` to `프랑스어`, `th` to `태국어`, `vi` to `베트남어`, `it` to `이탈리아어`, `de` to `독일어`.
-  2. For other valid BCP 47 codes (such as `pl`, `id`, `zh-TW`, `pt-BR`), resolve with `new Intl.DisplayNames(["ko"], { type: "language" }).of(code)` inside a `try` block.
-  3. If the language is missing, empty, `und`, `unknown`, or fails BCP 47 resolution (or `Intl.DisplayNames` returns the raw code unchanged), display `알 수 없음` inside the neutral language pill (`--bg-subtle`, `1px solid var(--border-subtle)`, `--text-secondary`). When a non-empty unrecognized value was supplied, attach `title="알 수 없는 언어 코드: <raw>"` and `aria-label="언어: 알 수 없음 (<raw>)"` so malformed raw strings never widen the badge while diagnostic info stays accessible.
-- **Locale-appropriate CJK font selection:** Set `lang={validBcp47Code}` on the title element whenever `language` is a valid BCP 47 tag. Combine this with the `:lang(ja)` and `:lang(zh)` font overrides in Section 6 so Windows DirectWrite renders Japanese Kanji in `Yu Gothic UI`, Simplified Chinese Hanzi in `Microsoft YaHei UI`, Traditional Chinese Hanzi in `Microsoft JhengHei UI`, and Korean Hangul in `Malgun Gothic`, and screen readers switch pronunciation tables accurately.
+- **Tagged `Language` display (`mapped`, `unrecognized`, `missing`):** `metadata.language` is a tagged union with `kind`:
+  1. **`kind: "mapped"` (`{ name, code }`):** Normalize `code` case-insensitively and map the 12 core BCP 47 codes from Issue #1 directly (`ja` to `일본어`, `en` to `영어`, `zh` to `중국어`, `ko` to `한국어`, `es` to `스페인어`, `ru` to `러시아어`, `pt` to `포르투갈어`, `fr` to `프랑스어`, `th` to `태국어`, `vi` to `베트남어`, `it` to `이탈리아어`, `de` to `독일어`). For any other BCP 47 `code`, resolve with `new Intl.DisplayNames(["ko"], { type: "language" }).of(code)` inside a `try` block, falling back to `name` verbatim if resolution fails. Render the label inside the neutral language pill (`--bg-subtle`, `1px solid var(--border-subtle)`, `--text-secondary`).
+  2. **`kind: "unrecognized"` (`{ name }`):** Show the site-provided `name` verbatim inside the neutral language pill (`max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;`), with the full `name` in `title` and `aria-label="언어: {name}"`. Do not discard a meaningful site-provided language name. If `name.trim()` is empty defensively, render using the `missing` rule below.
+  3. **`kind: "missing"`:** Display `알 수 없음` (`row.languageMissing`) inside the neutral language pill with `aria-label="언어: 알 수 없음"`.
+- **Locale-appropriate CJK font selection:** Set `lang={language.code}` on the title element only when `language.kind === "mapped"`. Combine this with the `:lang(ja)` and `:lang(zh)` font overrides in Section 6 so Windows DirectWrite renders Japanese Kanji in `Yu Gothic UI`, Simplified Chinese Hanzi in `Microsoft YaHei UI`, Traditional Chinese Hanzi in `Microsoft JhengHei UI`, and Korean Hangul in `Malgun Gothic`, and screen readers switch pronunciation tables accurately. For `unrecognized` and `missing`, omit `lang` on the title element so it inherits the default font stack.
 - **Bidirectional safety:** Set `dir="auto"` on the title and artist elements so stray bidirectional characters in site metadata cannot reorder adjacent status badges or **Slide** counts.
 
 ---
@@ -304,7 +304,6 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `boot.error.retrying` | `연결 중...` | Startup error recovery button (pending) |
 | `empty.title` | `다운로드 작업이 없습니다` | Empty state card heading |
 | `empty.body` | `위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.` | Empty state card body |
-| `empty.saveRootHint` | `저장 폴더: {path}` | Default save folder hint (only when backend supplies root) |
 | `queue.heading` | `다운로드 작업` | Queue section `<h2>` heading |
 | `queue.summaryActive` | `진행 중 {count}건` | Queue header summary segment when active > 0 |
 | `queue.summaryCompleted` | `완료 {count}건` | Queue header summary segment when completed > 0 |
@@ -315,20 +314,15 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `status.downloading` | `다운로드 중` | Status badge: downloading |
 | `status.completed` | `완료` | Status badge: completed |
 | `status.failed` | `실패` | Status badge: failed |
-| `row.articleIdFallback` | `작품 #{id}` | Row 1 title before metadata resolves when ID is known |
-| `row.pendingTitle` | `대기 중인 작품` | Row 1 title when `queued` with no ID or URL |
-| `row.resolvingTitle` | `확인 중인 작품` | Row 1 title when `resolving` with no ID or URL |
-| `row.downloadingTitle` | `다운로드 중인 작품` | Row 1 title when `downloading` with no title, ID, or URL |
-| `row.completedTitle` | `완료된 작품` | Row 1 title when `completed` with no title, ID, or URL |
-| `row.unresolvedFailedTitle` | `확인되지 않은 작품` | Row 1 title when `failed` with no ID or URL |
+| `row.articleIdFallback` | `작품 #{articleId}` | Row 1 title before metadata resolves (or when title is blank) |
 | `row.queuedMeta` | `작품 정보 확인 대기 중` | Row 2 text when `queued` before metadata resolves |
 | `row.resolvingMeta` | `작품 정보와 이미지 구성을 확인하는 중...` | Row 2 text when `resolving` before metadata resolves |
 | `row.artistUnknown` | `작가 미상` | Row 2 artist when both `artists` and `groups` are empty |
 | `row.artistOverflow` | `{first}, {second} 외 {remaining}명` | Row 2 artist format when more than 2 names exist |
 | `row.groupTooltip` | `그룹: {groups}` | `title` tooltip when falling back to `groups` |
-| `row.languageUnknown` | `알 수 없음` | Row 2 language pill when missing or unrecognized |
-| `row.languageUnknownTooltip` | `알 수 없는 언어 코드: {raw}` | `title` tooltip when a raw unrecognized language exists |
-| `row.languageUnknownAria` | `언어: 알 수 없음 ({raw})` | `aria-label` for unrecognized language pill |
+| `row.languageMissing` | `알 수 없음` | Row 2 language pill when `language.kind === "missing"` |
+| `row.languageMissingAria` | `언어: 알 수 없음` | `aria-label` for `missing` language pill |
+| `row.languageUnrecognizedAria` | `언어: {name}` | `aria-label` for `unrecognized` language pill |
 | `progress.ariaLabel` | `다운로드 진행률: {title}` | Progress bar `aria-label` |
 | `progress.queued` | `대기 중` | Row 3 text and `aria-valuetext` when `queued` |
 | `progress.resolving` | `작품 확인 중...` | Row 3 text when `resolving` |
@@ -338,9 +332,10 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `progress.knownCount` | `이미지 {completed} / {total} · {percent}%` | Row 3 text when `downloading`, total known |
 | `progress.ariaKnown` | `이미지 {total}장 중 {completed}장 완료, {percent}%` | Progress bar `aria-valuetext` when total known |
 | `progress.ariaUnknown` | `이미지 {completed}장 다운로드됨, 전체 수량 미정` | Progress bar `aria-valuetext` when total unknown |
-| `completed.savedLabel` | `저장 위치:` | Row 3 prefix on `completed` row when path is known |
-| `completed.savedFallback` | `기본 다운로드 폴더에 저장되었습니다.` | Row 3 text on `completed` row when backend omits path |
+| `completed.savedLabel` | `저장 위치:` | Row 3 prefix on `completed` row when `outputFolder` is non-null |
 | `completed.slideCount` | `이미지 {count}장` | Row 3 Slide count on `completed` row |
+| `failed.slideContext` | `오류 위치: 이미지 #{slideIndex}` | Row 3 context label when `error.slideIndex` is present |
+| `failed.pathLabel` | `문제 경로:` | Row 3 context prefix when `error.path` is present (`io_error`) |
 | `failed.stoppedKnown` | `이미지 {total}장 중 {completed}장 저장 후 중단됨` | Row 3 partial count on `failed` row when completed > 0 and total known |
 | `failed.stoppedUnknown` | `이미지 {completed}장 저장 후 중단됨` | Row 3 partial count on `failed` row when completed > 0 and total unknown |
 | `sr.jobAdded` | `다운로드 작업이 추가되었습니다.` | Polite live announcement on submit success |
@@ -362,26 +357,47 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `lang.it` | `이탈리아어` | Core BCP 47 language label (`it`) |
 | `lang.de` | `독일어` | Core BCP 47 language label (`de`) |
 
-#### Error strings by situation (backend error code lookup)
+#### Backend `ErrorCode` strings (all 15 codes plus unknown fallbacks)
 
-Map the backend's stable error code to the matching Korean text below. Display the backend's English message only as secondary technical detail (`text-tech`, `--text-muted`, `lang="en"`) beneath the Korean message. When the error code is unknown or absent, display `error.submit.unknown` (for submit rejections) or `error.job.unknown` (for failed **Download Jobs**).
+Translate exclusively from `EngineError.code` (serialized `snake_case`), never by parsing `EngineError.message`. Show `{code} · {message}` only as secondary technical detail (`text-tech`, `--text-muted`, `lang="en"`).
 
-| Key | Error situation | Korean text | English gloss |
-| --- | --- | --- | --- |
-| `error.submit.invalidUrl` | Malformed URL or non-Article path | `올바른 작품 URL이 아닙니다.` | Not a valid Article URL |
-| `error.submit.unsupportedUrl` | Unsupported URL type in Issue #3 (such as a **Listing** or `/viewer` URL) | `현재 버전에서는 단일 작품 URL만 지원합니다.` | Only single Article URLs are supported in this version |
-| `error.submit.duplicateActive` | Article is already in an active **Download Job** | `이미 진행 중인 다운로드 작업입니다.` | This Download Job is already in progress |
-| `error.submit.backendUnavailable` | Backend IPC unreachable during submission | `다운로더 서비스가 응답하지 않습니다.` | The downloader service did not respond |
-| `error.submit.unknown` | Unknown or unmapped submit error code (fallback) | `알 수 없는 오류로 URL을 추가하지 못했습니다.` | Could not add URL due to an unknown error |
-| `error.job.notFound` | Remote **Article** or **Slide** returned HTTP 404 | `작품을 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.` | Article not found; deleted or invalid address |
-| `error.job.rateLimited` | Site returned HTTP 429 rate limit | `서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.` | Server rate limit reached; try again later |
-| `error.job.accessDenied` | Non-challenge HTTP 403 or rejected verification | `사이트 접근이 거부되었습니다.` | Access to the site was denied |
-| `error.job.challengeRequired` | Cloudflare anti-bot challenge (`cf-mitigated: challenge`) | `사이트 보안 인증이 필요합니다.` | Site clearance verification is required |
-| `error.job.networkError` | Connection reset, timeout, DNS failure, or HTTP 5xx | `네트워크 오류로 서버에 연결할 수 없습니다.` | Could not connect to server due to a network error |
-| `error.job.invalidSlide` | Non-image response or failed magic-byte validation | `올바른 이미지 데이터가 아닙니다. 손상되었거나 차단된 응답입니다.` | Invalid Slide data; corrupted or blocked response |
-| `error.job.siteLayoutChanged` | HTML or Flight parser failure on unexpected markup | `사이트 구조가 변경되어 작품 정보를 읽을 수 없습니다.` | Site layout changed; could not read Article data |
-| `error.job.diskError` | File write, permission, path budget, or disk space error | `파일을 저장하지 못했습니다. 저장 폴더 권한과 남은 디스크 공간에 문제가 있을 수 있습니다.` | Could not save files; check folder permissions and disk space |
-| `error.job.unknown` | Unknown or unmapped job failure code (fallback) | `알 수 없는 오류로 다운로드에 실패했습니다.` | Download failed due to an unknown error |
+| `ErrorCode` or fallback key | Korean text | English gloss |
+| --- | --- | --- |
+| `invalid_article_url` | `올바른 작품 URL이 아닙니다.` | Not a valid Article URL (`submit_article_url` rejection) |
+| `not_found` | `작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.` | Article or Slide not found (HTTP 404) |
+| `access_denied` | `사이트에서 접근을 거부했습니다.` | Site denied access (HTTP 403 without challenge) |
+| `rate_limited` (without `retryAfterSeconds` or `0`) | `서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.` | Server rate limit reached; try again later |
+| `rate_limited` (with `retryAfterSeconds > 0`) | `서버 요청 제한에 도달했습니다. 약 {retryAfterSeconds}초 후 다시 다운로드할 수 있습니다.` | Server rate limit reached; try again after N seconds |
+| `http_error` (without `status`) | `서버에서 오류 응답을 반환했습니다.` | Server returned an error HTTP response |
+| `http_error` (with `status`) | `서버에서 오류 응답을 반환했습니다. (HTTP {status})` | Server returned HTTP error response with status code |
+| `network_error` | `네트워크 연결 또는 시간 초과로 서버와 통신하지 못했습니다.` | Request failed before HTTP status (connection, timeout, body read) |
+| `challenge_required` | `보안 인증을 갱신한 뒤에도 사이트 인증 요청이 계속되어 중단되었습니다.` | Site continued challenging after Clearance Session renewal |
+| `clearance_rejected` | `보안 인증이 취소되어 다운로드를 진행할 수 없습니다.` | Clearance verification was dismissed by the user |
+| `clearance_unavailable` | `이 환경에서는 보안 인증을 진행할 수 없습니다.` | Clearance verification is unavailable in this environment |
+| `connection_reset_exhausted` | `서버 연결이 반복적으로 재설정되어 접속하지 못했습니다. 네트워크 환경이나 프록시 설정의 영향일 수 있습니다.` | Repeated connection-establishment resets exhausted |
+| `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
+| `site_layout_changed` | `사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.` | Site HTML or Flight layout did not match expected structure |
+| `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | File-system write or access failure |
+| `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.` | Engine could not build a request URL from configured site base URL |
+| `internal_error` | `앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.` | Internal engine failure before worker execution |
+| `error.submit.unknown` | `알 수 없는 오류로 URL을 추가하지 못했습니다.` | Fallback when `submit_article_url` returns an unrecognized `ErrorCode` |
+| `error.job.unknown` | `알 수 없는 오류로 다운로드에 실패했습니다.` | Fallback when `DownloadJob.error` has an unrecognized `ErrorCode` |
+
+#### Displaying optional `EngineError` fields
+
+- **`retryAfterSeconds` (`rate_limited`):** Insert directly into the primary Korean message when `retryAfterSeconds > 0`. Omit when absent or `0`.
+- **`status` (`http_error`, `not_found`, `access_denied`, `rate_limited`):** Append `(HTTP {status})` to the primary Korean message on `http_error` so the specific status code is visible. On `not_found`, `access_denied`, and `rate_limited`, do not repeat the status number in the primary Korean text; it already appears in the secondary `{code} · {message}` line.
+- **`slideIndex` (1-based position in the **Slide Sequence**):** Render `오류 위치: 이미지 #{slideIndex}` (`failed.slideContext`) in `--text-secondary` below the primary Korean message. When `progress.completed > 0`, join them on one line with ` · ` (for example, `오류 위치: 이미지 #13 · 이미지 45장 중 12장 저장 후 중단됨`).
+- **`path` (`io_error`):** Render a separate context line below the primary message with `문제 경로:` (`failed.pathLabel`, `--text-secondary`) followed by `<code>` (`--font-mono`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) containing `error.path` verbatim.
+
+#### Frontend-side IPC transport failure (not an `ErrorCode`)
+
+When invoking a Tauri command fails to reach the backend and throws before returning an `EngineError`, use these frontend-only keys:
+
+| Key | Korean text | English gloss |
+| --- | --- | --- |
+| `boot.error.title` / `boot.error.body` | `다운로더에 연결할 수 없습니다` / `시작할 때 백그라운드 서비스가 응답하지 않았습니다.` | Initial `list_jobs` IPC failure at startup |
+| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_article_url` IPC failure after startup |
 
 ---
 
@@ -428,7 +444,7 @@ Map the backend's stable error code to the matching Korean text below. Display t
 | | https://example.com/not-an-article                      | |  다운로드  | |
 | +=========================================================+ +------------+ |
 | ! 올바른 작품 URL이 아닙니다.                                              |
-|   INVALID_URL · expected /articles/{id} URL                                |
+|   invalid_article_url · expected /articles/{id} URL                        |
 +----------------------------------------------------------------------------+
 | 다운로드 작업  6                         진행 중 4건, 완료 1건, 실패 1건   |
 | +------------------------------------------------------------------------+ |
@@ -449,14 +465,14 @@ Map the backend's stable error code to the matching Korean text below. Display t
 | | [##################........................]  이미지 18 / 45 · 40%     | |
 | +------------------------------------------------------------------------+ |
 | | Quiet Harbor Sketches                                         [ 완료 ] | |
-| | Studio North · [알 수 없음] · #984102                                  | |
+| | Studio North · [Esperanto] · #984102                                   | |
 | | 저장 위치: [C:\Downloads\[Studio North] Quiet Harbor...]   이미지 32장 | |
 | +------------------------------------------------------------------------+ |
 | | Broken Mirror Anthology                                       [ 실패 ] | |
-| | Artist C · [영어] · #984077                                            | |
-| | |! 작품을 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.            | |
-| | |  이미지 45장 중 12장 저장 후 중단됨                                  | |
-| | |  NOT_FOUND · Server returned HTTP 404                                | |
+| | Artist C · [알 수 없음] · #984077                                      | |
+| | |! 작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.| |
+| | |  오류 위치: 이미지 #13 · 이미지 45장 중 12장 저장 후 중단됨          | |
+| | |  not_found · the requested resource was not found (HTTP 404)         | |
 | +------------------------------------------------------------------------+ |
 +----------------------------------------------------------------------------+
 ```
@@ -482,7 +498,7 @@ Map the backend's stable error code to the matching Korean text below. Display t
 |              |  시작할 때 백그라운드 서비스가 응답하지      |              |
 |              |  않았습니다.                                 |              |
 |              |                                              |              |
-|              |  [ IPC_UNAVAILABLE · backend not responding ]|              |
+|              |  [ IPC error: backend service unreachable ]  |              |
 |              |                                              |              |
 |              |                [ 다시 연결 ]                 |              |
 |              +----------------------------------------------+              |
@@ -492,22 +508,26 @@ Map the backend's stable error code to the matching Korean text below. Display t
 
 ---
 
-### 9. Backend requests
+### 9. Backend contract usage and remaining request
 
-The Part 1 backend data contract covers job status, **Slide** progress, failure code and English message, and resolved **Article** metadata. Adding the four items below improves the Part 1 experience; each lists an exact fallback so the frontend runs even if the backend ships without it.
+#### What the UI uses from the committed contract
 
-1. **Resolved destination folder path on each Download Job (and optional default download root on initial list).**
-   - **Why:** Part 1 requires telling the user where the **Slides** were saved, and folder naming rules change in Issue #9, so the UI must never construct paths client-side.
-   - **Fallback without it:** On `completed` rows, display `기본 다운로드 폴더에 저장되었습니다.` (`completed.savedFallback`). On the empty screen, omit `empty.saveRootHint`.
-2. **Stable job identifier, numeric `articleId` (or submitted URL), and deterministic newest-first ordering from job creation.**
-   - **Why:** Unresolved `queued`, `resolving`, and early `failed` rows need an identifiable label before **Article** metadata loads, and React needs a stable list key across snapshot updates.
-   - **Fallback without it:** Keep a transient client-side correlation between the last submitted URL and a newly added row when submit returns; display `대기 중인 작품`, `확인 중인 작품`, or `확인되지 않은 작품` when neither ID nor URL is present, and render rows in the snapshot's native array order.
-3. **Monotonic snapshot `revision` on list responses, submit responses, and snapshot events.**
-   - **Why:** Prevents a slower `submit` command response from overwriting a fresher snapshot event emitted concurrently.
-   - **Fallback without it:** Track a local counter incremented on every snapshot event; if an event arrives while `submit` is pending, discard the `submit` response payload and keep the event's snapshot.
-4. **Stable error code alongside the English message on submit rejections (matching failed jobs) and a shared error-code table.**
-   - **Why:** The backend reports errors as a stable code plus an English message; having the same structured pair on submit rejections lets the UI map every rejection to its Korean copy in Section 7 instead of falling back to the generic Korean error.
-   - **Fallback without it:** Display `알 수 없는 오류로 URL을 추가하지 못했습니다.` (`error.submit.unknown`) as the primary Korean message and show the backend's English string as secondary technical detail.
+The committed Tauri and engine contract (`commands.rs`, `model.rs`, `error.rs`) directly supplies the data needed for Part 1:
+
+- **Commands and snapshots:** `list_jobs()` returns `EngineSnapshot { revision, jobs }`. `submit_article_url(input)` returns `Result<EngineSnapshot, EngineError>`. Snapshot events carry the same `EngineSnapshot`.
+- **Snapshot revision gating (`EngineSnapshot.revision`):** Track `lastAppliedRevision: number | null` in the UI. Apply an incoming snapshot from `list_jobs`, `submit_article_url`, or an event only when `lastAppliedRevision === null || incoming.revision > lastAppliedRevision`, discarding older or duplicate snapshots.
+- **Job identity and pre-metadata fields (`DownloadJob.id`, `articleId`, `sourceUrl`):** All three exist from job creation. Use `id` as the React list key, `작품 #{articleId}` as the title before `metadata` resolves, and `sourceUrl` as the hover tooltip on `작품 #{articleId}` and as Row 2 context on pre-metadata failures.
+- **Saved path (`DownloadJob.outputFolder`):** `null` until known, then populated with the resolved folder path. Render it verbatim under `저장 위치:` on `completed` rows.
+- **Structured errors (`EngineError`):** Both `submit_article_url` rejections and `DownloadJob.error` always provide a `snake_case` `ErrorCode` (`code`) plus English `message` and optional `status`, `path`, `retryAfterSeconds`, and `slideIndex` fields.
+- **Tagged language (`ArticleMetadata.language`):** Tagged by `kind` (`mapped`, `unrecognized`, `missing`), with `TagRef { id, name }` entries for `artists` and `groups`.
+- **Empty window download root (dropped):** The empty window does not show the default download root in Issue #3. Because users cannot change the save directory until Settings arrives in Issue #4 and completed jobs already show `outputFolder`, displaying a read-only default root on the empty screen adds non-actionable clutter.
+
+#### Remaining backend request: job creation ordering
+
+- **Requirement:** The UI must display **Download Jobs** newest first regardless of the array order in `EngineSnapshot.jobs`.
+- **Contract gap:** No existing field on `DownloadJob` supports deterministic newest-first sorting independent of array order. `id` is an opaque `String` without an ordering guarantee, `articleId` is the remote site's identifier (not submission order), and `revision` belongs to `EngineSnapshot` rather than individual jobs.
+- **Request:** Add a monotonic numeric creation sequence (`createdSeq: u64`, or creation timestamp with a monotonic tie-breaker) to `DownloadJob` so the UI sorts `jobs` descending by `createdSeq` across live updates and restarts (Issue #4).
+- **Interim behavior until added:** Assign an incrementing local `firstSeenOrder` counter to each unseen `job.id` as snapshots arrive during the session and sort descending by `firstSeenOrder`, placing newly submitted jobs at the top regardless of backend array order. Preserve the initial relative order of jobs that arrive together in `list_jobs` below newly seen jobs.
 
 ---
 
@@ -515,32 +535,34 @@ The Part 1 backend data contract covers job status, **Slide** progress, failure 
 
 Turn each item into an automated test driving `<App />` against an in-memory stateful `BackendAdapter`.
 
-#### Startup and empty state
-- [ ] Shows `다운로드 작업을 불러오는 중...` and disables `#article-url-input` and `다운로드` while the initial list command is pending.
-- [ ] On initial list failure, renders `다운로더에 연결할 수 없습니다`, shows the backend error code and English message only as secondary technical detail (`lang="en"`), focuses `다시 연결`, and keeps `#article-url-input` disabled.
-- [ ] Clicking `다시 연결` disables the button (`연결 중...`), re-invokes the list command, and on success transitions to the empty or populated state and moves focus to `#article-url-input`.
-- [ ] When initial load returns zero jobs, displays `다운로드 작업이 없습니다` and focuses `#article-url-input`.
+#### Startup, revision gating, and empty state
+- [ ] Shows `다운로드 작업을 불러오는 중...` and disables `#article-url-input` and `다운로드` while the initial `list_jobs` call is pending.
+- [ ] On initial `list_jobs` IPC failure (frontend-side transport error, not an `ErrorCode`), renders `다운로더에 연결할 수 없습니다`, shows the raw IPC message only as secondary technical detail (`lang="en"`), focuses `다시 연결`, and keeps `#article-url-input` disabled.
+- [ ] Clicking `다시 연결` disables the button (`연결 중...`), re-invokes `list_jobs`, and on success transitions to the empty or populated state and moves focus to `#article-url-input`.
+- [ ] When initial `list_jobs` returns zero jobs, displays `다운로드 작업이 없습니다` (without any download-root path line) and focuses `#article-url-input`.
+- [ ] Ignores any incoming `EngineSnapshot` (from command response or event) whose `revision <= lastAppliedRevision`.
 
 #### Submission flow
 - [ ] `다운로드` button stays disabled when `#article-url-input` is empty or contains only whitespace; pressing `Enter` makes zero submit calls.
-- [ ] Any non-empty trimmed string (including local test server URLs such as `http://127.0.0.1:8080/articles/1`) is passed trimmed to the backend submit command without client-side hostname rejection.
+- [ ] Any non-empty trimmed string (including local test server URLs such as `http://127.0.0.1:8080/articles/1`) is passed trimmed to `submit_article_url` without client-side hostname rejection.
 - [ ] Submitting by clicking `다운로드` or pressing `Enter` keeps the input `readOnly`, changes the button to `추가 중...`, disables duplicate submissions while pending, and sets `aria-busy="true"` on the form.
-- [ ] On submit success, clears `#article-url-input`, preserves focus in `#article-url-input`, displays the new **Download Job** at the top of the list, scrolls the queue region to the top, and announces `다운로드 작업이 추가되었습니다.` in the polite live region.
-- [ ] On submit rejection, keeps the typed text and focus in `#article-url-input`, sets `aria-invalid="true"`, renders the mapped Korean error (or `알 수 없는 오류로 URL을 추가하지 못했습니다.` for an unknown code) as the primary `role="alert"` message with the English backend message only as secondary technical detail, ignores unrelated snapshot events, and clears the error on `onChange` or `Escape`.
+- [ ] On submit success, clears `#article-url-input`, preserves focus in `#article-url-input`, displays the new **Download Job** at the top of the list regardless of whether the mock `BackendAdapter` appends or prepends it in `EngineSnapshot.jobs`, scrolls the queue region to the top, and announces `다운로드 작업이 추가되었습니다.` in the polite live region.
+- [ ] On `submit_article_url` rejection with `invalid_article_url`, keeps the typed text and focus in `#article-url-input`, sets `aria-invalid="true"`, renders `올바른 작품 URL이 아닙니다.` as the primary `role="alert"` text with `invalid_article_url · {message}` as secondary technical detail (`lang="en"`), ignores unrelated snapshot events, and clears the error on `onChange` or `Escape`.
+- [ ] On `submit_article_url` rejection with an unrecognized future code, falls back to `알 수 없는 오류로 URL을 추가하지 못했습니다.`; on a frontend IPC throw without an `EngineError`, displays `다운로더 서비스가 응답하지 않습니다.`.
 - [ ] Pasting text into `#article-url-input` does not trigger submission automatically.
 - [ ] Pressing `Ctrl+L` focuses `#article-url-input` and selects its text when the input is enabled.
 
-#### Download Job states and progress
-- [ ] Renders `대기 중`, `확인 중`, `다운로드 중`, `완료`, and `실패` badges and updates rows live when snapshot events arrive.
-- [ ] While `resolving` or `downloading` with unknown total, renders an indeterminate `role="progressbar"` with no `aria-valuenow` and displays `작품 확인 중...`, `다운로드 시작 중...`, or `이미지 {completed}장 다운로드됨` (never `0 / 0`, `0%`, or `NaN%`).
-- [ ] While `downloading` with known total, renders a determinate `role="progressbar"` with `aria-valuenow` and `aria-valuemax`, computes percentage with `Math.floor` (so `99 / 100` shows `99%`), and displays `이미지 {completed} / {total} · {percent}%`.
-- [ ] On `completed`, removes the progress bar, displays `이미지 {count}장`, and shows either `저장 위치:` with the unmodified selectable folder path or `기본 다운로드 폴더에 저장되었습니다.` when the backend omits the path.
-- [ ] On `failed`, renders the mapped Korean error message (or `알 수 없는 오류로 다운로드에 실패했습니다.` for an unknown code), partial progress (`이미지 {total}장 중 {completed}장 저장 후 중단됨`) when `completed > 0`, and the backend code plus English message only as secondary technical detail, with no Retry or Remove buttons.
+#### Download Job states, progress, and errors
+- [ ] Renders `대기 중`, `확인 중`, `다운로드 중`, `완료`, and `실패` badges and updates rows live when snapshot events arrive, displaying `작품 #{articleId}` with `sourceUrl` tooltip before `metadata` resolves.
+- [ ] While `resolving` or `downloading` with `progress.total === null`, renders an indeterminate `role="progressbar"` with no `aria-valuenow` and displays `작품 확인 중...`, `다운로드 시작 중...`, or `이미지 {completed}장 다운로드됨` (never `0 / 0`, `0%`, or `NaN%`).
+- [ ] While `downloading` with numeric `progress.total`, renders a determinate `role="progressbar"` with `aria-valuenow` and `aria-valuemax`, computes percentage with `Math.floor` (so `99 / 100` shows `99%`), and displays `이미지 {completed} / {total} · {percent}%`.
+- [ ] On `completed`, removes the progress bar, displays `이미지 {count}장`, and renders `저장 위치:` with the unmodified selectable `outputFolder` path (or omits `저장 위치:` when `outputFolder` is `null`).
+- [ ] On `failed`, maps every `ErrorCode` variant to its distinct Korean message (falling back to `알 수 없는 오류로 다운로드에 실패했습니다.` for an unrecognized code), interpolates `retryAfterSeconds` on `rate_limited` and `(HTTP {status})` on `http_error`, shows `오류 위치: 이미지 #{slideIndex}` when `slideIndex` is set, shows `문제 경로: {path}` when `path` is set, shows partial progress when `completed > 0`, displays `{code} · {message}` only as secondary technical detail (`lang="en"`), and renders no Retry or Remove buttons.
 
 #### Content edge cases and accessibility
-- [ ] Renders site-provided `title`, `artists`, and `groups` verbatim without translation; joins up to 2 artists with `, `, formats more than 2 as `{first}, {second} 외 {remaining}명`, falls back to `groups` when `artists` is empty, and shows `작가 미상` when both are empty.
-- [ ] Maps known BCP 47 codes (`ja` to `일본어`, `ko` to `한국어`, `en` to `영어`, `zh` to `중국어`, and other valid BCP 47 codes via `Intl.DisplayNames(["ko"])`), and displays `알 수 없음` with `title="알 수 없는 언어 코드: <raw>"` when a raw unrecognized value is supplied.
-- [ ] Applies `word-break: keep-all` to Korean UI text and Korean titles, sets `lang` on the title element for valid BCP 47 codes (switching Japanese and Chinese titles to `Yu Gothic UI` / `Microsoft YaHei UI` / `Microsoft JhengHei UI`), and exposes the complete untruncated title in the `title` attribute.
+- [ ] Reads `.name` from `TagRef` items in `metadata.artists` and `metadata.groups` verbatim without translation; joins up to 2 artists with `, `, formats more than 2 as `{first}, {second} 외 {remaining}명`, falls back to `groups` when `artists` is empty, and shows `작가 미상` when both are empty.
+- [ ] Handles all three tagged `Language` variants: `mapped` displays the Korean language name (`ja` to `일본어`, `ko` to `한국어`, `en` to `영어`, `zh` to `중국어`, or `Intl.DisplayNames(["ko"])`) and sets `lang={code}` on the title; `unrecognized` displays the site-provided `name` verbatim with `title` tooltip and omits `lang` on the title; `missing` displays `알 수 없음` and omits `lang` on the title.
+- [ ] Applies `word-break: keep-all` to Korean UI text and Korean titles, switches `:lang(ja)` and `:lang(zh)` titles to Japanese and Chinese Windows fonts, and exposes the complete untruncated title in the `title` attribute.
 - [ ] Rapid `4` to `10 Hz` progress snapshots update visible numbers immediately without emitting per-tick screen-reader announcements, announcing only on submit, throttled milestones (`25%`, `50%`, `75%` with `>= 10s` spacing or `>= 15s` when unknown), completion, and failure (never reading English technical error details in live announcements).
 
 ---
