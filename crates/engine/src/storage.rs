@@ -7,10 +7,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
-use crate::model::{ArticleMetadata, DownloadJob, JobProgress, JobStatus};
+use crate::model::{ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus};
 
 /// Name of the SQLite database file created directly under the data root.
 pub const DATABASE_FILE_NAME: &str = "hentaipaw.db";
@@ -685,6 +687,169 @@ pub(crate) fn save_download_root(
     )
     .map_err(|error| path_error(db_path, "save Settings to", error))?;
     Ok(())
+}
+
+/// Mark `job` completed and upsert its Completed History record in a single
+/// transaction. If either write fails, neither is committed.
+pub(crate) fn complete_job_with_history(
+    conn: &mut Connection,
+    db_path: &Path,
+    job: &DownloadJob,
+    completed_at: OffsetDateTime,
+) -> Result<(), EngineError> {
+    let title = job
+        .metadata
+        .as_ref()
+        .map(|metadata| metadata.title.clone())
+        .ok_or_else(|| {
+            storage_error(format!(
+                "Download Job {} cannot be completed without Article metadata.",
+                job.id
+            ))
+            .with_path(db_path.to_string_lossy())
+        })?;
+    let output_folder = job.output_folder.as_ref().ok_or_else(|| {
+        storage_error(format!(
+            "Download Job {} cannot be completed without an output folder.",
+            job.id
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let slide_count = job.progress.total.ok_or_else(|| {
+        storage_error(format!(
+            "Download Job {} cannot be completed without a Slide count.",
+            job.id
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let article_id_sql = i64::try_from(job.article_id).map_err(|_| {
+        storage_error(format!(
+            "Article id {} is too large to store in SQLite.",
+            job.article_id
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let output_folder_sql = output_folder.to_string_lossy().into_owned();
+    let completed_at_sql = completed_at
+        .to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|error| {
+            storage_error(format!(
+                "Could not format the completion time for Article {}: {error}",
+                job.article_id
+            ))
+            .with_path(db_path.to_string_lossy())
+        })?;
+
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving the completion of", error))?;
+    update_job_row(&transaction, db_path, job)?;
+    transaction
+        .execute(
+            "INSERT INTO completed_history
+                 (article_id, title, source_url, output_folder, slide_count, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(article_id) DO UPDATE SET
+                 title = excluded.title,
+                 source_url = excluded.source_url,
+                 output_folder = excluded.output_folder,
+                 slide_count = excluded.slide_count,
+                 completed_at = excluded.completed_at",
+            rusqlite::params![
+                article_id_sql,
+                title,
+                job.source_url.as_str(),
+                output_folder_sql,
+                i64::from(slide_count),
+                completed_at_sql
+            ],
+        )
+        .map_err(|error| path_error(db_path, "save Completed History in", error))?;
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit the completion of", error))?;
+    Ok(())
+}
+
+struct RawHistoryRow {
+    article_id: i64,
+    title: String,
+    source_url: String,
+    output_folder: String,
+    slide_count: i64,
+    completed_at: String,
+}
+
+fn corrupt_history_error(
+    db_path: &Path,
+    article_id: i64,
+    detail: impl std::fmt::Display,
+) -> EngineError {
+    storage_error(format!(
+        "The stored Completed History record for Article {article_id} in {} could not be read: {detail}",
+        db_path.display()
+    ))
+    .with_path(db_path.to_string_lossy())
+}
+
+/// Read every Completed History record, ordered by Article id.
+pub(crate) fn read_completed_history(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT article_id, title, source_url, output_folder, slide_count, completed_at
+             FROM completed_history ORDER BY article_id",
+        )
+        .map_err(|error| path_error(db_path, "read Completed History from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(RawHistoryRow {
+                article_id: row.get(0)?,
+                title: row.get(1)?,
+                source_url: row.get(2)?,
+                output_folder: row.get(3)?,
+                slide_count: row.get(4)?,
+                completed_at: row.get(5)?,
+            })
+        })
+        .map_err(|error| path_error(db_path, "read Completed History from", error))?;
+    let mut records = Vec::new();
+    for row in rows {
+        let raw = row
+            .map_err(|error| path_error(db_path, "read a Completed History record from", error))?;
+        let article_id = u64::try_from(raw.article_id).map_err(|_| {
+            corrupt_history_error(db_path, raw.article_id, "the Article id is negative")
+        })?;
+        let source_url = Url::parse(&raw.source_url).map_err(|error| {
+            corrupt_history_error(
+                db_path,
+                raw.article_id,
+                format!("the source URL is invalid: {error}"),
+            )
+        })?;
+        let slide_count = u32::try_from(raw.slide_count).map_err(|_| {
+            corrupt_history_error(db_path, raw.article_id, "the Slide count is invalid")
+        })?;
+        let completed_at = OffsetDateTime::parse(&raw.completed_at, &Rfc3339).map_err(|error| {
+            corrupt_history_error(
+                db_path,
+                raw.article_id,
+                format!("the completion time is invalid: {error}"),
+            )
+        })?;
+        records.push(CompletedHistoryRecord {
+            article_id,
+            title: raw.title,
+            source_url,
+            output_folder: PathBuf::from(raw.output_folder),
+            slide_count,
+            completed_at: completed_at.to_offset(time::UtcOffset::UTC),
+        });
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

@@ -1,0 +1,355 @@
+use std::time::Duration;
+
+use rusqlite::Connection;
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
+
+use crate::support::{
+    collect_states_until_terminal, list_dir_sorted, wait_for_terminal, DurableHarness, TestArticle,
+    TestResponse, VALID_WEBP,
+};
+use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus};
+
+fn publish_article(harness: &DurableHarness, article_id: u64, title: &str, slide_count: u32) {
+    let mut article = TestArticle::new(article_id);
+    article.title = title.to_string();
+    for number in 1..=slide_count {
+        let path = format!("/cdn/{article_id}/{number}.webp");
+        harness
+            .site
+            .serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        article.slide_urls.push(harness.site.url(&path));
+    }
+    harness.site.publish(&article);
+}
+
+async fn submit_and_wait(
+    harness: &DurableHarness,
+    article_id: u64,
+) -> hentaipaw_engine::DownloadJob {
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    wait_for_terminal(harness.engine(), &submitted.id).await
+}
+
+#[tokio::test]
+async fn completing_a_job_writes_history_with_article_fields_and_utc_completion_time() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_500_001;
+    publish_article(&harness, article_id, "History Article", 2);
+
+    let before = OffsetDateTime::now_utc();
+    let job = submit_and_wait(&harness, article_id).await;
+    let after = OffsetDateTime::now_utc();
+    assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 1);
+    let record = &history[0];
+    assert_eq!(record.article_id, article_id);
+    assert_eq!(record.title, "History Article");
+    assert_eq!(
+        record.source_url.as_str(),
+        harness.site.url(&format!("/articles/{article_id}"))
+    );
+    assert_eq!(
+        record.output_folder,
+        harness.default_download_root.join(article_id.to_string())
+    );
+    assert_eq!(record.slide_count, 2);
+    assert_eq!(
+        record.completed_at.offset(),
+        UtcOffset::UTC,
+        "completion time must be recorded in UTC"
+    );
+    assert!(
+        record.completed_at >= before && record.completed_at <= after,
+        "completion time {} must fall between {before} and {after}",
+        record.completed_at
+    );
+
+    let json = serde_json::to_value(record).expect("serialize Completed History record");
+    assert_eq!(json["articleId"], article_id);
+    assert_eq!(json["title"], "History Article");
+    assert_eq!(
+        json["sourceUrl"],
+        harness.site.url(&format!("/articles/{article_id}"))
+    );
+    assert_eq!(
+        json["outputFolder"],
+        harness
+            .default_download_root
+            .join(article_id.to_string())
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(json["slideCount"], 2);
+    let completed_at = json["completedAt"]
+        .as_str()
+        .expect("completedAt is an RFC3339 string");
+    assert!(
+        completed_at.ends_with('Z') || completed_at.ends_with("+00:00"),
+        "completedAt must express UTC: {completed_at}"
+    );
+    assert_eq!(
+        OffsetDateTime::parse(completed_at, &Rfc3339).expect("parse completedAt"),
+        record.completed_at
+    );
+
+    let connection = Connection::open(harness.database_path()).expect("open database");
+    let mut statement = connection
+        .prepare("PRAGMA foreign_key_list(completed_history)")
+        .expect("read foreign keys");
+    let foreign_keys = statement
+        .query_map([], |row| row.get::<_, String>(2))
+        .expect("map foreign keys")
+        .map(|row| row.expect("foreign key column"))
+        .collect::<Vec<_>>();
+    assert!(
+        foreign_keys.is_empty(),
+        "Completed History must have no foreign key to jobs: {foreign_keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn completed_history_remains_after_files_are_moved_or_deleted_and_jobs_are_removed() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_500_002;
+    publish_article(&harness, article_id, "Independence Article", 1);
+    let job = submit_and_wait(&harness, article_id).await;
+    assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+    let record = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History")
+        .pop()
+        .expect("one history record");
+    let folder = record.output_folder.clone();
+    assert!(folder.join("001.webp").is_file());
+
+    let moved = harness
+        .data_root
+        .parent()
+        .expect("temp root")
+        .join("moved-output");
+    std::fs::rename(&folder, &moved).expect("move the saved output folder");
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history"),
+        vec![record.clone()],
+        "moving the saved files must not change Completed History"
+    );
+    assert_eq!(
+        harness.engine().snapshot().jobs[0].output_folder.as_deref(),
+        Some(folder.as_path()),
+        "the visible job keeps its last known output folder"
+    );
+
+    std::fs::remove_dir_all(&moved).expect("delete the moved output folder");
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history"),
+        vec![record.clone()],
+        "deleting the saved files must not change Completed History"
+    );
+
+    harness.close().await;
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute("DELETE FROM jobs", [])
+            .expect("remove every visible Download Job row");
+    }
+    harness.open().await;
+    assert!(
+        harness.engine().snapshot().jobs.is_empty(),
+        "the visible Download Job list is empty"
+    );
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history"),
+        vec![record],
+        "Completed History must survive removal of the visible job list"
+    );
+}
+
+#[tokio::test]
+async fn a_later_completion_replaces_the_articles_history_record() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_500_003;
+
+    publish_article(&harness, article_id, "First Title", 1);
+    let first_job = submit_and_wait(&harness, article_id).await;
+    assert_eq!(
+        first_job.status,
+        JobStatus::Completed,
+        "{:?}",
+        first_job.error
+    );
+    let first_record = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History")
+        .pop()
+        .expect("one history record");
+    assert_eq!(first_record.title, "First Title");
+    assert_eq!(first_record.slide_count, 1);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    publish_article(&harness, article_id, "Updated Title", 2);
+    let second_job = submit_and_wait(&harness, article_id).await;
+    assert_eq!(
+        second_job.status,
+        JobStatus::Completed,
+        "{:?}",
+        second_job.error
+    );
+    assert_ne!(first_job.id, second_job.id);
+
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(
+        history.len(),
+        1,
+        "one Completed History record per Article id"
+    );
+    let updated = &history[0];
+    assert_eq!(updated.article_id, article_id);
+    assert_eq!(updated.title, "Updated Title");
+    assert_eq!(
+        updated.source_url, first_record.source_url,
+        "the source URL stays the Article URL"
+    );
+    assert_eq!(
+        updated.output_folder, first_record.output_folder,
+        "the output folder stays the Article output folder"
+    );
+    assert_eq!(updated.slide_count, 2);
+    assert!(
+        updated.completed_at > first_record.completed_at,
+        "a later completion must update the completion time: {} <= {}",
+        updated.completed_at,
+        first_record.completed_at
+    );
+    assert_eq!(
+        std::fs::read(updated.output_folder.join("002.webp")).expect("read updated Slide"),
+        VALID_WEBP
+    );
+
+    harness.reopen().await;
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history after restart"),
+        vec![updated.clone()]
+    );
+}
+
+#[tokio::test]
+async fn completion_is_atomic_when_writing_completed_history_fails() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_500_004;
+    publish_article(&harness, article_id, "Blocked History", 2);
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse_history_insert BEFORE INSERT ON completed_history
+                 BEGIN SELECT RAISE(ABORT, 'history insert blocked'); END;",
+            )
+            .expect("install failing history trigger");
+    }
+
+    let receiver = harness.engine().subscribe();
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
+
+    assert_eq!(
+        job.status,
+        JobStatus::Failed,
+        "the job must not be completed when its history row cannot be written: {:?}",
+        job.error
+    );
+    assert!(
+        seen.iter()
+            .all(|(_, state)| state.status != JobStatus::Completed),
+        "no snapshot may report Completed before the completion transaction commits"
+    );
+    let error = job.error.expect("explicit storage failure");
+    assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(harness.database_path().to_string_lossy().as_ref())
+    );
+    assert!(
+        error.message.contains("history insert blocked")
+            && error.message.contains("Completed History"),
+        "the error should name Completed History and the SQLite failure: {}",
+        error.message
+    );
+    assert!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read Completed History")
+            .is_empty(),
+        "no Completed History record may exist after the rolled-back transaction"
+    );
+    let folder = job.output_folder.clone().expect("output folder recorded");
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.webp", "002.webp"],
+        "the Slide files already saved remain on disk"
+    );
+
+    harness.reopen().await;
+    let restored = harness.engine().snapshot();
+    assert_eq!(restored.jobs.len(), 1);
+    assert_eq!(
+        restored.jobs[0].status,
+        JobStatus::Failed,
+        "the rolled-back job must be persisted as Failed, never Completed"
+    );
+    assert_eq!(
+        restored.jobs[0].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::StorageError)
+    );
+    assert!(harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read history after restart")
+        .is_empty());
+}

@@ -7,6 +7,7 @@ mod support;
 mod article_metadata;
 mod config;
 mod download_job;
+mod history;
 mod persistence;
 mod proxy;
 mod serialization_contract;

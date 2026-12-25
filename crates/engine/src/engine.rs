@@ -10,7 +10,9 @@ use url::Url;
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
-use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus, Settings};
+use crate::model::{
+    CompletedHistoryRecord, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Settings,
+};
 use crate::storage::{self, Database, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
@@ -219,6 +221,22 @@ impl DownloaderEngine {
             .map_err(|error| join_error(&database_path, error))?
     }
 
+    /// Read every **Completed History** record, ordered by Article id.
+    ///
+    /// History is independent of the visible Download Job list and of the files
+    /// on disk: this method never checks whether the saved folders still exist.
+    pub async fn completed_history(&self) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+        let database_path = self.inner.db.path().to_path_buf();
+        let error_path = database_path.clone();
+        let database = Arc::clone(&self.inner.db);
+        tokio::task::spawn_blocking(move || {
+            let connection = database.lock();
+            storage::read_completed_history(&connection, &database_path)
+        })
+        .await
+        .map_err(|error| join_error(&error_path, error))?
+    }
+
     /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
     /// start resolving and downloading it in the background.
     ///
@@ -326,6 +344,35 @@ impl Inner {
                 ErrorCode::InternalError,
                 format!(
                     "Download Job {} disappeared while it was being saved.",
+                    job.id
+                ),
+            ));
+        };
+        *existing = job;
+        self.publish_locked(&mut state);
+        Ok(())
+    }
+
+    async fn complete_job(self: &Arc<Self>, job: DownloadJob) -> Result<(), EngineError> {
+        let database_path = self.db.path().to_path_buf();
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || inner.complete_job_blocking(job))
+            .await
+            .map_err(|error| join_error(&database_path, error))?
+    }
+
+    /// Commit the completed job row and its Completed History record in one
+    /// transaction before publishing the Completed snapshot.
+    fn complete_job_blocking(&self, job: DownloadJob) -> Result<(), EngineError> {
+        let completed_at = time::OffsetDateTime::now_utc();
+        let mut connection = self.db.lock();
+        storage::complete_job_with_history(&mut connection, self.db.path(), &job, completed_at)?;
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(existing) = state.jobs.iter_mut().find(|existing| existing.id == job.id) else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {} disappeared while it was being completed.",
                     job.id
                 ),
             ));
@@ -627,7 +674,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError
     current.progress.completed = total;
     current.progress.total = Some(total);
     current.error = None;
-    inner.commit_job(current).await?;
+    inner.complete_job(current).await?;
     Ok(())
 }
 
