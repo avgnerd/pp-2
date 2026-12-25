@@ -13,8 +13,8 @@ use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
-    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineSnapshot,
-    JobStatus, ReqwestSiteTransport, SiteTransport, Url,
+    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig,
+    EngineSnapshot, JobStatus, ReqwestSiteTransport, Url,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -130,12 +130,15 @@ impl TestArticle {
 fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
     let slides = slide_urls
         .iter()
-        .map(|url| format!("{{\"src\":{}}}", serde_json::to_string(url).expect("JSON string")))
+        .map(|url| {
+            format!(
+                "{{\"src\":{}}}",
+                serde_json::to_string(url).expect("JSON string")
+            )
+        })
         .collect::<Vec<_>>()
         .join(",");
-    format!(
-        "15:T2aad,{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}"
-    )
+    format!("15:T2aad,{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}")
 }
 
 /// A synthetic, single-text-chunk Next.js Flight viewer document.
@@ -234,13 +237,16 @@ impl TestSite {
             .await
             .expect("bind local test server");
         let addr: SocketAddr = listener.local_addr().expect("test server address");
-        let app = Router::new().fallback(handle_request).with_state(state.clone());
+        let app = Router::new()
+            .fallback(handle_request)
+            .with_state(state.clone());
         tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, app).await {
                 eprintln!("local test server stopped: {error}");
             }
         });
-        let base = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid base URL");
+        let base =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid base URL");
         Self { base, state }
     }
 
@@ -280,10 +286,7 @@ impl TestSite {
 
     /// Registers the Article document, viewer document, and nothing else.
     pub fn publish(&self, article: &TestArticle) {
-        self.serve_html(
-            &format!("/articles/{}", article.id),
-            article.article_html(),
-        );
+        self.serve_html(&format!("/articles/{}", article.id), article.article_html());
         self.serve_html(
             &format!("/viewer?articleId={}&page=1", article.id),
             article.viewer_html(),
@@ -292,7 +295,9 @@ impl TestSite {
 
     /// Answers the next `count` requests (in any order) with a challenge response.
     pub fn challenge_next(&self, count: usize) {
-        self.state.challenge_remaining.store(count, Ordering::SeqCst);
+        self.state
+            .challenge_remaining
+            .store(count, Ordering::SeqCst);
     }
 
     /// Answers the next `count` requests for exactly `path` with a challenge response.
@@ -328,7 +333,10 @@ fn challenge_response() -> TestResponse {
     }
 }
 
-async fn handle_request(State(state): State<Arc<SiteState>>, request: Request<Body>) -> Response<Body> {
+async fn handle_request(
+    State(state): State<Arc<SiteState>>,
+    request: Request<Body>,
+) -> Response<Body> {
     let method = request.method().as_str().to_string();
     let path = request
         .uri()
@@ -341,11 +349,15 @@ async fn handle_request(State(state): State<Arc<SiteState>>, request: Request<Bo
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    state.requests.lock().expect("requests lock").push(RecordedRequest {
-        method,
-        path: path.clone(),
-        host,
-    });
+    state
+        .requests
+        .lock()
+        .expect("requests lock")
+        .push(RecordedRequest {
+            method,
+            path: path.clone(),
+            host,
+        });
 
     let delay = state.delay_ms.load(Ordering::SeqCst);
     if delay > 0 {
@@ -364,7 +376,7 @@ async fn handle_request(State(state): State<Arc<SiteState>>, request: Request<Bo
     };
     let global_challenge = state
         .challenge_remaining
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
             remaining.checked_sub(1)
         })
         .is_ok();
@@ -503,7 +515,13 @@ pub async fn collect_states_until_terminal(
 pub fn list_dir_sorted(path: &std::path::Path) -> Vec<String> {
     let mut names = std::fs::read_dir(path)
         .expect("read download folder")
-        .map(|entry| entry.expect("directory entry").file_name().to_string_lossy().into_owned())
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect::<Vec<_>>();
     names.sort();
     names

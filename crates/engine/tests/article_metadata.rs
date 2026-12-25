@@ -38,7 +38,9 @@ async fn maps_native_and_english_language_names_to_bcp47_codes() {
     for (index, (label, expected_code)) in MAPPED_LANGUAGES.iter().enumerate() {
         let article_id = 9_100_000 + index as u64;
         let slide_path = format!("/cdn/{article_id}/1.webp");
-        harness.site.serve(&slide_path, TestResponse::bytes(vec![1, 2, 3]));
+        harness
+            .site
+            .serve(&slide_path, TestResponse::bytes(vec![1, 2, 3]));
         let mut article = TestArticle::new(article_id);
         article.language = Some((*label).to_string());
         article.slide_urls = vec![harness.site.url(&slide_path)];
@@ -70,7 +72,9 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     // Unrecognized label: keep the raw name, never guess a code.
     let article_id = 9_200_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
-    harness.site.serve(&slide_path, TestResponse::bytes(vec![7]));
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(vec![7]));
     let mut article = TestArticle::new(article_id);
     article.language = Some("Klingon".to_string());
     article.slide_urls = vec![harness.site.url(&slide_path)];
@@ -100,7 +104,9 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     // `<p>N/A</p>` for Language: explicitly missing, not a guessed language.
     let article_id = 9_200_002;
     let slide_path = format!("/cdn/{article_id}/1.webp");
-    harness.site.serve(&slide_path, TestResponse::bytes(vec![8]));
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(vec![8]));
     let mut article = TestArticle::new(article_id);
     article.language = None;
     article.slide_urls = vec![harness.site.url(&slide_path)];
@@ -128,7 +134,10 @@ async fn fails_explicitly_when_article_metadata_layout_is_missing() {
         ),
         article_id = article_id
     );
-    harness.site.serve_html(&format!("/articles/{article_id}"), html_without_metadata_block);
+    harness.site.serve_html(
+        &format!("/articles/{article_id}"),
+        html_without_metadata_block,
+    );
     harness.site.serve_html(
         &format!("/viewer?articleId={article_id}&page=1"),
         TestArticle::new(article_id).viewer_html(),
