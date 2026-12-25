@@ -114,8 +114,10 @@ the built executable with isolated child-process environment and verifies:
   (`EXIT_ALREADY_RUNNING`) in under 20 s and leaves the first window untouched;
 - an instance on a different data root starts alongside the first and both
   windows stay alive until the second is closed;
-- a remote `HENTAIPAW_SITE_BASE_URL` and a `HENTAIPAW_DOWNLOAD_ROOT` outside the
-  OS temp directory are refused at startup (exit code `1`).
+- a remote `HENTAIPAW_SITE_BASE_URL`, a loopback URL that is not an origin
+  (for example `http://127.0.0.1:48777/articles/x`), and a
+  `HENTAIPAW_DOWNLOAD_ROOT` outside the OS temp directory are refused at startup
+  (exit code `1`); a rejected override leaves no data root behind.
 
 Useful switches: `-ExePath <path>`, `-FixturePort <n>` (for the placeholder
 harness, which expects 48777), `-KeepTemp`, `-TimeoutSeconds <n>`.
@@ -136,6 +138,12 @@ The overrides cannot redirect the released app to a remote site or an arbitrary
 directory; the production default remains `https://hentaipaw.com/` and the
 user's Downloads folder. `HENTAIPAW_DOWNLOAD_ROOT` and `HENTAIPAW_SITE_BASE_URL`
 are read only at startup.
+
+Configuration resolution builds the validated `EngineConfig` (origin shape is
+still checked by `EngineConfig::new`) before startup creates any directory or
+takes the instance lock. The loopback-only transport is fixed when built:
+normal mode keeps reqwest's inherited proxy behaviour (proxy configuration is
+owned by #19), while loopback mode ignores every proxy.
 
 `WEBVIEW2_USER_DATA_FOLDER` is not an app setting: it is removed as the first
 action of `run()`, before any thread exists, because WebView2 would otherwise
