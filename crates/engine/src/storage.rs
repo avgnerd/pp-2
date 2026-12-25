@@ -1,0 +1,608 @@
+//! SQLite persistence for Download Jobs, Settings and Completed History.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::error::{EngineError, ErrorCode};
+
+/// Name of the SQLite database file created directly under the data root.
+pub const DATABASE_FILE_NAME: &str = "hentaipaw.db";
+
+/// Minimum bundled SQLite version required at startup.
+pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
+const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
+
+/// Latest schema version understood by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DRIVE_REMOTE: u32 = 4;
+const SQLITE_HEADER_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Path of the SQLite database that belongs to a data root.
+pub fn database_path(data_root: &Path) -> PathBuf {
+    data_root.join(DATABASE_FILE_NAME)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalMode {
+    Wal,
+    Delete,
+}
+
+impl JournalMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wal => "WAL",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// The one SQLite connection owned by an engine.
+///
+/// Every read and write goes through the mutex-protected connection, so writes
+/// are serialized by construction; callers only touch it from blocking threads.
+pub(crate) struct Database {
+    path: PathBuf,
+    connection: Mutex<Connection>,
+}
+
+impl Database {
+    /// Open (creating if necessary), validate and migrate the database for
+    /// `data_root`.
+    ///
+    /// This performs blocking file and SQLite work and must be called from a
+    /// blocking thread, never directly on a Tokio worker.
+    pub(crate) fn open(data_root: &Path) -> Result<Self, EngineError> {
+        assert_sqlite_version()?;
+        if data_root.as_os_str().is_empty() {
+            return Err(storage_error("The data root must not be empty."));
+        }
+        fs::create_dir_all(data_root).map_err(|error| {
+            storage_error(format!(
+                "Could not create the data root {}: {error}",
+                data_root.display()
+            ))
+            .with_path(data_root.to_string_lossy())
+        })?;
+
+        let path = database_path(data_root);
+        refuse_newer_database_file(&path)?;
+        let mut connection =
+            Connection::open(&path).map_err(|error| path_error(&path, "open", error))?;
+        configure_connection(&mut connection, data_root, &path)?;
+        Ok(Self {
+            path,
+            connection: Mutex::new(connection),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn assert_sqlite_version() -> Result<(), EngineError> {
+    if rusqlite::version_number() < MINIMUM_SQLITE_VERSION_NUMBER {
+        return Err(storage_error(format!(
+            "The bundled SQLite library is {} but HentaiPaw Downloader requires at least {MINIMUM_SQLITE_VERSION}.",
+            rusqlite::version()
+        )));
+    }
+    Ok(())
+}
+
+fn storage_error(message: impl Into<String>) -> EngineError {
+    EngineError::new(ErrorCode::StorageError, message)
+}
+
+fn path_error(path: &Path, action: &str, error: impl std::fmt::Display) -> EngineError {
+    storage_error(format!(
+        "Could not {action} the database at {}: {error}",
+        path.display()
+    ))
+    .with_path(path.to_string_lossy())
+}
+
+/// Read the SQLite header without opening a SQLite connection, so a database
+/// written by a newer app version is refused before SQLite can touch it.
+fn refuse_newer_database_file(path: &Path) -> Result<(), EngineError> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(path_error(path, "inspect", error)),
+    };
+    if !metadata.is_file() {
+        return Err(path_error(
+            path,
+            "open",
+            "the database path exists but is not a file",
+        ));
+    }
+    if metadata.len() == 0 {
+        return Ok(());
+    }
+
+    let mut header = [0u8; 100];
+    let mut file = File::open(path).map_err(|error| path_error(path, "read", error))?;
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(path_error(path, "read", error)),
+        }
+    }
+    if filled < SQLITE_HEADER_MAGIC.len()
+        || &header[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
+    {
+        return Err(storage_error(format!(
+            "The file at {} is not a SQLite database; refusing to use it as application storage.",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    let version = if filled >= 64 {
+        i32::from_be_bytes([header[60], header[61], header[62], header[63]])
+    } else {
+        0
+    };
+    refuse_newer_schema_version(path, version)
+}
+
+fn refuse_newer_schema_version(path: &Path, version: i32) -> Result<(), EngineError> {
+    if version < 0 || version > CURRENT_SCHEMA_VERSION as i32 {
+        let detail = if version > 0 {
+            format!(
+                "was written by a newer version of HentaiPaw Downloader (schema version {version}); this build supports schema version {CURRENT_SCHEMA_VERSION} and earlier"
+            )
+        } else {
+            format!("has an unrecognized schema version ({version})")
+        };
+        return Err(storage_error(format!(
+            "The database at {} {detail}. Update HentaiPaw Downloader to open it; the database was not modified.",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+fn configure_connection(
+    connection: &mut Connection,
+    data_root: &Path,
+    path: &Path,
+) -> Result<(), EngineError> {
+    let stored_version: i32 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "read the schema version of", error))?;
+    refuse_newer_schema_version(path, stored_version)?;
+
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(|error| path_error(path, "configure", error))?;
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .map_err(|error| path_error(path, "configure foreign keys for", error))?;
+    let foreign_keys: i64 = connection
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "verify foreign keys for", error))?;
+    if foreign_keys != 1 {
+        return Err(path_error(
+            path,
+            "configure",
+            "SQLite did not enable foreign key enforcement",
+        ));
+    }
+
+    apply_journal_mode(connection, journal_mode_for_data_root(data_root), path)?;
+    migrate(connection, path)?;
+    Ok(())
+}
+
+fn apply_journal_mode(
+    connection: &Connection,
+    mode: JournalMode,
+    path: &Path,
+) -> Result<(), EngineError> {
+    let applied: String = connection
+        .pragma_update_and_check(None, "journal_mode", mode.as_str(), |row| row.get(0))
+        .map_err(|error| path_error(path, "set the journal mode of", error))?;
+    if !applied.eq_ignore_ascii_case(mode.as_str()) {
+        return Err(storage_error(format!(
+            "Could not set the SQLite journal mode of {} to {}; SQLite reported {applied}.",
+            path.display(),
+            mode.as_str()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+fn journal_mode_for_data_root(data_root: &Path) -> JournalMode {
+    if is_network_path(data_root) {
+        JournalMode::Delete
+    } else {
+        JournalMode::Wal
+    }
+}
+
+#[cfg(windows)]
+fn is_network_path(path: &Path) -> bool {
+    is_network_path_with(path, windows_drive_type)
+}
+
+#[cfg(not(windows))]
+fn is_network_path(path: &Path) -> bool {
+    is_network_path_with(path, |_| None)
+}
+
+/// UNC paths and drive letters backed by `DRIVE_REMOTE` are network paths.
+///
+/// `drive_type` is injected so the classification can be tested without a
+/// mapped drive; production passes Windows' `GetDriveTypeW`.
+fn is_network_path_with(path: &Path, drive_type: impl FnOnce(char) -> Option<u32>) -> bool {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let candidate = match raw.strip_prefix(r"\\?\") {
+        Some(rest) => {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"UNC\\") {
+                return true;
+            }
+            rest
+        }
+        None => raw.as_str(),
+    };
+    if candidate.starts_with(r"\\") {
+        return true;
+    }
+    let mut characters = candidate.chars();
+    match (characters.next(), characters.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+            drive_type(drive.to_ascii_uppercase()) == Some(DRIVE_REMOTE)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn windows_drive_type(drive: char) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let root: Vec<u16> = format!("{}:\\", drive.to_ascii_uppercase())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 path that stays alive for the call.
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    (drive_type != 0).then_some(drive_type)
+}
+
+const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_1)];
+
+fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
+    let mut version: i32 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "read the schema version of", error))?;
+    for &(target, sql) in MIGRATIONS {
+        if target as i32 <= version {
+            continue;
+        }
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| path_error(path, "begin a migration of", error))?;
+        transaction.execute_batch(sql).map_err(|error| {
+            path_error(path, &format!("apply schema migration {target} to"), error)
+        })?;
+        transaction
+            .pragma_update(None, "user_version", i64::from(target))
+            .map_err(|error| path_error(path, "record the schema version of", error))?;
+        transaction
+            .commit()
+            .map_err(|error| path_error(path, "commit a migration of", error))?;
+        version = target as i32;
+    }
+    if version != CURRENT_SCHEMA_VERSION as i32 {
+        return Err(storage_error(format!(
+            "The database at {} is at schema version {version}, which this build cannot migrate to {CURRENT_SCHEMA_VERSION}.",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+const MIGRATION_1: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'completed', 'failed')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL
+);
+
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT NOT NULL,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+"#;
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::error::ErrorCode;
+
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .expect("query sqlite_master");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("map table names");
+        rows.map(|name| name.expect("table name")).collect()
+    }
+
+    #[test]
+    fn bundled_sqlite_meets_the_minimum_version() {
+        assert!(
+            rusqlite::version_number() >= MINIMUM_SQLITE_VERSION_NUMBER,
+            "bundled SQLite {} is older than {MINIMUM_SQLITE_VERSION}",
+            rusqlite::version()
+        );
+        assert!(assert_sqlite_version().is_ok());
+    }
+
+    #[test]
+    fn creates_a_migrated_wal_database_directly_under_the_data_root() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        assert!(
+            !data_root.exists(),
+            "the database open creates the data root"
+        );
+
+        let database = Database::open(&data_root).expect("open database");
+        assert_eq!(database.path(), data_root.join(DATABASE_FILE_NAME));
+        assert_eq!(database.path(), database_path(&data_root));
+        assert!(database.path().is_file());
+
+        let conn = database.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(
+            journal_mode.to_ascii_lowercase(),
+            "wal",
+            "a database on a local disk must use WAL"
+        );
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign keys pragma");
+        assert_eq!(foreign_keys, 1, "foreign keys must be on");
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("busy timeout pragma");
+        assert_eq!(busy_timeout, 5000, "busy timeout must be 5 seconds");
+
+        let tables = table_names(&conn);
+        assert_eq!(
+            tables,
+            vec!["completed_history", "jobs", "settings", "sqlite_sequence"]
+        );
+    }
+
+    #[test]
+    fn reopening_keeps_the_schema_and_data_without_rerunning_migrations() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        {
+            let database = Database::open(&data_root).expect("open database");
+            let conn = database.lock();
+            conn.execute(
+                "INSERT INTO settings (id, download_root) VALUES (1, ?1)",
+                [r"C:\saved"],
+            )
+            .expect("insert setting");
+        }
+        let database = Database::open(&data_root).expect("reopen database");
+        let conn = database.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+        let saved: String = conn
+            .query_row(
+                "SELECT download_root FROM settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("saved setting survived reopening");
+        assert_eq!(saved, r"C:\saved");
+        assert_eq!(
+            table_names(&conn),
+            vec!["completed_history", "jobs", "settings", "sqlite_sequence"]
+        );
+    }
+
+    #[test]
+    fn refuses_a_database_from_a_newer_app_version_without_modifying_it() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        let database = Database::open(&data_root).expect("open database");
+        let path: PathBuf = database.path().to_path_buf();
+        drop(database);
+
+        {
+            let conn = Connection::open(&path).expect("separate connection");
+            conn.pragma_update(None, "user_version", 2i64)
+                .expect("simulate a newer schema version");
+        }
+        let before = fs::read(&path).expect("read database before refusal");
+        let mut entries_before = fs::read_dir(&data_root)
+            .expect("list data root")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries_before.sort();
+
+        let error = match Database::open(&data_root) {
+            Ok(_) => panic!("a database from a newer version must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::StorageError);
+        assert_eq!(error.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+        let lower = error.message.to_lowercase();
+        assert!(
+            lower.contains("newer") && lower.contains("schema version"),
+            "message should explain the newer schema: {}",
+            error.message
+        );
+        assert_eq!(
+            fs::read(&path).expect("read database after refusal"),
+            before,
+            "the newer database must not be modified"
+        );
+        let mut entries_after = fs::read_dir(&data_root)
+            .expect("list data root")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        entries_after.sort();
+        assert_eq!(
+            entries_after, entries_before,
+            "refusing a newer database must not create SQLite sidecar files"
+        );
+
+        // Still refused on every later startup.
+        assert!(Database::open(&data_root).is_err());
+        assert_eq!(fs::read(&path).expect("read database again"), before);
+    }
+
+    #[test]
+    fn refuses_a_non_sqlite_file_at_the_database_path() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(&data_root).expect("create data root");
+        let path = database_path(&data_root);
+        fs::write(&path, b"this is not a sqlite database").expect("write junk database");
+        let before = fs::read(&path).expect("read junk database");
+        let error = match Database::open(&data_root) {
+            Ok(_) => panic!("a non-SQLite file must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::StorageError);
+        assert!(
+            error.message.to_lowercase().contains("not a sqlite"),
+            "{}",
+            error.message
+        );
+        assert_eq!(fs::read(&path).expect("read junk after refusal"), before);
+    }
+
+    #[test]
+    fn local_paths_use_wal_and_unc_and_remote_drive_paths_use_delete() {
+        let fixed = |_: char| Some(3u32);
+        let remote = |_: char| Some(4u32);
+        let unknown = |_: char| None;
+
+        let local_temp = tempdir().expect("tempdir");
+        assert_eq!(
+            journal_mode_for_data_root(local_temp.path()),
+            JournalMode::Wal,
+            "a temporary directory on a local disk uses WAL"
+        );
+
+        for unc in [
+            r"\\server\share\data",
+            r"\\server\share",
+            r"\\?\UNC\server\share\data",
+            "//server/share/data",
+        ] {
+            assert_eq!(
+                journal_mode_for_data_root(Path::new(unc)),
+                JournalMode::Delete,
+                "{unc} is a UNC network path"
+            );
+        }
+
+        assert!(
+            is_network_path_with(Path::new(r"Z:\data"), remote),
+            "a mapped network drive is remote"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"c:\data"), fixed),
+            "a local drive is not remote"
+        );
+        assert!(
+            is_network_path_with(Path::new(r"\\?\Z:\data"), remote),
+            "an extended-path form of a mapped network drive is remote"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"\\?\C:\data"), fixed),
+            "an extended local path is not remote"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"Z:\data"), unknown),
+            "an unclassifiable drive is treated as local"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"data\relative"), remote),
+            "a relative path is not classified as a network path"
+        );
+    }
+
+    #[test]
+    fn the_delete_journal_mode_pragma_is_applied_for_network_filesystems() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("delete-mode.db");
+        let conn = Connection::open(&path).expect("open raw connection");
+        apply_journal_mode(&conn, JournalMode::Delete, &path).expect("switch to DELETE");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+
+        apply_journal_mode(&conn, JournalMode::Wal, &path).expect("switch to WAL");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+}

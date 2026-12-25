@@ -78,6 +78,16 @@ pub enum ErrorCode {
     IoError,
     /// The engine could not build a document URL from the configured site base URL.
     ConfigurationError,
+    /// A download root in Settings was not an absolute path. Carries `path`.
+    DownloadRootNotAbsolute,
+    /// A download root in Settings exists but is not a folder (it is a file). Carries `path`.
+    DownloadRootNotAFolder,
+    /// A download root's drive or parent folder cannot be reached or created. Carries `path`.
+    DownloadRootUnavailable,
+    /// A download root exists but a probe file could not be written and removed there. Carries `path`.
+    DownloadRootNotWritable,
+    /// SQLite persistence failed. Carries `path` when the database location is known.
+    StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.
     InternalError,
 }
