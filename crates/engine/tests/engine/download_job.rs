@@ -1342,6 +1342,69 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
 }
 
 #[tokio::test]
+async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
+    for (outcome, expected_code, expected_article_requests) in [
+        (
+            ClearanceOutcome::Unavailable,
+            ErrorCode::ClearanceUnavailable,
+            1usize,
+        ),
+        (ClearanceOutcome::Renewed, ErrorCode::ChallengeRequired, 2),
+    ] {
+        let harness = EngineHarness::start(outcome).await;
+        let article_id = 9_165_001;
+        let article_path = format!("/articles/{article_id}");
+        let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+        let slide_path = format!("/cdn/{article_id}/1.webp");
+        let target_path = format!("/challenged-redirect-{article_id}");
+        let mut article = TestArticle::new(article_id);
+        article.slide_urls = vec![harness.site.url(&slide_path)];
+        harness
+            .site
+            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        harness.site.serve_html(&viewer_path, article.viewer_html());
+        harness.site.serve(
+            &article_path,
+            TestResponse::status(302)
+                .with_header("location", &target_path)
+                .with_header("cf-mitigated", "challenge"),
+        );
+        harness
+            .site
+            .serve_html(&target_path, article.article_html());
+
+        let submitted = harness
+            .engine
+            .submit_article_url(&harness.site.url(&article_path))
+            .await
+            .expect("submit Article URL");
+        let job = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_terminal(&harness.engine, &submitted.id),
+        )
+        .await
+        .expect("a challenged redirect must not wait on clearance or the redirect target");
+
+        assert_eq!(job.status, JobStatus::Failed);
+        let error = job.error.expect("explicit challenge failure");
+        assert_eq!(error.code, expected_code, "{error:?}");
+        assert_eq!(error.slide_index, None);
+        assert_eq!(error.status, None);
+        assert_eq!(harness.clearance.calls(), 1, "the provider must be called once");
+        assert_eq!(
+            harness.site.request_paths(),
+            vec![article_path.clone(); expected_article_requests],
+            "the redirect target must never be requested once its response carries a challenge"
+        );
+        assert!(!harness.site.request_paths().contains(&target_path));
+        assert_eq!(job.metadata, None);
+        assert_eq!(job.output_folder, None);
+        assert_eq!(job.progress.total, None);
+        assert!(!harness.download_root().exists());
+    }
+}
+
+#[tokio::test]
 async fn loopback_override_allows_loopback_slides_on_another_port() {
     let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
     let slides_site = TestSite::start().await;

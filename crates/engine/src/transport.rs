@@ -165,6 +165,11 @@ impl SiteTransport for ReqwestSiteTransport {
                 .map_err(map_request_error)?;
             let status = response.status();
             let headers = response.headers().clone();
+            // A challenge can arrive with a redirect; it must be handled before
+            // the Location is followed.
+            if is_challenge(&headers) {
+                return Err(TransportError::ChallengeRequired);
+            }
 
             let is_redirect = matches!(
                 status,
@@ -200,9 +205,6 @@ impl SiteTransport for ReqwestSiteTransport {
                 }
             }
 
-            if is_challenge(&headers) {
-                return Err(TransportError::ChallengeRequired);
-            }
             if status == StatusCode::FORBIDDEN {
                 return Err(TransportError::AccessDenied);
             }
