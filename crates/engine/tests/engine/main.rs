@@ -9,4 +9,5 @@ mod config;
 mod download_job;
 mod proxy;
 mod serialization_contract;
+mod submission_queue;
 mod url_intake;

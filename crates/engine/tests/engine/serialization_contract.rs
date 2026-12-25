@@ -329,7 +329,10 @@ async fn serializes_the_submission_result_contract() {
     );
     assert_eq!(json["snapshot"]["jobs"][0]["id"], "job-1");
     assert_eq!(json["snapshot"]["jobs"][0]["articleId"], article_id);
-    assert_eq!(json["snapshot"]["jobs"][0]["status"], "queued");
+    assert_eq!(
+        json["snapshot"]["jobs"][0]["status"], "resolving",
+        "the returned snapshot already claims the first active slot"
+    );
 
     let mut added_keys = json["added"][0]
         .as_object()

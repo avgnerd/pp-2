@@ -16,6 +16,9 @@ use crate::model::{
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
 
+/// Fixed scheduler limit until configurable scheduling lands (#15).
+const MAX_ACTIVE_JOBS: usize = 2;
+
 /// Configuration injected into [`DownloaderEngine`].
 ///
 /// `site_base_url` is the origin that serves Article and viewer documents.
@@ -144,7 +147,7 @@ impl DownloaderEngine {
 
         let (result, job_ids) = self.inner.add_submission(intake.listings, occurrences);
         for job_id in job_ids {
-            tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
+            spawn_job(Arc::clone(&self.inner), job_id);
         }
         Ok(result)
     }
@@ -170,7 +173,6 @@ impl Inner {
         let mut duplicate_ids = HashSet::new();
         let mut added = Vec::new();
         let mut duplicates = Vec::new();
-        let mut job_ids = Vec::new();
 
         for (article_id, source_url) in occurrences {
             if active_before.contains(&article_id) {
@@ -207,10 +209,10 @@ impl Inner {
                 job_id: job_id.clone(),
                 article_id,
             });
-            job_ids.push(job_id);
         }
 
-        let snapshot = if added.is_empty() {
+        let claimed = self.claim_queued_jobs_locked(&mut state);
+        let snapshot = if added.is_empty() && claimed.is_empty() {
             EngineSnapshot {
                 revision: state.revision,
                 jobs: state.jobs.clone(),
@@ -226,8 +228,65 @@ impl Inner {
                 duplicates,
                 listings,
             },
-            job_ids,
+            claimed,
         )
+    }
+
+    /// Claims queued jobs in submission order while fewer than
+    /// [`MAX_ACTIVE_JOBS`] jobs are resolving or downloading. The caller holds
+    /// the state lock, so a slot cannot be claimed twice.
+    fn claim_queued_jobs_locked(&self, state: &mut State) -> Vec<String> {
+        let mut active = state
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+            .count();
+        let mut claimed = Vec::new();
+        if active >= MAX_ACTIVE_JOBS {
+            return claimed;
+        }
+        for job in state.jobs.iter_mut() {
+            if active >= MAX_ACTIVE_JOBS {
+                break;
+            }
+            if job.status == JobStatus::Queued {
+                job.status = JobStatus::Resolving;
+                job.error = None;
+                active += 1;
+                claimed.push(job.id.clone());
+            }
+        }
+        claimed
+    }
+
+    /// Marks a claimed job terminal and atomically claims the next queued
+    /// job(s), so the active count can never exceed the limit in a published
+    /// snapshot and freeing a slot starts the next job in order.
+    fn finish_job(&self, job_id: &str, error: Option<EngineError>) -> Vec<String> {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
+            return Vec::new();
+        };
+        if state.jobs[index].status.is_terminal() {
+            return Vec::new();
+        }
+        match error {
+            Some(error) => {
+                state.jobs[index].status = JobStatus::Failed;
+                state.jobs[index].error = Some(error);
+            }
+            None => {
+                let job = &mut state.jobs[index];
+                job.status = JobStatus::Completed;
+                let total = job.progress.total.unwrap_or(job.progress.completed);
+                job.progress.completed = total;
+                job.progress.total = Some(total);
+                job.error = None;
+            }
+        }
+        let claimed = self.claim_queued_jobs_locked(&mut state);
+        self.publish_locked(&mut state);
+        claimed
     }
 
     fn update_job<F: FnOnce(&mut DownloadJob)>(&self, job_id: &str, mutate: F) {
@@ -283,13 +342,14 @@ impl Inner {
     }
 }
 
-async fn run_job(inner: Arc<Inner>, job_id: String) {
-    if let Err(error) = execute_job(&inner, &job_id).await {
-        inner.update_job(&job_id, |job| {
-            job.status = JobStatus::Failed;
-            job.error = Some(error);
-        });
-    }
+fn spawn_job(inner: Arc<Inner>, job_id: String) {
+    tokio::spawn(async move {
+        let error = execute_job(&inner, &job_id).await.err();
+        let next_jobs = inner.finish_job(&job_id, error);
+        for next_job_id in next_jobs {
+            spawn_job(Arc::clone(&inner), next_job_id);
+        }
+    });
 }
 
 async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
@@ -300,11 +360,6 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         ));
     };
     let article_id = initial.article_id;
-
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Resolving;
-        job.error = None;
-    });
 
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
@@ -387,12 +442,6 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         });
     }
 
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Completed;
-        job.progress.completed = total;
-        job.progress.total = Some(total);
-        job.error = None;
-    });
     Ok(())
 }
 
