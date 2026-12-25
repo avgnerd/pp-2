@@ -8,7 +8,6 @@
 export type JobStatus = 'queued' | 'resolving' | 'downloading' | 'completed' | 'failed'
 
 export type ErrorCode =
-  | 'invalid_article_url'
   | 'not_found'
   | 'access_denied'
   | 'rate_limited'
@@ -77,14 +76,39 @@ export interface EngineSnapshot {
   jobs: DownloadJob[]
 }
 
+export type ListingKind =
+  | 'artist'
+  | 'tag'
+  | 'parody'
+  | 'group'
+  | 'character'
+  | 'category'
+  | 'search'
+  | 'rank'
+  | 'home'
+
+/** What the engine found in a submitted text. Finding nothing is no error. */
+export interface SubmissionResult {
+  snapshot: EngineSnapshot
+  added: { jobId: string; articleId: number }[]
+  /**
+   * One entry per Article at most. An Article that was added and also repeated
+   * in the text is in both lists.
+   */
+  duplicates: { articleId: number; reason: 'repeated_in_submission' | 'already_active' }[]
+  /** Recognised, but not supported yet. */
+  listings: { kind: ListingKind; url: string }[]
+}
+
 export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
   /**
-   * Rejects with an `EngineError` when the engine refuses the input, and with
-   * anything else when the backend cannot be reached.
+   * Queues every Article mentioned anywhere in `input`. Rejects with an
+   * `EngineError` when the engine fails, and with anything else when the
+   * backend cannot be reached.
    */
-  submitArticleUrl(input: string): Promise<EngineSnapshot>
+  submitText(input: string): Promise<SubmissionResult>
   /**
    * Resolves once listening. Snapshots published earlier are lost, so listen
    * before calling `listJobs`.
