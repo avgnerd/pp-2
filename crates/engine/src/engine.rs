@@ -280,6 +280,10 @@ impl DownloaderEngine {
     /// untouched; a database failure leaves both the persisted and active
     /// setting untouched.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
+        let _lifecycle = self.inner.lifecycle.read().await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
         self.inner.update_settings(settings).await
     }
 
@@ -288,6 +292,10 @@ impl DownloaderEngine {
     /// History is independent of the visible Download Job list and of the files
     /// on disk: this method never checks whether the saved folders still exist.
     pub async fn completed_history(&self) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+        let _lifecycle = self.inner.lifecycle.read().await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
         self.inner.completed_history().await
     }
 
@@ -300,10 +308,7 @@ impl DownloaderEngine {
     pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
         let _lifecycle = self.inner.lifecycle.read().await;
         if self.inner.shutting_down.load(Ordering::SeqCst) {
-            return Err(EngineError::new(
-                ErrorCode::InternalError,
-                "The download engine is shutting down.",
-            ));
+            return Err(shutting_down_error());
         }
         let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
         let source_url = self
@@ -590,6 +595,13 @@ fn join_error(path: &Path, error: tokio::task::JoinError) -> EngineError {
         format!("The database worker did not finish: {error}"),
     )
     .with_path(path.to_string_lossy())
+}
+
+fn shutting_down_error() -> EngineError {
+    EngineError::new(
+        ErrorCode::InternalError,
+        "The download engine is shutting down.",
+    )
 }
 
 fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {

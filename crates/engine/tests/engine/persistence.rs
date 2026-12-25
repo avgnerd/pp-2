@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 use crate::support::{wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP};
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus,
+    ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
     CURRENT_SCHEMA_VERSION,
 };
 
@@ -714,6 +714,22 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
         error.message
     );
     assert!(engine.snapshot().jobs.is_empty());
+    let history_error = engine
+        .completed_history()
+        .await
+        .expect_err("Completed History reads must be rejected after shutdown");
+    assert_eq!(history_error.code, ErrorCode::InternalError);
+    let settings_error = engine
+        .update_settings(Settings {
+            download_root: harness.default_download_root.clone(),
+        })
+        .await
+        .expect_err("Settings updates must be rejected after shutdown");
+    assert_eq!(settings_error.code, ErrorCode::InternalError);
+    assert_eq!(
+        engine.settings().download_root,
+        harness.default_download_root
+    );
     assert!(
         harness.site.request_paths().is_empty(),
         "a rejected submission must not touch the network"
