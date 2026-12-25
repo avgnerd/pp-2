@@ -121,13 +121,13 @@ describe('submitting text', () => {
     await user.paste(articleUrl)
     await user.keyboard('{Enter}')
 
-    await settle(() => backend.updateJob('job-1', { status: 'resolving' }))
-    expect(rows()[0]).toHaveTextContent('확인 중')
+    await settle(() => backend.updateJob('job-1', { status: 'downloading' }))
+    expect(rows()[0]).toHaveTextContent('다운로드 중')
     expect(urlInput()).toHaveValue(articleUrl)
 
     await settle(release)
     expect(rows()).toHaveLength(1)
-    expect(rows()[0]).toHaveTextContent('확인 중')
+    expect(rows()[0]).toHaveTextContent('다운로드 중')
     expect(urlInput()).toHaveValue('')
   })
 
@@ -277,15 +277,20 @@ describe('submitting text', () => {
   it('shows a big submission newest first, with two jobs running and the rest waiting', async () => {
     const backend = new MemoryBackend({ origin })
     const user = await start(backend)
+    const statuses = () => rows().map((row) => /대기 중|확인 중|완료/.exec(row.textContent)?.[0])
+    const revisions: number[] = []
+    await backend.onJobsChanged(({ revision }) => revisions.push(revision))
     await user.paste([1, 2, 3, 4].map((id) => `${origin}/articles/${id}`).join('\n'))
     await user.keyboard('{Enter}')
-    await settle(() => backend.startWaitingJobs())
 
     expect(rows().map((row) => /#\d+/.exec(row.textContent)?.[0])).toEqual(['#4', '#3', '#2', '#1'])
-    expect(rows().map((row) => /대기 중|확인 중/.exec(row.textContent)?.[0])).toEqual(
-      ['대기 중', '대기 중', '확인 중', '확인 중'],
-    )
+    expect(statuses()).toEqual(['대기 중', '대기 중', '확인 중', '확인 중'])
     expect(screen.getByText('진행 중 4건')).toBeVisible()
+    expect(revisions).toEqual([1])
+
+    await settle(() => backend.updateJob('job-1', { status: 'completed' }))
+    expect(statuses()).toEqual(['대기 중', '확인 중', '확인 중', '완료'])
+    expect(revisions).toEqual([1, 2])
   })
 
   it('puts the focus back in the input when a click submits from elsewhere and fails', async () => {

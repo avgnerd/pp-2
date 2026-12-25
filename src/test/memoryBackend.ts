@@ -12,8 +12,8 @@ type Command = 'listJobs' | 'submitText'
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
  * and the development preview. It keeps the real contract: jobs are appended
- * oldest first, every change raises the revision and publishes a complete
- * snapshot, and snapshots published while nobody listens are lost.
+ * oldest first, every change raises the revision once and publishes a complete
+ * snapshot, waiting jobs start as soon as fewer than two are running, and snapshots published while nobody listens are lost.
  */
 export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
@@ -53,11 +53,13 @@ export class MemoryBackend implements BackendAdapter {
           duplicates.push({ articleId, reason: 'already_active' })
           continue
         }
-        added.push({ jobId: this.addJob({ articleId }), articleId })
+        added.push({ jobId: this.#append({ articleId }), articleId })
         if (articleIds.filter((id) => id === articleId).length > 1) {
           duplicates.push({ articleId, reason: 'repeated_in_submission' })
         }
       }
+      const started = this.#startWaitingJobs()
+      if (added.length > 0 || started) this.#publish()
       return { snapshot: this.snapshot(), added, duplicates, listings }
     })
   }
@@ -67,8 +69,17 @@ export class MemoryBackend implements BackendAdapter {
     return () => this.#listeners.delete(listener)
   }
 
-  /** Appends a job, `queued` unless `fields` say otherwise, and returns its id. */
+  /**
+   * Puts a job in the list as it is, `queued` unless `fields` say otherwise, and
+   * returns its id. Nothing starts because of it, so any state can be set up.
+   */
   addJob(fields: Partial<DownloadJob> = {}): string {
+    const id = this.#append(fields)
+    this.#publish()
+    return id
+  }
+
+  #append(fields: Partial<DownloadJob>): string {
     const number = this.#jobs.length + 1
     const articleId = fields.articleId ?? 1000 + number
     const job: DownloadJob = {
@@ -83,22 +94,29 @@ export class MemoryBackend implements BackendAdapter {
       ...fields,
     }
     this.#jobs = [...this.#jobs, job]
-    this.#publish()
     return job.id
   }
 
+  /** Changes a job. One that ends makes room for the next in the same revision. */
   updateJob(id: string, fields: Partial<DownloadJob>): void {
-    this.#jobs = this.#jobs.map((job) => (job.id === id ? { ...job, ...fields } : job))
+    const before = this.#jobs.find((job) => job.id === id)
+    if (!before) throw new Error(`There is no ${id}`)
+    const after = { ...before, ...fields }
+    this.#jobs = this.#jobs.map((job) => (job === before ? after : job))
+    if (isActive(before) && !isActive(after)) this.#startWaitingJobs()
     this.#publish()
   }
 
-  /** Lets waiting jobs begin, oldest first, while fewer than two are running. */
-  startWaitingJobs(): void {
+  /** Oldest first, up to two running jobs. Tells whether any was started. */
+  #startWaitingJobs(): boolean {
     const running = this.#jobs.filter((job) => isActive(job) && job.status !== 'queued').length
-    const waiting = this.#jobs.filter((job) => job.status === 'queued')
-    for (const job of waiting.slice(0, Math.max(0, 2 - running))) {
-      this.updateJob(job.id, { status: 'resolving' })
-    }
+    const starting = this.#jobs
+      .filter((job) => job.status === 'queued')
+      .slice(0, Math.max(0, 2 - running))
+    this.#jobs = this.#jobs.map((job) =>
+      starting.includes(job) ? { ...job, status: 'resolving' } : job,
+    )
+    return starting.length > 0
   }
 
   /** Sends any snapshot to the listeners, for example one that arrives late. */
