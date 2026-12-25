@@ -163,8 +163,8 @@ impl AppConfig {
                 (url, false)
             }
         };
-        let engine_config = EngineConfig::new(site_base_url, download_root)
-            .map_err(ConfigError::EngineConfig)?;
+        let engine_config =
+            EngineConfig::new(site_base_url, download_root).map_err(ConfigError::EngineConfig)?;
 
         Ok(Self {
             data_root,
@@ -327,7 +327,9 @@ mod tests {
         );
         assert_eq!(
             config.engine_config.download_root(),
-            temp.path().join("user-downloads").join("HentaiPaw Downloader")
+            temp.path()
+                .join("user-downloads")
+                .join("HentaiPaw Downloader")
         );
         assert!(config.loopback_only);
     }
