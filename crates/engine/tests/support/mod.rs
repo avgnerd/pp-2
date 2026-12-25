@@ -20,6 +20,12 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+pub const VALID_WEBP: &[u8] = include_bytes!("../fixtures/images/slide.webp");
+pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
+pub const VALID_PNG: &[u8] = include_bytes!("../fixtures/images/slide.png");
+pub const VALID_GIF: &[u8] = include_bytes!("../fixtures/images/slide.gif");
+pub const VALID_AVIF: &[u8] = include_bytes!("../fixtures/images/slide.avif");
+
 pub fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")

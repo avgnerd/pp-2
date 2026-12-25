@@ -132,46 +132,42 @@ impl DownloaderEngine {
 
 impl Inner {
     fn create_job(&self, article_id: u64, source_url: Url) -> (DownloadJob, String) {
-        let snapshot;
-        let job;
-        let job_id;
-        {
-            let mut state = self.state.lock().expect("engine state mutex poisoned");
-            state.next_job_number += 1;
-            job_id = format!("job-{}", state.next_job_number);
-            job = DownloadJob {
-                id: job_id.clone(),
-                article_id,
-                source_url,
-                status: JobStatus::Queued,
-                progress: JobProgress::default(),
-                metadata: None,
-                output_folder: None,
-                error: None,
-            };
-            state.jobs.push(job.clone());
-            state.revision += 1;
-            snapshot = EngineSnapshot {
-                revision: state.revision,
-                jobs: state.jobs.clone(),
-            };
-        }
-        self.snapshot_tx.send_replace(snapshot);
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        state.next_job_number += 1;
+        let job_id = format!("job-{}", state.next_job_number);
+        let job = DownloadJob {
+            id: job_id.clone(),
+            article_id,
+            source_url,
+            status: JobStatus::Queued,
+            progress: JobProgress::default(),
+            metadata: None,
+            output_folder: None,
+            error: None,
+        };
+        state.jobs.push(job.clone());
+        self.publish_locked(&mut state);
+        drop(state);
         (job, job_id)
     }
 
     fn update_job<F: FnOnce(&mut DownloadJob)>(&self, job_id: &str, mutate: F) {
-        let snapshot = {
-            let mut state = self.state.lock().expect("engine state mutex poisoned");
-            let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
-                return;
-            };
-            mutate(job);
-            state.revision += 1;
-            EngineSnapshot {
-                revision: state.revision,
-                jobs: state.jobs.clone(),
-            }
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
+            return;
+        };
+        mutate(job);
+        self.publish_locked(&mut state);
+    }
+
+    /// The state mutex must remain held until `send_replace` returns so that
+    /// snapshots are published in revision order and the latest publication
+    /// always matches the mutated state.
+    fn publish_locked(&self, state: &mut State) {
+        state.revision += 1;
+        let snapshot = EngineSnapshot {
+            revision: state.revision,
+            jobs: state.jobs.clone(),
         };
         self.snapshot_tx.send_replace(snapshot);
     }

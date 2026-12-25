@@ -6,7 +6,7 @@ use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef}
 use serde_json::json;
 use support::{
     collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
-    EngineHarness, TestArticle, TestResponse, TestSite,
+    EngineHarness, TestArticle, TestResponse, TestSite, VALID_WEBP,
 };
 
 #[tokio::test]
@@ -822,5 +822,90 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
     assert_eq!(
         job.output_folder,
         Some(harness.download_root().join(article_id.to_string()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
+    const JOB_COUNT: u64 = 64;
+    const SLIDES_PER_JOB: u32 = 12;
+
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let site = &harness.site;
+    let mut submitted_jobs = Vec::new();
+    for job_index in 0..JOB_COUNT {
+        let article_id = 9_900_000 + job_index;
+        let mut article = TestArticle::new(article_id);
+        for slide_number in 1..=SLIDES_PER_JOB {
+            let path = format!("/cdn/{article_id}/{slide_number}.webp");
+            site.serve(&path, TestResponse::bytes(VALID_WEBP));
+            article.slide_urls.push(site.url(&path));
+        }
+        site.publish(&article);
+    }
+
+    let mut rx = harness.engine.subscribe();
+    for job_index in 0..JOB_COUNT {
+        let article_id = 9_900_000 + job_index;
+        let job = harness
+            .engine
+            .submit_article_url(&site.url(&format!("/articles/{article_id}")))
+            .await
+            .expect("submit one Article URL");
+        submitted_jobs.push(job.id);
+    }
+
+    let observed_revisions = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut revisions = Vec::new();
+        loop {
+            let snapshot = rx.borrow_and_update().clone();
+            revisions.push(snapshot.revision);
+            if snapshot.jobs.len() == JOB_COUNT as usize
+                && snapshot.jobs.iter().all(|job| job.status.is_terminal())
+            {
+                break revisions;
+            }
+            rx.changed()
+                .await
+                .expect("engine snapshot channel closed before every Download Job finished");
+        }
+    })
+    .await
+    .expect("timed out waiting for concurrent Download Jobs to finish");
+
+    assert!(
+        observed_revisions
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]),
+        "subscribed snapshot revisions must strictly increase without stale or duplicate publications: {observed_revisions:?}"
+    );
+
+    let final_snapshot = harness.engine.snapshot();
+    assert!(
+        final_snapshot.revision >= *observed_revisions.last().expect("at least one snapshot"),
+        "snapshot() must not be older than the last subscribed snapshot: snapshot={} subscribed={}",
+        final_snapshot.revision,
+        observed_revisions.last().expect("at least one snapshot")
+    );
+    assert_eq!(final_snapshot.jobs.len(), JOB_COUNT as usize);
+    for job in &final_snapshot.jobs {
+        assert_eq!(
+            job.status,
+            JobStatus::Completed,
+            "all jobs must finish; {} failed with {:?}",
+            job.id,
+            job.error
+        );
+        assert_eq!(job.progress.completed, SLIDES_PER_JOB);
+        assert!(submitted_jobs.contains(&job.id));
+    }
+    assert!(
+        final_snapshot.jobs.iter().all(|job| job.status.is_terminal()),
+        "the final snapshot must show every job terminal: {:?}",
+        final_snapshot
+            .jobs
+            .iter()
+            .map(|job| (job.id.clone(), job.status))
+            .collect::<Vec<_>>()
     );
 }
