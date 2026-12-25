@@ -40,7 +40,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
               tabIndex: 0,
               'aria-label': text['queue.listAriaLabel'],
             })}
-            className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+            className="min-h-0 flex-1 -outline-offset-2 overflow-y-auto [scrollbar-gutter:stable]"
           >
             <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
               {populated ? (

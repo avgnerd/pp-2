@@ -196,6 +196,17 @@
   overflow-wrap: anywhere;
 }
 
+/* The accent bar is painted: the inner edge of a border or an inset shadow
+   would curve with the corners. */
+.callout {
+  padding-left: 13px;
+  background: linear-gradient(
+    to right,
+    var(--status-failed-border) 3px,
+    var(--status-failed-bg) 3px
+  );
+}
+
 .spinner {
   width: 12px;
   height: 12px;
@@ -260,6 +271,12 @@
   .pill,
   .progress {
     border: 1px solid ButtonText;
+  }
+  .callout {
+    padding-left: 10px;
+    border-left: 3px solid ButtonText;
+    border-radius: 0;
+    background: none;
   }
   .progress {
     height: 6px;

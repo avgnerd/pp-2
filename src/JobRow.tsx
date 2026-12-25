@@ -242,7 +242,7 @@ function Failure({ job }: { job: DownloadJob }) {
   }
 
   return (
-    <div className="space-y-0.5 rounded-md border-l-[3px] border-failed-border bg-failed px-2.5 py-2 text-secondary">
+    <div className="callout space-y-0.5 rounded-sm py-2 pr-2.5 text-secondary">
       <p className="font-medium text-failed-text">
         {errorText(error, text['error.job.unknown'])}
       </p>
