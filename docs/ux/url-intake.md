@@ -57,10 +57,10 @@ Issue #13 replaces the single-line `<input id="article-url-input">` from [main-w
 
 `submit_text({ input })` returns `SubmissionResult { snapshot, added, duplicates, listings }`. Let:
 - `A = added.length`
-- `D = duplicates.length` (`D_active` = count with `reason === "already_active"`, `D_repeat` = count with `reason === "repeated_in_submission"`)
+- `D = duplicates.length`
 - `L = listings.length`
 
-Three empty lists (`A = 0, D = 0, L = 0`) are a **normal result**, not an error.
+Three empty lists (`A = 0, D = 0, L = 0`) are a **normal result**, not an error. The backend emits at most one `duplicates` entry per `articleId` (`already_active` takes precedence over `repeated_in_submission`), and any repeated **Article** that is not already active is also present in `added`; therefore, whenever `A = 0` and `D > 0`, every duplicate is `already_active`.
 
 ### Exact Korean sentence for every combination
 
@@ -70,9 +70,7 @@ Every sentence uses formal polite `합니다체`, approved Glossary terms (`작�
 | --- | --- | --- | --- | --- |
 | **`0, 0, 0`** *(none found)* | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | Warning (`--status-warn-*`) | **Keep** text (normal result; **no** `aria-invalid`) | Unchanged |
 | **`A > 0, 0, 0`** *(added only)* | `작품 {A}건을 추가했습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
-| **`0, D > 0, 0`** *(duplicates only: `already_active` only)* | `이미 대기·진행 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
-| **`0, D > 0, 0`** *(duplicates only: `repeated_in_submission` only, defensive)* | `입력 내 중복 작품 {D}건은 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
-| **`0, D > 0, 0`** *(duplicates only: both reasons)* | `중복 작품 {D}건은 건너뛰었습니다. (대기·진행 중 {D_active}건, 입력 내 중복 {D_repeat}건)` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
+| **`0, D > 0, 0`** *(duplicates only)* | `이미 대기·진행 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
 | **`0, 0, L > 0`** *(unsupported listings only)* | `목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Keep** text (**no** `aria-invalid`) | Unchanged |
 | **`A > 0, D > 0, 0`** *(added + duplicates)* | `작품 {A}건을 추가했습니다. 중복 {D}건은 건너뛰었습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
 | **`A > 0, 0, L > 0`** *(added + listings)* | `작품 {A}건을 추가했습니다. 목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
@@ -112,9 +110,11 @@ Tauri sets `dragDropEnabled: false` on the main window so standard HTML5 drag ev
 
 ### Drop area and navigation safety
 
-- **Target area:** The **entire main window** (`100%` of viewport inside the root app container) acts as the drop target whenever `phase === "ready"`, the Settings modal is closed, and no submission is pending. Dropping onto `#article-url-input` or onto the queue triggers the same window-level `submit_text` intake path (do not let browser default drop splice text into `#article-url-input` without submitting).
-- **Always prevent WebView2 navigation:** Attach window-level `dragover` and `drop` listeners that **always** call `event.preventDefault()`, even when blocked (`booting`, `startup_error`, Settings open, submission pending, or unsupported files). This guarantees WebView2 never navigates away to a dropped link or opens a dropped local file.
-- **Ignore internal drags:** Track `dragstart` / `dragend` originating inside the app window (`isInternalDrag`) so selecting or dragging text inside queue rows or `#article-url-input` never activates the drop overlay.
+- **Target area:** The **entire main window** (`100%` of viewport inside the root app container) acts as the drop target whenever `phase === "ready"`, the Settings modal is closed, and no submission is pending. External drops onto `#article-url-input` or onto the queue trigger the same window-level `submit_text` intake path (do not let browser default drop splice an external link into `#article-url-input` without submitting).
+- **Prevent WebView2 navigation (with internal-textarea exemption):**
+  - Track `dragstart` / `dragend` originating inside the app window (`isInternalDrag`).
+  - **Exempt drags that started inside the window and end on `#article-url-input`:** Do **not** call `event.preventDefault()` on `dragover` or `drop` and do **not** show the drop overlay when `isInternalDrag` is true and the event target is `#article-url-input`, so standard Windows drag-to-move of selected text within the `<textarea>` works normally.
+  - For **all other drags** (external drags anywhere in the window, including over `#article-url-input`, and internal drags over anything outside `#article-url-input`), call `event.preventDefault()` on window-level `dragover` and `drop`—even when blocked (`booting`, `startup_error`, Settings open, submission pending, or unsupported files)—as a safety net so WebView2 never navigates away to a dropped link or opens a dropped local file.
 - **Flicker-free hover tracking:** Count nested `dragenter` (`+1`) and `dragleave` (`-1`) events and reset the counter to `0` on `drop`, `dragend`, and `window.blur` so the overlay can never get stuck on screen. Set `pointer-events: none` on the overlay element so it never triggers spurious `dragleave` events.
 
 ### Visual overlay while dragging over the window
@@ -131,30 +131,27 @@ Mark the overlay `aria-hidden="true"` so dragging with a pointer never interrupt
 
 ### Extracting payload and edge-case drop handling
 
-On `drop` (when `phase === "ready"` and Settings is closed):
+When `dropEffect` is `"none"` at release, the browser treats it as a failed drop and fires `dragleave` instead of `drop`. Keep `event.preventDefault()` on window `drop` as a silent navigation safety net for all blocked states, without showing post-drop notices for states that already refused the drag during `dragover`.
 
-1. **Drop while Settings modal is open:**
-   - Do **not** show the drop overlay, do **not** call `submit_text`, do **not** close Settings. Set `dropEffect = "none"` on `dragover` and call `preventDefault()` on `drop` to prevent navigation.
-2. **Drop while `booting` or `startup_error` (`phase !== "ready"`):**
-   - Do **not** show the drop overlay or call `submit_text`. Set `dropEffect = "none"` and call `preventDefault()`.
-3. **Drop while a submission is already running (`pending === true`):**
-   - Do **not** show the drop overlay and set `dropEffect = "none"` during `dragover`.
-   - If the user releases a drop anyway while `pending === true`, do **not** cancel or overlap the in-flight `submit_text`; show the inline warning notice and polite live announcement: `이전 요청을 처리하는 중입니다. 잠시 후 다시 끌어다 놓을 수 있습니다.`
-4. **Payload extraction (Chrome & Edge deduplication rule):**
+1. **Drag while Settings modal is open:**
+   - Do **not** show the drop overlay, do **not** call `submit_text`, do **not** close Settings. Set `dropEffect = "none"` on `dragover` and call `preventDefault()` on `drop` as a safety net.
+2. **Drag while `booting` or `startup_error` (`phase !== "ready"`):**
+   - Do **not** show the drop overlay or call `submit_text`. Set `dropEffect = "none"` on `dragover` and call `preventDefault()` on `drop`.
+3. **Drag while a submission is already running (`pending === true`):**
+   - Do **not** show the drop overlay and set `dropEffect = "none"` during `dragover`. Do **not** cancel or overlap the in-flight `submit_text`; call `preventDefault()` on `drop` silently without UI.
+4. **Local files or raw non-linked images (`dataTransfer.types` has `"Files"` and neither `"text/uri-list"` nor `"text/plain"`):**
+   - Set `dropEffect = "none"` during `dragover` and display the unsupported-file overlay (`파일이나 이미지는 지원하지 않습니다` / `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.`). Because `dropEffect` is `"none"`, releasing cancels the drag via `dragleave` with zero `submit_text` calls (keep `preventDefault()` on `drop` as a silent safety net without UI).
+5. **Payload extraction on an accepted drop (`dropEffect === "copy"`):**
    - Read `plain = dataTransfer.getData("text/plain").trim()`.
    - Read `uriList = dataTransfer.getData("text/uri-list")`, split on `\r?\n`, trim each line, and keep non-empty lines not starting with `#` (RFC 2483 comments).
    - Build `extracted`:
      - If `plain` is empty → `uriList.join("\n")`.
      - If `uriList` is empty → `plain`.
-     - If both are non-empty → append only those `uriList` lines not already present as a substring of `plain` (joined by `"\n"`). **Why:** Chrome and Edge populate both `text/uri-list` and `text/plain` with the exact same URL on a link drag; blindly concatenating them would send the URL twice and cause a false `repeated_in_submission` duplicate! Filtering substrings avoids false duplicates while still preserving the `href` when an app puts anchor label text in `text/plain`.
-5. **Local files or raw image drops (`extracted === ""` and `dataTransfer.files.length > 0`):**
-   - Do **not** call `submit_text`.
-   - Show the inline warning summary (`--status-warn-*`) and emit polite live announcement: `파일이나 이미지는 지원하지 않습니다. 브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.`
+     - If both are non-empty → split `plain` into whitespace-separated tokens (`plainTokens = new Set(plain.split(/\s+/))`) and append only those `uriList` lines where `!plainTokens.has(line)` (joined by `"\n"`). **Why:** Chrome and Edge populate both `text/uri-list` and `text/plain` with the exact same URL on a link drag; comparing against whitespace-separated tokens avoids sending a duplicate URL while still preserving short links such as `.../articles/12` even when `plain` also contains `.../articles/123` (which naive substring matching would mistakenly drop).
 6. **Linked images dragged from Chrome/Edge (`dataTransfer.files.length > 0` AND `extracted !== ""`):**
    - Pass `extracted` to `submit_text({ input: extracted })`. If the link is a valid **Article** URL, it adds cleanly; if it is only an image `src` URL with no valid `hentaipaw.com` URL, `submit_text` returns three empty lists and displays `추가할 수 있는 작품 URL을 찾지 못했습니다.`.
-7. **Empty drop (`extracted === ""` and `dataTransfer.files.length === 0`):**
-   - Do **not** call `submit_text`.
-   - Show the inline warning summary (`--status-warn-*`) and emit polite live announcement: `끌어다 놓은 항목에 텍스트나 URL이 없습니다.`
+7. **Empty accepted drop (`extracted === ""`):**
+   - An accepted drag (`text/plain` or `text/uri-list` present in `types`) can still resolve to empty or whitespace-only text on `drop`. Do **not** call `submit_text`; show the inline warning summary (`--status-warn-*`) and emit the polite live announcement: `끌어다 놓은 항목에 텍스트나 URL이 없습니다.`
 8. **Valid text/link drop (`extracted !== ""`):**
    - Run the exact same `submit_text({ input: extracted })` pending/settlement flow as `#article-url-input`, leaving any existing text inside `#article-url-input` untouched.
 
@@ -177,8 +174,8 @@ Drag-and-drop is strictly an optional pointer shortcut; every intake capability 
 Use the **one** visually hidden polite live region (`<div role="status" aria-live="polite" aria-atomic="true" class="sr-only">`) shared with [main-window.md](./main-window.md#5-accessibility-wcag-21-aa) and [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements):
 
 1. **Submission summary replaces `sr.jobAdded`:** Whenever `submit_text` resolves—whether from `#article-url-input` or from a window drop—emit the exact Korean summary sentence from Section 2 (such as `작품 2건을 추가했습니다.` or `작품 1건을 추가했습니다. 목록 URL 1개는 아직 지원하지 않습니다.`) into `unspoken` **before** applying `result.snapshot`. If any job in that same snapshot also ended (`completed` or `failed`), both strings join with `' '` in one atomic announcement so neither overwrites the other.
-2. **Client-side drop notices:** Drop rejections handled without calling `submit_text` (files/images, empty drop, drop while pending) emit their exact Korean sentence through the same polite live region.
-3. **3-second progress quiet window:** Whenever a submission summary or drop notice is emitted, record `lastUserAnnouncementAt = now`. Suppress routine throttled **Download Job** progress announcements (`25%`/`50%`/`75%` and 15-second unknown-total ticks) for `3000ms` afterward so background progress chatter never talks over a fresh submission summary. Terminal `completed` and `failed` announcements are never suppressed.
+2. **Empty-drop notice:** When an accepted drop yields no text (`drop.notice.empty`), emit its Korean sentence through the same polite live region.
+3. **3-second progress quiet window:** Whenever a submission summary or empty-drop notice is emitted, record `lastUserAnnouncementAt = now`. Suppress routine throttled **Download Job** progress announcements (`25%`/`50%`/`75%` and 15-second unknown-total ticks) for `3000ms` afterward so background progress chatter never talks over a fresh submission summary. Terminal `completed` and `failed` announcements are never suppressed.
 4. **Errors:** Backend/IPC failures from `submit_text` use `role="alert"` on `#article-url-error` (Korean message only; English detail outside alert).
 
 ### Light, dark, forced colors, and reduced motion
@@ -204,14 +201,12 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 
 | Key | Korean text | English gloss |
 | --- | --- | --- |
-| `input.helper` *(updated)* | `작품 URL이나 URL이 포함된 여러 줄 텍스트를 붙여넣거나 창에 끌어다 놓으면 추가됩니다. (Enter: 추가, Shift+Enter: 줄바꿈)` | Helper caption below `<textarea>` when idle |
-| `empty.body` *(updated)* | `위 입력란에 작품 URL이나 텍스트를 붙여넣거나 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` | Empty state card body |
+| `input.helper` *(updated)* | `작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)` | Helper caption below `<textarea>` when idle |
+| `empty.body` *(updated)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` | Empty state card body |
 | `intake.dismissAria` | `결과 닫기` | Accessible label and tooltip for summary `×` button |
 | `intake.summary.none` | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | `A = 0, D = 0, L = 0` |
 | `intake.summary.added` | `작품 {added}건을 추가했습니다.` | `A > 0, D = 0, L = 0` |
-| `intake.summary.dupActiveOnly` | `이미 대기·진행 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0 (already_active only), L = 0` |
-| `intake.summary.dupRepeatOnly` | `입력 내 중복 작품 {duplicates}건은 건너뛰었습니다.` | `A = 0, D > 0 (repeated_in_submission only), L = 0` |
-| `intake.summary.dupBoth` | `중복 작품 {duplicates}건은 건너뛰었습니다. (대기·진행 중 {active}건, 입력 내 중복 {repeated}건)` | `A = 0, D > 0 (both reasons), L = 0` |
+| `intake.summary.dupOnly` | `이미 대기·진행 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0, L = 0` |
 | `intake.summary.listingsOnly` | `목록 URL {listings}개는 아직 지원하지 않습니다.` | `A = 0, D = 0, L > 0` |
 | `intake.summary.addedAndDup` | `작품 {added}건을 추가했습니다. 중복 {duplicates}건은 건너뛰었습니다.` | `A > 0, D > 0, L = 0` |
 | `intake.summary.addedAndListings` | `작품 {added}건을 추가했습니다. 목록 URL {listings}개는 아직 지원하지 않습니다.` | `A > 0, D = 0, L > 0` |
@@ -221,9 +216,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 | `drop.validBody` | `브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.` | Drag overlay subtext for links/text |
 | `drop.unsupportedTitle` | `파일이나 이미지는 지원하지 않습니다` | Drag overlay heading for file/image-only drag |
 | `drop.unsupportedBody` | `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.` | Drag overlay subtext for file/image-only drag |
-| `drop.notice.unsupported` | `파일이나 이미지는 지원하지 않습니다. 브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.` | Inline notice + polite announcement on file/image drop |
-| `drop.notice.empty` | `끌어다 놓은 항목에 텍스트나 URL이 없습니다.` | Inline notice + polite announcement on empty drop |
-| `drop.notice.busy` | `이전 요청을 처리하는 중입니다. 잠시 후 다시 끌어다 놓을 수 있습니다.` | Inline notice + polite announcement on drop while pending |
+| `drop.notice.empty` | `끌어다 놓은 항목에 텍스트나 URL이 없습니다.` | Inline notice + polite announcement on empty accepted drop |
 
 *(Backend `EngineError` rejection on `submit_text` reuses `errorTexts` + `error.submit.unknown`, and IPC failure reuses `error.ipc.unavailable`.)*
 
@@ -244,8 +237,8 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 | | https://hentaipaw.com/viewer?articleId=987654&page=1    | +------------+ |
 | | https://hentaipaw.com/artists/example                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 여러 줄 텍스트를 붙여넣거나 창에 끌어다 놓으면   |
-| 추가됩니다. (Enter: 추가, Shift+Enter: 줄바꿈)                             |
+| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에    |
+| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
 +----------------------------------------------------------------------------+
 ```
 
@@ -323,7 +316,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] While `submitText` is pending, `#article-url-input` stays `readOnly`, `다운로드` becomes disabled `추가 중...` with `aria-busy="true"`, and duplicate `Enter`/`Ctrl+Enter`/click submissions are ignored.
 
 ### Submission outcomes, wording, and input retention
-- [ ] Renders the exact Korean sentence and announces it in the single `role="status"` live region for all 8 `(added, duplicates, listings)` combinations, including the `already_active`-only, `repeated_in_submission`-only, and mixed duplicate-only variants.
+- [ ] Renders the exact Korean sentence and announces it in the single `role="status"` live region for all 8 `(added, duplicates, listings)` combinations.
 - [ ] When `added.length === 0 && duplicates.length === 0 && listings.length === 0`, renders `추가할 수 있는 작품 URL을 찾지 못했습니다.` as a normal summary (not `role="alert"` and not `aria-invalid="true"`), keeps typed text in `#article-url-input`, and does not scroll the queue.
 - [ ] Clears `#article-url-input` and scrolls the queue to `scrollTop = 0` when `added.length > 0`; clears `#article-url-input` without scrolling on duplicates-only (`A = 0, D > 0, L = 0`); keeps `#article-url-input` without `aria-invalid` when `A = 0 && L > 0`.
 - [ ] Summary persists across unrelated background `EngineSnapshot` updates (no auto-dismiss timer) and clears on typing (`onChange`), `Escape` inside `#article-url-input`, clicking `결과 닫기` (`×`, returning focus to `#article-url-input`), or starting a new submission.
@@ -331,9 +324,10 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] When a submission adds more than 2 jobs, all appear newest-first with at most 2 running and the rest shown as `대기 중`.
 
 ### Drag-and-drop and live-region coordination
-- [ ] Dragging a link or text over the main window displays `여기에 놓아 다운로드 작업 추가`; dropping invokes `submitText` with deduplicated `text/uri-list` + `text/plain` (so Chrome/Edge putting the same URL in both types never produces a spurious `repeated_in_submission` duplicate) and leaves any existing draft text in `#article-url-input` untouched.
-- [ ] Dragging files or raw images without URL/text displays `파일이나 이미지는 지원하지 않습니다` (`dropEffect = "none"`); dropping them calls `preventDefault()`, makes zero `submitText` calls, and shows/announces `파일이나 이미지는 지원하지 않습니다. 브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.`.
-- [ ] Dropping an empty payload makes zero `submitText` calls and shows/announces `끌어다 놓은 항목에 텍스트나 URL이 없습니다.`.
-- [ ] Dropping while a submission is pending does not invoke a second `submitText`, preserves the in-flight submission, and shows/announces `이전 요청을 처리하는 중입니다. 잠시 후 다시 끌어다 놓을 수 있습니다.`.
-- [ ] Dragging or dropping while Settings is open (or during `booting`/`startup_error`) shows no drop overlay, calls `preventDefault()`, and makes zero `submitText` calls.
-- [ ] Routine throttled job progress ticks are suppressed for `3` seconds after a submission summary or drop notice is announced in the single `role="status"` node, while terminal `completed`/`failed` endings arriving in the same snapshot are joined with `' '` instead of overwriting the summary.
+- [ ] Dragging a link or text over the main window sets `dropEffect === "copy"` and displays `여기에 놓아 다운로드 작업 추가`; dropping invokes `submitText` with token-deduplicated `text/uri-list` + `text/plain` (so Chrome/Edge putting the same URL in both types never sends it twice, while a shorter URL such as `.../articles/12` is not dropped when `text/plain` contains `.../articles/123`) and leaves any existing draft text in `#article-url-input` untouched.
+- [ ] Dragging files or raw images without URL/text sets `dropEffect === "none"`, displays `파일이나 이미지는 지원하지 않습니다` and `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.`, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
+- [ ] Dropping an accepted drag whose extracted payload is empty makes zero `submitText` calls and shows/announces `끌어다 놓은 항목에 텍스트나 URL이 없습니다.`.
+- [ ] Dragging over the window while a submission is pending sets `dropEffect === "none"`, shows no drop overlay, and makes zero second `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
+- [ ] Dragging over the window while Settings is open (or during `booting`/`startup_error`) sets `dropEffect === "none"`, shows no drop overlay, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
+- [ ] A drag that starts inside the window and targets `#article-url-input` shows no drop overlay and does not call `preventDefault()`, allowing normal text rearrangement inside the `<textarea>`.
+- [ ] Routine throttled job progress ticks are suppressed for `3` seconds after a submission summary or empty-drop notice is announced in the single `role="status"` node, while terminal `completed`/`failed` endings arriving in the same snapshot are joined with `' '` instead of overwriting the summary.

@@ -95,7 +95,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | --- | --- | --- | --- |
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
 | **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
-| **Empty queue** (`empty`) | Initial load succeeded and `EngineSnapshot.jobs` contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.` Do not display a default download root here (see Section 9). | Paste an **Article** URL and press `Enter` or select `다운로드`. |
+| **Empty queue** (`empty`) | Initial load succeeded and `EngineSnapshot.jobs` contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` Do not display a default download root here (see Section 9). | Paste an **Article** URL or text and press `Enter` or select `다운로드`, or drop a browser link onto the window. |
 | **Populated queue** (`populated`) | `EngineSnapshot.jobs` contains 1 or more **Download Jobs**. | Header bar and enabled Input bar. Inside the Main queue region: a `32px` section header strip showing `다운로드 작업` (`<h2>`) plus total count (such as `6`) on the left and non-zero status counts joined by `, ` on the right (`진행 중 {count}건` for `queued`, `resolving`, and `downloading` combined; `완료 {count}건`; `실패 {count}건`), directly above a rounded card container (`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) holding `<ul role="list">` of **Download Job** rows separated by `1px solid var(--border-subtle)`, keyed by `job.id` and ordered newest first. | Watch progress, copy saved folder paths from completed rows, scroll the list, or submit another **Article** URL. |
 
 #### Download Job row layout and metadata selection
@@ -166,10 +166,10 @@ Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) 
   - **Determinate (`queued` and known-total `downloading`):** set `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, and `aria-valuetext` (`대기 중` when queued; `이미지 {total}장 중 {completed}장 완료, {percent}%` when downloading).
   - **Indeterminate (`resolving` and unknown-total `downloading`):** omit `aria-valuenow`, `aria-valuemin`, and `aria-valuemax`, and set `aria-valuetext` (`작품 확인 중` when resolving; `이미지 {completed}장 다운로드됨, 전체 수량 미정` when downloading with unknown total).
 - **Live region throttling and sharing:** Never put `aria-live` on the **Download Job** list or on visible progress numbers, because `4` to `10 Hz` snapshot updates would flood NVDA and Windows Narrator. Use **one visually hidden polite live region** (`role="status"`, `aria-live="polite"`, `aria-atomic="true"`), mounted outside the `inert` main-window shell so it is shared cleanly with [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements) and [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region):
-  1. **Immediate (never throttled):** Submission summary and drop notices ([url-intake.md](./url-intake.md)), Settings saved (`sr.settingsSaved`), job enters `completed` (`sr.completedCount` or `sr.completedNoCount`), job enters `failed` (`sr.failed`, reading the Korean error message only, never the raw English detail).
+  1. **Immediate (never throttled):** Submission summary and empty-drop notice ([url-intake.md](./url-intake.md)), Settings saved (`sr.settingsSaved`), job enters `completed` (`sr.completedCount` or `sr.completedNoCount`), job enters `failed` (`sr.failed`, reading the Korean error message only, never the raw English detail).
   2. **Throttled known-total progress:** Announce per job only when crossing `25%`, `50%`, or `75%` AND at least `10 seconds` have elapsed since the previous progress announcement for that job (`sr.progressKnown`), suppressed for `3 seconds` after any user-triggered announcement.
   3. **Throttled unknown-total progress:** Announce per job at most once every `15 seconds` when `completed` has increased since the last announcement (`sr.progressUnknown`), suppressed for `3 seconds` after any user-triggered announcement.
-  4. **Modal deferral & silent micro-transitions:** While Settings is open, drop throttled progress ticks and defer terminal job endings until the modal closes. Do not announce transitions between `queued`, `resolving`, and `downloading` at 0%.
+  4. **Restart baseline, modal deferral & silent micro-transitions:** Jobs already `completed` or `failed` in the initial `list_jobs` snapshot (persisted from earlier sessions in Issue #4) are never announced on startup or on later snapshots where their status does not change; unfinished jobs restored on startup begin again from `0` without announcing transitions between `queued`, `resolving`, and `downloading` at 0%. While Settings is open, drop throttled progress ticks and defer terminal job endings until the modal closes.
 - Keep `role="alert"` exclusively for immediate error or confirmation events: submission backend/IPC failures, startup backend-unreachable card, and Settings load/save/picker errors and discard prompt.
 
 #### High contrast and reduced motion
@@ -380,23 +380,24 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                            [_][O][X]  |
 +----------------------------------------------------------------------------+
-| HentaiPaw Downloader                                                       |
+| HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
 | 작품 URL                                                                   |
 | +---------------------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL을 붙여넣고 Enter 키를 누르면 다운로드 작업이 시작됩니다.          |
+| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
+| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |                                                                            |
-|               +--------------------------------------------+               |
-|               |          다운로드 작업이 없습니다          |               |
-|               |                                            |               |
-|               |  위 입력란에 작품 URL을 붙여넣고           |               |
-|               |  '다운로드'를 누르면 이미지가 폴더에       |               |
-|               |  저장됩니다.                               |               |
-|               +--------------------------------------------+               |
+|             +------------------------------------------------+             |
+|             |            다운로드 작업이 없습니다            |             |
+|             |                                                |             |
+|             |  위 입력란에 작품 URL이나 글을 붙여넣고        |             |
+|             |  '다운로드'를 누르거나, 브라우저 링크를 창에   |             |
+|             |  끌어다 놓으면 이미지가 폴더에 저장됩니다.     |             |
+|             +------------------------------------------------+             |
 |                                                                            |
 |                                                                            |
 +----------------------------------------------------------------------------+
@@ -414,8 +415,8 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | +---------------------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 여러 줄 텍스트를 붙여넣거나 창에 끌어다 놓으면   |
-| 추가됩니다. (Enter: 추가, Shift+Enter: 줄바꿈)                             |
+| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
+| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
 +----------------------------------------------------------------------------+
 | 다운로드 작업  6                         진행 중 4건, 완료 1건, 실패 1건   |
 | +------------------------------------------------------------------------+ |
@@ -455,13 +456,14 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                            [_][O][X]  |
 +----------------------------------------------------------------------------+
-| HentaiPaw Downloader                                                       |
+| HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
 | 작품 URL                                                                   |
 | +---------------------------------------------------------+ +------------+ |
 | | (비활성화됨)                                            | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL을 붙여넣고 Enter 키를 누르면 다운로드 작업이 시작됩니다.          |
+| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
+| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |              +----------------------------------------------+              |
@@ -504,6 +506,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] On initial `list_jobs` IPC failure (frontend-side transport error, not an `ErrorCode`), renders `다운로더에 연결할 수 없습니다`, shows the raw IPC message only as secondary technical detail (`lang="en"`), focuses `다시 연결`, and keeps `#article-url-input` disabled.
 - [ ] Clicking `다시 연결` disables the button (`연결 중...`), re-invokes `list_jobs`, and on success transitions to the empty or populated state and moves focus to `#article-url-input`.
 - [ ] When initial `list_jobs` returns zero jobs, displays `다운로드 작업이 없습니다` (without any download-root path line) and focuses `#article-url-input`.
+- [ ] When initial `list_jobs` returns persisted `completed` or `failed` jobs from earlier sessions (with unfinished jobs restarting from `0`), renders them without announcing pre-existing finished jobs on startup or on later unrelated snapshots.
 - [ ] Ignores any incoming `EngineSnapshot` (from command response or event) whose `revision <= lastAppliedRevision`.
 
 #### Submission flow (see [url-intake.md Section 8](./url-intake.md#8-observable-behavior-checklist-for-seam-2-tests) for multi-line, summary, and drag-and-drop assertions, and [settings.md Section 9](./settings.md#9-observable-behavior-checklist-for-seam-2-tests) for Settings assertions)
@@ -569,5 +572,5 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | **Queue-level banners** | #8 | Dedicated non-scrolling banner stack directly between the Input bar and the Main queue region (shows `보안 인증 필요` and `네트워크 차단됨` holds). | Keep Input bar and Main queue region as separate flex siblings so banners insert cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7, #14 | Compact horizontal icon-button slot at the right end of Row 1 beside the status badge (`폴더 열기`, `URL 복사`, `일시정지`/`재개`, `재시도`/`처음부터 다시`, `취소`, `작업 제거`). A `48 x 68px` local cover thumbnail inserts on the far left of the row flex container in Issue #14. | Structure each `<li>` as a horizontal flex container wrapping the 3-line text column (`flex: 1; min-width: 0`) so left thumbnails and right action buttons attach without rewriting row internals. |
-| **Settings** | #4 *(Designed in [settings.md](./settings.md))*; later groups #9, #10, #11, #12, #15, #19 | Opened from the far-right Header bar `설정` button as a modal dialog above the main window. Issue #4 builds the `저장` group (`저장 폴더`); later tickets add `저장 형식`, naming templates, `메타데이터 파일`, proxy, concurrency, and `완료 기록 초기화` inside the same scrolling dialog body. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
+| **Settings** | #4 *(Designed in [settings.md](./settings.md))*; later groups #9, #10, #11, #12, #15, #19 | Opened from the far-right Header bar `설정` button as a modal dialog above the main window. Issue #4 builds the `저장` group (`저장 폴더`); later tickets add naming templates (#9), `메타데이터 파일` (#10), `저장 형식` (#11), `완료 기록 초기화` (#12), concurrency (#15), and proxy (#19) inside the same scrolling dialog body. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
 | **Listing selection window** | #16, #17, #18 | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `강제 재다운로드` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |

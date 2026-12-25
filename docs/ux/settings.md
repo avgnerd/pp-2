@@ -5,10 +5,7 @@
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **Interface language:** Korean (`<html lang="ko">`), formal polite **`합니다체`** for sentences and short noun-style labels for buttons, headings, and statuses. Never use `해요체` or `-하십시오`. Never place batchim-dependent particles after interpolated values.
-- **Domain vocabulary:** Uses `GLOSSARY.md` terms in English here and the approved Korean display terms from [main-window.md](./main-window.md#korean-display-terminology-glossary-mapping) on screen (`다운로드 작업`, `완료 기록`, `저장 형식`, `메타데이터 파일`, etc.).
-
-> **Proposed Korean display term (outside the approved 10-term glossary table):**
-> - **Download root (`downloadRoot`)** → **`저장 폴더`**: distinguishes the configured base directory in Settings from a completed or failed **Download Job**'s per-job `저장 위치:` (`outputFolder`), and aligns with the existing `io_error` copy (`저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.`). Grouped under the Settings section heading **`저장`**.
+- **Domain vocabulary:** Uses `GLOSSARY.md` terms in English here and the approved Korean display terms from [main-window.md](./main-window.md#korean-display-terminology-glossary-mapping) on screen (`다운로드 작업`, `완료 기록`, `저장 형식`, `메타데이터 파일`, etc.), plus the approved display term **`저장 폴더`** for download root (`downloadRoot`, distinguishing the configured base folder from an individual **Download Job**'s `저장 위치:` / `outputFolder`).
 
 ---
 
@@ -41,8 +38,8 @@ Render Issue #4's single field inside a dedicated group container (`<section ari
 
 - **Group 1 — `저장` (`<h3 id="settings-group-storage">`):**
   - Built in Issue #4: **`저장 폴더`** (`downloadRoot`).
-  - Reserved for later tickets (not rendered in #4): `저장 형식` (**Output Mode**, #9), naming template (#10), `메타데이터 파일` (**Metadata Sidecars**, #11).
-- **Future sibling groups (not rendered in #4):** Later tickets append sibling `<section>` groups below `저장` inside the same scrolling Dialog body—such as `네트워크` (proxy, #15), `동시 다운로드` (concurrency, #19), and `완료 기록` (history reset, #12)—without changing dialog width, header, footer, or save/cancel lifecycle.
+  - Reserved for later tickets (not rendered in #4): naming template (#9), `메타데이터 파일` (**Metadata Sidecars**, #10), `저장 형식` (**Output Mode**, #11).
+- **Future sibling groups (not rendered in #4):** Later tickets append sibling `<section>` groups below `저장` inside the same scrolling Dialog body—such as `완료 기록` (history reset, #12), `동시 다운로드` (concurrency, #15), and `네트워크` (proxy, #19)—without changing dialog width, header, footer, or save/cancel lifecycle.
 
 ---
 
@@ -191,6 +188,7 @@ Keep **exactly one** visually hidden polite live region (`<div role="status" ari
    - If closed via **cancel or discard**: flush any deferred terminal job endings (if any exist) in one atomic utterance.
 3. **3-second progress quiet window:** After `sr.settingsSaved` (or any user-triggered announcement from [url-intake.md](./url-intake.md)), suppress routine throttled job progress announcements for `3000ms` so a `25%` tick never immediately steps on `설정이 저장되었습니다.`. Terminal `completed` and `failed` announcements are never suppressed once the modal is closed.
 4. **Errors inside Settings:** `load_error`, save rejections, picker failure, and `confirmingDiscard` use `role="alert"` directly inside the active dialog so they announce immediately and assertively.
+5. **Restarted sessions (`list_jobs` baseline):** With SQLite persistence in Issue #4, the initial `list_jobs` snapshot on startup already contains `completed` and `failed` **Download Jobs** from earlier sessions, while unfinished jobs restart from `0`. Jobs that are already `completed` or `failed` in that first snapshot are **never** announced (neither on startup nor on later unrelated snapshots where their status is unchanged), and restored unfinished jobs restarting from `0` stay silent across `queued`, `resolving`, and `downloading` at `0%`.
 
 ### High contrast (`forced-colors`) and reduced motion
 
@@ -399,3 +397,4 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] `Tab` and `Shift+Tab` cycle strictly within enabled controls inside the Settings dialog; pressing `Ctrl+L` while Settings is open does not move focus to `#article-url-input`.
 - [ ] Pressing `Enter` or `Escape` during Korean IME composition (`isComposing: true`) neither saves nor closes.
 - [ ] Background job progress ticks arriving while Settings is open are suppressed, and any terminal job completion/failure occurring while Settings is open is deferred until Settings closes (joined after `설정이 저장되었습니다.` on save) via the single `role="status"` node; routine job progress ticks are suppressed for `3` seconds after `설정이 저장되었습니다.`.
+- [ ] When initial `listJobs` returns already-`completed` or `failed` jobs persisted from an earlier session (alongside unfinished jobs restarting from `0`), those pre-existing finished jobs produce zero announcements on startup or on later unrelated snapshot updates.
