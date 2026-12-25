@@ -262,6 +262,23 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
         (ErrorCode::SiteLayoutChanged, "site_layout_changed"),
         (ErrorCode::IoError, "io_error"),
         (ErrorCode::ConfigurationError, "configuration_error"),
+        (
+            ErrorCode::DownloadRootNotAbsolute,
+            "download_root_not_absolute",
+        ),
+        (
+            ErrorCode::DownloadRootNotAFolder,
+            "download_root_not_a_folder",
+        ),
+        (
+            ErrorCode::DownloadRootUnavailable,
+            "download_root_unavailable",
+        ),
+        (
+            ErrorCode::DownloadRootNotWritable,
+            "download_root_not_writable",
+        ),
+        (ErrorCode::StorageError, "storage_error"),
         (ErrorCode::InternalError, "internal_error"),
     ] {
         assert_eq!(

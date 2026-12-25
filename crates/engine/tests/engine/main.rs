@@ -10,3 +10,4 @@ mod download_job;
 mod persistence;
 mod proxy;
 mod serialization_contract;
+mod settings;

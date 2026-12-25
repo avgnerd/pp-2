@@ -85,3 +85,13 @@ pub struct EngineSnapshot {
     pub revision: u64,
     pub jobs: Vec<DownloadJob>,
 }
+
+/// Persistent user Settings.
+///
+/// Serialized as `{ "downloadRoot": "..." }`; later tickets add fields to this
+/// struct and to the single-row `settings` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub download_root: PathBuf,
+}

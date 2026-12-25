@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
@@ -652,6 +652,38 @@ pub(crate) fn update_job_row(
         ))
         .with_path(db_path.to_string_lossy()));
     }
+    Ok(())
+}
+
+/// Read the saved download root. `None` means the user has never saved
+/// Settings, so the configured default still applies.
+pub(crate) fn load_download_root(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Option<PathBuf>, EngineError> {
+    let saved = conn
+        .query_row(
+            "SELECT download_root FROM settings WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| path_error(db_path, "read Settings from", error))?;
+    Ok(saved.map(PathBuf::from))
+}
+
+pub(crate) fn save_download_root(
+    conn: &Connection,
+    db_path: &Path,
+    download_root: &Path,
+) -> Result<(), EngineError> {
+    let saved = download_root.to_string_lossy().into_owned();
+    conn.execute(
+        "INSERT INTO settings (id, download_root) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET download_root = excluded.download_root",
+        rusqlite::params![saved],
+    )
+    .map_err(|error| path_error(db_path, "save Settings to", error))?;
     Ok(())
 }
 

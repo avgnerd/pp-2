@@ -14,6 +14,7 @@ mod engine;
 mod error;
 mod language;
 mod model;
+mod settings;
 mod storage;
 mod text;
 mod transport;
@@ -23,7 +24,8 @@ pub use clearance::{ClearanceOutcome, ClearanceProvider};
 pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
 pub use model::{
-    ArticleMetadata, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Language, TagRef,
+    ArticleMetadata, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Language, Settings,
+    TagRef,
 };
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,

@@ -10,7 +10,7 @@ use url::Url;
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
-use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus};
+use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus, Settings};
 use crate::storage::{self, Database, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
@@ -112,6 +112,7 @@ struct State {
     /// Download root captured when each job was created. This is deliberately
     /// not part of `DownloadJob`'s UI contract.
     job_roots: HashMap<String, PathBuf>,
+    settings: Settings,
 }
 
 impl DownloaderEngine {
@@ -136,12 +137,19 @@ impl DownloaderEngine {
                 .map_err(|error| join_error(&database_path, error))??
         };
         let database = Arc::new(database);
+        let fallback_download_root = config.download_root().to_path_buf();
         let load_path = database_path.clone();
-        let (loaded_jobs, job_roots) = {
+        let StartupState {
+            jobs: loaded_jobs,
+            job_roots,
+            settings,
+        } = {
             let database = Arc::clone(&database);
-            tokio::task::spawn_blocking(move || load_startup_state(&database, &load_path))
-                .await
-                .map_err(|error| join_error(&database_path, error))??
+            tokio::task::spawn_blocking(move || {
+                load_startup_state(&database, &load_path, fallback_download_root)
+            })
+            .await
+            .map_err(|error| join_error(&database_path, error))??
         };
         let queued_ids = loaded_jobs
             .iter()
@@ -161,6 +169,7 @@ impl DownloaderEngine {
                 revision: 0,
                 jobs: loaded_jobs,
                 job_roots,
+                settings,
             }),
             snapshot_tx,
             tasks: Mutex::new(Vec::new()),
@@ -182,6 +191,32 @@ impl DownloaderEngine {
     /// larger `revision` than the previous one.
     pub fn subscribe(&self) -> watch::Receiver<EngineSnapshot> {
         self.inner.snapshot_tx.subscribe()
+    }
+
+    /// Current Settings: the saved download root, or the configured default
+    /// when the user has never saved Settings.
+    pub fn settings(&self) -> Settings {
+        self.inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .settings
+            .clone()
+    }
+
+    /// Validate and save Settings.
+    ///
+    /// Validation happens on a blocking thread and really uses the folder:
+    /// a missing folder is created, then a small probe file is written,
+    /// synced and removed. A rejected value leaves the previous setting
+    /// untouched; a database failure leaves both the persisted and active
+    /// setting untouched.
+    pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
+        let database_path = self.inner.db.path().to_path_buf();
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.update_settings_blocking(settings))
+            .await
+            .map_err(|error| join_error(&database_path, error))?
     }
 
     /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
@@ -250,7 +285,13 @@ impl Inner {
         source_url: Url,
     ) -> Result<(DownloadJob, String), EngineError> {
         let mut connection = self.db.lock();
-        let download_root = self.config.download_root().to_path_buf();
+        let download_root = self
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .settings
+            .download_root
+            .clone();
         let (job, download_root) = storage::insert_job(
             &mut connection,
             self.db.path(),
@@ -292,6 +333,15 @@ impl Inner {
         *existing = job;
         self.publish_locked(&mut state);
         Ok(())
+    }
+
+    fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
+        crate::settings::validate_download_root(&settings.download_root)?;
+        let connection = self.db.lock();
+        storage::save_download_root(&connection, self.db.path(), &settings.download_root)?;
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        state.settings = settings.clone();
+        Ok(settings)
     }
 
     /// Per-Slide progress is intentionally memory-only: ticket #4 does not
@@ -375,19 +425,34 @@ impl Inner {
     }
 }
 
+struct StartupState {
+    jobs: Vec<DownloadJob>,
+    job_roots: HashMap<String, PathBuf>,
+    settings: Settings,
+}
+
 fn load_startup_state(
     database: &Database,
     database_path: &Path,
-) -> Result<(Vec<DownloadJob>, HashMap<String, PathBuf>), EngineError> {
+    fallback_download_root: PathBuf,
+) -> Result<StartupState, EngineError> {
     let mut connection = database.lock();
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
+    let saved_download_root = storage::load_download_root(&connection, database_path)?;
+    let settings = Settings {
+        download_root: saved_download_root.unwrap_or(fallback_download_root),
+    };
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_roots = HashMap::with_capacity(loaded.len());
     for LoadedJob { job, download_root } in loaded {
         job_roots.insert(job.id.clone(), download_root);
         jobs.push(job);
     }
-    Ok((jobs, job_roots))
+    Ok(StartupState {
+        jobs,
+        job_roots,
+        settings,
+    })
 }
 
 fn join_error(path: &Path, error: tokio::task::JoinError) -> EngineError {
