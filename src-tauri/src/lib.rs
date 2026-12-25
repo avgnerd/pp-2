@@ -18,7 +18,7 @@ use tauri::{Emitter, Manager};
 
 use clearance::UnavailableClearanceProvider;
 use commands::AppState;
-use config::AppConfig;
+use config::{AppConfig, ConfigInputs};
 use instance_lock::{InstanceLock, InstanceLockError};
 use window::build_main_window;
 
@@ -71,7 +71,7 @@ fn neutralize_webview2_user_data_folder() {
 }
 
 fn start() -> Result<(), StartupError> {
-    let config = AppConfig::from_env()?;
+    let config = AppConfig::resolve(&ConfigInputs::from_process())?;
 
     // One data root, created before the lock file can live in it.
     ensure_dir(&config.data_root)?;

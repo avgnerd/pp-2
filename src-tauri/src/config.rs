@@ -57,9 +57,10 @@ pub enum ConfigError {
 
 /// The process inputs that configuration resolution depends on.
 ///
-/// Production fills this from the process environment in [`ConfigInputs::from_process`].
-/// Tests build it from controlled values and call [`AppConfig::resolve`], the
-/// same function startup uses, without mutating the process environment.
+/// Production fills this from the process environment in
+/// [`ConfigInputs::from_process`] and passes it to [`AppConfig::resolve`].
+/// Tests build it from controlled values and call the same `resolve` function
+/// without mutating the process environment.
 #[derive(Debug, Clone)]
 pub struct ConfigInputs {
     /// `LOCALAPPDATA` if set, otherwise the OS local app data folder.
@@ -114,13 +115,7 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Production entry point: fills [`ConfigInputs`] from the process
-    /// environment and resolves with [`AppConfig::resolve`].
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::resolve(&ConfigInputs::from_process())
-    }
-
-    /// Single configuration resolver used by startup and by its tests.
+    /// Single configuration resolver called directly by startup and by its tests.
     pub(crate) fn resolve(inputs: &ConfigInputs) -> Result<Self, ConfigError> {
         let local_app_data = inputs
             .local_app_data
