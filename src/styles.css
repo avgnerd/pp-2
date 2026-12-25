@@ -1,0 +1,275 @@
+@import "tailwindcss" source(none);
+@source "./**/*.tsx";
+
+/* Design tokens: docs/ux/main-window.md, section 6. */
+:root {
+  color-scheme: light dark;
+
+  --bg-window: #f3f4f6;
+  --bg-card: #ffffff;
+  --bg-subtle: #f8f9fb;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #596370;
+  --border-subtle: #e2e6ec;
+  --border-control: #858e9b;
+  --accent: #005fb8;
+  --accent-hover: #004e98;
+  --accent-text: #ffffff;
+  --focus-ring: #005fb8;
+  --progress-track: #dfe4ec;
+  --progress-fill: #005fb8;
+  --status-queued-bg: #eceff3;
+  --status-queued-text: #374151;
+  --status-active-bg: #e8f2fc;
+  --status-active-text: #004b91;
+  --status-done-bg: #e6f4ea;
+  --status-done-text: #136535;
+  --status-failed-bg: #fdecec;
+  --status-failed-text: #b42318;
+  --status-failed-border: #d92d20;
+  --disabled-bg: #e5e7eb;
+  --disabled-text: #5b6472;
+
+  --duration-fast: 100ms;
+  --duration-normal: 160ms;
+  --duration-indeterminate: 1400ms;
+  --easing-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-window: #181a1f;
+    --bg-card: #20232a;
+    --bg-subtle: #262a33;
+    --text-primary: #f3f4f6;
+    --text-secondary: #b8c0cc;
+    --text-muted: #939dab;
+    --border-subtle: #313744;
+    --border-control: #6b7485;
+    --accent: #60a5fa;
+    --accent-hover: #7cb7ff;
+    --accent-text: #0b1220;
+    --focus-ring: #7cb7ff;
+    --progress-track: #343b48;
+    --progress-fill: #60a5fa;
+    --status-queued-bg: #2d323d;
+    --status-queued-text: #d1d5db;
+    --status-active-bg: #1a2b42;
+    --status-active-text: #93c5fd;
+    --status-done-bg: #163024;
+    --status-done-text: #6ee7a8;
+    --status-failed-bg: #3b1b1e;
+    --status-failed-text: #fca5a5;
+    --status-failed-border: #f87171;
+    --disabled-bg: #2b303a;
+    --disabled-text: #949eae;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 0ms;
+    --duration-normal: 0ms;
+  }
+}
+
+/* Only the tokens above are available as utilities. */
+@theme inline {
+  --color-*: initial;
+  --color-window: var(--bg-window);
+  --color-card: var(--bg-card);
+  --color-subtle: var(--bg-subtle);
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --color-divider: var(--border-subtle);
+  --color-control: var(--border-control);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-text: var(--accent-text);
+  --color-queued: var(--status-queued-bg);
+  --color-queued-text: var(--status-queued-text);
+  --color-active: var(--status-active-bg);
+  --color-active-text: var(--status-active-text);
+  --color-done: var(--status-done-bg);
+  --color-done-text: var(--status-done-text);
+  --color-failed: var(--status-failed-bg);
+  --color-failed-text: var(--status-failed-text);
+  --color-failed-border: var(--status-failed-border);
+  --color-disabled: var(--disabled-bg);
+  --color-disabled-text: var(--disabled-text);
+
+  --radius-*: initial;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --font-*: initial;
+  --font-sans:
+    "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", "Yu Gothic UI",
+    "Microsoft YaHei UI", sans-serif;
+  --font-mono:
+    "Cascadia Mono", "Consolas", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei UI",
+    monospace;
+
+  --text-*: initial;
+  --text-title: 0.9375rem;
+  --text-title--line-height: 22px;
+  --text-title--letter-spacing: -0.02em;
+  --text-title--font-weight: 600;
+  --text-row-title: 0.875rem;
+  --text-row-title--line-height: 22px;
+  --text-row-title--font-weight: 600;
+  --text-body: 0.8125rem;
+  --text-body--line-height: 20px;
+  --text-meta: 0.75rem;
+  --text-meta--line-height: 19px;
+  --text-badge: 0.75rem;
+  --text-badge--line-height: 18px;
+  --text-badge--font-weight: 600;
+  --text-tech: 0.6875rem;
+  --text-tech--line-height: 16px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  html {
+    background: var(--bg-window);
+    color: var(--text-primary);
+    font-size: 16px;
+    font-variant-numeric: tabular-nums;
+    /* Korean breaks between words, not inside them. */
+    word-break: keep-all;
+    overflow-wrap: break-word;
+  }
+
+  /* The app is a tool window, not a page: text that is worth copying stays
+     selectable, everything a pointer drags across by accident does not. */
+  button,
+  h1,
+  label {
+    user-select: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+/* Site text in its own language: matching glyph shapes, and Japanese and
+   Chinese may break between any two characters. */
+.site-text {
+  overflow-wrap: anywhere;
+}
+.site-text:lang(ja) {
+  font-family:
+    "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Meiryo", "Malgun Gothic",
+    sans-serif;
+  word-break: normal;
+}
+.site-text:lang(zh) {
+  font-family:
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  word-break: normal;
+}
+.site-text:lang(zh-Hant),
+.site-text:lang(zh-TW),
+.site-text:lang(zh-HK) {
+  font-family:
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft JhengHei UI", "Microsoft YaHei UI",
+    sans-serif;
+}
+
+/* One click selects the whole path, ready for Ctrl+C. */
+.path {
+  font-family: var(--font-mono);
+  user-select: all;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+.spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+.progress {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--progress-track);
+}
+.progress > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--progress-fill);
+  transition: width var(--duration-normal) var(--easing-standard);
+}
+.progress > .indeterminate {
+  width: 30%;
+  animation: slide var(--duration-indeterminate) ease-in-out infinite;
+}
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(334%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+  .progress > .indeterminate {
+    width: 100%;
+    animation: none;
+    background: repeating-linear-gradient(
+      45deg,
+      var(--progress-fill) 0 6px,
+      var(--progress-track) 6px 12px
+    );
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --focus-ring: Highlight;
+  }
+  input,
+  button,
+  .pill,
+  .progress {
+    border: 1px solid ButtonText;
+  }
+  .progress {
+    height: 6px;
+  }
+  .progress > div {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .progress > .indeterminate {
+    --progress-fill: Highlight;
+    --progress-track: Canvas;
+  }
+}

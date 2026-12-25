@@ -1,0 +1,175 @@
+import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react'
+import type { BackendAdapter, DownloadJob, JobStatus } from './backend'
+import { JobRow } from './JobRow'
+import { primaryButton, SubmitForm } from './SubmitForm'
+import { text } from './text'
+import { type Downloader, useDownloader } from './useDownloader'
+
+export function App({ backend }: { backend: BackendAdapter }) {
+  const downloader = useDownloader(backend)
+  const ready = downloader.phase === 'ready'
+  const populated = ready && downloader.jobs.length > 0
+
+  // Bring an accepted job into view. Nothing else moves the scroll position.
+  const queue = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (queue.current) queue.current.scrollTop = 0
+  }, [downloader.acceptedCount])
+
+  return (
+    <div className="flex h-full flex-col font-sans text-body">
+      <header className={`${bar} h-11 bg-card`}>
+        <div className={`${column} flex h-full items-center px-4`}>
+          <h1 className="text-title">{text['app.title']}</h1>
+        </div>
+      </header>
+      <main className="flex min-h-0 flex-1 flex-col">
+        <section
+          aria-label={text['input.sectionAriaLabel']}
+          className={bar}
+        >
+          <div className={`${column} px-4 py-3`}>
+            <SubmitForm disabled={!ready} onSubmit={downloader.submit} />
+          </div>
+        </section>
+        <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
+          <div
+            ref={queue}
+            {...(populated && {
+              role: 'group',
+              tabIndex: 0,
+              'aria-label': text['queue.listAriaLabel'],
+            })}
+            className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+          >
+            <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
+              {populated ? (
+                <Queue jobs={downloader.jobs} />
+              ) : (
+                <>
+                  <h2 id="queue-heading" className="sr-only">
+                    {text['queue.heading']}
+                  </h2>
+                  <div className="m-auto">
+                    <QueuePlaceholder downloader={downloader} />
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </section>
+      </main>
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        <p key={downloader.announcement.id}>{downloader.announcement.text}</p>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 1120px of content plus padding: keeps titles and badges close enough to scan
+ * on very wide windows.
+ */
+const column = 'mx-auto w-full max-w-[1152px]'
+
+/** The bars reserve the list's scrollbar space too, so that all edges line up. */
+const bar = 'shrink-0 overflow-hidden border-b border-divider [scrollbar-gutter:stable]'
+
+function Queue({ jobs }: { jobs: DownloadJob[] }) {
+  const count = (...statuses: JobStatus[]) =>
+    jobs.filter((job) => statuses.includes(job.status)).length
+  const active = count('queued', 'resolving', 'downloading')
+  const completed = count('completed')
+  const failed = count('failed')
+  const summary = [
+    active > 0 && text['queue.summaryActive'](active),
+    completed > 0 && text['queue.summaryCompleted'](completed),
+    failed > 0 && text['queue.summaryFailed'](failed),
+  ].filter(Boolean)
+
+  return (
+    <>
+      <div className="flex h-8 items-start gap-2 whitespace-nowrap">
+        <h2 id="queue-heading" className="text-body font-semibold">
+          {text['queue.heading']}
+        </h2>
+        <span className="text-meta text-secondary">{jobs.length}</span>
+        <span className="ml-auto text-meta text-secondary">{summary.join(', ')}</span>
+      </div>
+      <ul
+        role="list"
+        className="divide-y divide-divider rounded-lg border border-divider bg-card"
+      >
+        {/* Never sort by id: ids are opaque, and the order is guaranteed. */}
+        {[...jobs].reverse().map((job) => (
+          <JobRow key={job.id} job={job} />
+        ))}
+      </ul>
+    </>
+  )
+}
+
+/** What stands in for the list while there is nothing to list. */
+function QueuePlaceholder({ downloader }: { downloader: Downloader }) {
+  switch (downloader.phase) {
+    case 'booting':
+      return (
+        <p aria-busy="true" className="text-muted">
+          {text['boot.loading']}
+        </p>
+      )
+    case 'ready':
+      return (
+        <Card title={text['empty.title']}>
+          <p className="mt-2 text-balance text-secondary">{text['empty.body']}</p>
+        </Card>
+      )
+    case 'unreachable':
+    case 'reconnecting':
+      return <Unreachable downloader={downloader} />
+  }
+}
+
+function Unreachable({ downloader }: { downloader: Downloader }) {
+  const button = useRef<HTMLButtonElement>(null)
+  const reconnecting = downloader.phase === 'reconnecting'
+
+  useEffect(() => {
+    if (!reconnecting) button.current?.focus()
+  }, [reconnecting])
+
+  return (
+    <Card title={text['boot.error.title']} role="alert">
+      <p className="mt-2 text-secondary">{text['boot.error.body']}</p>
+      {downloader.failureDetail && (
+        <p
+          lang="en"
+          className="mt-3 w-full rounded-sm bg-subtle px-2 py-1.5 font-mono text-tech wrap-anywhere text-muted"
+        >
+          {downloader.failureDetail}
+        </p>
+      )}
+      <button
+        ref={button}
+        type="button"
+        disabled={reconnecting}
+        onClick={downloader.reconnect}
+        className={`${primaryButton} mt-4 min-w-[112px]`}
+      >
+        {reconnecting ? text['boot.error.retrying'] : text['boot.error.retry']}
+      </button>
+    </Card>
+  )
+}
+
+function Card({ title, role, children }: { title: string; role?: 'alert'; children: ReactNode }) {
+  return (
+    <div
+      role={role}
+      className="flex max-w-[440px] flex-col items-center rounded-lg border border-divider bg-card p-6 text-center"
+    >
+      <h3 className="text-row-title">{title}</h3>
+      {children}
+    </div>
+  )
+}
