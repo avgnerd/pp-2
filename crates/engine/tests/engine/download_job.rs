@@ -1273,11 +1273,13 @@ async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
 
 #[tokio::test]
 async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
-    let read_timeout = Duration::from_millis(150);
+    // Keep a wide margin between the per-read timeout and the trickle gap so
+    // this stays reliable when the whole test binary runs under load.
+    let read_timeout = Duration::from_millis(800);
     let harness =
         EngineHarness::start_with_read_timeout(ClearanceOutcome::Unavailable, read_timeout).await;
     let trickling =
-        RawBodyServer::trickle(VALID_WEBP.to_vec(), 3, Duration::from_millis(100)).await;
+        RawBodyServer::trickle(VALID_WEBP.to_vec(), 9, Duration::from_millis(100)).await;
     let article_id = 9_150_002;
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![trickling.url(&format!("/cdn/{article_id}/1.webp"))];
