@@ -64,10 +64,11 @@ impl Database {
     /// This performs blocking file and SQLite work and must be called from a
     /// blocking thread, never directly on a Tokio worker.
     pub(crate) fn open(data_root: &Path) -> Result<Self, EngineError> {
-        assert_sqlite_version()?;
         if data_root.as_os_str().is_empty() {
             return Err(storage_error("The data root must not be empty."));
         }
+        let path = database_path(data_root);
+        assert_sqlite_version(&path)?;
         fs::create_dir_all(data_root).map_err(|error| {
             storage_error(format!(
                 "Could not create the data root {}: {error}",
@@ -76,7 +77,6 @@ impl Database {
             .with_path(data_root.to_string_lossy())
         })?;
 
-        let path = database_path(data_root);
         refuse_newer_database_file(&path)?;
         let mut connection =
             Connection::open(&path).map_err(|error| path_error(&path, "open", error))?;
@@ -98,12 +98,13 @@ impl Database {
     }
 }
 
-fn assert_sqlite_version() -> Result<(), EngineError> {
+fn assert_sqlite_version(path: &Path) -> Result<(), EngineError> {
     if rusqlite::version_number() < MINIMUM_SQLITE_VERSION_NUMBER {
         return Err(storage_error(format!(
             "The bundled SQLite library is {} but HentaiPaw Downloader requires at least {MINIMUM_SQLITE_VERSION}.",
             rusqlite::version()
-        )));
+        ))
+        .with_path(path.to_string_lossy()));
     }
     Ok(())
 }
@@ -159,12 +160,69 @@ fn refuse_newer_database_file(path: &Path) -> Result<(), EngineError> {
         ))
         .with_path(path.to_string_lossy()));
     }
-    let version = if filled >= 64 {
+    let header_version = if filled >= 64 {
         i32::from_be_bytes([header[60], header[61], header[62], header[63]])
     } else {
         0
     };
-    refuse_newer_schema_version(path, version)
+    refuse_newer_schema_version(path, header_version)?;
+    // A newer version may have committed its migration only to an
+    // uncheckpointed WAL, leaving the main file header stale. Inspect an
+    // isolated copy in that case so the original files are never recovered or
+    // checkpointed before the version check completes.
+    if let Some(wal_version) = schema_version_from_pending_wal(path)? {
+        refuse_newer_schema_version(path, wal_version)?;
+    }
+    Ok(())
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn schema_version_from_pending_wal(path: &Path) -> Result<Option<i32>, EngineError> {
+    let wal_path = sidecar_path(path, "-wal");
+    match fs::metadata(&wal_path) {
+        Ok(metadata) if metadata.len() > 0 => {}
+        _ => return Ok(None),
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("hentaipaw-wal-check-")
+        .tempdir()
+        .map_err(|error| {
+            path_error(
+                path,
+                "create a temporary copy for inspecting the pending WAL of",
+                error,
+            )
+        })?;
+    let copy_path = temp.path().join(DATABASE_FILE_NAME);
+    fs::copy(path, &copy_path).map_err(|error| {
+        path_error(
+            path,
+            "copy the database for inspecting the pending WAL of",
+            error,
+        )
+    })?;
+    fs::copy(&wal_path, sidecar_path(&copy_path, "-wal")).map_err(|error| {
+        path_error(
+            path,
+            "copy the pending WAL for inspecting the database at",
+            error,
+        )
+    })?;
+    let shm_path = sidecar_path(path, "-shm");
+    if shm_path.is_file() {
+        let _ = fs::copy(&shm_path, sidecar_path(&copy_path, "-shm"));
+    }
+    let copy = Connection::open(&copy_path)
+        .map_err(|error| path_error(path, "inspect the pending WAL of", error))?;
+    let version: i32 = copy
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "read the pending WAL schema version of", error))?;
+    Ok(Some(version))
 }
 
 fn refuse_newer_schema_version(path: &Path, version: i32) -> Result<(), EngineError> {
@@ -237,7 +295,11 @@ fn apply_journal_mode(
 }
 
 fn journal_mode_for_data_root(data_root: &Path) -> JournalMode {
-    if is_network_path(data_root) {
+    if is_network_path(data_root)
+        || fs::canonicalize(data_root)
+            .map(|resolved| is_network_path(&resolved))
+            .unwrap_or(false)
+    {
         JournalMode::Delete
     } else {
         JournalMode::Wal
@@ -880,7 +942,7 @@ mod tests {
             "bundled SQLite {} is older than {MINIMUM_SQLITE_VERSION}",
             rusqlite::version()
         );
-        assert!(assert_sqlite_version().is_ok());
+        assert!(assert_sqlite_version(Path::new("probe.db")).is_ok());
     }
 
     #[test]
@@ -969,7 +1031,7 @@ mod tests {
 
         {
             let conn = Connection::open(&path).expect("separate connection");
-            conn.pragma_update(None, "user_version", 2i64)
+            conn.pragma_update(None, "user_version", i64::from(CURRENT_SCHEMA_VERSION + 1))
                 .expect("simulate a newer schema version");
         }
         let before = fs::read(&path).expect("read database before refusal");
@@ -1012,6 +1074,71 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_newer_schema_version_that_exists_only_in_the_wal_without_modifying_files() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        let database = Database::open(&data_root).expect("open database");
+        let path = database.path().to_path_buf();
+        drop(database);
+
+        // Simulate a newer build that committed its migration only to the WAL
+        // and left it uncheckpointed. Keeping the writer connection open keeps
+        // the committed frame in -wal (the same on-disk shape a crash leaves).
+        let writer = Connection::open(&path).expect("newer writer connection");
+        writer
+            .execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE future_only (id INTEGER PRIMARY KEY);
+                 PRAGMA user_version = {};",
+                CURRENT_SCHEMA_VERSION + 1
+            ))
+            .expect("write a newer schema into the WAL");
+        let header = fs::read(&path).expect("read main header");
+        let header_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+        assert_eq!(
+            header_version, CURRENT_SCHEMA_VERSION as i32,
+            "the main header must still look old while the newer version lives only in WAL"
+        );
+        let wal_path = sidecar_path(&path, "-wal");
+        let shm_path = sidecar_path(&path, "-shm");
+        assert!(
+            fs::metadata(&wal_path).expect("wal metadata").len() > 0,
+            "the test needs a non-empty WAL"
+        );
+        let database_before = fs::read(&path).expect("read main database");
+        let wal_before = fs::read(&wal_path).expect("read WAL");
+        let shm_before = fs::read(&shm_path).expect("read shared-memory file");
+
+        let error = match Database::open(&data_root) {
+            Ok(_) => panic!("a newer schema version committed only to WAL must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::StorageError);
+        let lower = error.message.to_lowercase();
+        assert!(
+            lower.contains("newer") && lower.contains("schema version"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            fs::read(&path).expect("read main database after refusal"),
+            database_before,
+            "refusal must not recover or checkpoint the database into the main file"
+        );
+        assert_eq!(
+            fs::read(&wal_path).expect("read WAL after refusal"),
+            wal_before,
+            "refusal must not modify or remove the pending WAL"
+        );
+        assert_eq!(
+            fs::read(&shm_path).expect("read shared-memory file after refusal"),
+            shm_before,
+            "refusal must not modify the shared-memory sidecar"
+        );
+        drop(writer);
+    }
+
+    #[test]
     fn refuses_a_non_sqlite_file_at_the_database_path() {
         let temp = tempdir().expect("tempdir");
         let data_root = temp.path().join("data");
@@ -1030,6 +1157,97 @@ mod tests {
             error.message
         );
         assert_eq!(fs::read(&path).expect("read junk after refusal"), before);
+    }
+
+    #[test]
+    fn completion_rolls_back_the_job_row_when_the_history_insert_fails() {
+        use crate::model::{ArticleMetadata, Language};
+
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        let database = Database::open(&data_root).expect("open database");
+        let db_path = database.path().to_path_buf();
+        let article_id = 9_999_001u64;
+        let source_url = Url::parse(&format!("http://127.0.0.1:48777/articles/{article_id}"))
+            .expect("Article URL");
+        let download_root = temp.path().join("downloads");
+        let (mut job, _root) = {
+            let mut connection = database.lock();
+            insert_job(
+                &mut connection,
+                &db_path,
+                article_id,
+                &source_url,
+                &download_root,
+            )
+            .expect("insert job")
+        };
+        job.status = JobStatus::Downloading;
+        job.metadata = Some(ArticleMetadata {
+            article_id,
+            title: "Atomic History Fixture".to_string(),
+            artists: Vec::new(),
+            groups: Vec::new(),
+            parodies: Vec::new(),
+            characters: Vec::new(),
+            tags: Vec::new(),
+            language: Language::Missing,
+            category: None,
+            cover_url: Url::parse(&format!("http://127.0.0.1:48777/covers/{article_id}.webp"))
+                .expect("cover URL"),
+        });
+        job.output_folder = Some(download_root.join(article_id.to_string()));
+        job.progress = JobProgress {
+            completed: 1,
+            total: Some(1),
+        };
+        {
+            let connection = database.lock();
+            update_job_row(&connection, &db_path, &job).expect("persist downloading job");
+        }
+        {
+            let connection = Connection::open(&db_path).expect("separate connection");
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER refuse_history_insert BEFORE INSERT ON completed_history
+                     BEGIN SELECT RAISE(ABORT, 'history insert blocked'); END;",
+                )
+                .expect("install failing history trigger");
+        }
+
+        job.status = JobStatus::Completed;
+        let mut connection = database.lock();
+        let error =
+            complete_job_with_history(&mut connection, &db_path, &job, OffsetDateTime::now_utc())
+                .expect_err("the trigger must fail the completion transaction");
+        assert_eq!(error.code, ErrorCode::StorageError);
+        assert!(
+            error.message.contains("history insert blocked"),
+            "{}",
+            error.message
+        );
+        let (status, progress): (String, i64) = connection
+            .query_row(
+                "SELECT status, progress_completed FROM jobs WHERE id = ?1",
+                [job.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read job row after rollback");
+        assert_eq!(
+            status, "downloading",
+            "the job UPDATE must roll back together with the history INSERT"
+        );
+        assert_eq!(progress, 1);
+        let history_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM completed_history", [], |row| {
+                row.get(0)
+            })
+            .expect("count history rows");
+        assert_eq!(history_count, 0);
+        assert_eq!(
+            load_jobs(&connection, &db_path).expect("load jobs").len(),
+            1
+        );
     }
 
     #[test]
