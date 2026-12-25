@@ -20,14 +20,16 @@ for (const h of Object.values(src)) {
 }
 // Cards and localized taxonomy that exist only inside the Flight stream.
 const pushes = /self\.__next_f\.push\((\[1,"(?:[^"\\]|\\.)*"\])\)/g;
+const builds = new Set(Object.values(src).flatMap(h => [...h.matchAll(/buildId\\?":\\?"([\w-]+)/g)].map(m => m[1])));
 const taxa = new Map(), spots = new Map();
 const walk = v => {
   if (Array.isArray(v)) return v.forEach(walk);
   if (!v || typeof v !== 'object') return;
-  for (const k of ['title', 'title_ja', 'title_zh', 'slug', 'alt']) if (typeof v[k] === 'string' && !UI.has(v[k])) name(v[k], i => k === 'slug' ? `sample-slug-${i}` : `${samples[i % 4]} ${i}`);
+  for (const k of ['title', 'title_ja', 'title_zh', 'slug']) if (typeof v[k] === 'string' && !UI.has(v[k])) name(v[k], i => k === 'slug' ? `sample-slug-${i}` : `${samples[i % 4]} ${i}`);
   Object.values(v).forEach(walk);
 };
-const UI = new Set(JSON.parse(process.env.UI_WORDS ?? '[]'));
+// Page furniture that uses a `title` prop. Card `alt` text is `<title>, <language>`, so naming the title covers it.
+const UI = new Set(['Artists', 'Groups', 'Parodies', 'Characters', 'Tags', 'Language', 'Category']);
 for (const h of Object.values(src)) {
   const b = Buffer.from([...h.matchAll(pushes)].map(m => JSON.parse(m[1])[1]).join(''));
   for (let i = 0; i < b.length;) {
@@ -42,6 +44,7 @@ for (const h of Object.values(src)) {
 const order = [...names].sort((a, b) => b[0].length - a[0].length);
 const q = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const common = s => {
+  for (const b of builds) s = s.split(b).join('fixture'.padEnd(b.length, '0'));
   s = s.replace(/(\/(?:artists|groups|parodies|characters|tags)\/)(\d+)/g, (_, a, d) => a + taxa.get(d));
   s = s.replace(/("id":)(\d+)(?=[,}])/g, (m, a, d) => taxa.has(d) ? a + taxa.get(d) : m).replace(/("new_id":)\d+/g, (_, a) => a + '100000').replace(/("count":)\d{4,}/g, (_, a) => a + '12345');
   s = s.replace(/"(\d+)",(?=\{"href":"\/(?:artists|groups|parodies|characters|tags)\/)/g, (m, d) => `"${taxa.get(d) ?? d}",`);
