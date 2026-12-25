@@ -2,7 +2,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::{HeaderMap, LOCATION, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -22,6 +22,7 @@ pub enum ResourceKind {
 pub struct SiteRequest {
     pub url: Url,
     pub kind: ResourceKind,
+    pub loopback_only: bool,
 }
 
 impl SiteRequest {
@@ -29,6 +30,7 @@ impl SiteRequest {
         Self {
             url,
             kind: ResourceKind::Document,
+            loopback_only: false,
         }
     }
 
@@ -36,7 +38,13 @@ impl SiteRequest {
         Self {
             url,
             kind: ResourceKind::Slide,
+            loopback_only: false,
         }
+    }
+
+    pub fn with_loopback_only(mut self, loopback_only: bool) -> Self {
+        self.loopback_only = loopback_only;
+        self
     }
 }
 
@@ -92,6 +100,7 @@ impl ReqwestSiteTransport {
             .user_agent(concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(read_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| TransportInitError(error.to_string()))?;
         Ok(Self { client })
@@ -101,60 +110,124 @@ impl ReqwestSiteTransport {
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
-        if !matches!(request.url.scheme(), "http" | "https") {
-            return Err(TransportError::UnexpectedContent(format!(
-                "unsupported URL scheme in {}",
-                request.url
-            )));
-        }
-        let response = self
-            .client
-            .get(request.url.clone())
-            .send()
-            .await
-            .map_err(map_request_error)?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        if is_challenge(&headers) {
-            return Err(TransportError::ChallengeRequired);
-        }
-        if status == StatusCode::FORBIDDEN {
-            return Err(TransportError::AccessDenied);
-        }
-        if status == StatusCode::NOT_FOUND {
-            return Err(TransportError::NotFound);
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(TransportError::RateLimited {
-                retry_after: parse_retry_after(&headers),
-            });
-        }
-        if !status.is_success() {
-            return Err(TransportError::HttpError {
-                status: status.as_u16(),
-            });
-        }
-        if status != StatusCode::OK {
-            return Err(TransportError::UnexpectedContent(format!(
-                "the server returned HTTP {status} instead of 200 OK"
-            )));
-        }
-        let final_url = response.url().clone();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    TransportError::RequestFailed(format!(
-                        "timed out while reading the response body: {error}"
-                    ))
-                } else {
-                    TransportError::RequestFailed(format!("could not read response body: {error}"))
+        const MAX_REDIRECTS: usize = 10;
+
+        let mut url = request.url.clone();
+        let mut redirects_followed = 0usize;
+        loop {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(TransportError::UnexpectedContent(format!(
+                    "unsupported URL scheme in {url}"
+                )));
+            }
+            if request.loopback_only && !is_loopback_url(&url) {
+                return Err(loopback_refusal(&url, None));
+            }
+            let response = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(map_request_error)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+
+            let is_redirect = matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            );
+            if is_redirect {
+                if let Some(location) = headers.get(LOCATION) {
+                    let location = location.to_str().map_err(|_| {
+                        TransportError::UnexpectedContent(format!(
+                            "redirect from {url} has a non-text Location header"
+                        ))
+                    })?;
+                    let next = url.join(location.trim()).map_err(|error| {
+                        TransportError::UnexpectedContent(format!(
+                            "redirect Location {location:?} from {url} is not a valid URL: {error}"
+                        ))
+                    })?;
+                    if redirects_followed >= MAX_REDIRECTS {
+                        return Err(TransportError::RequestFailed(format!(
+                            "too many redirects (more than {MAX_REDIRECTS}) while fetching {url}"
+                        )));
+                    }
+                    if request.loopback_only && !is_loopback_url(&next) {
+                        return Err(loopback_refusal(&next, Some(&url)));
+                    }
+                    redirects_followed += 1;
+                    url = next;
+                    continue;
                 }
-            })?
-            .to_vec();
-        Ok(SiteResponse { bytes, final_url })
+            }
+
+            if is_challenge(&headers) {
+                return Err(TransportError::ChallengeRequired);
+            }
+            if status == StatusCode::FORBIDDEN {
+                return Err(TransportError::AccessDenied);
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Err(TransportError::NotFound);
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(TransportError::RateLimited {
+                    retry_after: parse_retry_after(&headers),
+                });
+            }
+            if !status.is_success() {
+                return Err(TransportError::HttpError {
+                    status: status.as_u16(),
+                });
+            }
+            if status != StatusCode::OK {
+                return Err(TransportError::UnexpectedContent(format!(
+                    "the server returned HTTP {status} instead of 200 OK"
+                )));
+            }
+            let final_url = response.url().clone();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        TransportError::RequestFailed(format!(
+                            "timed out while reading the response body: {error}"
+                        ))
+                    } else {
+                        TransportError::RequestFailed(format!(
+                            "could not read response body: {error}"
+                        ))
+                    }
+                })?
+                .to_vec();
+            return Ok(SiteResponse { bytes, final_url });
+        }
     }
+}
+
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn loopback_refusal(url: &Url, redirected_from: Option<&Url>) -> TransportError {
+    let detail = match redirected_from {
+        Some(from) => format!(
+            "the loopback-only override refused a redirect from {from} to non-loopback URL {url}"
+        ),
+        None => format!("the loopback-only override refused a request to non-loopback URL {url}"),
+    };
+    TransportError::UnexpectedContent(detail)
 }
 
 fn is_challenge(headers: &HeaderMap) -> bool {

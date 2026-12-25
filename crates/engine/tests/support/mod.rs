@@ -455,7 +455,13 @@ impl EngineHarness {
 
     pub fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
         let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
-        Self::with_transport(site, outcome, transport)
+        Self::with_transport(site, outcome, transport, false)
+    }
+
+    pub async fn start_loopback_override(outcome: ClearanceOutcome) -> Self {
+        let site = TestSite::start().await;
+        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        Self::with_transport(site, outcome, transport, true)
     }
 
     pub async fn start_with_read_timeout(
@@ -466,18 +472,23 @@ impl EngineHarness {
         let transport = Arc::new(
             ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
         );
-        Self::with_transport(site, outcome, transport)
+        Self::with_transport(site, outcome, transport, false)
     }
 
     fn with_transport(
         site: TestSite,
         outcome: ClearanceOutcome,
         transport: Arc<ReqwestSiteTransport>,
+        loopback_only: bool,
     ) -> Self {
         let downloads = tempfile::tempdir().expect("create temporary download root");
         let clearance = TestClearanceProvider::new(outcome);
-        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
-            .expect("valid engine config");
+        let mut config =
+            EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
+                .expect("valid engine config");
+        if loopback_only {
+            config = config.with_loopback_only();
+        }
         let engine = DownloaderEngine::new(config, transport.clone(), clearance.clone());
         Self {
             engine,

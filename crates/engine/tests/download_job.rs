@@ -1292,3 +1292,202 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
         2
     );
 }
+
+#[tokio::test]
+async fn loopback_override_allows_loopback_slides_on_another_port() {
+    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let slides_site = TestSite::start().await;
+    let article_id = 9_170_001;
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    slides_site.serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![slides_site.url(&slide_path)];
+    harness.site.publish(&article);
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    let folder = job.output_folder.expect("output folder");
+    assert_eq!(
+        std::fs::read(folder.join("001.webp"))
+            .expect("read saved Slide")
+            .as_slice(),
+        VALID_WEBP
+    );
+    assert_eq!(slides_site.request_paths(), vec![slide_path]);
+}
+
+#[tokio::test]
+async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
+    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_170_002;
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![format!("http://outside.invalid/cdn/{article_id}/1.webp")];
+    harness.site.publish(&article);
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&article_path))
+        .await
+        .expect("submit Article URL");
+    let job = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_terminal(&harness.engine, &submitted.id),
+    )
+    .await
+    .expect("the loopback policy must refuse the Slide without waiting for DNS");
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit policy failure");
+    assert_eq!(error.code, ErrorCode::UnexpectedContent);
+    assert_eq!(error.slide_index, Some(1));
+    let lower = error.message.to_lowercase();
+    assert!(
+        lower.contains("loopback"),
+        "the refusal must come from the loopback policy: {}",
+        error.message
+    );
+    assert!(
+        !lower.contains("dns") && !lower.contains("lookup") && !lower.contains("resolve"),
+        "the refusal must happen before any name resolution: {}",
+        error.message
+    );
+    assert_eq!(job.progress.completed, 0);
+    assert_eq!(job.progress.total, Some(1));
+    let folder = job.output_folder.expect("folder created before Slides");
+    assert!(list_dir_sorted(&folder).is_empty());
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path, viewer_path],
+        "documents are loopback; the remote Slide must never be requested"
+    );
+}
+
+#[tokio::test]
+async fn loopback_override_refuses_a_redirect_hop_to_a_non_loopback_host() {
+    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_170_003;
+    let first_hop = format!("/articles/{article_id}");
+    let second_hop = format!("/redirected-{article_id}");
+    harness.site.serve(
+        &first_hop,
+        TestResponse::status(302).with_header("location", &second_hop),
+    );
+    harness.site.serve(
+        &second_hop,
+        TestResponse::status(302).with_header("location", "http://redirect.invalid/landing"),
+    );
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&first_hop))
+        .await
+        .expect("submit Article URL");
+    let job = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_terminal(&harness.engine, &submitted.id),
+    )
+    .await
+    .expect("the loopback policy must refuse the remote redirect hop without DNS");
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit policy failure");
+    assert_eq!(error.code, ErrorCode::UnexpectedContent);
+    assert_eq!(error.slide_index, None);
+    let lower = error.message.to_lowercase();
+    assert!(
+        lower.contains("loopback"),
+        "the refusal must come from the loopback policy: {}",
+        error.message
+    );
+    assert!(
+        !lower.contains("dns") && !lower.contains("lookup") && !lower.contains("resolve"),
+        "the remote hop must be refused before any name resolution: {}",
+        error.message
+    );
+    assert_eq!(job.metadata, None);
+    assert_eq!(job.output_folder, None);
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![first_hop, second_hop],
+        "the loopback hop may be followed, but the non-loopback hop must never be requested"
+    );
+    assert!(!harness.download_root().exists());
+}
+
+#[tokio::test]
+async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
+    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let article_site = TestSite::start().await;
+    let article_id = 9_170_004;
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness.site.serve_html(&viewer_path, article.viewer_html());
+    article_site.serve_html(&article_path, article.article_html());
+    harness.site.serve(
+        &article_path,
+        TestResponse::status(302).with_header("location", &article_site.url(&article_path)),
+    );
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&article_path))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(article_site.request_paths(), vec![article_path.clone()]);
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path, viewer_path, slide_path]
+    );
+}
+
+#[tokio::test]
+async fn normal_mode_follows_redirects_to_another_origin() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let article_site = TestSite::start().await;
+    let article_id = 9_170_005;
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness.site.serve_html(&viewer_path, article.viewer_html());
+    article_site.serve_html(&article_path, article.article_html());
+    harness.site.serve(
+        &article_path,
+        TestResponse::status(302).with_header("location", &article_site.url(&article_path)),
+    );
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&article_path))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(article_site.request_paths(), vec![article_path.clone()]);
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path, viewer_path, slide_path]
+    );
+}
