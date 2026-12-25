@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer } from 'react'
+import { announceChanges, type ProgressLog } from './announcements'
 import type { BackendAdapter, DownloadJob, EngineSnapshot } from './backend'
 import { text } from './text'
 
@@ -14,6 +15,7 @@ interface State {
   acceptedCount: number
   /** What a screen reader should say next, and what it was last given. */
   unspoken: string[]
+  progressLog: ProgressLog
   announcement: Announcement
 }
 
@@ -24,11 +26,11 @@ export interface Announcement {
 }
 
 type Action =
-  | { type: 'snapshot'; snapshot: EngineSnapshot }
+  | { type: 'snapshot'; snapshot: EngineSnapshot; now: number }
   | { type: 'connected'; snapshot: EngineSnapshot }
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
-  | { type: 'accepted'; snapshot: EngineSnapshot }
+  | { type: 'accepted'; snapshot: EngineSnapshot; now: number }
   | { type: 'speak' }
 
 const initialState: State = {
@@ -37,13 +39,14 @@ const initialState: State = {
   snapshot: { revision: -1, jobs: [] },
   acceptedCount: 0,
   unspoken: [],
+  progressLog: new Map(),
   announcement: { id: 0, text: '' },
 }
 
 function reduce(state: State, action: Action): State {
   switch (action.type) {
     case 'snapshot':
-      return { ...state, snapshot: newer(state.snapshot, action.snapshot) }
+      return receive(state, action.snapshot, action.now)
     case 'connected':
       return { ...state, phase: 'ready', snapshot: newer(state.snapshot, action.snapshot) }
     case 'unreachable':
@@ -51,18 +54,39 @@ function reduce(state: State, action: Action): State {
     case 'reconnect':
       return { ...state, phase: 'reconnecting' }
     case 'accepted':
-      return {
-        ...state,
-        snapshot: newer(state.snapshot, action.snapshot),
-        acceptedCount: state.acceptedCount + 1,
-        unspoken: [...state.unspoken, text['sr.jobAdded']],
-      }
+      return receive(
+        {
+          ...state,
+          acceptedCount: state.acceptedCount + 1,
+          unspoken: [...state.unspoken, text['sr.jobAdded']],
+        },
+        action.snapshot,
+        action.now,
+      )
     case 'speak':
       return {
         ...state,
         unspoken: [],
         announcement: { id: state.announcement.id + 1, text: state.unspoken.join(' ') },
       }
+  }
+}
+
+function receive(state: State, incoming: EngineSnapshot, now: number): State {
+  const snapshot = newer(state.snapshot, incoming)
+  // What happened before the list was first shown is not news.
+  if (snapshot === state.snapshot || state.phase !== 'ready') return { ...state, snapshot }
+  const { messages, log } = announceChanges(
+    state.snapshot.jobs,
+    snapshot.jobs,
+    state.progressLog,
+    now,
+  )
+  return {
+    ...state,
+    snapshot,
+    unspoken: [...state.unspoken, ...messages],
+    progressLog: log,
   }
 }
 
@@ -88,8 +112,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const [state, dispatch] = useReducer(reduce, initialState)
   const connecting = state.phase === 'booting' || state.phase === 'reconnecting'
 
-  // Listening ends only with the component or before a new attempt: `connecting`
-  // turning false must not stop it, so it is not what the effect depends on.
+  // Each attempt listens afresh, and listening outlives a successful attempt.
   const [attempt, nextAttempt] = useReducer((count: number) => count + 1, 0)
   useEffect(() => {
     let active = true
@@ -99,7 +122,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
       try {
         // Events sent before this resolves are lost, so listen first.
         const stop = await backend.onJobsChanged((snapshot) => {
-          if (active) dispatch({ type: 'snapshot', snapshot })
+          if (active) dispatch({ type: 'snapshot', snapshot, now: performance.now() })
         })
         if (!active) return stop()
         stopListening = stop
@@ -126,7 +149,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const submit = useCallback(
     async (input: string) => {
       const snapshot = await backend.submitArticleUrl(input)
-      dispatch({ type: 'accepted', snapshot })
+      dispatch({ type: 'accepted', snapshot, now: performance.now() })
     },
     [backend],
   )
