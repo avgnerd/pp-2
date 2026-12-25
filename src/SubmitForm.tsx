@@ -1,4 +1,4 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useRef } from 'react'
+import { type FormEvent, type KeyboardEvent, useEffect, useLayoutEffect, useRef } from 'react'
 import type { Summary } from './submission'
 import { text } from './text'
 import type { Feedback, Intake } from './useIntake'
@@ -7,7 +7,6 @@ import type { Feedback, Intake } from './useIntake'
 export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: Intake }) {
   const input = useRef<HTMLTextAreaElement>(null)
   const { draft, pending, feedback } = intake
-  const failed = feedback?.kind === 'error'
 
   useEffect(() => {
     if (!disabled) input.current?.focus()
@@ -26,10 +25,17 @@ export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: In
     return () => window.removeEventListener('keydown', jumpToInput)
   }, [disabled])
 
+  // A submission disables one button of this form and removes the other. Save
+  // the focus if either had it.
+  useLayoutEffect(() => {
+    const focused = document.activeElement
+    if (pending && (focused === document.body || focused instanceof HTMLButtonElement)) {
+      input.current?.focus()
+    }
+  }, [pending])
+
   function submit(event: FormEvent) {
     event.preventDefault()
-    // Reached by keyboard, the button has the focus and is about to be disabled.
-    input.current?.focus()
     intake.submitDraft()
   }
 
@@ -67,7 +73,7 @@ export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: In
           autoComplete="off"
           autoCapitalize="off"
           placeholder={text['input.placeholder']}
-          aria-invalid={failed ? true : undefined}
+          aria-invalid={(feedback?.kind === 'error' && feedback.ofDraft) || undefined}
           aria-describedby={describedBy(feedback)}
           disabled={disabled}
           readOnly={pending}

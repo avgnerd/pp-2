@@ -1,15 +1,22 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react'
 import type { BackendAdapter, DownloadJob, JobStatus } from './backend'
+import { DropOverlay } from './DropOverlay'
 import { JobRow } from './JobRow'
 import { primaryButton, SubmitForm } from './SubmitForm'
 import { text } from './text'
 import { type Downloader, useDownloader } from './useDownloader'
 import { useIntake } from './useIntake'
+import { useWindowDrop } from './useWindowDrop'
 
 export function App({ backend }: { backend: BackendAdapter }) {
   const downloader = useDownloader(backend)
   const intake = useIntake(downloader)
   const ready = downloader.phase === 'ready'
+  const dragged = useWindowDrop({
+    accepting: ready && !intake.pending,
+    ownField: '#article-url-input',
+    onDrop: intake.submitDropped,
+  })
   const populated = ready && downloader.jobs.length > 0
 
   // Bring added jobs into view. Nothing else moves the scroll position.
@@ -61,6 +68,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
           </div>
         </section>
       </main>
+      {dragged && <DropOverlay content={dragged} />}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         <p key={downloader.announcement.id}>{downloader.announcement.text}</p>
       </div>

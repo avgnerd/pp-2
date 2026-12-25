@@ -31,6 +31,7 @@
   --status-failed-bg: #fdecec;
   --status-failed-text: #b42318;
   --status-failed-border: #d92d20;
+  --drop-scrim: rgba(243, 244, 246, 0.88);
   --disabled-bg: #e5e7eb;
   --disabled-text: #5b6472;
 
@@ -67,6 +68,7 @@
     --status-failed-bg: #3b1b1e;
     --status-failed-text: #fca5a5;
     --status-failed-border: #f87171;
+    --drop-scrim: rgba(24, 26, 31, 0.88);
     --disabled-bg: #2b303a;
     --disabled-text: #949eae;
   }
@@ -104,6 +106,7 @@
   --color-failed: var(--status-failed-bg);
   --color-failed-text: var(--status-failed-text);
   --color-failed-border: var(--status-failed-border);
+  --color-drop-scrim: var(--drop-scrim);
   --color-disabled: var(--disabled-bg);
   --color-disabled-text: var(--disabled-text);
 
@@ -284,6 +287,18 @@
   }
   .summary {
     border: 1px solid CanvasText;
+  }
+  .drop-overlay {
+    background: Canvas;
+  }
+  .drop-frame {
+    border-color: Highlight;
+  }
+  .drop-frame.unsupported {
+    border-color: CanvasText;
+  }
+  .drop-card {
+    border-color: CanvasText;
   }
   .callout {
     padding-left: 10px;

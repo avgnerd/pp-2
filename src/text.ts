@@ -34,6 +34,12 @@ export const text = {
   'intake.summary.all': (added: number, duplicates: number, listings: number) =>
     `작품 ${added}건을 추가했습니다. 중복 ${duplicates}건은 건너뛰었고, 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
 
+  'drop.validTitle': '여기에 놓아 다운로드 작업 추가',
+  'drop.validBody': '브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.',
+  'drop.unsupportedTitle': '파일이나 이미지는 지원하지 않습니다',
+  'drop.unsupportedBody': '브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.',
+  'drop.notice.empty': '끌어다 놓은 항목에 텍스트나 URL이 없습니다.',
+
   'boot.loading': '다운로드 작업을 불러오는 중...',
   'boot.error.title': '다운로더에 연결할 수 없습니다',
   'boot.error.body': '시작할 때 백그라운드 서비스가 응답하지 않았습니다.',

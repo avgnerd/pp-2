@@ -38,6 +38,7 @@ type Action =
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
   | { type: 'submitted'; result: SubmissionResult; now: number }
+  | { type: 'told'; message: string; now: number }
   | { type: 'speak' }
 
 const initialState: State = {
@@ -70,6 +71,8 @@ function reduce(state: State, action: Action): State {
         action.result.snapshot,
         action.now,
       )
+    case 'told':
+      return tellUser(state, action.message, action.now)
     case 'speak':
       return {
         ...state,
@@ -118,6 +121,8 @@ export interface Downloader {
   reconnect(): void
   /** Settles like `BackendAdapter.submitText`. */
   submit(input: string): Promise<SubmissionResult>
+  /** Has a screen reader say `message`, an answer to something the user did. */
+  tell(message: string): void
 }
 
 /** Keeps the interface in step with the engine behind `backend`. */
@@ -168,6 +173,11 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     [backend],
   )
 
+  const tell = useCallback(
+    (message: string) => dispatch({ type: 'told', message, now: performance.now() }),
+    [],
+  )
+
   // Several changes can land in one render; they are spoken together so that
   // none of them replaces another unheard.
   const hasUnspoken = state.unspoken.length > 0
@@ -183,6 +193,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     announcement: state.announcement,
     reconnect,
     submit,
+    tell,
   }
 }
 
