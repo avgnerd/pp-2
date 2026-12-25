@@ -15,6 +15,8 @@ type Command = 'listJobs' | 'submitArticleUrl'
  * snapshot, and snapshots published while nobody listens are lost.
  */
 export class MemoryBackend implements BackendAdapter {
+  /** The one site this engine downloads from. */
+  readonly #origin: string
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
 
@@ -23,6 +25,11 @@ export class MemoryBackend implements BackendAdapter {
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
   #holds = new Map<Command, Promise<void>>()
+  #heldEvents: EngineSnapshot[] | null = null
+
+  constructor({ origin = 'https://hentaipaw.com' } = {}) {
+    this.#origin = new URL(origin).origin
+  }
 
   snapshot(): EngineSnapshot {
     return structuredClone({ revision: this.#revision, jobs: this.#jobs })
@@ -35,14 +42,8 @@ export class MemoryBackend implements BackendAdapter {
   async submitArticleUrl(input: string): Promise<EngineSnapshot> {
     this.submissions.push(input)
     return this.#answer('submitArticleUrl', () => {
-      const articleId = /^https?:\/\/[^/]+\/articles\/(\d+)$/.exec(input)?.[1]
-      if (!articleId) {
-        throw {
-          code: 'invalid_article_url',
-          message: 'expected an /articles/{id} URL',
-        } satisfies EngineError
-      }
-      this.addJob({ articleId: Number(articleId), sourceUrl: input })
+      const articleId = this.#parseArticleInput(input)
+      this.addJob({ articleId, sourceUrl: `${this.#origin}/articles/${articleId}` })
       return this.snapshot()
     })
   }
@@ -100,6 +101,37 @@ export class MemoryBackend implements BackendAdapter {
     }
   }
 
+  /**
+   * Snapshots published from now on stay in transit until the returned function
+   * is called, which delivers them in order.
+   */
+  holdEvents(): () => void {
+    this.#heldEvents ??= []
+    return () => {
+      const held = this.#heldEvents ?? []
+      this.#heldEvents = null
+      held.forEach((snapshot) => this.deliver(snapshot))
+    }
+  }
+
+  /** The rule of `parse_article_input` in `crates/engine/src/engine.rs`. */
+  #parseArticleInput(input: string): number {
+    const refuse = (message: string) =>
+      ({ code: 'invalid_article_url', message }) satisfies EngineError
+    const example = `${this.#origin}/articles/123`
+
+    const url = URL.parse(input.trim())
+    if (!url) throw refuse(`That is not a valid URL. Paste one Article URL such as ${example}.`)
+    if (url.origin !== this.#origin) {
+      throw refuse(`Only Article URLs on ${new URL(this.#origin).hostname} are supported.`)
+    }
+    const articleId = Number(/^\/articles\/\+?(\d+)\/?$/.exec(url.pathname)?.[1])
+    if (!Number.isSafeInteger(articleId) || articleId < 1) {
+      throw refuse(`Only one Article URL in the form ${example} is supported right now.`)
+    }
+    return articleId
+  }
+
   async #answer<T>(command: Command, work: () => T): Promise<T> {
     const inTransit = this.#holds.get(command)
     const failures = this.#failures.get(command)
@@ -113,7 +145,8 @@ export class MemoryBackend implements BackendAdapter {
 
   #publish(): void {
     this.#revision += 1
-    this.deliver(this.snapshot())
+    if (this.#heldEvents) this.#heldEvents.push(this.snapshot())
+    else this.deliver(this.snapshot())
   }
 }
 
