@@ -935,6 +935,26 @@ mod tests {
         rows.map(|name| name.expect("table name")).collect()
     }
 
+    /// SQLite may briefly rename its Windows shared-memory file to an
+    /// uppercase `*.tmp` name while the last connection is closing. Wait for
+    /// that cleanup to settle so directory snapshots describe the stable state.
+    fn settled_db_entries(data_root: &Path) -> Vec<std::ffi::OsString> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let mut entries = fs::read_dir(data_root)
+                .expect("list data root")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>();
+            entries.sort();
+            let only_database =
+                entries.len() == 1 && entries[0].to_string_lossy() == DATABASE_FILE_NAME;
+            if only_database || std::time::Instant::now() >= deadline {
+                return entries;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn bundled_sqlite_meets_the_minimum_version() {
         assert!(
@@ -1035,11 +1055,7 @@ mod tests {
                 .expect("simulate a newer schema version");
         }
         let before = fs::read(&path).expect("read database before refusal");
-        let mut entries_before = fs::read_dir(&data_root)
-            .expect("list data root")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect::<Vec<_>>();
-        entries_before.sort();
+        let entries_before = settled_db_entries(&data_root);
 
         let error = match Database::open(&data_root) {
             Ok(_) => panic!("a database from a newer version must be refused"),
@@ -1058,11 +1074,7 @@ mod tests {
             before,
             "the newer database must not be modified"
         );
-        let mut entries_after = fs::read_dir(&data_root)
-            .expect("list data root")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect::<Vec<_>>();
-        entries_after.sort();
+        let entries_after = settled_db_entries(&data_root);
         assert_eq!(
             entries_after, entries_before,
             "refusing a newer database must not create SQLite sidecar files"
