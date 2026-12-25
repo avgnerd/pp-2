@@ -75,11 +75,23 @@ pub struct ReqwestSiteTransport {
 }
 
 impl ReqwestSiteTransport {
+    /// Between-read timeout for the production transport. It resets after every
+    /// successful read, so a slow but progressing Slide is not cut off by a
+    /// total-request deadline.
+    const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
     pub fn new() -> Result<Self, TransportInitError> {
+        Self::with_read_timeout(Self::DEFAULT_READ_TIMEOUT)
+    }
+
+    /// Build the transport with an explicit per-read timeout. Tests inject a
+    /// short duration instead of waiting 30 seconds for a stalled body.
+    pub fn with_read_timeout(read_timeout: Duration) -> Result<Self, TransportInitError> {
         ensure_rustls_provider();
         let client = reqwest::Client::builder()
             .user_agent(concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(read_timeout)
             .build()
             .map_err(|error| TransportInitError(error.to_string()))?;
         Ok(Self { client })
@@ -132,7 +144,13 @@ impl SiteTransport for ReqwestSiteTransport {
             .bytes()
             .await
             .map_err(|error| {
-                TransportError::RequestFailed(format!("could not read response body: {error}"))
+                if error.is_timeout() {
+                    TransportError::RequestFailed(format!(
+                        "timed out while reading the response body: {error}"
+                    ))
+                } else {
+                    TransportError::RequestFailed(format!("could not read response body: {error}"))
+                }
             })?
             .to_vec();
         Ok(SiteResponse { bytes, final_url })

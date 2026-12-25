@@ -17,6 +17,7 @@ use hentaipaw_engine::{
     EngineSnapshot, JobStatus, ReqwestSiteTransport, Url,
 };
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -453,8 +454,27 @@ impl EngineHarness {
     }
 
     pub fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
-        let downloads = tempfile::tempdir().expect("create temporary download root");
         let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        Self::with_transport(site, outcome, transport)
+    }
+
+    pub async fn start_with_read_timeout(
+        outcome: ClearanceOutcome,
+        read_timeout: Duration,
+    ) -> Self {
+        let site = TestSite::start().await;
+        let transport = Arc::new(
+            ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
+        );
+        Self::with_transport(site, outcome, transport)
+    }
+
+    fn with_transport(
+        site: TestSite,
+        outcome: ClearanceOutcome,
+        transport: Arc<ReqwestSiteTransport>,
+    ) -> Self {
+        let downloads = tempfile::tempdir().expect("create temporary download root");
         let clearance = TestClearanceProvider::new(outcome);
         let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
             .expect("valid engine config");
@@ -531,4 +551,114 @@ pub fn list_dir_sorted(path: &std::path::Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+#[derive(Clone)]
+enum RawBodyMode {
+    Stall,
+    Trickle {
+        body: Vec<u8>,
+        chunks: usize,
+        gap: Duration,
+    },
+}
+
+/// Minimal loopback HTTP server for body timing tests: either sends headers and
+/// then stalls forever, or trickles a body in chunks slower than the read
+/// timeout in total (but with each gap below it).
+pub struct RawBodyServer {
+    base: Url,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl RawBodyServer {
+    pub async fn stall() -> Self {
+        Self::start(RawBodyMode::Stall).await
+    }
+
+    pub async fn trickle(body: Vec<u8>, chunks: usize, gap: Duration) -> Self {
+        Self::start(RawBodyMode::Trickle { body, chunks, gap }).await
+    }
+
+    async fn start(mode: RawBodyMode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw body test server");
+        let addr: SocketAddr = listener.local_addr().expect("raw body server address");
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mode = mode.clone();
+                tokio::spawn(async move {
+                    serve_raw_connection(stream, mode).await;
+                });
+            }
+        });
+        let base =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid raw base URL");
+        Self { base, accept_task }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        self.base.join(path).expect("valid raw path").to_string()
+    }
+}
+
+impl Drop for RawBodyServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_raw_connection(mut stream: tokio::net::TcpStream, mode: RawBodyMode) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+
+    match mode {
+        RawBodyMode::Stall => {
+            let headers =
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 100\r\n\r\n";
+            if stream.write_all(headers).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let mut discarded = [0u8; 1];
+            loop {
+                match stream.read(&mut discarded).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        }
+        RawBodyMode::Trickle { body, chunks, gap } => {
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if stream.write_all(headers.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk_size = body.len().div_ceil(chunks.max(1)).max(1);
+            for chunk in body.chunks(chunk_size) {
+                tokio::time::sleep(gap).await;
+                if stream.write_all(chunk).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+        }
+    }
 }

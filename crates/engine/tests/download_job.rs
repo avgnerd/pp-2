@@ -6,8 +6,8 @@ use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef}
 use serde_json::json;
 use support::{
     collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
-    EngineHarness, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG,
-    VALID_PNG, VALID_WEBP,
+    EngineHarness, RawBodyServer, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF,
+    VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 
 #[tokio::test]
@@ -1128,4 +1128,89 @@ async fn documents_require_status_200_ok() {
             "{label}: no Slide request may follow a rejected document"
         );
     }
+}
+
+#[tokio::test]
+async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
+    let harness = EngineHarness::start_with_read_timeout(
+        ClearanceOutcome::Unavailable,
+        Duration::from_millis(150),
+    )
+    .await;
+    let stalled = RawBodyServer::stall().await;
+    let article_id = 9_150_001;
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![stalled.url(&format!("/cdn/{article_id}/1.webp"))];
+    harness.site.publish(&article);
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_terminal(&harness.engine, &submitted.id),
+    )
+    .await
+    .expect("a stalled response body must fail promptly through the read timeout");
+
+    assert_eq!(job.status, JobStatus::Failed);
+    let error = job.error.expect("explicit network failure");
+    assert_eq!(error.code, ErrorCode::NetworkError);
+    assert_eq!(error.slide_index, Some(1));
+    assert_eq!(error.status, None);
+    assert_eq!(error.path, None);
+    assert_eq!(error.retry_after_seconds, None);
+    assert!(
+        error.message.to_lowercase().contains("timed out"),
+        "message should identify the read timeout: {}",
+        error.message
+    );
+    assert_eq!(job.progress.completed, 0);
+    let folder = job.output_folder.expect("output folder was created");
+    assert!(
+        list_dir_sorted(&folder).is_empty(),
+        "a stalled Slide must not leave a file"
+    );
+}
+
+#[tokio::test]
+async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
+    let read_timeout = Duration::from_millis(150);
+    let harness =
+        EngineHarness::start_with_read_timeout(ClearanceOutcome::Unavailable, read_timeout).await;
+    let trickling =
+        RawBodyServer::trickle(VALID_WEBP.to_vec(), 3, Duration::from_millis(100)).await;
+    let article_id = 9_150_002;
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![trickling.url(&format!("/cdn/{article_id}/1.webp"))];
+    harness.site.publish(&article);
+
+    let started = std::time::Instant::now();
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_terminal(&harness.engine, &submitted.id),
+    )
+    .await
+    .expect("a trickling body with gaps below the read timeout must finish");
+    let elapsed = started.elapsed();
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert!(
+        elapsed > read_timeout,
+        "the response took {elapsed:?}, longer than the {read_timeout:?} per-read timeout, so it must not be a total-request limit"
+    );
+    let folder = job.output_folder.expect("output folder");
+    assert_eq!(
+        std::fs::read(folder.join("001.webp"))
+            .expect("read saved Slide")
+            .as_slice(),
+        VALID_WEBP
+    );
 }

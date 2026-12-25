@@ -19,4 +19,4 @@ url.workspace = true
 [dev-dependencies]
 axum = "0.8"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
