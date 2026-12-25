@@ -1251,6 +1251,7 @@ dependencies = [
  "serde",
  "tauri",
  "tauri-build",
+ "tempfile",
  "thiserror 2.0.24",
  "url",
 ]

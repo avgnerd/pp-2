@@ -24,3 +24,6 @@ serde.workspace = true
 tauri = { version = "2.13", features = [] }
 thiserror.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

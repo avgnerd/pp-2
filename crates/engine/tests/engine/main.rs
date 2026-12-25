@@ -5,5 +5,6 @@
 mod support;
 
 mod article_metadata;
+mod config;
 mod download_job;
 mod serialization_contract;

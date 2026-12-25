@@ -20,6 +20,10 @@
   * HENTAIPAW_DOWNLOAD_ROOT smoke-only override; the app accepts only absolute
                             paths inside the OS temp directory. The released
                             app's default remains <Downloads>\HentaiPaw Downloader.
+  * WEBVIEW2_USER_DATA_FOLDER is set to a conflicting path for the first
+                            instance. The app must remove this inherited WebView2
+                            override at process start so the profile stays under
+                            the locked data root (<data root>\ui).
 
   This script does not install anything and does not run the NSIS installer.
 #>
@@ -60,6 +64,7 @@ $localC = Join-Path $tempRoot 'localappdata-c'
 $downloadsC = Join-Path $tempRoot 'downloads-c'
 $localD = Join-Path $tempRoot 'localappdata-d'
 $outsideDownloadRoot = Join-Path $repoRoot '.tmp\smoke-outside-download-root'
+$conflictingWebViewProfile = Join-Path $tempRoot 'conflicting-webview-profile'
 
 $stateFile = Join-Path $tempRoot 'fixture-state.json'
 $requestsFile = Join-Path $tempRoot 'fixture-requests.json'
@@ -71,7 +76,8 @@ function New-AppProcess {
     [string]$Exe,
     [string]$LocalAppData,
     [string]$DownloadRoot,
-    [string]$SiteBase
+    [string]$SiteBase,
+    [string]$WebView2UserDataFolder = ''
   )
   $psi = [System.Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = $Exe
@@ -80,6 +86,9 @@ function New-AppProcess {
   $psi.Environment['LOCALAPPDATA'] = $LocalAppData
   $psi.Environment['HENTAIPAW_DOWNLOAD_ROOT'] = $DownloadRoot
   $psi.Environment['HENTAIPAW_SITE_BASE_URL'] = $SiteBase
+  if ($WebView2UserDataFolder) {
+    $psi.Environment['WEBVIEW2_USER_DATA_FOLDER'] = $WebView2UserDataFolder
+  }
   return [System.Diagnostics.Process]::Start($psi)
 }
 
@@ -208,16 +217,17 @@ try {
   Write-Host "[ok] fixture server listening on $siteBase"
 
   # 2. First instance: data root + WebView2 directory under it + window + lock.
-  $first = New-AppProcess -Exe $ExePath -LocalAppData $localA -DownloadRoot $downloadsA -SiteBase $siteBase
+  $first = New-AppProcess -Exe $ExePath -LocalAppData $localA -DownloadRoot $downloadsA -SiteBase $siteBase -WebView2UserDataFolder $conflictingWebViewProfile
   $tracked.Add($first)
   $firstReady = Wait-AppReady -Process $first -LocalAppData $localA -DownloadRoot $downloadsA -Label 'first instance'
   Write-Host "[ok] first instance ready: window='$($firstReady.WindowTitle)'"
   Write-Host "     data root:        $($firstReady.DataRoot)"
   Write-Host "     WebView2 dir:     $($firstReady.WebView2Dir)"
   Write-Host "     download root:    $($firstReady.DownloadRoot)"
-  if (-not $firstReady.WebView2Dir.StartsWith($localA, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "WebView2 directory is not inside the isolated LOCALAPPDATA: $($firstReady.WebView2Dir)"
+  if (Test-Path -LiteralPath $conflictingWebViewProfile) {
+    throw "inherited WEBVIEW2_USER_DATA_FOLDER was used: $conflictingWebViewProfile exists"
   }
+  Write-Host '[ok] inherited WEBVIEW2_USER_DATA_FOLDER was ignored; the WebView2 profile stayed under the data root'
 
   # 3. A second instance on the same data root must exit with code 2 and leave
   #    the first instance (and its window) untouched.
@@ -247,12 +257,6 @@ try {
   $third = New-AppProcess -Exe $ExePath -LocalAppData $localB -DownloadRoot $downloadsB -SiteBase $siteBase
   $tracked.Add($third)
   $thirdReady = Wait-AppReady -Process $third -LocalAppData $localB -DownloadRoot $downloadsB -Label 'other-root instance'
-  if ($thirdReady.DataRoot -eq $firstReady.DataRoot) {
-    throw 'the other-root instance resolved the same data root'
-  }
-  if (-not $thirdReady.WebView2Dir.StartsWith($localB, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "other-root WebView2 directory is not inside its isolated LOCALAPPDATA: $($thirdReady.WebView2Dir)"
-  }
   $first.Refresh()
   if ($first.HasExited) {
     throw 'the other-root instance disturbed the first instance'

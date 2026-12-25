@@ -18,7 +18,8 @@ pub const DEFAULT_SITE_BASE_URL: &str = "https://hentaipaw.com/";
 /// executable run against the local fixture server without ever contacting the
 /// live site. It accepts loopback origins only (`127.0.0.1`, `::1`, `localhost`),
 /// so the released app cannot be redirected to a remote host through its
-/// environment.
+/// environment. While it is active the engine also refuses non-loopback
+/// requests and redirect hops.
 pub const SITE_BASE_URL_ENV: &str = "HENTAIPAW_SITE_BASE_URL";
 
 /// Smoke/development-only override for the download root.
@@ -50,10 +51,46 @@ pub enum ConfigError {
     DownloadRootOutsideTemp(PathBuf),
     #[error("{SITE_BASE_URL_ENV} is not a valid URL: {0}")]
     InvalidSiteBaseUrl(String),
-    #[error("{SITE_BASE_URL_ENV} must be an http(s) origin without a path, query, or fragment")]
-    UnusableSiteBaseUrl,
     #[error("{SITE_BASE_URL_ENV} may only override the site origin with a loopback URL (127.0.0.1, ::1, or localhost)")]
     SiteBaseOverrideNotLoopback,
+}
+
+/// The process inputs that configuration resolution depends on.
+///
+/// Production fills this from the process environment in [`ConfigInputs::from_process`].
+/// Tests build it from controlled values and call [`AppConfig::resolve`], the
+/// same function startup uses, without mutating the process environment.
+#[derive(Debug, Clone)]
+pub struct ConfigInputs {
+    /// `LOCALAPPDATA` if set, otherwise the OS local app data folder.
+    pub local_app_data: Option<PathBuf>,
+    /// The user's Downloads folder, used when no download-root override is set.
+    pub downloads_dir: Option<PathBuf>,
+    /// OS temp directory that bounds `HENTAIPAW_DOWNLOAD_ROOT`.
+    pub temp_dir: PathBuf,
+    /// `HENTAIPAW_SITE_BASE_URL`; blank values mean "no override".
+    pub site_base_url: Option<String>,
+    /// `HENTAIPAW_DOWNLOAD_ROOT`; blank values mean "no override".
+    pub download_root: Option<PathBuf>,
+}
+
+impl ConfigInputs {
+    pub fn from_process() -> Self {
+        Self {
+            local_app_data: env::var_os(LOCAL_APP_DATA_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs::data_local_dir),
+            downloads_dir: dirs::download_dir(),
+            temp_dir: env::temp_dir(),
+            site_base_url: env::var(SITE_BASE_URL_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            download_root: env::var_os(DOWNLOAD_ROOT_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+        }
+    }
 }
 
 /// Resolved application paths and the configured site origin.
@@ -68,86 +105,79 @@ pub struct AppConfig {
     pub download_root: PathBuf,
     /// Site origin serving Article and viewer documents. Defaults to
     /// `https://hentaipaw.com/`; the smoke override may only point at loopback.
+    /// Origin shape validation belongs to `EngineConfig::new`.
     pub site_base_url: Url,
+    /// True only when `HENTAIPAW_SITE_BASE_URL` is active. Passed to
+    /// `EngineConfig::with_loopback_only()` so Slides and redirects cannot
+    /// leave the machine during a loopback override run.
+    pub loopback_only: bool,
 }
 
 impl AppConfig {
+    /// Production entry point: fills [`ConfigInputs`] from the process
+    /// environment and resolves with [`AppConfig::resolve`].
     pub fn from_env() -> Result<Self, ConfigError> {
-        let data_root = resolve_data_root()?;
+        Self::resolve(&ConfigInputs::from_process())
+    }
+
+    /// Single configuration resolver used by startup and by its tests.
+    pub(crate) fn resolve(inputs: &ConfigInputs) -> Result<Self, ConfigError> {
+        let local_app_data = inputs
+            .local_app_data
+            .clone()
+            .ok_or(ConfigError::MissingLocalAppData)?;
+        if !local_app_data.is_absolute() {
+            return Err(ConfigError::LocalAppDataNotAbsolute(local_app_data));
+        }
+        let data_root = local_app_data.join(APP_DATA_DIR_NAME);
+        let webview_data_dir = data_root.join(WEBVIEW_DATA_DIR_NAME);
+
+        let download_root = match &inputs.download_root {
+            Some(path) => {
+                if !path.is_absolute() {
+                    return Err(ConfigError::RelativeDownloadRoot(path.clone()));
+                }
+                if !is_inside_temp_dir(path, &inputs.temp_dir) {
+                    return Err(ConfigError::DownloadRootOutsideTemp(path.clone()));
+                }
+                path.clone()
+            }
+            None => inputs
+                .downloads_dir
+                .as_ref()
+                .ok_or(ConfigError::MissingDownloadsFolder)?
+                .join(DEFAULT_DOWNLOAD_DIR_NAME),
+        };
+
+        let (site_base_url, loopback_only) = match inputs
+            .site_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                let url = Url::parse(raw)
+                    .map_err(|error| ConfigError::InvalidSiteBaseUrl(error.to_string()))?;
+                if !is_loopback_site(&url) {
+                    return Err(ConfigError::SiteBaseOverrideNotLoopback);
+                }
+                (url, true)
+            }
+            None => {
+                let url = Url::parse(DEFAULT_SITE_BASE_URL)
+                    .map_err(|error| ConfigError::InvalidSiteBaseUrl(error.to_string()))?;
+                (url, false)
+            }
+        };
+
         Ok(Self {
-            webview_data_dir: data_root.join(WEBVIEW_DATA_DIR_NAME),
             data_root,
-            download_root: resolve_download_root()?,
-            site_base_url: resolve_site_base_url()?,
+            webview_data_dir,
+            download_root,
+            site_base_url,
+            loopback_only,
         })
     }
-}
-
-pub fn resolve_data_root() -> Result<PathBuf, ConfigError> {
-    let local_app_data = match env::var_os(LOCAL_APP_DATA_ENV).filter(|value| !value.is_empty()) {
-        Some(raw) => {
-            let path = PathBuf::from(raw);
-            if !path.is_absolute() {
-                return Err(ConfigError::LocalAppDataNotAbsolute(path));
-            }
-            path
-        }
-        None => dirs::data_local_dir().ok_or(ConfigError::MissingLocalAppData)?,
-    };
-    Ok(local_app_data.join(APP_DATA_DIR_NAME))
-}
-
-pub fn resolve_download_root() -> Result<PathBuf, ConfigError> {
-    if let Some(raw) = env::var_os(DOWNLOAD_ROOT_ENV).filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(raw);
-        if !path.is_absolute() {
-            return Err(ConfigError::RelativeDownloadRoot(path));
-        }
-        if !is_inside_os_temp_dir(&path) {
-            return Err(ConfigError::DownloadRootOutsideTemp(path));
-        }
-        return Ok(path);
-    }
-    let downloads = dirs::download_dir().ok_or(ConfigError::MissingDownloadsFolder)?;
-    Ok(downloads.join(DEFAULT_DOWNLOAD_DIR_NAME))
-}
-
-pub fn resolve_site_base_url() -> Result<Url, ConfigError> {
-    if let Some(raw) = env::var(SITE_BASE_URL_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    {
-        return parse_site_override(&raw);
-    }
-    let url = Url::parse(DEFAULT_SITE_BASE_URL)
-        .map_err(|error| ConfigError::InvalidSiteBaseUrl(error.to_string()))?;
-    validate_site_origin(&url)?;
-    Ok(url)
-}
-
-/// Site origin accepted from a smoke override: must be an http(s) origin and
-/// must point at the local machine.
-fn parse_site_override(raw: &str) -> Result<Url, ConfigError> {
-    let url =
-        Url::parse(raw).map_err(|error| ConfigError::InvalidSiteBaseUrl(error.to_string()))?;
-    validate_site_origin(&url)?;
-    if !is_loopback_site(&url) {
-        return Err(ConfigError::SiteBaseOverrideNotLoopback);
-    }
-    Ok(url)
-}
-
-fn validate_site_origin(url: &Url) -> Result<(), ConfigError> {
-    let is_origin = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-        && matches!(url.path(), "" | "/")
-        && url.query().is_none()
-        && url.fragment().is_none();
-    if !is_origin {
-        return Err(ConfigError::UnusableSiteBaseUrl);
-    }
-    Ok(())
 }
 
 fn is_loopback_site(url: &Url) -> bool {
@@ -159,12 +189,12 @@ fn is_loopback_site(url: &Url) -> bool {
     }
 }
 
-/// True when `path` resolves inside the OS temp directory. Non-existent tail
-/// components are appended to the canonicalized closest existing ancestor, so
-/// `..` segments and junctions in the existing prefix are resolved before the
-/// containment check.
-fn is_inside_os_temp_dir(path: &Path) -> bool {
-    let Ok(temp_root) = env::temp_dir().canonicalize() else {
+/// True when `path` resolves inside the configured temp directory. Non-existent
+/// tail components are appended to the canonicalized closest existing ancestor,
+/// so `..` segments and junctions in the existing prefix are resolved before
+/// the containment check.
+fn is_inside_temp_dir(path: &Path, temp_dir: &Path) -> bool {
+    let Ok(temp_root) = temp_dir.canonicalize() else {
         return false;
     };
     let mut existing = path.to_path_buf();
@@ -191,59 +221,188 @@ fn is_inside_os_temp_dir(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn site_override_accepts_only_loopback_origins() {
-        assert!(parse_site_override("http://127.0.0.1:48777/").is_ok());
-        assert!(parse_site_override("http://localhost:1420/").is_ok());
-        assert!(parse_site_override("http://[::1]:1420/").is_ok());
+    fn base_inputs(temp_dir: &Path) -> ConfigInputs {
+        ConfigInputs {
+            local_app_data: Some(temp_dir.join("localappdata")),
+            downloads_dir: Some(temp_dir.join("user-downloads")),
+            temp_dir: temp_dir.to_path_buf(),
+            site_base_url: None,
+            download_root: None,
+        }
+    }
 
-        for remote in [
+    #[test]
+    fn defaults_resolve_production_paths_and_origin() {
+        let local_app_data = PathBuf::from(r"C:\Users\smoke\AppData\Local");
+        let downloads_dir = PathBuf::from(r"C:\Users\smoke\Downloads");
+        let config = AppConfig::resolve(&ConfigInputs {
+            local_app_data: Some(local_app_data.clone()),
+            downloads_dir: Some(downloads_dir.clone()),
+            temp_dir: env::temp_dir(),
+            site_base_url: None,
+            download_root: None,
+        })
+        .expect("production defaults resolve");
+
+        assert_eq!(
+            config.data_root,
+            local_app_data.join("hentaipaw-downloader")
+        );
+        assert_eq!(config.webview_data_dir, config.data_root.join("ui"));
+        assert_eq!(
+            config.download_root,
+            downloads_dir.join("HentaiPaw Downloader")
+        );
+        assert_eq!(config.site_base_url.as_str(), "https://hentaipaw.com/");
+        assert!(!config.loopback_only);
+    }
+
+    #[test]
+    fn loopback_site_overrides_are_accepted_and_enable_loopback_only() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for url in [
+            "http://127.0.0.1:48777/",
+            "http://localhost:1420/",
+            "http://[::1]:18888/",
+        ] {
+            let mut inputs = base_inputs(temp.path());
+            inputs.site_base_url = Some(url.to_string());
+            let override_downloads = temp.path().join("smoke-downloads");
+            inputs.download_root = Some(override_downloads.clone());
+
+            let config = AppConfig::resolve(&inputs).expect("loopback override accepted");
+            assert_eq!(config.site_base_url.as_str(), url);
+            assert!(config.loopback_only, "{url} is the active smoke override");
+            assert_eq!(config.download_root, override_downloads);
+            assert_eq!(
+                config.data_root,
+                temp.path()
+                    .join("localappdata")
+                    .join("hentaipaw-downloader")
+            );
+            assert_eq!(config.webview_data_dir, config.data_root.join("ui"));
+        }
+    }
+
+    #[test]
+    fn non_loopback_site_overrides_are_rejected() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for url in [
             "https://hentaipaw.com/",
             "https://example.com/",
             "http://192.168.1.20/",
             "http://127.0.0.1.evil.example/",
             "http://localhost.evil.example/",
         ] {
+            let mut inputs = base_inputs(temp.path());
+            inputs.site_base_url = Some(url.to_string());
             assert_eq!(
-                parse_site_override(remote),
-                Err(ConfigError::SiteBaseOverrideNotLoopback),
-                "{remote} must be refused as a smoke override"
+                AppConfig::resolve(&inputs).expect_err(url),
+                ConfigError::SiteBaseOverrideNotLoopback,
+                "{url} must be refused as a smoke override"
             );
         }
 
-        assert_eq!(
-            parse_site_override("http://127.0.0.1:1234/some/path"),
-            Err(ConfigError::UnusableSiteBaseUrl)
-        );
+        let mut inputs = base_inputs(temp.path());
+        inputs.site_base_url = Some("not a url".to_string());
         assert!(matches!(
-            parse_site_override("not a url"),
+            AppConfig::resolve(&inputs),
             Err(ConfigError::InvalidSiteBaseUrl(_))
         ));
     }
 
     #[test]
-    fn download_root_override_must_be_inside_the_os_temp_dir() {
-        let temp = env::temp_dir();
-        let inside = temp.join(format!(
-            "hentaipaw-config-test-{}-inside",
-            std::process::id()
-        ));
+    fn origin_shape_is_left_to_the_engine_config_constructor() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut inputs = base_inputs(temp.path());
+        inputs.site_base_url = Some("http://127.0.0.1:48777/articles/not-an-origin".to_string());
+        let config = AppConfig::resolve(&inputs)
+            .expect("the shell owns only the loopback rule, not the origin shape");
+        assert!(config.loopback_only);
         assert!(
-            is_inside_os_temp_dir(&inside),
-            "a not-yet-created child of temp must be allowed"
+            hentaipaw_engine::EngineConfig::new(
+                config.site_base_url.clone(),
+                config.download_root.clone()
+            )
+            .is_err(),
+            "EngineConfig::new must reject the non-origin URL"
         );
-        std::fs::create_dir_all(&inside).expect("create temp test dir");
-        assert!(is_inside_os_temp_dir(&inside));
-        std::fs::remove_dir_all(&inside).expect("remove temp test dir");
+    }
 
-        let outside = temp.parent().expect("temp dir has a parent").join(format!(
-            "hentaipaw-config-test-{}-outside",
-            std::process::id()
+    #[test]
+    fn download_root_override_must_be_absolute_and_inside_the_configured_temp_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("outside tempdir");
+        let local_app_data = temp.path().join("localappdata");
+        let downloads_dir = temp.path().join("user-downloads");
+        let base = ConfigInputs {
+            local_app_data: Some(local_app_data.clone()),
+            downloads_dir: Some(downloads_dir.clone()),
+            temp_dir: temp.path().to_path_buf(),
+            site_base_url: None,
+            download_root: None,
+        };
+
+        let mut inside = base.clone();
+        inside.download_root = Some(temp.path().join("smoke-downloads").join("nested"));
+        let config =
+            AppConfig::resolve(&inside).expect("a not-yet-created child of temp is allowed");
+        assert_eq!(
+            config.download_root,
+            temp.path().join("smoke-downloads").join("nested")
+        );
+
+        let mut outside = base.clone();
+        outside.download_root = Some(other.path().join("downloads"));
+        assert_eq!(
+            AppConfig::resolve(&outside).expect_err("outside temp"),
+            ConfigError::DownloadRootOutsideTemp(other.path().join("downloads"))
+        );
+
+        let mut escaping = base.clone();
+        escaping.download_root = Some(temp.path().join("..").join("hentaipaw-escape"));
+        assert!(matches!(
+            AppConfig::resolve(&escaping),
+            Err(ConfigError::DownloadRootOutsideTemp(_))
         ));
-        assert!(!is_inside_os_temp_dir(&outside));
-        assert!(!is_inside_os_temp_dir(Path::new("relative\\path")));
-        assert!(!is_inside_os_temp_dir(
-            &temp.join("..").join("hentaipaw-config-test-escape")
-        ));
+
+        let mut relative = base.clone();
+        relative.download_root = Some(PathBuf::from(r"relative\downloads"));
+        assert_eq!(
+            AppConfig::resolve(&relative).expect_err("relative download root"),
+            ConfigError::RelativeDownloadRoot(PathBuf::from(r"relative\downloads"))
+        );
+
+        // Without an override the configured Downloads folder is used.
+        assert_eq!(
+            AppConfig::resolve(&base).unwrap().download_root,
+            downloads_dir.join("HentaiPaw Downloader")
+        );
+    }
+
+    #[test]
+    fn missing_or_relative_inputs_fail_resolution() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let mut missing_local = base_inputs(temp.path());
+        missing_local.local_app_data = None;
+        assert_eq!(
+            AppConfig::resolve(&missing_local).expect_err("missing LOCALAPPDATA"),
+            ConfigError::MissingLocalAppData
+        );
+
+        let mut relative_local = base_inputs(temp.path());
+        relative_local.local_app_data = Some(PathBuf::from(r"relative\localappdata"));
+        assert_eq!(
+            AppConfig::resolve(&relative_local).expect_err("relative LOCALAPPDATA"),
+            ConfigError::LocalAppDataNotAbsolute(PathBuf::from(r"relative\localappdata"))
+        );
+
+        let mut missing_downloads = base_inputs(temp.path());
+        missing_downloads.downloads_dir = None;
+        assert_eq!(
+            AppConfig::resolve(&missing_downloads).expect_err("missing Downloads folder"),
+            ConfigError::MissingDownloadsFolder
+        );
     }
 }

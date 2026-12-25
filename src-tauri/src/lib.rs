@@ -48,6 +48,7 @@ enum StartupError {
 }
 
 pub fn run() {
+    neutralize_webview2_user_data_folder();
     if let Err(error) = start() {
         eprintln!("HentaiPaw Downloader: {error}");
         let exit_code = if matches!(error, StartupError::AlreadyRunning { .. }) {
@@ -56,6 +57,16 @@ pub fn run() {
             1
         };
         std::process::exit(exit_code);
+    }
+}
+
+/// WebView2 gives an inherited `WEBVIEW2_USER_DATA_FOLDER` precedence over the
+/// `data_directory` passed to the window builder, which could move the profile
+/// outside the locked data root. Remove it as the first action of the process,
+/// before any thread exists and before Tauri or WebView2 is initialized.
+fn neutralize_webview2_user_data_folder() {
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+        std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
     }
 }
 
@@ -81,8 +92,11 @@ fn start() -> Result<(), StartupError> {
     ensure_dir(&config.download_root)?;
 
     let transport = ReqwestSiteTransport::new()?;
-    let engine_config =
+    let mut engine_config =
         EngineConfig::new(config.site_base_url.clone(), config.download_root.clone())?;
+    if config.loopback_only {
+        engine_config = engine_config.with_loopback_only();
+    }
     let engine = DownloaderEngine::new(
         engine_config,
         Arc::new(transport),
