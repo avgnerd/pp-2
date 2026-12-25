@@ -538,8 +538,16 @@ pub struct DurableHarness {
     pub data_root: PathBuf,
     pub default_download_root: PathBuf,
     clearance: Arc<TestClearanceProvider>,
-    _temp: TempDir,
     engine: Option<DownloaderEngine>,
+    _temp: TempDir,
+}
+
+impl Drop for DurableHarness {
+    fn drop(&mut self) {
+        // Stop the engine before the temporary directory is removed: SQLite
+        // files cannot be deleted on Windows while the connection is still open.
+        self.engine = None;
+    }
 }
 
 impl DurableHarness {
@@ -649,6 +657,12 @@ where
             seen.push((snapshot.revision, job.clone()));
             on_job(job);
             if job.status.is_terminal() {
+                // A terminal snapshot is published from inside the worker's
+                // final database write. Give the worker a moment to return and
+                // release its engine reference before the test drops the
+                // harness, so its Windows temp directory can be removed.
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
                 return (job.clone(), seen);
             }
         }
