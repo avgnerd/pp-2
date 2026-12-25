@@ -288,6 +288,23 @@ describe('submitting text', () => {
     expect(screen.getByText('진행 중 4건')).toBeVisible()
   })
 
+  it('puts the focus back in the input when a click submits from elsewhere and fails', async () => {
+    const backend = new MemoryBackend({ origin })
+    backend.addJob()
+    backend.failNext('submitText', 'ipc channel closed')
+    const user = await start(backend)
+    await user.paste(articleUrl)
+    await user.tab()
+    await user.tab()
+    expect(screen.getByLabelText('다운로드 작업 영역')).toHaveFocus()
+
+    await user.click(submitButton())
+
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(urlInput()).toHaveFocus()
+    expect(urlInput()).toHaveValue(articleUrl)
+  })
+
   it('drops an error on typing or Escape, keeping the text', async () => {
     const backend = new MemoryBackend({ origin })
     const user = await start(backend)

@@ -105,6 +105,27 @@ describe('dropping text on the window', () => {
     expect(urlInput()).toHaveValue('my draft')
   })
 
+  it.each([
+    { focused: 'the queue', target: () => screen.getByLabelText('다운로드 작업 영역') },
+    { focused: 'nothing', target: () => document.body },
+  ])('leaves the focus alone while a drop runs and fails, with $focused focused', async ({ target }) => {
+    const backend = new MemoryBackend()
+    backend.addJob()
+    backend.failNext('submitText', 'ipc channel closed')
+    await start(backend)
+    urlInput().blur()
+    target().focus()
+    const release = backend.hold('submitText')
+
+    await send('drop', heading(), linkDrag(article(5)))
+    expect(screen.getByRole('button', { name: '추가 중...' })).toBeDisabled()
+    expect(target()).toHaveFocus()
+
+    await settle(release)
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(target()).toHaveFocus()
+  })
+
   it('keeps the focus in the input when the control that had it goes away', async () => {
     const backend = new MemoryBackend()
     const user = await start(backend)
