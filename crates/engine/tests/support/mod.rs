@@ -1,0 +1,510 @@
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, Request, Response, StatusCode};
+use axum::Router;
+use hentaipaw_engine::{
+    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineSnapshot,
+    JobStatus, ReqwestSiteTransport, SiteTransport, Url,
+};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+pub fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[derive(Clone, Debug)]
+pub struct TestArticle {
+    pub id: u64,
+    pub title: String,
+    pub artists: Vec<(u32, String)>,
+    pub groups: Vec<(u32, String)>,
+    pub parodies: Vec<(u32, String)>,
+    pub characters: Vec<(u32, String)>,
+    pub tags: Vec<(u32, String)>,
+    pub language: Option<String>,
+    pub category: Option<(u32, String)>,
+    /// Absolute URL, or empty to use a relative `/covers/{id}.webp` URL.
+    pub cover_url: String,
+    pub slide_urls: Vec<String>,
+}
+
+impl TestArticle {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            title: format!("Sample Article {id}"),
+            artists: vec![(44557, "sample artist".to_string())],
+            groups: Vec::new(),
+            parodies: Vec::new(),
+            characters: Vec::new(),
+            tags: vec![(165, "sample tag".to_string())],
+            language: Some("中文".to_string()),
+            category: Some((1, "Hentai CG".to_string())),
+            cover_url: String::new(),
+            slide_urls: Vec::new(),
+        }
+    }
+
+    fn field(label: &str, route: &str, values: &[(u32, String)]) -> String {
+        let body = if values.is_empty() {
+            "<p class=\"py-1 text-sm text-neutral-300\">N/A</p>".to_string()
+        } else {
+            values
+                .iter()
+                .map(|(id, name)| {
+                    format!(
+                        "<a href=\"/{route}/{id}\"><div class=\"inline-flex items-center\">{}</div></a>",
+                        escape_html(name)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        format!(
+            "<div class=\"flex flex-wrap gap-1\"><h3 class=\"mt-1 text-sm font-bold text-neutral-300\">{label}<!-- -->:</h3>{body}</div>"
+        )
+    }
+
+    pub fn article_html(&self) -> String {
+        let title = escape_html(&self.title);
+        let cover = if self.cover_url.is_empty() {
+            format!("/covers/{}.webp", self.id)
+        } else {
+            self.cover_url.clone()
+        };
+        let language = self
+            .language
+            .iter()
+            .map(|name| (3, name.clone()))
+            .collect::<Vec<_>>();
+        let category = self.category.iter().cloned().collect::<Vec<_>>();
+        let fields = [
+            Self::field("Artists", "artists", &self.artists),
+            Self::field("Groups", "groups", &self.groups),
+            Self::field("Parodies", "parodies", &self.parodies),
+            Self::field("Characters", "characters", &self.characters),
+            Self::field("Tags", "tags", &self.tags),
+            Self::field("Language", "languages", &language),
+            Self::field("Category", "categories", &category),
+        ]
+        .join("");
+        format!(
+            concat!(
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+                "<title>{title} - HentaiPaw</title></head><body><main><div id=\"article-details\">",
+                "<div class=\"container rounded-2xl bg-accent p-5\"><div class=\"flex flex-col gap-4 rounded-2xl bg-neutral-900 px-2 py-4 md:px-16 lg:flex-row\">",
+                "<div class=\"flex h-[490px] w-full items-center justify-center overflow-hidden rounded-md lg:w-1/2\">",
+                "<a class=\"group\" href=\"/viewer?articleId={id}&amp;page=1\"><img src=\"{cover}\" alt=\"{title}\" class=\"h-full w-full rounded-lg object-cover\"/></a></div>",
+                "<div class=\"flex w-full flex-col lg:w-1/2\"><h1 class=\"text-wrap text-lg font-semibold md:text-2xl\">{title}</h1>",
+                "<div id=\"article-tag-information\" class=\"mt-4\"><div class=\"flex flex-col gap-2\">{fields}</div></div>",
+                "</div></div></div></div></main></body></html>"
+            ),
+            id = self.id,
+            title = title,
+            cover = escape_html(&cover),
+            fields = fields,
+        )
+    }
+
+    pub fn viewer_html(&self) -> String {
+        viewer_html_for(self.id, &self.slide_urls)
+    }
+}
+
+fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
+    let slides = slide_urls
+        .iter()
+        .map(|url| format!("{{\"src\":{}}}", serde_json::to_string(url).expect("JSON string")))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "15:T2aad,{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}"
+    )
+}
+
+/// A synthetic, single-text-chunk Next.js Flight viewer document.
+pub fn viewer_html_with_payload(payload: &str) -> String {
+    let script_payload = serde_json::to_string(payload).expect("JSON string");
+    format!(
+        concat!(
+            "<!DOCTYPE html><html><head><title>Viewer - HentaiPaw</title></head><body>",
+            "<div id=\"viewer\"></div>",
+            "<script>(self.__next_f=self.__next_f||[]).push([0]);self.__next_f.push([2,null])</script>",
+            "<script>self.__next_f.push([1,{script_payload}])</script>",
+            "</body></html>"
+        ),
+        script_payload = script_payload,
+    )
+}
+
+pub fn viewer_html_for(article_id: u64, slide_urls: &[String]) -> String {
+    viewer_html_with_payload(&viewer_payload(article_id, slide_urls))
+}
+
+#[derive(Clone)]
+pub struct TestResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl TestResponse {
+    pub fn html(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_string(),
+            headers: Vec::new(),
+            body: body.into().into_bytes(),
+        }
+    }
+
+    pub fn bytes(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/octet-stream".to_string(),
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+    pub host: String,
+}
+
+struct SiteState {
+    routes: Mutex<HashMap<String, TestResponse>>,
+    requests: Mutex<Vec<RecordedRequest>>,
+    challenge_remaining: AtomicUsize,
+    path_challenges: Mutex<HashMap<String, usize>>,
+    delay_ms: AtomicU64,
+}
+
+/// A real local HTTP/1.1 server backing the Seam 1 tests.
+#[derive(Clone)]
+pub struct TestSite {
+    base: Url,
+    state: Arc<SiteState>,
+}
+
+impl TestSite {
+    pub async fn start() -> Self {
+        let state = Arc::new(SiteState {
+            routes: Mutex::new(HashMap::new()),
+            requests: Mutex::new(Vec::new()),
+            challenge_remaining: AtomicUsize::new(0),
+            path_challenges: Mutex::new(HashMap::new()),
+            delay_ms: AtomicU64::new(0),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let addr: SocketAddr = listener.local_addr().expect("test server address");
+        let app = Router::new().fallback(handle_request).with_state(state.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("local test server stopped: {error}");
+            }
+        });
+        let base = Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid base URL");
+        Self { base, state }
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        self.base.join(path).expect("valid path").to_string()
+    }
+
+    pub fn serve(&self, path: &str, response: TestResponse) {
+        self.state
+            .routes
+            .lock()
+            .expect("routes lock")
+            .insert(path.to_string(), response);
+    }
+
+    pub fn serve_url(&self, url: &str, response: TestResponse) {
+        let parsed = Url::parse(url).expect("valid absolute URL");
+        let mut path = parsed.path().to_string();
+        if let Some(query) = parsed.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        self.serve(&path, response);
+    }
+
+    pub fn serve_html(&self, path: &str, html: impl Into<String>) {
+        self.serve(path, TestResponse::html(html));
+    }
+
+    pub fn serve_bytes(&self, path: &str, bytes: impl Into<Vec<u8>>) {
+        self.serve(path, TestResponse::bytes(bytes));
+    }
+
+    /// Registers the Article document, viewer document, and nothing else.
+    pub fn publish(&self, article: &TestArticle) {
+        self.serve_html(
+            &format!("/articles/{}", article.id),
+            article.article_html(),
+        );
+        self.serve_html(
+            &format!("/viewer?articleId={}&page=1", article.id),
+            article.viewer_html(),
+        );
+    }
+
+    /// Answers the next `count` requests (in any order) with a challenge response.
+    pub fn challenge_next(&self, count: usize) {
+        self.state.challenge_remaining.store(count, Ordering::SeqCst);
+    }
+
+    /// Answers the next `count` requests for exactly `path` with a challenge response.
+    pub fn challenge_path_next(&self, path: &str, count: usize) {
+        self.state
+            .path_challenges
+            .lock()
+            .expect("challenge lock")
+            .insert(path.to_string(), count);
+    }
+
+    pub fn set_response_delay(&self, delay: Duration) {
+        self.state
+            .delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.requests.lock().expect("requests lock").clone()
+    }
+
+    pub fn request_paths(&self) -> Vec<String> {
+        self.requests().into_iter().map(|r| r.path).collect()
+    }
+}
+
+fn challenge_response() -> TestResponse {
+    TestResponse {
+        status: 403,
+        content_type: "text/html; charset=utf-8".to_string(),
+        headers: vec![("cf-mitigated".to_string(), "challenge".to_string())],
+        body: b"<html><body>Just a moment...</body></html>".to_vec(),
+    }
+}
+
+async fn handle_request(State(state): State<Arc<SiteState>>, request: Request<Body>) -> Response<Body> {
+    let method = request.method().as_str().to_string();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    state.requests.lock().expect("requests lock").push(RecordedRequest {
+        method,
+        path: path.clone(),
+        host,
+    });
+
+    let delay = state.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+
+    let path_challenge = {
+        let mut challenges = state.path_challenges.lock().expect("challenge lock");
+        match challenges.get_mut(&path) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining -= 1;
+                true
+            }
+            _ => false,
+        }
+    };
+    let global_challenge = state
+        .challenge_remaining
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok();
+    if path_challenge || global_challenge {
+        return build_response(challenge_response());
+    }
+
+    let response = state
+        .routes
+        .lock()
+        .expect("routes lock")
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| TestResponse::status(404));
+    build_response(response)
+}
+
+fn build_response(response: TestResponse) -> Response<Body> {
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(response.status).expect("valid status code"))
+        .header(header::CONTENT_TYPE, response.content_type);
+    for (name, value) in &response.headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from(response.body))
+        .expect("valid test response")
+}
+
+pub struct TestClearanceProvider {
+    outcome: ClearanceOutcome,
+    calls: AtomicUsize,
+}
+
+impl TestClearanceProvider {
+    pub fn new(outcome: ClearanceOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            outcome,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ClearanceProvider for TestClearanceProvider {
+    async fn provide_clearance(&self) -> ClearanceOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.outcome
+    }
+}
+
+pub struct EngineHarness {
+    pub engine: DownloaderEngine,
+    pub site: TestSite,
+    pub clearance: Arc<TestClearanceProvider>,
+    pub transport: Arc<ReqwestSiteTransport>,
+    downloads: TempDir,
+}
+
+impl EngineHarness {
+    pub async fn start(outcome: ClearanceOutcome) -> Self {
+        let site = TestSite::start().await;
+        Self::with_site(site, outcome)
+    }
+
+    pub fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
+        let downloads = tempfile::tempdir().expect("create temporary download root");
+        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        let clearance = TestClearanceProvider::new(outcome);
+        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
+            .expect("valid engine config");
+        let engine = DownloaderEngine::new(config, transport.clone(), clearance.clone());
+        Self {
+            engine,
+            site,
+            clearance,
+            transport,
+            downloads,
+        }
+    }
+
+    pub fn download_root(&self) -> PathBuf {
+        self.downloads.path().join("downloads")
+    }
+}
+
+pub fn is_terminal(status: JobStatus) -> bool {
+    matches!(status, JobStatus::Completed | JobStatus::Failed)
+}
+
+pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
+    let mut rx = engine.subscribe();
+    loop {
+        let snapshot = rx.borrow_and_update().clone();
+        if let Some(job) = snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id && is_terminal(job.status))
+        {
+            return job.clone();
+        }
+        rx.changed()
+            .await
+            .expect("engine snapshot channel closed before the Download Job finished");
+    }
+}
+
+/// Collects every snapshot revision observed for `job_id` until it is terminal.
+pub async fn collect_states_until_terminal(
+    mut rx: watch::Receiver<EngineSnapshot>,
+    job_id: &str,
+) -> (DownloadJob, Vec<(u64, DownloadJob)>) {
+    let mut seen = Vec::new();
+    let mut last_revision = 0;
+    loop {
+        let snapshot = rx.borrow_and_update().clone();
+        if snapshot.revision != last_revision {
+            if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
+                seen.push((snapshot.revision, job.clone()));
+                last_revision = snapshot.revision;
+                if is_terminal(job.status) {
+                    return (job.clone(), seen);
+                }
+            }
+        }
+        rx.changed()
+            .await
+            .expect("engine snapshot channel closed before the Download Job finished");
+    }
+}
+
+pub fn list_dir_sorted(path: &std::path::Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(path)
+        .expect("read download folder")
+        .map(|entry| entry.expect("directory entry").file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
