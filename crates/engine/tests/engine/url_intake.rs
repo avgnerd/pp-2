@@ -199,6 +199,11 @@ async fn extracts_article_urls_from_messy_text() {
             expected_offsets: &[1],
         },
         MessyArticleCase {
+            label: "straight single quotes",
+            template: "'{base}/articles/{a}'",
+            expected_offsets: &[1],
+        },
+        MessyArticleCase {
             label: "parentheses followed directly by Korean",
             template: "({base}/articles/{a})입니다",
             expected_offsets: &[1],
@@ -1121,7 +1126,7 @@ async fn accepts_an_article_on_the_exact_production_origin_without_live_access()
     let harness = production_harness();
     let result = harness
         .engine
-        .submit_text("see https://hentaipaw.com/articles/9000001이거")
+        .submit_text("see HTTPS://HENTAIPAW.COM:443/articles/9000001이거")
         .await
         .expect("text is always accepted");
     assert_eq!(result.added.len(), 1);
@@ -1137,6 +1142,44 @@ async fn accepts_an_article_on_the_exact_production_origin_without_live_access()
         lower.contains("loopback"),
         "the refusal must come from the loopback-only transport, not the live site: {}",
         error.message
+    );
+}
+
+#[tokio::test]
+async fn normalizes_production_listing_urls_without_touching_the_network() {
+    let harness = production_harness();
+    let result = harness
+        .engine
+        .submit_text(
+            "https://HENTAIPAW.COM:443/tags/100003?keyword=full+color&amp;type=popular \
+             https://hentaipaw.com/tags/100003?keyword=full+color&type=popular \
+             https://hentaipaw.com?page=3&type=popular \
+             https://hentaipaw.com/articles/rank?type=popular",
+        )
+        .await
+        .expect("text is always accepted");
+    assert!(result.added.is_empty());
+    assert!(result.duplicates.is_empty());
+    assert_eq!(
+        result
+            .listings
+            .iter()
+            .map(|listing| listing.kind)
+            .collect::<Vec<_>>(),
+        vec![ListingKind::Tag, ListingKind::Home, ListingKind::Rank]
+    );
+    assert_eq!(
+        result
+            .listings
+            .iter()
+            .map(|listing| listing.url.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://hentaipaw.com/tags/100003?keyword=full+color&type=popular",
+            "https://hentaipaw.com/?page=3&type=popular",
+            "https://hentaipaw.com/articles/rank?type=popular",
+        ],
+        "host/scheme case and the default HTTPS port normalize; query order and duplicate URLs do not"
     );
 }
 
