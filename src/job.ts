@@ -14,7 +14,7 @@ export function knownProgress({
   progress,
 }: DownloadJob): { completed: number; total: number; percent: number } | null {
   const { total } = progress
-  if (!total) return null
+  if (total === null || total <= 0) return null
   const completed = Math.min(Math.max(progress.completed, 0), total)
   return { completed, total, percent: Math.floor((completed / total) * 100) }
 }

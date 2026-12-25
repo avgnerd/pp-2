@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { ArticleMetadata, DownloadJob } from './backend'
-import { rows, settle, start } from './test/app'
+import { rows, settle, start, urlInput } from './test/app'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
 /** Starts with one job and returns its row. */
@@ -68,13 +68,20 @@ describe('a Download Job', () => {
     expect(within(row).queryByRole('progressbar')).not.toBeInTheDocument()
   })
 
-  it('never shows a meaningless count when the total is zero', async () => {
-    const { row } = await rowOf({
+  it.each([null, 0, -1])('treats a total of %s as unknown', async (total) => {
+    const { row, update } = await rowOf({
       status: 'downloading',
-      progress: { completed: 0, total: 0 },
+      progress: { completed: 0, total },
     })
     expect(row).toHaveTextContent('다운로드 시작 중...')
-    expect(row).not.toHaveTextContent(/0 \/ 0|%/)
+    expect(row).not.toHaveTextContent(/ \/ |%/)
+    expect(within(row).getByRole('progressbar')).not.toHaveAttribute('aria-valuenow')
+
+    await update({ progress: { completed: 7, total } })
+    expect(row).toHaveTextContent('이미지 7장 다운로드됨')
+
+    await update({ status: 'failed', error: { code: 'network_error', message: 'timeout' } })
+    expect(row).toHaveTextContent('이미지 7장 저장 후 중단됨')
   })
 
   it('omits the saved location when a completed job has none', async () => {
@@ -99,6 +106,30 @@ describe('a Download Job', () => {
 
     await settle(() => backend.updateJob(last, { status: 'failed' }))
     expect(screen.getByText('진행 중 3건, 실패 1건')).toBeVisible()
+  })
+})
+
+describe('keyboard access to the queue', () => {
+  it('makes the populated queue a labelled stop after the URL input', async () => {
+    const backend = new MemoryBackend()
+    backend.addJob()
+    const user = await start(backend)
+    const queue = screen.getByRole('group', { name: '다운로드 작업 영역' })
+    expect(queue).toHaveAttribute('tabindex', '0')
+    expect(within(queue).getByRole('listitem')).toBeVisible()
+
+    expect(urlInput()).toHaveFocus()
+    await user.tab()
+    expect(queue).toHaveFocus()
+  })
+
+  it('has no such stop while the queue is empty', async () => {
+    const user = await start(new MemoryBackend())
+    expect(screen.queryByRole('group')).not.toBeInTheDocument()
+
+    expect(urlInput()).toHaveFocus()
+    await user.tab()
+    expect(document.body).toHaveFocus()
   })
 })
 

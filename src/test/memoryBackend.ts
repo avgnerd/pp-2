@@ -43,7 +43,7 @@ export class MemoryBackend implements BackendAdapter {
     this.submissions.push(input)
     return this.#answer('submitArticleUrl', () => {
       const articleId = this.#parseArticleInput(input)
-      this.addJob({ articleId, sourceUrl: `${this.#origin}/articles/${articleId}` })
+      this.addJob({ articleId })
       return this.snapshot()
     })
   }
@@ -60,7 +60,7 @@ export class MemoryBackend implements BackendAdapter {
     const job: DownloadJob = {
       id: `job-${number}`,
       articleId,
-      sourceUrl: `https://hentaipaw.com/articles/${articleId}`,
+      sourceUrl: `${this.#origin}/articles/${articleId}`,
       status: 'queued',
       progress: { completed: 0, total: null },
       metadata: null,
