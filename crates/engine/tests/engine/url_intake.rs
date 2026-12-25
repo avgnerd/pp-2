@@ -5,8 +5,8 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, ErrorCode, JobStatus, ReqwestSiteTransport,
-    Url,
+    ClearanceOutcome, DownloaderEngine, EngineConfig, ErrorCode, JobStatus, Listing, ListingKind,
+    ReqwestSiteTransport, Url,
 };
 
 #[tokio::test]
@@ -332,6 +332,359 @@ async fn extracts_article_urls_from_messy_text() {
 }
 
 #[tokio::test]
+async fn treats_article_and_viewer_url_forms_as_the_same_article() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let cases = [
+        ("viewer with page", "{base}/viewer?articleId={a}&page=1"),
+        (
+            "viewer with page before articleId",
+            "{base}/viewer?page=2&articleId={a}",
+        ),
+        ("viewer without page", "{base}/viewer?articleId={a}"),
+        (
+            "viewer with a trailing slash",
+            "{base}/viewer/?articleId={a}&page=3",
+        ),
+        (
+            "viewer with extra parameters",
+            "{base}/viewer?foo=1&articleId={a}&page=4&bar=2",
+        ),
+        (
+            "viewer with a non-numeric page value",
+            "{base}/viewer?articleId={a}&page=abc",
+        ),
+        (
+            "viewer with HTML-escaped ampersand",
+            "{base}/viewer?articleId={a}&amp;page=1",
+        ),
+        (
+            "viewer with a fragment",
+            "{base}/viewer?articleId={a}&page=1#comments",
+        ),
+        ("Article with a trailing slash", "{base}/articles/{a}/"),
+        ("Article with a query", "{base}/articles/{a}?from=share"),
+        (
+            "angle-bracketed viewer URL",
+            "<{base}/viewer?articleId={a}&page=1>",
+        ),
+        (
+            "Markdown viewer link",
+            "[viewer]({base}/viewer?page=2&articleId={a})",
+        ),
+        (
+            "viewer URL followed directly by Korean",
+            "{base}/viewer?articleId={a}입니다",
+        ),
+    ];
+
+    for (index, (label, template)) in cases.iter().enumerate() {
+        let article_id = 9_600_000 + index as u64 + 1;
+        let input = render_case(template, &harness.site, article_id);
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert_eq!(result.added.len(), 1, "{label}: input {input:?}");
+        assert_eq!(
+            result.added[0].article_id, article_id,
+            "{label}: input {input:?}"
+        );
+        assert!(result.duplicates.is_empty(), "{label}: {input:?}");
+        assert!(result.listings.is_empty(), "{label}: {input:?}");
+        let job = result
+            .snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == result.added[0].job_id)
+            .expect("added job is present in the returned snapshot");
+        assert_eq!(job.article_id, article_id, "{label}");
+        assert_eq!(
+            job.source_url.as_str(),
+            harness.site.url(&format!("/articles/{article_id}")),
+            "{label}: every Article form resolves to the canonical Article URL"
+        );
+        wait_for_all_added(&harness, &result).await;
+    }
+}
+
+#[tokio::test]
+async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let before = harness.engine.snapshot();
+    let cases = [
+        (
+            "artist path",
+            "{base}/artists/100001",
+            ListingKind::Artist,
+            "/artists/100001",
+        ),
+        (
+            "artist index without a trailing segment",
+            "{base}/artists",
+            ListingKind::Artist,
+            "/artists",
+        ),
+        (
+            "artist with query parameters",
+            "{base}/artists/100001?page=2&sort=name",
+            ListingKind::Artist,
+            "/artists/100001?page=2&sort=name",
+        ),
+        (
+            "tag path",
+            "{base}/tags/100003",
+            ListingKind::Tag,
+            "/tags/100003",
+        ),
+        (
+            "tag with keyword and type filters",
+            "{base}/tags/100003?keyword=full+color&type=popular",
+            ListingKind::Tag,
+            "/tags/100003?keyword=full+color&type=popular",
+        ),
+        (
+            "tag with filters in reverse order",
+            "{base}/tags/100003?type=popular&keyword=full%20color",
+            ListingKind::Tag,
+            "/tags/100003?type=popular&keyword=full%20color",
+        ),
+        (
+            "tag with repeated query keys",
+            "{base}/tags/100003?keyword=a&keyword=b&page=2",
+            ListingKind::Tag,
+            "/tags/100003?keyword=a&keyword=b&page=2",
+        ),
+        (
+            "tag with a trailing slash",
+            "{base}/tags/100003/",
+            ListingKind::Tag,
+            "/tags/100003/",
+        ),
+        (
+            "parody path",
+            "{base}/parodies/100002?page=2",
+            ListingKind::Parody,
+            "/parodies/100002?page=2",
+        ),
+        (
+            "group path",
+            "{base}/groups/42?page=1",
+            ListingKind::Group,
+            "/groups/42?page=1",
+        ),
+        (
+            "character path",
+            "{base}/characters/7",
+            ListingKind::Character,
+            "/characters/7",
+        ),
+        (
+            "category path",
+            "{base}/categories/1?type=popular",
+            ListingKind::Category,
+            "/categories/1?type=popular",
+        ),
+        (
+            "search with keyword and type",
+            "{base}/articles/search?keyword=full+color&type=popular",
+            ListingKind::Search,
+            "/articles/search?keyword=full+color&type=popular",
+        ),
+        (
+            "search with HTML-escaped ampersands",
+            "{base}/articles/search?keyword=full+color&amp;page=2&amp;type=popular",
+            ListingKind::Search,
+            "/articles/search?keyword=full+color&page=2&type=popular",
+        ),
+        (
+            "search without a query",
+            "{base}/articles/search",
+            ListingKind::Search,
+            "/articles/search",
+        ),
+        (
+            "rank",
+            "{base}/articles/rank",
+            ListingKind::Rank,
+            "/articles/rank",
+        ),
+        (
+            "rank with query parameters",
+            "{base}/articles/rank?type=popular&page=2",
+            ListingKind::Rank,
+            "/articles/rank?type=popular&page=2",
+        ),
+        (
+            "home with page",
+            "{base}/?page=1",
+            ListingKind::Home,
+            "/?page=1",
+        ),
+        (
+            "home with page before filters",
+            "{base}/?page=3&sort=asc",
+            ListingKind::Home,
+            "/?page=3&sort=asc",
+        ),
+        (
+            "home with filters before page",
+            "{base}/?type=popular&page=4",
+            ListingKind::Home,
+            "/?type=popular&page=4",
+        ),
+        (
+            "home without a slash before the query",
+            "{base}?page=5",
+            ListingKind::Home,
+            "/?page=5",
+        ),
+        (
+            "home with an HTML-escaped ampersand",
+            "{base}/?page=2&amp;sort=asc",
+            ListingKind::Home,
+            "/?page=2&sort=asc",
+        ),
+        (
+            "listing URL in Korean prose and brackets",
+            "「{base}/tags/100003?page=2&type=popular」",
+            ListingKind::Tag,
+            "/tags/100003?page=2&type=popular",
+        ),
+        (
+            "listing URL in a Markdown link",
+            "[tags]({base}/tags/100003?page=2&type=popular)",
+            ListingKind::Tag,
+            "/tags/100003?page=2&type=popular",
+        ),
+        (
+            "listing URL with a fragment",
+            "{base}/tags/100003?page=2#top",
+            ListingKind::Tag,
+            "/tags/100003?page=2",
+        ),
+    ];
+
+    for (index, (label, template, kind, expected_path)) in cases.iter().enumerate() {
+        let input = render_case(template, &harness.site, 9_700_000 + index as u64);
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert!(result.added.is_empty(), "{label}: input {input:?}");
+        assert!(result.duplicates.is_empty(), "{label}: input {input:?}");
+        assert_eq!(
+            result.snapshot, before,
+            "{label}: a Listing must not publish a snapshot (input {input:?})"
+        );
+        assert_eq!(
+            result.listings,
+            vec![Listing {
+                kind: *kind,
+                url: harness.site.url(expected_path),
+            }],
+            "{label}: input {input:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let base = harness
+        .site
+        .base_url()
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let input = format!(
+        "first {base}/tags/100003?page=2&type=popular\n\
+         second {base}/articles/search?keyword=full+color&amp;type=popular\n\
+         again {base}/tags/100003?page=2&amp;type=popular\n\
+         home {base}/?page=2&sort=asc\n\
+         repeat {base}/tags/100003?page=2&type=popular"
+    );
+    let before = harness.engine.snapshot();
+    let result = harness
+        .engine
+        .submit_text(&input)
+        .await
+        .expect("text is always accepted");
+    assert!(result.added.is_empty());
+    assert!(result.duplicates.is_empty());
+    assert_eq!(result.snapshot, before);
+    let kinds = result
+        .listings
+        .iter()
+        .map(|listing| listing.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        vec![ListingKind::Tag, ListingKind::Search, ListingKind::Home],
+        "normalized duplicate listings are dropped in favour of the first appearance"
+    );
+    let urls = result
+        .listings
+        .iter()
+        .map(|listing| listing.url.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        urls,
+        vec![
+            harness.site.url("/tags/100003?page=2&type=popular"),
+            harness
+                .site
+                .url("/articles/search?keyword=full+color&type=popular"),
+            harness.site.url("/?page=2&sort=asc"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reports_listings_together_with_added_articles() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_300_003u64;
+    let base = harness
+        .site
+        .base_url()
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let input = format!(
+        "tags: {base}/tags/100003?type=popular\n\
+         article: {base}/articles/{article_id}\n\
+         home: {base}/?page=2"
+    );
+    let result = harness
+        .engine
+        .submit_text(&input)
+        .await
+        .expect("text is always accepted");
+    assert_eq!(result.added.len(), 1);
+    assert_eq!(result.added[0].article_id, article_id);
+    assert!(result.duplicates.is_empty());
+    assert!(
+        result
+            .snapshot
+            .jobs
+            .iter()
+            .any(|job| job.id == result.added[0].job_id),
+        "the returned snapshot includes the added Download Job"
+    );
+    assert_eq!(
+        result
+            .listings
+            .iter()
+            .map(|listing| listing.kind)
+            .collect::<Vec<_>>(),
+        vec![ListingKind::Tag, ListingKind::Home],
+        "listings keep their order of appearance alongside Article URLs"
+    );
+    wait_for_all_added(&harness, &result).await;
+}
+
+#[tokio::test]
 async fn ignores_look_alike_origins_and_embedded_site_urls() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let cases = [
@@ -379,6 +732,29 @@ async fn ignores_look_alike_origins_and_embedded_site_urls() {
         ),
         ("bare home page", "{base}/"),
         ("unrelated site path", "{base}/articles-foo/{a}"),
+        ("viewer without articleId", "{base}/viewer?page=1"),
+        ("viewer with zero articleId", "{base}/viewer?articleId=0"),
+        (
+            "viewer with non-numeric articleId",
+            "{base}/viewer?articleId=abc&page=1",
+        ),
+        (
+            "viewer with out-of-range articleId",
+            "{base}/viewer?articleId=9007199254740992",
+        ),
+        ("viewer path with an extra segment", "{base}/viewer/{a}"),
+        ("home without a page parameter", "{base}/?foo=bar"),
+        ("home with a non-numeric page", "{base}/?page=abc"),
+        ("home with an empty page", "{base}/?page="),
+        (
+            "search with an extra path segment",
+            "{base}/articles/search/extra",
+        ),
+        (
+            "rank with an extra path segment",
+            "{base}/articles/rank/extra",
+        ),
+        ("singular artist path", "{base}/artist/{a}"),
     ];
 
     let before = harness.engine.snapshot();

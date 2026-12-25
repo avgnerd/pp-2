@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -38,7 +39,8 @@ pub(crate) struct Intake {
 
 pub(crate) fn extract_intake(input: &str, site_base_url: &Url) -> Intake {
     let mut articles = Vec::new();
-    let listings = Vec::new();
+    let mut listings = Vec::new();
+    let mut seen_listings = HashSet::new();
     let bytes = input.as_bytes();
     let mut cursor = 0;
 
@@ -56,8 +58,14 @@ pub(crate) fn extract_intake(input: &str, site_base_url: &Url) -> Intake {
         let candidate = trim_trailing_punctuation(&decoded);
         if let Ok(url) = Url::parse(candidate) {
             if url.origin() == site_base_url.origin() {
-                if let Some(article_id) = classify_article(&url) {
-                    articles.push(article_id);
+                match classify_url(&url) {
+                    Some(ClassifiedUrl::Article(article_id)) => articles.push(article_id),
+                    Some(ClassifiedUrl::Listing(listing)) => {
+                        if seen_listings.insert(listing.url.clone()) {
+                            listings.push(listing);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -336,6 +344,71 @@ fn classify_article(url: &Url) -> Option<u64> {
         ["articles", raw] | ["articles", raw, ""] => parse_article_id(raw),
         _ => None,
     }
+}
+
+/// A URL on the configured origin that the intake knows how to route.
+enum ClassifiedUrl {
+    Article(u64),
+    Listing(Listing),
+}
+
+fn classify_url(url: &Url) -> Option<ClassifiedUrl> {
+    if let Some(article_id) = classify_article(url).or_else(|| classify_viewer_article(url)) {
+        return Some(ClassifiedUrl::Article(article_id));
+    }
+    classify_listing(url).map(ClassifiedUrl::Listing)
+}
+
+/// `/viewer?articleId={digits}` is the same Article as `/articles/{digits}`.
+/// `page` is optional and may appear in any parameter order; other parameters
+/// are ignored for identity. Repeated `articleId` values must agree.
+fn classify_viewer_article(url: &Url) -> Option<u64> {
+    let segments = url.path_segments()?.collect::<Vec<_>>();
+    if !matches!(segments.as_slice(), ["viewer"] | ["viewer", ""]) {
+        return None;
+    }
+    let mut raw_ids = url
+        .query_pairs()
+        .filter(|(key, _)| key == "articleId")
+        .map(|(_, value)| value.into_owned());
+    let first = raw_ids.next()?;
+    let article_id = parse_article_id(&first)?;
+    if raw_ids.all(|other| other == first) {
+        Some(article_id)
+    } else {
+        None
+    }
+}
+
+fn classify_listing(url: &Url) -> Option<Listing> {
+    let segments = url.path_segments()?.collect::<Vec<_>>();
+    let kind = match segments.as_slice() {
+        ["artists", ..] => Some(ListingKind::Artist),
+        ["tags", ..] => Some(ListingKind::Tag),
+        ["parodies", ..] => Some(ListingKind::Parody),
+        ["groups", ..] => Some(ListingKind::Group),
+        ["characters", ..] => Some(ListingKind::Character),
+        ["categories", ..] => Some(ListingKind::Category),
+        ["articles", "search"] | ["articles", "search", ""] => Some(ListingKind::Search),
+        ["articles", "rank"] | ["articles", "rank", ""] => Some(ListingKind::Rank),
+        _ => None,
+    }
+    .or_else(|| (url.path() == "/" && has_numeric_page_query(url)).then_some(ListingKind::Home))?;
+
+    // Normalization keeps the path and the query in their original order but
+    // drops a fragment, which never identifies a different Listing.
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    Some(Listing {
+        kind,
+        url: normalized.to_string(),
+    })
+}
+
+fn has_numeric_page_query(url: &Url) -> bool {
+    url.query_pairs().any(|(key, value)| {
+        key == "page" && !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn parse_article_id(raw: &str) -> Option<u64> {
