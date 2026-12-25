@@ -22,10 +22,6 @@ in [`docs/adr/0002-evidence-gated-site-transport.md`](docs/adr/0002-evidence-gat
 | `.github/workflows/ci.yml` | Windows CI: frontend tests, Rust tests, NSIS build, launch smoke |
 | `src/`, `index.html`, `package.json`, `vite.config.ts`, `tsconfig.json` | React UI (owned by the UI work) |
 
-The frontend on this branch still calls the removed `submit_article_url`
-command; it will not work against this backend until the issue #13 UI lands.
-The backend contract below is the fixed interface for that UI work.
-
 ## Prerequisites
 
 - Windows 10/11 with WebView2 Runtime
