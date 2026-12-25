@@ -1,9 +1,7 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,12 +12,12 @@ use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
     ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig,
-    EngineSnapshot, JobStatus, ReqwestSiteTransport, Url,
+    EngineSnapshot, ReqwestSiteTransport, Url,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 pub const VALID_WEBP: &[u8] = include_bytes!("../fixtures/images/slide.webp");
 pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
@@ -145,7 +143,27 @@ fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("15:T2aad,{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}")
+    let text = format!("{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}");
+    format!("15:T{:x},{text}", text.len())
+}
+
+#[test]
+fn viewer_payload_declares_its_utf8_byte_length_in_hex() {
+    let payload = viewer_payload(
+        9_000_001,
+        &[
+            "http://127.0.0.1:48777/cdn/9000001/1.webp".to_string(),
+            "http://127.0.0.1:48777/cdn/9000001/2.webp".to_string(),
+        ],
+    );
+    let after_row = payload.strip_prefix("15:T").expect("Flight text row");
+    let (declared, text) = after_row.split_once(',').expect("T-row length separator");
+    let declared = u64::from_str_radix(declared, 16).expect("hex UTF-8 byte length");
+    assert_eq!(
+        declared,
+        text.len() as u64,
+        "the Flight T-row length must equal the UTF-8 byte length of its text"
+    );
 }
 
 /// A synthetic, single-text-chunk Next.js Flight viewer document.
@@ -221,7 +239,7 @@ struct SiteState {
     requests: Mutex<Vec<RecordedRequest>>,
     challenge_remaining: AtomicUsize,
     path_challenges: Mutex<HashMap<String, usize>>,
-    delay_ms: AtomicU64,
+    gates: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 /// A real local HTTP/1.1 server backing the Seam 1 tests.
@@ -238,7 +256,7 @@ impl TestSite {
             requests: Mutex::new(Vec::new()),
             challenge_remaining: AtomicUsize::new(0),
             path_challenges: Mutex::new(HashMap::new()),
-            delay_ms: AtomicU64::new(0),
+            gates: Mutex::new(HashMap::new()),
         });
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -287,10 +305,6 @@ impl TestSite {
         self.serve(path, TestResponse::html(html));
     }
 
-    pub fn serve_bytes(&self, path: &str, bytes: impl Into<Vec<u8>>) {
-        self.serve(path, TestResponse::bytes(bytes));
-    }
-
     /// Registers the Article document, viewer document, and nothing else.
     pub fn publish(&self, article: &TestArticle) {
         self.serve_html(&format!("/articles/{}", article.id), article.article_html());
@@ -298,13 +312,6 @@ impl TestSite {
             &format!("/viewer?articleId={}&page=1", article.id),
             article.viewer_html(),
         );
-    }
-
-    /// Answers the next `count` requests (in any order) with a challenge response.
-    pub fn challenge_next(&self, count: usize) {
-        self.state
-            .challenge_remaining
-            .store(count, Ordering::SeqCst);
     }
 
     /// Answers the next `count` requests for exactly `path` with a challenge response.
@@ -316,10 +323,21 @@ impl TestSite {
             .insert(path.to_string(), count);
     }
 
-    pub fn set_response_delay(&self, delay: Duration) {
+    /// Holds the next response for `path` until `release_response(path)` is
+    /// called, so a test can observe progress before the next Slide completes.
+    pub fn hold_response(&self, path: &str) {
         self.state
-            .delay_ms
-            .store(delay.as_millis() as u64, Ordering::SeqCst);
+            .gates
+            .lock()
+            .expect("gates lock")
+            .insert(path.to_string(), Arc::new(Notify::new()));
+    }
+
+    pub fn release_response(&self, path: &str) {
+        let gate = self.state.gates.lock().expect("gates lock").get(path).cloned();
+        if let Some(gate) = gate {
+            gate.notify_one();
+        }
     }
 
     pub fn requests(&self) -> Vec<RecordedRequest> {
@@ -366,9 +384,9 @@ async fn handle_request(
             host,
         });
 
-    let delay = state.delay_ms.load(Ordering::SeqCst);
-    if delay > 0 {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
+    let gate = state.gates.lock().expect("gates lock").remove(&path);
+    if let Some(gate) = gate {
+        gate.notified().await;
     }
 
     let path_challenge = {
@@ -443,7 +461,6 @@ pub struct EngineHarness {
     pub engine: DownloaderEngine,
     pub site: TestSite,
     pub clearance: Arc<TestClearanceProvider>,
-    pub transport: Arc<ReqwestSiteTransport>,
     downloads: TempDir,
 }
 
@@ -494,7 +511,6 @@ impl EngineHarness {
             engine,
             site,
             clearance,
-            transport,
             downloads,
         }
     }
@@ -504,47 +520,32 @@ impl EngineHarness {
     }
 }
 
-pub fn is_terminal(status: JobStatus) -> bool {
-    matches!(status, JobStatus::Completed | JobStatus::Failed)
-}
-
 pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
-    let mut rx = engine.subscribe();
-    loop {
-        let snapshot = rx.borrow_and_update().clone();
-        if let Some(job) = snapshot
-            .jobs
-            .iter()
-            .find(|job| job.id == job_id && is_terminal(job.status))
-        {
-            return job.clone();
-        }
-        rx.changed()
-            .await
-            .expect("engine snapshot channel closed before the Download Job finished");
-    }
+    collect_states_until_terminal(engine.subscribe(), job_id)
+        .await
+        .0
 }
 
-/// Collects every snapshot revision observed for `job_id` until it is terminal.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Collects every snapshot observed for `job_id` until it is terminal, without
+/// dropping duplicates or out-of-order revisions.
 pub async fn collect_states_until_terminal(
     mut rx: watch::Receiver<EngineSnapshot>,
     job_id: &str,
 ) -> (DownloadJob, Vec<(u64, DownloadJob)>) {
     let mut seen = Vec::new();
-    let mut last_revision = 0;
     loop {
         let snapshot = rx.borrow_and_update().clone();
-        if snapshot.revision != last_revision {
-            if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
-                seen.push((snapshot.revision, job.clone()));
-                last_revision = snapshot.revision;
-                if is_terminal(job.status) {
-                    return (job.clone(), seen);
-                }
+        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
+            seen.push((snapshot.revision, job.clone()));
+            if job.status.is_terminal() {
+                return (job.clone(), seen);
             }
         }
-        rx.changed()
+        tokio::time::timeout(SNAPSHOT_TIMEOUT, rx.changed())
             .await
+            .expect("timed out waiting for the engine snapshot channel to change")
             .expect("engine snapshot channel closed before the Download Job finished");
     }
 }

@@ -1,10 +1,8 @@
-mod support;
-
 use std::time::Duration;
 
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef};
+use hentaipaw_engine::{ClearanceOutcome, DownloadJob, ErrorCode, JobStatus, Language, TagRef};
 use serde_json::json;
-use support::{
+use crate::support::{
     collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
     EngineHarness, RawBodyServer, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF,
     VALID_JPEG, VALID_PNG, VALID_WEBP,
@@ -14,22 +12,27 @@ use support::{
 async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let site = &harness.site;
-    let slide_urls = vec![
-        site.url("/cdn/9000001/a1.webp"),
-        site.url("/cdn/9000001/b2.jpg"),
-        site.url("/cdn/9000001/c3.png"),
+    let slide_paths = [
+        "/cdn/9000001/a1.webp",
+        "/cdn/9000001/b2.jpg",
+        "/cdn/9000001/c3.png",
     ];
     let slide_bytes: [&[u8]; 3] = [VALID_WEBP, VALID_JPEG, VALID_PNG];
-    for (url, bytes) in slide_urls.iter().zip(&slide_bytes) {
-        site.serve_url(url, TestResponse::bytes(bytes.to_vec()));
+    for (path, bytes) in slide_paths.iter().zip(slide_bytes) {
+        site.serve(path, TestResponse::bytes(bytes.to_vec()));
+        site.hold_response(path);
     }
+    let slide_urls = slide_paths
+        .iter()
+        .map(|path| site.url(path))
+        .collect::<Vec<_>>();
 
     let mut article = TestArticle::new(9000001);
     article.title = "  Sample Article: \"A & B\"  ".to_string();
     article.artists = vec![(44557, "  Sample   Artist  ".to_string())];
-    article.groups = Vec::new();
+    article.groups = vec![(1201, "  Sample   Group  ".to_string())];
     article.parodies = vec![(2807, "sample parody".to_string())];
-    article.characters = Vec::new();
+    article.characters = vec![(3301, "Sample Character".to_string())];
     article.tags = vec![
         (165, "sample tag 43".to_string()),
         (181, "sample tag 44".to_string()),
@@ -39,10 +42,8 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     article.cover_url = site.url("/cdn/9000001/thumbnails/cover.webp");
     article.slide_urls = slide_urls.clone();
     site.publish(&article);
-    // Let the test observe in-flight progress states deterministically.
-    site.set_response_delay(Duration::from_millis(30));
 
-    let rx = harness.engine.subscribe();
+    let mut rx = harness.engine.subscribe();
     let submitted = harness
         .engine
         .submit_article_url(&site.url("/articles/9000001"))
@@ -51,7 +52,45 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     assert_eq!(submitted.article_id, 9000001);
     assert_eq!(submitted.source_url.as_str(), site.url("/articles/9000001"));
 
-    let (job, seen) = collect_states_until_terminal(rx, &submitted.id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut seen: Vec<(u64, DownloadJob)> = Vec::new();
+    let mut released = 0usize;
+    let job = loop {
+        let snapshot = rx.borrow_and_update().clone();
+        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == submitted.id) {
+            seen.push((snapshot.revision, job.clone()));
+            if job.status.is_terminal() {
+                break job.clone();
+            }
+            if job.status == JobStatus::Downloading && job.progress.total == Some(3) {
+                let expected = match released {
+                    0 => Some(0),
+                    1 => Some(1),
+                    2 => Some(2),
+                    _ => None,
+                };
+                if let Some(completed) = expected {
+                    if job.progress.completed == completed {
+                        site.release_response(slide_paths[completed as usize]);
+                        released += 1;
+                    }
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for progress; released={released} seen={seen:?}"
+        );
+        tokio::time::timeout(remaining, rx.changed())
+            .await
+            .expect("timed out waiting for the next engine snapshot")
+            .expect("engine snapshot channel closed before the Download Job finished");
+    };
+    assert_eq!(
+        released, 3,
+        "each gated Slide response should be released only after its expected progress was observed"
+    );
 
     let revisions = seen
         .iter()
@@ -68,16 +107,19 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     assert!(
         downloading
             .iter()
-            .any(|(_, state)| state.progress.total == Some(3) && state.progress.completed == 0),
-        "progress should publish the known Slide Sequence before the first Slide completes: {seen:?}"
+            .all(|(_, state)| state.progress.total == Some(3)),
+        "every Downloading state should know the Slide Sequence length: {seen:?}"
     );
-    assert!(
-        downloading
-            .iter()
-            .any(|(_, state)| state.progress.completed > 0 && state.progress.completed < 3),
-        "intermediate Slide progress should be observable: {seen:?}"
-    );
-
+    let downloading_progress = downloading
+        .iter()
+        .map(|(_, state)| state.progress.completed)
+        .collect::<Vec<_>>();
+    for expected in [0u32, 1, 2] {
+        assert!(
+            downloading_progress.contains(&expected),
+            "Downloading progress {expected} should be observed exactly from a gated state: {seen:?}"
+        );
+    }
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     assert!(job.error.is_none());
     assert_eq!(job.progress.completed, 3);
@@ -118,9 +160,12 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
             name: "Sample Artist".to_string(),
         }]
     );
-    assert!(
-        metadata.groups.is_empty(),
-        "N/A Groups should normalize to an empty list"
+    assert_eq!(
+        metadata.groups,
+        vec![TagRef {
+            id: 1201,
+            name: "Sample Group".to_string(),
+        }]
     );
     assert_eq!(
         metadata.parodies,
@@ -129,9 +174,12 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
             name: "sample parody".to_string(),
         }]
     );
-    assert!(
-        metadata.characters.is_empty(),
-        "N/A Characters should normalize to an empty list"
+    assert_eq!(
+        metadata.characters,
+        vec![TagRef {
+            id: 3301,
+            name: "Sample Character".to_string(),
+        }]
     );
     assert_eq!(
         metadata.tags,

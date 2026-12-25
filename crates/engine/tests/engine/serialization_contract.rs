@@ -1,8 +1,8 @@
-mod support;
-
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 use serde_json::json;
-use support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG, VALID_WEBP};
+use crate::support::{
+    wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG, VALID_WEBP,
+};
 
 /// Locks the camelCase JSON contract the Tauri commands and `jobs-changed`
 /// event expose to the UI. The snapshot includes a completed Download Job and a

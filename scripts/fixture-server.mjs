@@ -118,7 +118,8 @@ function viewerHtml(articleId, baseUrl) {
     .map((slide) => ({ src: `${baseUrl}${slide.path}` }))
     .map((slide) => `{"src":${JSON.stringify(slide.src)}}`)
     .join(',')
-  const payload = `15:T2aad,{"articleId":"${articleId}","slides":[${slides}],"startingPage":0}`
+  const text = `{"articleId":"${articleId}","slides":[${slides}],"startingPage":0}`
+  const payload = `15:T${Buffer.byteLength(text, 'utf8').toString(16)},${text}`
   const scriptPayload = JSON.stringify(payload)
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Viewer - HentaiPaw</title></head><body><div id="viewer"></div><script>(self.__next_f=self.__next_f||[]).push([0]);self.__next_f.push([2,null])</script><script>self.__next_f.push([1,${scriptPayload}])</script></body></html>`
 }
