@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -7,9 +8,10 @@ use url::Url;
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
-use crate::intake::extract_intake;
+use crate::intake::{extract_intake, Listing};
 use crate::model::{
-    AddedJob, DownloadJob, EngineSnapshot, JobProgress, JobStatus, SubmissionResult,
+    AddedJob, DownloadJob, DuplicateArticle, DuplicateReason, EngineSnapshot, JobProgress,
+    JobStatus, SubmissionResult,
 };
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
@@ -131,57 +133,101 @@ impl DownloaderEngine {
     /// Must be called from within a Tokio runtime when the text adds jobs.
     pub async fn submit_text(&self, input: &str) -> Result<SubmissionResult, EngineError> {
         let intake = extract_intake(input, self.inner.config.site_base_url());
-        let mut source_urls = Vec::with_capacity(intake.articles.len());
+        let mut occurrences = Vec::with_capacity(intake.articles.len());
         for &article_id in &intake.articles {
             let source_url = self
                 .inner
                 .article_url(article_id)
                 .map_err(configuration_error)?;
-            source_urls.push((article_id, source_url));
+            occurrences.push((article_id, source_url));
         }
 
-        let mut added = Vec::with_capacity(source_urls.len());
-        let mut job_ids = Vec::with_capacity(source_urls.len());
-        for (article_id, source_url) in source_urls {
-            let (_job, job_id) = self.inner.create_job(article_id, source_url);
+        let (result, job_ids) = self.inner.add_submission(intake.listings, occurrences);
+        for job_id in job_ids {
+            tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
+        }
+        Ok(result)
+    }
+}
+
+impl Inner {
+    /// Adds every new Article occurrence as one **Download Job** and reports
+    /// duplicates. The active-job check and the job creation share one state
+    /// lock, so two simultaneous submissions cannot both add the same Article.
+    fn add_submission(
+        &self,
+        listings: Vec<Listing>,
+        occurrences: Vec<(u64, Url)>,
+    ) -> (SubmissionResult, Vec<String>) {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let active_before = state
+            .jobs
+            .iter()
+            .filter(|job| !job.status.is_terminal())
+            .map(|job| job.article_id)
+            .collect::<HashSet<_>>();
+        let mut added_ids = HashSet::new();
+        let mut duplicate_ids = HashSet::new();
+        let mut added = Vec::new();
+        let mut duplicates = Vec::new();
+        let mut job_ids = Vec::new();
+
+        for (article_id, source_url) in occurrences {
+            if active_before.contains(&article_id) {
+                if duplicate_ids.insert(article_id) {
+                    duplicates.push(DuplicateArticle {
+                        article_id,
+                        reason: DuplicateReason::AlreadyActive,
+                    });
+                }
+                continue;
+            }
+            if !added_ids.insert(article_id) {
+                if duplicate_ids.insert(article_id) {
+                    duplicates.push(DuplicateArticle {
+                        article_id,
+                        reason: DuplicateReason::RepeatedInSubmission,
+                    });
+                }
+                continue;
+            }
+            state.next_job_number += 1;
+            let job_id = format!("job-{}", state.next_job_number);
+            state.jobs.push(DownloadJob {
+                id: job_id.clone(),
+                article_id,
+                source_url,
+                status: JobStatus::Queued,
+                progress: JobProgress::default(),
+                metadata: None,
+                output_folder: None,
+                error: None,
+            });
             added.push(AddedJob {
                 job_id: job_id.clone(),
                 article_id,
             });
             job_ids.push(job_id);
         }
-        let snapshot = self.snapshot();
-        for job_id in job_ids {
-            tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
-        }
-        Ok(SubmissionResult {
-            snapshot,
-            added,
-            duplicates: Vec::new(),
-            listings: intake.listings,
-        })
-    }
-}
 
-impl Inner {
-    fn create_job(&self, article_id: u64, source_url: Url) -> (DownloadJob, String) {
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
-        state.next_job_number += 1;
-        let job_id = format!("job-{}", state.next_job_number);
-        let job = DownloadJob {
-            id: job_id.clone(),
-            article_id,
-            source_url,
-            status: JobStatus::Queued,
-            progress: JobProgress::default(),
-            metadata: None,
-            output_folder: None,
-            error: None,
+        let snapshot = if added.is_empty() {
+            EngineSnapshot {
+                revision: state.revision,
+                jobs: state.jobs.clone(),
+            }
+        } else {
+            self.publish_locked(&mut state)
         };
-        state.jobs.push(job.clone());
-        self.publish_locked(&mut state);
         drop(state);
-        (job, job_id)
+        (
+            SubmissionResult {
+                snapshot,
+                added,
+                duplicates,
+                listings,
+            },
+            job_ids,
+        )
     }
 
     fn update_job<F: FnOnce(&mut DownloadJob)>(&self, job_id: &str, mutate: F) {
@@ -196,13 +242,14 @@ impl Inner {
     /// The state mutex must remain held until `send_replace` returns so that
     /// snapshots are published in revision order and the latest publication
     /// always matches the mutated state.
-    fn publish_locked(&self, state: &mut State) {
+    fn publish_locked(&self, state: &mut State) -> EngineSnapshot {
         state.revision += 1;
         let snapshot = EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
         };
-        self.snapshot_tx.send_replace(snapshot);
+        self.snapshot_tx.send_replace(snapshot.clone());
+        snapshot
     }
 
     fn job(&self, job_id: &str) -> Option<DownloadJob> {

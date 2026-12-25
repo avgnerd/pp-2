@@ -5,8 +5,8 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, ErrorCode, JobStatus, Listing, ListingKind,
-    ReqwestSiteTransport, Url,
+    ClearanceOutcome, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig, ErrorCode,
+    JobStatus, Listing, ListingKind, ReqwestSiteTransport, Url,
 };
 
 #[tokio::test]
@@ -124,6 +124,24 @@ async fn time_empty_submission(engine: &DownloaderEngine, input: &str) -> std::t
     assert!(result.duplicates.is_empty());
     assert!(result.listings.is_empty());
     started.elapsed()
+}
+
+async fn wait_for_request(site: &TestSite, path: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if site
+            .request_paths()
+            .iter()
+            .any(|requested| requested == path)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the fixture to receive {path}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
@@ -682,6 +700,270 @@ async fn reports_listings_together_with_added_articles() {
         "listings keep their order of appearance alongside Article URLs"
     );
     wait_for_all_added(&harness, &result).await;
+}
+
+#[tokio::test]
+async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let base = harness
+        .site
+        .base_url()
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let first_id = 9_300_010u64;
+    let second_id = first_id + 1;
+    let input = format!(
+        "{base}/articles/{first_id} {base}/viewer?articleId={first_id}&page=2 \
+         {base}/articles/{first_id}\n\
+         {base}/viewer?page=3&articleId={first_id} {base}/articles/{second_id} \
+         {base}/viewer?articleId={second_id}&page=1 {base}/articles/{second_id}"
+    );
+    let before = harness.engine.snapshot();
+    let result = harness
+        .engine
+        .submit_text(&input)
+        .await
+        .expect("text is always accepted");
+
+    assert_eq!(
+        result.snapshot.revision,
+        before.revision + 1,
+        "all new Download Jobs and their start state are published in one snapshot"
+    );
+    assert_eq!(result.snapshot.jobs.len(), before.jobs.len() + 2);
+    assert_eq!(
+        result
+            .added
+            .iter()
+            .map(|added| added.article_id)
+            .collect::<Vec<_>>(),
+        vec![first_id, second_id],
+        "new Articles become jobs in order of first appearance"
+    );
+    assert_eq!(
+        result
+            .snapshot
+            .jobs
+            .iter()
+            .map(|job| (job.id.clone(), job.article_id))
+            .collect::<Vec<_>>(),
+        result
+            .added
+            .iter()
+            .map(|added| (added.job_id.clone(), added.article_id))
+            .collect::<Vec<_>>(),
+        "the snapshot lists the added jobs in the same order"
+    );
+    assert_eq!(
+        result.duplicates,
+        vec![
+            DuplicateArticle {
+                article_id: first_id,
+                reason: DuplicateReason::RepeatedInSubmission,
+            },
+            DuplicateArticle {
+                article_id: second_id,
+                reason: DuplicateReason::RepeatedInSubmission,
+            },
+        ],
+        "an Article added and then repeated appears in both added and duplicates, once in duplicates"
+    );
+    assert_eq!(
+        result
+            .duplicates
+            .iter()
+            .filter(|duplicate| duplicate.article_id == first_id)
+            .count(),
+        1,
+        "duplicates has at most one entry per Article id"
+    );
+
+    wait_for_all_added(&harness, &result).await;
+    assert_eq!(
+        harness.engine.snapshot().jobs.len(),
+        2,
+        "repeated URLs must never create extra Download Jobs"
+    );
+}
+
+#[tokio::test]
+async fn reports_already_active_once_and_still_adds_a_new_article() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let base = harness
+        .site
+        .base_url()
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let active_id = 9_300_020u64;
+    let new_id = active_id + 1;
+    let active_path = format!("/articles/{active_id}");
+    let gate = harness.site.hold_response(&active_path);
+
+    let first = harness
+        .engine
+        .submit_text(&format!("{base}/articles/{active_id}"))
+        .await
+        .expect("text is always accepted");
+    assert_eq!(first.added.len(), 1);
+    wait_for_request(&harness.site, &active_path).await;
+
+    let active_before = harness.engine.snapshot();
+    let duplicates_only = harness
+        .engine
+        .submit_text(&format!(
+            "{base}/viewer?articleId={active_id}&page=4 {base}/articles/{active_id}"
+        ))
+        .await
+        .expect("text is always accepted");
+    assert!(duplicates_only.added.is_empty());
+    assert_eq!(
+        duplicates_only.duplicates,
+        vec![DuplicateArticle {
+            article_id: active_id,
+            reason: DuplicateReason::AlreadyActive,
+        }],
+        "already_active wins and is reported once even when the Article repeats"
+    );
+    assert_eq!(
+        duplicates_only.snapshot, active_before,
+        "an all-duplicate submission publishes no snapshot"
+    );
+
+    let with_new = harness
+        .engine
+        .submit_text(&format!(
+            "{base}/articles/{active_id} {base}/articles/{new_id}"
+        ))
+        .await
+        .expect("text is always accepted");
+    assert_eq!(with_new.added.len(), 1);
+    assert_eq!(with_new.added[0].article_id, new_id);
+    assert_eq!(
+        with_new.duplicates,
+        vec![DuplicateArticle {
+            article_id: active_id,
+            reason: DuplicateReason::AlreadyActive,
+        }]
+    );
+    assert_eq!(
+        with_new.snapshot.revision,
+        active_before.revision + 1,
+        "only the new Article and its start state are published"
+    );
+    assert_eq!(with_new.snapshot.jobs.len(), 2);
+    assert_eq!(
+        with_new
+            .snapshot
+            .jobs
+            .iter()
+            .map(|job| job.article_id)
+            .collect::<Vec<_>>(),
+        vec![active_id, new_id]
+    );
+
+    gate.release();
+    for added in first.added.iter().chain(with_new.added.iter()) {
+        wait_for_terminal(&harness.engine, &added.job_id).await;
+    }
+    assert_eq!(
+        harness
+            .engine
+            .snapshot()
+            .jobs
+            .iter()
+            .filter(|job| job.article_id == active_id)
+            .count(),
+        1,
+        "the active Article never gets a second Download Job"
+    );
+}
+
+#[tokio::test]
+async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let site = &harness.site;
+    let completed_id = 9_300_030u64;
+    let slide_path = format!("/cdn/{completed_id}/1.webp");
+    site.serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(completed_id);
+    article.slide_urls = vec![site.url(&slide_path)];
+    site.publish(&article);
+
+    let first = harness
+        .engine
+        .submit_text(&site.url(&format!("/articles/{completed_id}")))
+        .await
+        .expect("text is always accepted");
+    let first_job = wait_for_terminal(&harness.engine, &first.added[0].job_id).await;
+    assert_eq!(
+        first_job.status,
+        JobStatus::Completed,
+        "error: {:?}",
+        first_job.error
+    );
+
+    let second = harness
+        .engine
+        .submit_text(&site.url(&format!("/viewer?articleId={completed_id}&page=2")))
+        .await
+        .expect("text is always accepted");
+    assert_eq!(second.added.len(), 1);
+    assert_eq!(second.added[0].article_id, completed_id);
+    assert_ne!(second.added[0].job_id, first.added[0].job_id);
+    assert!(second.duplicates.is_empty());
+    let second_job = wait_for_terminal(&harness.engine, &second.added[0].job_id).await;
+    assert_eq!(
+        second_job.status,
+        JobStatus::Completed,
+        "error: {:?}",
+        second_job.error
+    );
+    assert_eq!(
+        harness
+            .engine
+            .snapshot()
+            .jobs
+            .iter()
+            .filter(|job| job.article_id == completed_id)
+            .count(),
+        2,
+        "a completed job does not block a new Download Job for the same Article"
+    );
+
+    let failed_id = completed_id + 1;
+    let failed_first = harness
+        .engine
+        .submit_text(&site.url(&format!("/articles/{failed_id}")))
+        .await
+        .expect("text is always accepted");
+    let failed_first_job = wait_for_terminal(&harness.engine, &failed_first.added[0].job_id).await;
+    assert_eq!(failed_first_job.status, JobStatus::Failed);
+
+    let failed_second = harness
+        .engine
+        .submit_text(&site.url(&format!("/articles/{failed_id}")))
+        .await
+        .expect("text is always accepted");
+    assert_eq!(failed_second.added.len(), 1);
+    assert_eq!(failed_second.added[0].article_id, failed_id);
+    assert_ne!(failed_second.added[0].job_id, failed_first.added[0].job_id);
+    assert!(failed_second.duplicates.is_empty());
+    let failed_second_job =
+        wait_for_terminal(&harness.engine, &failed_second.added[0].job_id).await;
+    assert_eq!(failed_second_job.status, JobStatus::Failed);
+    assert_eq!(
+        harness
+            .engine
+            .snapshot()
+            .jobs
+            .iter()
+            .filter(|job| job.article_id == failed_id)
+            .count(),
+        2,
+        "a failed job does not block a new Download Job for the same Article"
+    );
 }
 
 #[tokio::test]

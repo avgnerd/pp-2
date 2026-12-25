@@ -2,7 +2,9 @@ use crate::support::{
     submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG,
     VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
+use hentaipaw_engine::{
+    ClearanceOutcome, DuplicateReason, ErrorCode, JobStatus, Language, ListingKind,
+};
 use serde_json::json;
 
 /// Locks the camelCase JSON contract the Tauri commands and `jobs-changed`
@@ -266,6 +268,126 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
     ] {
         assert_eq!(
             serde_json::to_value(code).expect("serialize error code"),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn serializes_the_submission_result_contract() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let site = &harness.site;
+    let article_id = 9_810_010u64;
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    site.serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![site.url(&slide_path)];
+    site.publish(&article);
+
+    let input = format!(
+        "{article} {viewer}\n{tag} {search}",
+        article = site.url(&format!("/articles/{article_id}")),
+        viewer = site.url(&format!("/viewer?articleId={article_id}&page=2")),
+        tag = site.url("/tags/100003?page=2&type=popular"),
+        search = site.url("/articles/search?keyword=full+color&type=popular"),
+    );
+    let result = harness
+        .engine
+        .submit_text(&input)
+        .await
+        .expect("submit text");
+    let json = serde_json::to_value(&result).expect("serialize SubmissionResult");
+
+    let mut top_level_keys = json
+        .as_object()
+        .expect("submission result object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    top_level_keys.sort_unstable();
+    assert_eq!(
+        top_level_keys,
+        vec!["added", "duplicates", "listings", "snapshot"]
+    );
+    assert_eq!(
+        json["added"],
+        json!([{"jobId": "job-1", "articleId": article_id}])
+    );
+    assert_eq!(
+        json["duplicates"],
+        json!([{"articleId": article_id, "reason": "repeated_in_submission"}])
+    );
+    assert_eq!(
+        json["listings"],
+        json!([
+            {"kind": "tag", "url": site.url("/tags/100003?page=2&type=popular")},
+            {
+                "kind": "search",
+                "url": site.url("/articles/search?keyword=full+color&type=popular")
+            }
+        ])
+    );
+    assert_eq!(json["snapshot"]["jobs"][0]["id"], "job-1");
+    assert_eq!(json["snapshot"]["jobs"][0]["articleId"], article_id);
+    assert_eq!(json["snapshot"]["jobs"][0]["status"], "queued");
+
+    let mut added_keys = json["added"][0]
+        .as_object()
+        .expect("added entry object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    added_keys.sort_unstable();
+    assert_eq!(added_keys, vec!["articleId", "jobId"]);
+
+    let mut duplicate_keys = json["duplicates"][0]
+        .as_object()
+        .expect("duplicate entry object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    duplicate_keys.sort_unstable();
+    assert_eq!(duplicate_keys, vec!["articleId", "reason"]);
+
+    let mut listing_keys = json["listings"][0]
+        .as_object()
+        .expect("listing entry object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    listing_keys.sort_unstable();
+    assert_eq!(listing_keys, vec!["kind", "url"]);
+
+    wait_for_terminal(&harness.engine, "job-1").await;
+}
+
+#[test]
+fn serializes_every_listing_kind_and_duplicate_reason() {
+    for (kind, expected) in [
+        (ListingKind::Artist, "artist"),
+        (ListingKind::Tag, "tag"),
+        (ListingKind::Parody, "parody"),
+        (ListingKind::Group, "group"),
+        (ListingKind::Character, "character"),
+        (ListingKind::Category, "category"),
+        (ListingKind::Search, "search"),
+        (ListingKind::Rank, "rank"),
+        (ListingKind::Home, "home"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(kind).expect("serialize listing kind"),
+            expected
+        );
+    }
+    for (reason, expected) in [
+        (
+            DuplicateReason::RepeatedInSubmission,
+            "repeated_in_submission",
+        ),
+        (DuplicateReason::AlreadyActive, "already_active"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(reason).expect("serialize duplicate reason"),
             expected
         );
     }
