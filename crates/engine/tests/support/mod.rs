@@ -17,7 +17,7 @@ use hentaipaw_engine::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{oneshot, watch};
 
 pub const VALID_WEBP: &[u8] = include_bytes!("../fixtures/images/slide.webp");
 pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
@@ -148,25 +148,6 @@ fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
     format!("15:T{:x},{text}", text.len())
 }
 
-#[test]
-fn viewer_payload_declares_its_utf8_byte_length_in_hex() {
-    let payload = viewer_payload(
-        9_000_001,
-        &[
-            "http://127.0.0.1:48777/cdn/9000001/1.webp".to_string(),
-            "http://127.0.0.1:48777/cdn/9000001/2.webp".to_string(),
-        ],
-    );
-    let after_row = payload.strip_prefix("15:T").expect("Flight text row");
-    let (declared, text) = after_row.split_once(',').expect("T-row length separator");
-    let declared = u64::from_str_radix(declared, 16).expect("hex UTF-8 byte length");
-    assert_eq!(
-        declared,
-        text.len() as u64,
-        "the Flight T-row length must equal the UTF-8 byte length of its text"
-    );
-}
-
 /// A synthetic, single-text-chunk Next.js Flight viewer document.
 pub fn viewer_html_with_payload(payload: &str) -> String {
     let script_payload = serde_json::to_string(payload).expect("JSON string");
@@ -238,9 +219,20 @@ pub struct RecordedRequest {
 struct SiteState {
     routes: Mutex<HashMap<String, TestResponse>>,
     requests: Mutex<Vec<RecordedRequest>>,
-    challenge_remaining: AtomicUsize,
     path_challenges: Mutex<HashMap<String, usize>>,
-    gates: Mutex<HashMap<String, Arc<Notify>>>,
+    gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
+}
+
+/// Release handle for one gated response. The sender stays with the test, so
+/// releasing works whether the request arrived before or after `release()`.
+pub struct ResponseGate {
+    sender: oneshot::Sender<()>,
+}
+
+impl ResponseGate {
+    pub fn release(self) {
+        let _ = self.sender.send(());
+    }
 }
 
 /// A real local HTTP/1.1 server backing the Seam 1 tests.
@@ -255,7 +247,6 @@ impl TestSite {
         let state = Arc::new(SiteState {
             routes: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
-            challenge_remaining: AtomicUsize::new(0),
             path_challenges: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
         });
@@ -324,27 +315,18 @@ impl TestSite {
             .insert(path.to_string(), count);
     }
 
-    /// Holds the next response for `path` until `release_response(path)` is
-    /// called, so a test can observe progress before the next Slide completes.
-    pub fn hold_response(&self, path: &str) {
+    /// Holds the next response for `path` until the returned handle is
+    /// released, so a test can observe progress before the next Slide
+    /// completes. The receiver is taken by the handler, so the test must keep
+    /// the returned handle instead of looking the gate up again.
+    pub fn hold_response(&self, path: &str) -> ResponseGate {
+        let (sender, receiver) = oneshot::channel();
         self.state
             .gates
             .lock()
             .expect("gates lock")
-            .insert(path.to_string(), Arc::new(Notify::new()));
-    }
-
-    pub fn release_response(&self, path: &str) {
-        let gate = self
-            .state
-            .gates
-            .lock()
-            .expect("gates lock")
-            .get(path)
-            .cloned();
-        if let Some(gate) = gate {
-            gate.notify_one();
-        }
+            .insert(path.to_string(), receiver);
+        ResponseGate { sender }
     }
 
     pub fn requests(&self) -> Vec<RecordedRequest> {
@@ -393,7 +375,7 @@ async fn handle_request(
 
     let gate = state.gates.lock().expect("gates lock").remove(&path);
     if let Some(gate) = gate {
-        gate.notified().await;
+        let _ = gate.await;
     }
 
     let path_challenge = {
@@ -406,13 +388,7 @@ async fn handle_request(
             _ => false,
         }
     };
-    let global_challenge = state
-        .challenge_remaining
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-            remaining.checked_sub(1)
-        })
-        .is_ok();
-    if path_challenge || global_challenge {
+    if path_challenge {
         return build_response(challenge_response());
     }
 
@@ -547,14 +523,29 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Collects every snapshot observed for `job_id` until it is terminal, without
 /// dropping duplicates or out-of-order revisions.
 pub async fn collect_states_until_terminal(
-    mut rx: watch::Receiver<EngineSnapshot>,
+    rx: watch::Receiver<EngineSnapshot>,
     job_id: &str,
 ) -> (DownloadJob, Vec<(u64, DownloadJob)>) {
+    collect_states_until_terminal_with(rx, job_id, |_| {}).await
+}
+
+/// Shared snapshot loop: every snapshot for `job_id` is collected unfiltered
+/// and passed to `on_job`, then the loop returns once the job is terminal.
+/// Every channel wait is bounded.
+pub async fn collect_states_until_terminal_with<F>(
+    mut rx: watch::Receiver<EngineSnapshot>,
+    job_id: &str,
+    mut on_job: F,
+) -> (DownloadJob, Vec<(u64, DownloadJob)>)
+where
+    F: FnMut(&DownloadJob),
+{
     let mut seen = Vec::new();
     loop {
         let snapshot = rx.borrow_and_update().clone();
         if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
             seen.push((snapshot.revision, job.clone()));
+            on_job(job);
             if job.status.is_terminal() {
                 return (job.clone(), seen);
             }

@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use crate::support::{
-    collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
-    EngineHarness, RawBodyServer, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF,
-    VALID_JPEG, VALID_PNG, VALID_WEBP,
+    collect_states_until_terminal, collect_states_until_terminal_with, list_dir_sorted,
+    viewer_html_with_payload, wait_for_terminal, EngineHarness, RawBodyServer, TestArticle,
+    TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, DownloadJob, ErrorCode, JobStatus, Language, TagRef};
+use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef};
 use serde_json::json;
 
 #[tokio::test]
@@ -20,8 +20,11 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     let slide_bytes: [&[u8]; 3] = [VALID_WEBP, VALID_JPEG, VALID_PNG];
     for (path, bytes) in slide_paths.iter().zip(slide_bytes) {
         site.serve(path, TestResponse::bytes(bytes.to_vec()));
-        site.hold_response(path);
     }
+    let mut gates = slide_paths
+        .iter()
+        .map(|path| Some(site.hold_response(path)))
+        .collect::<Vec<_>>();
     let slide_urls = slide_paths
         .iter()
         .map(|path| site.url(path))
@@ -43,7 +46,7 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     article.slide_urls = slide_urls.clone();
     site.publish(&article);
 
-    let mut rx = harness.engine.subscribe();
+    let rx = harness.engine.subscribe();
     let submitted = harness
         .engine
         .submit_article_url(&site.url("/articles/9000001"))
@@ -52,41 +55,26 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     assert_eq!(submitted.article_id, 9000001);
     assert_eq!(submitted.source_url.as_str(), site.url("/articles/9000001"));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut seen: Vec<(u64, DownloadJob)> = Vec::new();
     let mut released = 0usize;
-    let job = loop {
-        let snapshot = rx.borrow_and_update().clone();
-        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == submitted.id) {
-            seen.push((snapshot.revision, job.clone()));
-            if job.status.is_terminal() {
-                break job.clone();
-            }
-            if job.status == JobStatus::Downloading && job.progress.total == Some(3) {
-                let expected = match released {
-                    0 => Some(0),
-                    1 => Some(1),
-                    2 => Some(2),
-                    _ => None,
-                };
-                if let Some(completed) = expected {
-                    if job.progress.completed == completed {
-                        site.release_response(slide_paths[completed as usize]);
+    let (job, seen) = collect_states_until_terminal_with(rx, &submitted.id, |job| {
+        if job.status == JobStatus::Downloading && job.progress.total == Some(3) {
+            let expected = match released {
+                0 => Some(0),
+                1 => Some(1),
+                2 => Some(2),
+                _ => None,
+            };
+            if let Some(completed) = expected {
+                if job.progress.completed == completed {
+                    if let Some(gate) = gates[completed as usize].take() {
+                        gate.release();
                         released += 1;
                     }
                 }
             }
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out waiting for progress; released={released} seen={seen:?}"
-        );
-        tokio::time::timeout(remaining, rx.changed())
-            .await
-            .expect("timed out waiting for the next engine snapshot")
-            .expect("engine snapshot channel closed before the Download Job finished");
-    };
+    })
+    .await;
     assert_eq!(
         released, 3,
         "each gated Slide response should be released only after its expected progress was observed"
@@ -224,6 +212,66 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
         ],
         "documents come from the configured site base and Slides are fetched in Slide Sequence order"
     );
+}
+
+#[tokio::test]
+async fn progress_gate_release_works_before_or_after_the_request_arrives() {
+    for release_before_request in [true, false] {
+        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let site = &harness.site;
+        let article_id = if release_before_request {
+            9_000_002
+        } else {
+            9_000_003
+        };
+        let slide_path = format!("/cdn/{article_id}/1.webp");
+        site.serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        let mut gate = Some(site.hold_response(&slide_path));
+        let mut article = TestArticle::new(article_id);
+        article.slide_urls = vec![site.url(&slide_path)];
+        site.publish(&article);
+
+        if release_before_request {
+            gate.take().expect("gate handle").release();
+        }
+        let submitted = harness
+            .engine
+            .submit_article_url(&site.url(&format!("/articles/{article_id}")))
+            .await
+            .expect("submit Article URL");
+        if !release_before_request {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if site.request_paths().iter().any(|path| path == &slide_path) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the gated Slide request to reach the fixture"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Give the handler time to take the receiver and wait; a lost
+            // release signal would now leave the job hanging.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate.take().expect("gate handle").release();
+        }
+        let job = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_terminal(&harness.engine, &submitted.id),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("gate release was lost (release_before_request={release_before_request})")
+        });
+
+        assert_eq!(
+            job.status,
+            JobStatus::Completed,
+            "release_before_request={release_before_request}: {:?}",
+            job.error
+        );
+    }
 }
 
 #[tokio::test]
@@ -1390,7 +1438,11 @@ async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
         assert_eq!(error.code, expected_code, "{error:?}");
         assert_eq!(error.slide_index, None);
         assert_eq!(error.status, None);
-        assert_eq!(harness.clearance.calls(), 1, "the provider must be called once");
+        assert_eq!(
+            harness.clearance.calls(),
+            1,
+            "the provider must be called once"
+        );
         assert_eq!(
             harness.site.request_paths(),
             vec![article_path.clone(); expected_article_requests],
@@ -1533,15 +1585,29 @@ async fn loopback_override_refuses_a_redirect_hop_to_a_non_loopback_host() {
     assert!(!harness.download_root().exists());
 }
 
-#[tokio::test]
-async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
-    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+struct RedirectedArticle {
+    article_site: TestSite,
+    article_path: String,
+    viewer_path: String,
+    slide_path: String,
+}
+
+/// Serves a one-Slide Article whose `/articles/{id}` URL on `harness.site`
+/// redirects to a second loopback server (`article_site`); the viewer and Slide
+/// stay on `harness.site`.
+async fn mount_redirected_article(
+    harness: &EngineHarness,
+    article_id: u64,
+    cover_url: Option<&str>,
+) -> RedirectedArticle {
     let article_site = TestSite::start().await;
-    let article_id = 9_170_004;
     let article_path = format!("/articles/{article_id}");
     let viewer_path = format!("/viewer?articleId={article_id}&page=1");
     let slide_path = format!("/cdn/{article_id}/1.webp");
     let mut article = TestArticle::new(article_id);
+    if let Some(cover_url) = cover_url {
+        article.cover_url = cover_url.to_string();
+    }
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness
         .site
@@ -1552,81 +1618,71 @@ async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
         &article_path,
         TestResponse::status(302).with_header("location", &article_site.url(&article_path)),
     );
+    RedirectedArticle {
+        article_site,
+        article_path,
+        viewer_path,
+        slide_path,
+    }
+}
+
+#[tokio::test]
+async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
+    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_170_004;
+    let setup = mount_redirected_article(&harness, article_id, None).await;
 
     let submitted = harness
         .engine
-        .submit_article_url(&harness.site.url(&article_path))
+        .submit_article_url(&harness.site.url(&setup.article_path))
         .await
         .expect("submit Article URL");
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
-    assert_eq!(article_site.request_paths(), vec![article_path.clone()]);
+    assert_eq!(
+        setup.article_site.request_paths(),
+        vec![setup.article_path.clone()]
+    );
     assert_eq!(
         harness.site.request_paths(),
-        vec![article_path, viewer_path, slide_path]
+        vec![setup.article_path, setup.viewer_path, setup.slide_path]
     );
 }
 
 #[tokio::test]
 async fn normal_mode_follows_redirects_to_another_origin() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let article_site = TestSite::start().await;
     let article_id = 9_170_005;
-    let article_path = format!("/articles/{article_id}");
-    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
-    let slide_path = format!("/cdn/{article_id}/1.webp");
-    let mut article = TestArticle::new(article_id);
-    article.slide_urls = vec![harness.site.url(&slide_path)];
-    harness
-        .site
-        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
-    harness.site.serve_html(&viewer_path, article.viewer_html());
-    article_site.serve_html(&article_path, article.article_html());
-    harness.site.serve(
-        &article_path,
-        TestResponse::status(302).with_header("location", &article_site.url(&article_path)),
-    );
+    let setup = mount_redirected_article(&harness, article_id, None).await;
 
     let submitted = harness
         .engine
-        .submit_article_url(&harness.site.url(&article_path))
+        .submit_article_url(&harness.site.url(&setup.article_path))
         .await
         .expect("submit Article URL");
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
-    assert_eq!(article_site.request_paths(), vec![article_path.clone()]);
+    assert_eq!(
+        setup.article_site.request_paths(),
+        vec![setup.article_path.clone()]
+    );
     assert_eq!(
         harness.site.request_paths(),
-        vec![article_path, viewer_path, slide_path]
+        vec![setup.article_path, setup.viewer_path, setup.slide_path]
     );
 }
 
 #[tokio::test]
 async fn resolves_a_relative_cover_against_the_article_final_url() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let article_site = TestSite::start().await;
     let article_id = 9_180_001;
-    let article_path = format!("/articles/{article_id}");
-    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
-    let slide_path = format!("/cdn/{article_id}/1.webp");
-    let mut article = TestArticle::new(article_id);
-    article.cover_url = "/covers/relative-cover.webp".to_string();
-    article.slide_urls = vec![harness.site.url(&slide_path)];
-    harness
-        .site
-        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
-    harness.site.serve_html(&viewer_path, article.viewer_html());
-    article_site.serve_html(&article_path, article.article_html());
-    harness.site.serve(
-        &article_path,
-        TestResponse::status(302).with_header("location", &article_site.url(&article_path)),
-    );
+    let setup = mount_redirected_article(&harness, article_id, Some("img/cover.webp")).await;
 
     let submitted = harness
         .engine
-        .submit_article_url(&harness.site.url(&article_path))
+        .submit_article_url(&harness.site.url(&setup.article_path))
         .await
         .expect("submit Article URL");
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
@@ -1635,8 +1691,9 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
     let metadata = job.metadata.as_ref().expect("metadata");
     assert_eq!(
         metadata.cover_url.as_str(),
-        article_site.url("/covers/relative-cover.webp"),
-        "a relative cover must resolve against the Article response's final URL, not the configured site origin"
+        setup.article_site.url("/articles/img/cover.webp"),
+        "img/cover.webp must resolve relative to the Article document URL {}, not against the origin root",
+        setup.article_path
     );
 }
 
