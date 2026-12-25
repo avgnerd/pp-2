@@ -21,6 +21,8 @@ interface State {
   /** What a screen reader should say next, and what it was last given. */
   unspoken: string[]
   progressLog: ProgressLog
+  /** When the user was last told what came of their own action. */
+  userAnnouncementAt: number
   announcement: Announcement
 }
 
@@ -45,6 +47,7 @@ const initialState: State = {
   additionCount: 0,
   unspoken: [],
   progressLog: new Map(),
+  userAnnouncementAt: -Infinity,
   announcement: { id: 0, text: '' },
 }
 
@@ -61,9 +64,8 @@ function reduce(state: State, action: Action): State {
     case 'submitted':
       return receive(
         {
-          ...state,
+          ...tellUser(state, summarize(action.result).text, action.now),
           additionCount: state.additionCount + (action.result.added.length > 0 ? 1 : 0),
-          unspoken: [...state.unspoken, summarize(action.result).text],
         },
         action.result.snapshot,
         action.now,
@@ -77,6 +79,11 @@ function reduce(state: State, action: Action): State {
   }
 }
 
+/** Queues the answer to something the user did, and keeps progress off it. */
+function tellUser(state: State, message: string, now: number): State {
+  return { ...state, unspoken: [...state.unspoken, message], userAnnouncementAt: now }
+}
+
 function receive(state: State, incoming: EngineSnapshot, now: number): State {
   const snapshot = newer(state.snapshot, incoming)
   // What happened before the list was first shown is not news.
@@ -86,6 +93,7 @@ function receive(state: State, incoming: EngineSnapshot, now: number): State {
     snapshot.jobs,
     state.progressLog,
     now,
+    state.userAnnouncementAt,
   )
   return {
     ...state,
