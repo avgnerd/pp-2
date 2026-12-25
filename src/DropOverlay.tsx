@@ -19,7 +19,7 @@ export function DropOverlay({ content }: { content: DragContent }) {
         <p className={`text-row-title ${supported ? 'text-primary' : 'text-failed-text'}`}>
           {supported ? text['drop.validTitle'] : text['drop.unsupportedTitle']}
         </p>
-        <p className="mt-1 text-meta text-secondary">
+        <p className="mt-1 text-balance text-meta text-secondary">
           {supported ? text['drop.validBody'] : text['drop.unsupportedBody']}
         </p>
       </div>
