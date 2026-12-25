@@ -7,7 +7,10 @@ use url::Url;
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
-use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus};
+use crate::intake::extract_intake;
+use crate::model::{
+    AddedJob, DownloadJob, EngineSnapshot, JobProgress, JobStatus, SubmissionResult,
+};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
 
@@ -121,20 +124,42 @@ impl DownloaderEngine {
         self.inner.snapshot_tx.subscribe()
     }
 
-    /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
-    /// start resolving and downloading it in the background.
+    /// Extract every supported URL from arbitrary text and create **Download
+    /// Jobs** for each new **Article** in order of appearance.
     ///
-    /// Rejected input is a structured [`EngineError`] with
-    /// [`ErrorCode::InvalidArticleUrl`]. Must be called from within a Tokio runtime.
-    pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
-        let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
-        let source_url = self
-            .inner
-            .article_url(article_id)
-            .map_err(configuration_error)?;
-        let (job, job_id) = self.inner.create_job(article_id, source_url);
-        tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
-        Ok(job)
+    /// Text without any usable URL is a normal result with three empty lists.
+    /// Must be called from within a Tokio runtime when the text adds jobs.
+    pub async fn submit_text(&self, input: &str) -> Result<SubmissionResult, EngineError> {
+        let intake = extract_intake(input, self.inner.config.site_base_url());
+        let mut source_urls = Vec::with_capacity(intake.articles.len());
+        for &article_id in &intake.articles {
+            let source_url = self
+                .inner
+                .article_url(article_id)
+                .map_err(configuration_error)?;
+            source_urls.push((article_id, source_url));
+        }
+
+        let mut added = Vec::with_capacity(source_urls.len());
+        let mut job_ids = Vec::with_capacity(source_urls.len());
+        for (article_id, source_url) in source_urls {
+            let (_job, job_id) = self.inner.create_job(article_id, source_url);
+            added.push(AddedJob {
+                job_id: job_id.clone(),
+                article_id,
+            });
+            job_ids.push(job_id);
+        }
+        let snapshot = self.snapshot();
+        for job_id in job_ids {
+            tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
+        }
+        Ok(SubmissionResult {
+            snapshot,
+            added,
+            duplicates: Vec::new(),
+            listings: intake.listings,
+        })
     }
 }
 
@@ -209,54 +234,6 @@ impl Inner {
                 format!("Could not build the viewer URL from the configured site base URL: {error}")
             })
     }
-}
-
-fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {
-    const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_article_url(
-            "Paste one Article URL to start a Download Job, for example https://hentaipaw.com/articles/123.",
-        ));
-    }
-    let parsed = Url::parse(trimmed).map_err(|_| {
-        invalid_article_url(
-            "That is not a valid URL. Paste one Article URL such as https://hentaipaw.com/articles/123.",
-        )
-    })?;
-    let example = site_base_url
-        .join("/articles/123")
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| "https://hentaipaw.com/articles/123".to_string());
-    let same_origin = parsed.scheme() == site_base_url.scheme()
-        && parsed.host_str() == site_base_url.host_str()
-        && parsed.port_or_known_default() == site_base_url.port_or_known_default();
-    if !same_origin {
-        return Err(invalid_article_url(format!(
-            "Only Article URLs on {} are supported. Paste one Article URL such as {example}.",
-            site_base_url.host_str().unwrap_or("the configured site")
-        )));
-    }
-    let segments = parsed
-        .path_segments()
-        .map(|segments| segments.collect::<Vec<_>>())
-        .unwrap_or_default();
-    let article_id = match segments.as_slice() {
-        ["articles", raw] | ["articles", raw, ""] => raw
-            .parse::<u64>()
-            .ok()
-            .filter(|article_id| *article_id > 0 && *article_id <= MAX_JAVASCRIPT_SAFE_INTEGER),
-        _ => None,
-    };
-    article_id.ok_or_else(|| {
-        invalid_article_url(format!(
-            "Only one Article URL in the form {example} is supported right now. Paste one Article URL such as {example}."
-        ))
-    })
-}
-
-fn invalid_article_url(message: impl Into<String>) -> EngineError {
-    EngineError::new(ErrorCode::InvalidArticleUrl, message)
 }
 
 async fn run_job(inner: Arc<Inner>, job_id: String) {

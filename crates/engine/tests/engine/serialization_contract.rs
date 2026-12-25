@@ -1,5 +1,6 @@
 use crate::support::{
-    wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG, VALID_WEBP,
+    submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG,
+    VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 use serde_json::json;
@@ -30,11 +31,11 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     completed_article.slide_urls = completed_slides;
     site.publish(&completed_article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&site.url(&format!("/articles/{completed_id}")))
-        .await
-        .expect("submit completed Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &site.url(&format!("/articles/{completed_id}")),
+    )
+    .await;
     let completed_job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(
         completed_job.status,
@@ -56,11 +57,11 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     failed_article.slide_urls = vec![first_slide, second_slide];
     site.publish(&failed_article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&site.url(&format!("/articles/{failed_id}")))
-        .await
-        .expect("submit failing Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &site.url(&format!("/articles/{failed_id}")),
+    )
+    .await;
     let failed_job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(failed_job.status, JobStatus::Failed);
 
@@ -245,7 +246,6 @@ fn serializes_every_status_and_language_variant_in_the_ui_contract() {
 #[test]
 fn serializes_every_error_code_as_a_stable_snake_case_string() {
     for (code, expected) in [
-        (ErrorCode::InvalidArticleUrl, "invalid_article_url"),
         (ErrorCode::NotFound, "not_found"),
         (ErrorCode::AccessDenied, "access_denied"),
         (ErrorCode::RateLimited, "rate_limited"),

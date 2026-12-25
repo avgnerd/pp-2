@@ -9,3 +9,4 @@ mod config;
 mod download_job;
 mod proxy;
 mod serialization_contract;
+mod url_intake;
