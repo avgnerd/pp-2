@@ -1,0 +1,9 @@
+<!-- Edges sit on multiples of 64, which are whole pixels at 16x16. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" rx="224" fill="#005fb8" />
+  <g fill="none" stroke="#ffffff" stroke-width="128" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M512 256v304" />
+    <path d="M352 416l160 160 160-160" />
+    <path d="M256 640v96a96 96 0 0 0 96 96h320a96 96 0 0 0 96-96v-96" />
+  </g>
+</svg>

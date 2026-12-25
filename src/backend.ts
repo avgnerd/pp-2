@@ -1,0 +1,105 @@
+/**
+ * The one seam between the interface and the downloader engine.
+ *
+ * These types mirror the JSON locked by
+ * `crates/engine/tests/serialization_contract.rs`.
+ */
+
+export type JobStatus = 'queued' | 'resolving' | 'downloading' | 'completed' | 'failed'
+
+export type ErrorCode =
+  | 'invalid_article_url'
+  | 'not_found'
+  | 'access_denied'
+  | 'rate_limited'
+  | 'http_error'
+  | 'network_error'
+  | 'challenge_required'
+  | 'clearance_rejected'
+  | 'clearance_unavailable'
+  | 'connection_reset_exhausted'
+  | 'unexpected_content'
+  | 'site_layout_changed'
+  | 'io_error'
+  | 'configuration_error'
+  | 'internal_error'
+
+export interface EngineError {
+  /** An `ErrorCode`, or a code added by an engine newer than this interface. */
+  code: ErrorCode | (string & {})
+  /** English diagnostic text. Never parsed, never shown as the primary message. */
+  message: string
+  status?: number
+  path?: string
+  retryAfterSeconds?: number
+  /** 1-based position in the Slide Sequence. */
+  slideIndex?: number
+}
+
+export interface TagRef {
+  id: number
+  name: string
+}
+
+export type Language =
+  | { kind: 'mapped'; name: string; code: string }
+  | { kind: 'unrecognized'; name: string }
+  | { kind: 'missing' }
+
+export interface ArticleMetadata {
+  articleId: number
+  title: string
+  artists: TagRef[]
+  groups: TagRef[]
+  parodies: TagRef[]
+  characters: TagRef[]
+  tags: TagRef[]
+  language: Language
+  category: TagRef | null
+  coverUrl: string
+}
+
+export interface DownloadJob {
+  id: string
+  articleId: number
+  sourceUrl: string
+  status: JobStatus
+  progress: { completed: number; total: number | null }
+  metadata: ArticleMetadata | null
+  outputFolder: string | null
+  error: EngineError | null
+}
+
+export interface EngineSnapshot {
+  /** Grows with every change; numbers may be skipped. */
+  revision: number
+  /** Submission order, oldest first, append-only. */
+  jobs: DownloadJob[]
+}
+
+export interface BackendAdapter {
+  /** Rejects only when the backend cannot be reached. */
+  listJobs(): Promise<EngineSnapshot>
+  /**
+   * Rejects with an `EngineError` when the engine refuses the input, and with
+   * anything else when the backend cannot be reached.
+   */
+  submitArticleUrl(input: string): Promise<EngineSnapshot>
+  /**
+   * Resolves once listening. Snapshots published earlier are lost, so listen
+   * before calling `listJobs`.
+   */
+  onJobsChanged(listener: (snapshot: EngineSnapshot) => void): Promise<() => void>
+}
+
+export function isEngineError(reason: unknown): reason is EngineError {
+  return (
+    typeof reason === 'object' &&
+    reason !== null &&
+    !(reason instanceof Error) &&
+    'code' in reason &&
+    typeof reason.code === 'string' &&
+    'message' in reason &&
+    typeof reason.message === 'string'
+  )
+}

@@ -1,0 +1,816 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, Request, Response, StatusCode};
+use axum::Router;
+use hentaipaw_engine::{
+    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig,
+    EngineSnapshot, ReqwestSiteTransport, Url,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, watch};
+
+pub const VALID_WEBP: &[u8] = include_bytes!("../fixtures/images/slide.webp");
+pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
+pub const VALID_PNG: &[u8] = include_bytes!("../fixtures/images/slide.png");
+pub const VALID_GIF: &[u8] = include_bytes!("../fixtures/images/slide.gif");
+pub const VALID_AVIF: &[u8] = include_bytes!("../fixtures/images/slide.avif");
+
+pub fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[derive(Clone, Debug)]
+pub struct TestArticle {
+    pub id: u64,
+    pub title: String,
+    pub artists: Vec<(u32, String)>,
+    pub groups: Vec<(u32, String)>,
+    pub parodies: Vec<(u32, String)>,
+    pub characters: Vec<(u32, String)>,
+    pub tags: Vec<(u32, String)>,
+    pub language: Option<String>,
+    pub category: Option<(u32, String)>,
+    /// Absolute URL, or empty to use a relative `/covers/{id}.webp` URL.
+    pub cover_url: String,
+    pub slide_urls: Vec<String>,
+}
+
+impl TestArticle {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            title: format!("Sample Article {id}"),
+            artists: vec![(44557, "sample artist".to_string())],
+            groups: Vec::new(),
+            parodies: Vec::new(),
+            characters: Vec::new(),
+            tags: vec![(165, "sample tag".to_string())],
+            language: Some("中文".to_string()),
+            category: Some((1, "Hentai CG".to_string())),
+            cover_url: String::new(),
+            slide_urls: Vec::new(),
+        }
+    }
+
+    fn field(label: &str, route: &str, values: &[(u32, String)]) -> String {
+        let body = if values.is_empty() {
+            "<p class=\"py-1 text-sm text-neutral-300\">N/A</p>".to_string()
+        } else {
+            values
+                .iter()
+                .map(|(id, name)| {
+                    format!(
+                        "<a href=\"/{route}/{id}\"><div class=\"inline-flex items-center\">{}</div></a>",
+                        escape_html(name)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        format!(
+            "<div class=\"flex flex-wrap gap-1\"><h3 class=\"mt-1 text-sm font-bold text-neutral-300\">{label}<!-- -->:</h3>{body}</div>"
+        )
+    }
+
+    pub fn article_html(&self) -> String {
+        let title = escape_html(&self.title);
+        let cover = if self.cover_url.is_empty() {
+            format!("/covers/{}.webp", self.id)
+        } else {
+            self.cover_url.clone()
+        };
+        let language = self
+            .language
+            .iter()
+            .map(|name| (3, name.clone()))
+            .collect::<Vec<_>>();
+        let category = self.category.iter().cloned().collect::<Vec<_>>();
+        let fields = [
+            Self::field("Artists", "artists", &self.artists),
+            Self::field("Groups", "groups", &self.groups),
+            Self::field("Parodies", "parodies", &self.parodies),
+            Self::field("Characters", "characters", &self.characters),
+            Self::field("Tags", "tags", &self.tags),
+            Self::field("Language", "languages", &language),
+            Self::field("Category", "categories", &category),
+        ]
+        .join("");
+        format!(
+            concat!(
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+                "<title>{title} - HentaiPaw</title></head><body><main><div id=\"article-details\">",
+                "<div class=\"container rounded-2xl bg-accent p-5\"><div class=\"flex flex-col gap-4 rounded-2xl bg-neutral-900 px-2 py-4 md:px-16 lg:flex-row\">",
+                "<div class=\"flex h-[490px] w-full items-center justify-center overflow-hidden rounded-md lg:w-1/2\">",
+                "<a class=\"group\" href=\"/viewer?articleId={id}&amp;page=1\"><img src=\"{cover}\" alt=\"{title}\" class=\"h-full w-full rounded-lg object-cover\"/></a></div>",
+                "<div class=\"flex w-full flex-col lg:w-1/2\"><h1 class=\"text-wrap text-lg font-semibold md:text-2xl\">{title}</h1>",
+                "<div id=\"article-tag-information\" class=\"mt-4\"><div class=\"flex flex-col gap-2\">{fields}</div></div>",
+                "</div></div></div></div></main></body></html>"
+            ),
+            id = self.id,
+            title = title,
+            cover = escape_html(&cover),
+            fields = fields,
+        )
+    }
+
+    pub fn viewer_html(&self) -> String {
+        viewer_html_for(self.id, &self.slide_urls)
+    }
+}
+
+fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
+    let slides = slide_urls
+        .iter()
+        .map(|url| {
+            format!(
+                "{{\"src\":{}}}",
+                serde_json::to_string(url).expect("JSON string")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let text =
+        format!("{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}");
+    format!("15:T{:x},{text}", text.len())
+}
+
+/// A synthetic, single-text-chunk Next.js Flight viewer document.
+pub fn viewer_html_with_payload(payload: &str) -> String {
+    let script_payload = serde_json::to_string(payload).expect("JSON string");
+    format!(
+        concat!(
+            "<!DOCTYPE html><html><head><title>Viewer - HentaiPaw</title></head><body>",
+            "<div id=\"viewer\"></div>",
+            "<script>(self.__next_f=self.__next_f||[]).push([0]);self.__next_f.push([2,null])</script>",
+            "<script>self.__next_f.push([1,{script_payload}])</script>",
+            "</body></html>"
+        ),
+        script_payload = script_payload,
+    )
+}
+
+pub fn viewer_html_for(article_id: u64, slide_urls: &[String]) -> String {
+    viewer_html_with_payload(&viewer_payload(article_id, slide_urls))
+}
+
+#[test]
+fn viewer_fixture_declares_the_flight_text_utf8_byte_length_in_hex() {
+    let mut article = TestArticle::new(9_000_001);
+    article.slide_urls = vec!["http://127.0.0.1:48777/cdn/9000001/1.webp".to_string()];
+    let html = article.viewer_html();
+    let marker = "self.__next_f.push([1,";
+    let start = html.find(marker).expect("Flight text push") + marker.len();
+    let rest = &html[start..];
+    let end = rest.find("])</script>").expect("end of Flight text push");
+    let payload: String =
+        serde_json::from_str(&rest[..end]).expect("JSON-encoded Flight payload string");
+    let (declared_hex, text) = payload
+        .strip_prefix("15:T")
+        .expect("Flight text row")
+        .split_once(',')
+        .expect("T-row length separator");
+    let declared = u64::from_str_radix(declared_hex, 16).expect("hex UTF-8 byte length");
+    assert_eq!(
+        declared,
+        text.len() as u64,
+        "the rendered viewer fixture's declared T-row length must match its UTF-8 byte length"
+    );
+    assert!(
+        text.contains("\"slides\""),
+        "the extracted T-row text should be the viewer payload: {text}"
+    );
+}
+
+#[derive(Clone)]
+pub struct TestResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl TestResponse {
+    pub fn html(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_string(),
+            headers: Vec::new(),
+            body: body.into().into_bytes(),
+        }
+    }
+
+    pub fn bytes(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/octet-stream".to_string(),
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+    pub host: String,
+}
+
+struct SiteState {
+    routes: Mutex<HashMap<String, TestResponse>>,
+    requests: Mutex<Vec<RecordedRequest>>,
+    path_challenges: Mutex<HashMap<String, usize>>,
+    gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
+}
+
+/// Release handle for one gated response. The sender stays with the test, so
+/// releasing works whether the request arrived before or after `release()`.
+pub struct ResponseGate {
+    sender: oneshot::Sender<()>,
+}
+
+impl ResponseGate {
+    pub fn release(self) {
+        let _ = self.sender.send(());
+    }
+}
+
+/// A real local HTTP/1.1 server backing the Seam 1 tests.
+#[derive(Clone)]
+pub struct TestSite {
+    base: Url,
+    state: Arc<SiteState>,
+}
+
+impl TestSite {
+    pub async fn start() -> Self {
+        let state = Arc::new(SiteState {
+            routes: Mutex::new(HashMap::new()),
+            requests: Mutex::new(Vec::new()),
+            path_challenges: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let addr: SocketAddr = listener.local_addr().expect("test server address");
+        let app = Router::new()
+            .fallback(handle_request)
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("local test server stopped: {error}");
+            }
+        });
+        let base =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid base URL");
+        Self { base, state }
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        self.base.join(path).expect("valid path").to_string()
+    }
+
+    pub fn serve(&self, path: &str, response: TestResponse) {
+        self.state
+            .routes
+            .lock()
+            .expect("routes lock")
+            .insert(path.to_string(), response);
+    }
+
+    pub fn serve_url(&self, url: &str, response: TestResponse) {
+        let parsed = Url::parse(url).expect("valid absolute URL");
+        let mut path = parsed.path().to_string();
+        if let Some(query) = parsed.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        self.serve(&path, response);
+    }
+
+    pub fn serve_html(&self, path: &str, html: impl Into<String>) {
+        self.serve(path, TestResponse::html(html));
+    }
+
+    /// Registers the Article document, viewer document, and nothing else.
+    pub fn publish(&self, article: &TestArticle) {
+        self.serve_html(&format!("/articles/{}", article.id), article.article_html());
+        self.serve_html(
+            &format!("/viewer?articleId={}&page=1", article.id),
+            article.viewer_html(),
+        );
+    }
+
+    /// Answers the next `count` requests for exactly `path` with a challenge response.
+    pub fn challenge_path_next(&self, path: &str, count: usize) {
+        self.state
+            .path_challenges
+            .lock()
+            .expect("challenge lock")
+            .insert(path.to_string(), count);
+    }
+
+    /// Holds the next response for `path` until the returned handle is
+    /// released, so a test can observe progress before the next Slide
+    /// completes. The receiver is taken by the handler, so the test must keep
+    /// the returned handle instead of looking the gate up again.
+    pub fn hold_response(&self, path: &str) -> ResponseGate {
+        let (sender, receiver) = oneshot::channel();
+        self.state
+            .gates
+            .lock()
+            .expect("gates lock")
+            .insert(path.to_string(), receiver);
+        ResponseGate { sender }
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.requests.lock().expect("requests lock").clone()
+    }
+
+    pub fn request_paths(&self) -> Vec<String> {
+        self.requests().into_iter().map(|r| r.path).collect()
+    }
+}
+
+fn challenge_response() -> TestResponse {
+    TestResponse {
+        status: 403,
+        content_type: "text/html; charset=utf-8".to_string(),
+        headers: vec![("cf-mitigated".to_string(), "challenge".to_string())],
+        body: b"<html><body>Just a moment...</body></html>".to_vec(),
+    }
+}
+
+async fn handle_request(
+    State(state): State<Arc<SiteState>>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let method = request.method().as_str().to_string();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    state
+        .requests
+        .lock()
+        .expect("requests lock")
+        .push(RecordedRequest {
+            method,
+            path: path.clone(),
+            host,
+        });
+
+    let gate = state.gates.lock().expect("gates lock").remove(&path);
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+
+    let path_challenge = {
+        let mut challenges = state.path_challenges.lock().expect("challenge lock");
+        match challenges.get_mut(&path) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining -= 1;
+                true
+            }
+            _ => false,
+        }
+    };
+    if path_challenge {
+        return build_response(challenge_response());
+    }
+
+    let response = state
+        .routes
+        .lock()
+        .expect("routes lock")
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| TestResponse::status(404));
+    build_response(response)
+}
+
+fn build_response(response: TestResponse) -> Response<Body> {
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(response.status).expect("valid status code"))
+        .header(header::CONTENT_TYPE, response.content_type);
+    for (name, value) in &response.headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from(response.body))
+        .expect("valid test response")
+}
+
+pub struct TestClearanceProvider {
+    outcome: ClearanceOutcome,
+    calls: AtomicUsize,
+}
+
+impl TestClearanceProvider {
+    pub fn new(outcome: ClearanceOutcome) -> Arc<Self> {
+        Arc::new(Self {
+            outcome,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ClearanceProvider for TestClearanceProvider {
+    async fn provide_clearance(&self) -> ClearanceOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.outcome
+    }
+}
+
+pub struct EngineHarness {
+    pub engine: DownloaderEngine,
+    pub site: TestSite,
+    pub clearance: Arc<TestClearanceProvider>,
+    downloads: TempDir,
+}
+
+impl EngineHarness {
+    pub async fn start(outcome: ClearanceOutcome) -> Self {
+        let site = TestSite::start().await;
+        Self::with_site(site, outcome)
+    }
+
+    pub fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
+        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        Self::with_transport(site, outcome, transport)
+    }
+
+    pub async fn start_loopback_override(outcome: ClearanceOutcome) -> Self {
+        let site = TestSite::start().await;
+        let transport =
+            Arc::new(ReqwestSiteTransport::loopback_only().expect("build loopback transport"));
+        Self::with_transport(site, outcome, transport)
+    }
+
+    pub async fn start_with_read_timeout(
+        outcome: ClearanceOutcome,
+        read_timeout: Duration,
+    ) -> Self {
+        let site = TestSite::start().await;
+        let transport = Arc::new(
+            ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
+        );
+        Self::with_transport(site, outcome, transport)
+    }
+
+    fn with_transport(
+        site: TestSite,
+        outcome: ClearanceOutcome,
+        transport: Arc<ReqwestSiteTransport>,
+    ) -> Self {
+        let downloads = tempfile::tempdir().expect("create temporary download root");
+        let clearance = TestClearanceProvider::new(outcome);
+        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
+            .expect("valid engine config");
+        let engine = DownloaderEngine::new(config, transport.clone(), clearance.clone());
+        Self {
+            engine,
+            site,
+            clearance,
+            downloads,
+        }
+    }
+
+    pub fn download_root(&self) -> PathBuf {
+        self.downloads.path().join("downloads")
+    }
+}
+
+pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
+    collect_states_until_terminal(engine.subscribe(), job_id)
+        .await
+        .0
+}
+
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Collects every snapshot observed for `job_id` until it is terminal, without
+/// dropping duplicates or out-of-order revisions.
+pub async fn collect_states_until_terminal(
+    rx: watch::Receiver<EngineSnapshot>,
+    job_id: &str,
+) -> (DownloadJob, Vec<(u64, DownloadJob)>) {
+    collect_states_until_terminal_with(rx, job_id, |_| {}).await
+}
+
+/// Shared snapshot loop: every snapshot for `job_id` is collected unfiltered
+/// and passed to `on_job`, then the loop returns once the job is terminal.
+/// Every channel wait is bounded.
+pub async fn collect_states_until_terminal_with<F>(
+    mut rx: watch::Receiver<EngineSnapshot>,
+    job_id: &str,
+    mut on_job: F,
+) -> (DownloadJob, Vec<(u64, DownloadJob)>)
+where
+    F: FnMut(&DownloadJob),
+{
+    let mut seen = Vec::new();
+    loop {
+        let snapshot = rx.borrow_and_update().clone();
+        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
+            seen.push((snapshot.revision, job.clone()));
+            on_job(job);
+            if job.status.is_terminal() {
+                return (job.clone(), seen);
+            }
+        }
+        tokio::time::timeout(SNAPSHOT_TIMEOUT, rx.changed())
+            .await
+            .expect("timed out waiting for the engine snapshot channel to change")
+            .expect("engine snapshot channel closed before the Download Job finished");
+    }
+}
+
+pub fn list_dir_sorted(path: &std::path::Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(path)
+        .expect("read download folder")
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+#[derive(Clone)]
+enum RawBodyMode {
+    Stall,
+    Trickle {
+        body: Vec<u8>,
+        chunks: usize,
+        gap: Duration,
+    },
+}
+
+/// Minimal loopback HTTP server for body timing tests: either sends headers and
+/// then stalls forever, or trickles a body in chunks slower than the read
+/// timeout in total (but with each gap below it).
+pub struct RawBodyServer {
+    base: Url,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl RawBodyServer {
+    pub async fn stall() -> Self {
+        Self::start(RawBodyMode::Stall).await
+    }
+
+    pub async fn trickle(body: Vec<u8>, chunks: usize, gap: Duration) -> Self {
+        Self::start(RawBodyMode::Trickle { body, chunks, gap }).await
+    }
+
+    async fn start(mode: RawBodyMode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw body test server");
+        let addr: SocketAddr = listener.local_addr().expect("raw body server address");
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mode = mode.clone();
+                tokio::spawn(async move {
+                    serve_raw_connection(stream, mode).await;
+                });
+            }
+        });
+        let base =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid raw base URL");
+        Self { base, accept_task }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        self.base.join(path).expect("valid raw path").to_string()
+    }
+}
+
+impl Drop for RawBodyServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_raw_connection(mut stream: tokio::net::TcpStream, mode: RawBodyMode) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+
+    match mode {
+        RawBodyMode::Stall => {
+            let headers =
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 100\r\n\r\n";
+            if stream.write_all(headers).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let mut discarded = [0u8; 1];
+            loop {
+                match stream.read(&mut discarded).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        }
+        RawBodyMode::Trickle { body, chunks, gap } => {
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if stream.write_all(headers.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk_size = body.len().div_ceil(chunks.max(1)).max(1);
+            for chunk in body.chunks(chunk_size) {
+                tokio::time::sleep(gap).await;
+                if stream.write_all(chunk).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+        }
+    }
+}
+
+/// A local forwarding HTTP proxy that records each absolute request target and
+/// forwards the request to its origin. Used to prove proxy policy without
+/// mutating the process environment.
+pub struct ProxyRecorder {
+    url: Url,
+    targets: Arc<Mutex<Vec<String>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl ProxyRecorder {
+    pub async fn start() -> Self {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local proxy recorder");
+        let addr: SocketAddr = listener.local_addr().expect("proxy recorder address");
+        let recorded = Arc::clone(&targets);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    serve_proxy_connection(stream, recorded).await;
+                });
+            }
+        });
+        let url =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid proxy URL");
+        Self {
+            url,
+            targets,
+            accept_task,
+        }
+    }
+
+    pub fn url(&self) -> Url {
+        self.url.clone()
+    }
+
+    pub fn request_targets(&self) -> Vec<String> {
+        self.targets.lock().expect("proxy targets lock").clone()
+    }
+}
+
+impl Drop for ProxyRecorder {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_proxy_connection(
+    mut client: tokio::net::TcpStream,
+    recorded: Arc<Mutex<Vec<String>>>,
+) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match client.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let head = String::from_utf8_lossy(&request);
+    let mut request_line = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let target = request_line.next().unwrap_or_default().to_string();
+    recorded
+        .lock()
+        .expect("proxy targets lock")
+        .push(target.clone());
+
+    let Ok(url) = Url::parse(&target) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let Ok(mut upstream) = tokio::net::TcpStream::connect((host, port)).await else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    let host_header = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let forwarded =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut response = Vec::new();
+    if upstream.read_to_end(&mut response).await.is_err() {
+        return;
+    }
+    let _ = client.write_all(&response).await;
+}

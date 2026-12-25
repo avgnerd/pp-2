@@ -1,0 +1,22 @@
+[package]
+name = "hentaipaw-engine"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Tauri-independent download engine for HentaiPaw Downloader"
+
+[dependencies]
+async-trait.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+url.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }

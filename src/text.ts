@@ -1,0 +1,162 @@
+/**
+ * Every Korean string a user can see or hear, keyed as in section 7 of
+ * `docs/ux/main-window.md`.
+ *
+ * Interpolated values are never followed by a particle that depends on the
+ * preceding letter (such as 은/는 or 을/를); keep it that way when editing.
+ */
+import type { EngineError, ErrorCode, JobStatus } from './backend'
+
+export const text = {
+  'app.title': 'HentaiPaw Downloader',
+
+  'input.sectionAriaLabel': '작품 URL 입력',
+  'input.label': '작품 URL',
+  'input.placeholder': 'https://hentaipaw.com/articles/123456',
+  'input.helper': '작품 URL을 붙여넣고 Enter 키를 누르면 다운로드 작업이 시작됩니다.',
+  'input.submit': '다운로드',
+  'input.submitting': '추가 중...',
+
+  'boot.loading': '다운로드 작업을 불러오는 중...',
+  'boot.error.title': '다운로더에 연결할 수 없습니다',
+  'boot.error.body': '시작할 때 백그라운드 서비스가 응답하지 않았습니다.',
+  'boot.error.retry': '다시 연결',
+  'boot.error.retrying': '연결 중...',
+
+  'empty.title': '다운로드 작업이 없습니다',
+  'empty.body':
+    "위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.",
+
+  'queue.heading': '다운로드 작업',
+  'queue.summaryActive': (count: number) => `진행 중 ${count}건`,
+  'queue.summaryCompleted': (count: number) => `완료 ${count}건`,
+  'queue.summaryFailed': (count: number) => `실패 ${count}건`,
+  'queue.listAriaLabel': '다운로드 작업 영역',
+
+  'status.queued': '대기 중',
+  'status.resolving': '확인 중',
+  'status.downloading': '다운로드 중',
+  'status.completed': '완료',
+  'status.failed': '실패',
+
+  'row.articleIdFallback': (articleId: number) => `작품 #${articleId}`,
+  'row.queuedMeta': '작품 정보 확인 대기 중',
+  'row.resolvingMeta': '작품 정보와 이미지 구성을 확인하는 중...',
+  'row.artistUnknown': '작가 미상',
+  'row.artistOverflow': (first: string, second: string, remaining: number) =>
+    `${first}, ${second} 외 ${remaining}명`,
+  'row.groupTooltip': (groups: string) => `그룹: ${groups}`,
+  'row.languageMissing': '알 수 없음',
+  'row.languageMissingAria': '언어: 알 수 없음',
+  'row.languageUnrecognizedAria': (name: string) => `언어: ${name}`,
+
+  'progress.ariaLabel': (title: string) => `다운로드 진행률: ${title}`,
+  'progress.queued': '대기 중',
+  'progress.resolving': '작품 확인 중...',
+  'progress.ariaResolving': '작품 확인 중',
+  'progress.starting': '다운로드 시작 중...',
+  'progress.unknownCount': (completed: number) => `이미지 ${completed}장 다운로드됨`,
+  'progress.knownCount': (completed: number, total: number, percent: number) =>
+    `이미지 ${completed} / ${total} · ${percent}%`,
+  'progress.ariaKnown': (completed: number, total: number, percent: number) =>
+    `이미지 ${total}장 중 ${completed}장 완료, ${percent}%`,
+  'progress.ariaUnknown': (completed: number) =>
+    `이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
+
+  'completed.savedLabel': '저장 위치:',
+  'completed.slideCount': (count: number) => `이미지 ${count}장`,
+
+  'failed.slideContext': (slideIndex: number) => `오류 위치: 이미지 #${slideIndex}`,
+  'failed.pathLabel': '문제 경로:',
+  'failed.stoppedKnown': (completed: number, total: number) =>
+    `이미지 ${total}장 중 ${completed}장 저장 후 중단됨`,
+  'failed.stoppedUnknown': (completed: number) => `이미지 ${completed}장 저장 후 중단됨`,
+
+  'sr.jobAdded': '다운로드 작업이 추가되었습니다.',
+  'sr.progressKnown': (title: string, completed: number, total: number, percent: number) =>
+    `진행 상황: ${title}, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%.`,
+  'sr.progressUnknown': (title: string, completed: number) =>
+    `진행 상황: ${title}, 이미지 ${completed}장 다운로드됨.`,
+  'sr.completedCount': (title: string, count: number) =>
+    `다운로드 완료: ${title}, 이미지 ${count}장 저장됨.`,
+  'sr.completedNoCount': (title: string) => `다운로드 완료: ${title}.`,
+  'sr.failed': (title: string, message: string) => `다운로드 실패: ${title}. ${message}`,
+
+  'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
+  'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
+  'error.ipc.unavailable': '다운로더 서비스가 응답하지 않습니다.',
+} as const
+
+export const statusText: Record<JobStatus, string> = {
+  queued: text['status.queued'],
+  resolving: text['status.resolving'],
+  downloading: text['status.downloading'],
+  completed: text['status.completed'],
+  failed: text['status.failed'],
+}
+
+/** `lang.*`: the BCP 47 codes the engine maps site labels to. */
+const languageNames: Record<string, string> = {
+  ja: '일본어',
+  en: '영어',
+  zh: '중국어',
+  ko: '한국어',
+  es: '스페인어',
+  ru: '러시아어',
+  pt: '포르투갈어',
+  fr: '프랑스어',
+  th: '태국어',
+  vi: '베트남어',
+  it: '이탈리아어',
+  de: '독일어',
+}
+
+/** Korean name of a BCP 47 code, or `siteName` when the code has none. */
+export function languageText(code: string, siteName: string): string {
+  const known = languageNames[code.toLowerCase()]
+  if (known) return known
+  try {
+    const names = new Intl.DisplayNames(['ko'], { type: 'language', fallback: 'none' })
+    return names.of(code) ?? siteName
+  } catch {
+    return siteName
+  }
+}
+
+/** Leaving out a known code is a type error. */
+const errorTexts: Record<ErrorCode, string | ((error: EngineError) => string)> = {
+  invalid_article_url: '올바른 작품 URL이 아닙니다.',
+  not_found: '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.',
+  access_denied: '사이트에서 접근을 거부했습니다.',
+  rate_limited: ({ retryAfterSeconds }) =>
+    retryAfterSeconds
+      ? `서버 요청 제한에 도달했습니다. 약 ${retryAfterSeconds}초 후 다시 다운로드할 수 있습니다.`
+      : '서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.',
+  http_error: ({ status }) =>
+    status
+      ? `서버에서 오류 응답을 반환했습니다. (HTTP ${status})`
+      : '서버에서 오류 응답을 반환했습니다.',
+  network_error: '네트워크 연결 또는 시간 초과로 서버와 통신하지 못했습니다.',
+  challenge_required:
+    '보안 인증을 갱신한 뒤에도 사이트 인증 요청이 계속되어 중단되었습니다.',
+  clearance_rejected: '보안 인증이 취소되어 다운로드를 진행할 수 없습니다.',
+  clearance_unavailable: '이 환경에서는 보안 인증을 진행할 수 없습니다.',
+  connection_reset_exhausted:
+    '서버 연결이 반복적으로 재설정되어 접속하지 못했습니다. 네트워크 환경이나 프록시 설정의 영향일 수 있습니다.',
+  unexpected_content:
+    '서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.',
+  site_layout_changed:
+    '사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.',
+  io_error:
+    '파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+  configuration_error:
+    '앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.',
+  internal_error: '앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.',
+}
+
+/** Korean message for an engine error, or `fallback` for a code unknown here. */
+export function errorText(error: EngineError | null, fallback: string): string {
+  if (!error || !Object.hasOwn(errorTexts, error.code)) return fallback
+  const entry = errorTexts[error.code as ErrorCode]
+  return typeof entry === 'string' ? entry : entry(error)
+}
