@@ -94,7 +94,16 @@ export function App({ backend }: { backend: BackendAdapter }) {
         </main>
         {dragged && <DropOverlay content={dragged} />}
       </div>
-      {inSettings && <SettingsDialog backend={backend} onClose={() => setInSettings(false)} />}
+      {inSettings && (
+        <SettingsDialog
+          backend={backend}
+          onClose={() => setInSettings(false)}
+          onSaved={() => {
+            downloader.tell(text['sr.settingsSaved'])
+            setInSettings(false)
+          }}
+        />
+      )}
       {/* Outside the main window, so that it is never inert. */}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         <p key={downloader.announcement.id}>{downloader.announcement.text}</p>

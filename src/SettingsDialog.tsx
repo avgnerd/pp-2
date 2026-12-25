@@ -1,4 +1,12 @@
-import { type MouseEvent, type ReactNode, useEffect, useEffectEvent, useLayoutEffect, useRef } from 'react'
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+} from 'react'
 import type { BackendAdapter } from './backend'
 import { primaryButton, secondaryButton } from './buttons'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
@@ -16,22 +24,29 @@ import { type FocusTarget, type SettingsEditor, useSettings } from './useSetting
 export function SettingsDialog({
   backend,
   onClose,
+  onSaved,
 }: {
   backend: BackendAdapter
   onClose(): void
+  /** Closes as well, after a successful save. */
+  onSaved(): void
 }) {
-  const settings = useSettings(backend, { onClose })
-  const { phase, focus } = settings
+  const settings = useSettings(backend, { onClose, onSaved })
+  const { phase, focus, busy } = settings
   const dialog = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
-    const target = dialog.current!
-    if (focus.target === 'dialog') target.focus()
-    else target.querySelector<HTMLElement>(`#${focusIds[focus.target]}`)!.focus()
+    if (focus.target === 'dialog') return dialog.current!.focus()
+    const target = dialog.current!.querySelector<HTMLElement>(`#${focusIds[focus.target]}`)!
+    target.focus()
+    if (focus.caretAtEnd && target instanceof HTMLInputElement) {
+      target.setSelectionRange(target.value.length, target.value.length)
+      target.scrollLeft = target.scrollWidth
+    }
   }, [focus])
 
   // On the window, because a click can take the focus out of the dialog.
-  const handleKey = useEffectEvent((event: KeyboardEvent) => {
+  const handleKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
     if (isComposing(event)) return
     if (event.key === 'Escape') settings.dismiss()
   })
@@ -58,6 +73,7 @@ export function SettingsDialog({
             type="button"
             aria-label={text['settings.closeAria']}
             title={text['settings.closeAria']}
+            disabled={busy}
             onClick={settings.dismiss}
             className="flex size-7 shrink-0 items-center justify-center rounded-md text-secondary hover:bg-hover disabled:pointer-events-none disabled:text-disabled-text"
           >
@@ -80,13 +96,20 @@ export function SettingsDialog({
         <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-divider bg-subtle px-4 py-3">
           <button
             type="button"
+            disabled={busy}
             onClick={settings.dismiss}
             className={`${secondaryButton} min-w-[76px]`}
           >
             {text['settings.cancel']}
           </button>
-          <button type="submit" form="settings-form" disabled className={`${primaryButton} min-w-[88px]`}>
-            {text['settings.save']}
+          <button
+            type="submit"
+            form="settings-form"
+            disabled={!settings.canSave}
+            className={`${primaryButton} min-w-[88px]`}
+          >
+            {phase === 'saving' && <span aria-hidden="true" className="spinner" />}
+            {phase === 'saving' ? text['settings.saving'] : text['settings.save']}
           </button>
         </footer>
       </div>
@@ -97,6 +120,7 @@ export function SettingsDialog({
 const focusIds: Record<Exclude<FocusTarget, 'dialog'>, string> = {
   retry: 'settings-retry',
   downloadRoot: 'settings-download-root-input',
+  browse: 'settings-download-root-browse',
 }
 
 /** Dims the main window. A press counts only if it also began here. */
@@ -127,7 +151,7 @@ function LoadError({ settings }: { settings: SettingsEditor }) {
   return (
     <div className="flex flex-col items-center gap-4">
       <div className="w-full">
-        <Callout settings={settings} />
+        <Callout id="settings-load-error" settings={settings} />
       </div>
       <button
         id="settings-retry"
@@ -144,45 +168,81 @@ function LoadError({ settings }: { settings: SettingsEditor }) {
 
 /** Later settings about saving go into this group, others into groups beside it. */
 function StorageGroup({ settings }: { settings: SettingsEditor }) {
+  const { downloadRoot, busy, failure, refused } = settings
+
+  function handleKey(event: KeyboardEvent) {
+    if (event.key !== 'Enter' || isComposing(event.nativeEvent)) return
+    event.preventDefault()
+    settings.save()
+  }
+
   return (
     <section aria-labelledby="settings-group-storage">
       <h3 id="settings-group-storage" className="mb-3 text-row-title">
         {text['settings.group.storage']}
       </h3>
-      <form id="settings-form" noValidate>
+      <form
+        id="settings-form"
+        noValidate
+        aria-busy={busy}
+        onSubmit={(event) => {
+          event.preventDefault()
+          settings.save()
+        }}
+      >
         <label
           htmlFor="settings-download-root-input"
           className="mb-1.5 block w-fit text-meta font-medium text-secondary"
         >
           {text['settings.downloadRoot.label']}
         </label>
-        <input
-          id="settings-download-root-input"
-          type="text"
-          dir="ltr"
-          spellCheck={false}
-          autoComplete="off"
-          autoCapitalize="off"
-          title={settings.downloadRoot}
-          aria-describedby="settings-download-root-help"
-          value={settings.downloadRoot}
-          readOnly
-          className="h-9 min-w-0 flex-1 rounded-md border border-control bg-card px-[11px] font-mono text-body text-primary read-only:text-secondary aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px]"
-        />
+        <div className="flex items-center gap-2">
+          <input
+            id="settings-download-root-input"
+            type="text"
+            dir="ltr"
+            spellCheck={false}
+            autoComplete="off"
+            autoCapitalize="off"
+            title={downloadRoot}
+            aria-invalid={refused || undefined}
+            aria-describedby={`${failure ? 'settings-download-root-error ' : ''}settings-download-root-help`}
+            value={downloadRoot}
+            readOnly={busy}
+            onChange={(event) => settings.edit(event.target.value)}
+            onKeyDown={handleKey}
+            className="h-9 min-w-0 flex-1 rounded-md border border-control bg-card px-[11px] font-mono text-body text-primary read-only:text-secondary aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px]"
+          />
+          <button
+            id="settings-download-root-browse"
+            type="button"
+            disabled={busy}
+            onClick={settings.pickFolder}
+            className={`${secondaryButton} min-w-[92px]`}
+          >
+            {text['settings.downloadRoot.browse']}
+          </button>
+        </div>
         <p id="settings-download-root-help" className="mt-1.5 text-meta text-secondary">
           {text['settings.downloadRoot.scopeHelp']}
         </p>
+        {failure && (
+          <div className="mt-2">
+            <Callout id="settings-download-root-error" settings={settings} />
+          </div>
+        )}
       </form>
     </section>
   )
 }
 
-function Callout({ settings }: { settings: SettingsEditor }) {
+/** What went wrong. `id` is that of the Korean message. */
+function Callout({ id, settings }: { id: string; settings: SettingsEditor }) {
   const { message, path, technicalDetail } = settings.failure as Failure
   return (
     <div className="callout space-y-0.5 rounded-sm py-2 pr-2.5 text-meta text-secondary">
       {/* Only the Korean message is announced, not the English detail. */}
-      <p key={settings.failureId} role="alert" className="font-medium text-failed-text">
+      <p key={settings.failureId} id={id} role="alert" className="font-medium text-failed-text">
         {message}
       </p>
       {path && <ProblemPath path={path} />}
