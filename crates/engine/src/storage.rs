@@ -7,8 +7,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
+use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
+use crate::model::{ArticleMetadata, DownloadJob, JobProgress, JobStatus};
 
 /// Name of the SQLite database file created directly under the data root.
 pub const DATABASE_FILE_NAME: &str = "hentaipaw.db";
@@ -355,6 +357,303 @@ CREATE TABLE completed_history (
     completed_at TEXT NOT NULL
 );
 "#;
+
+/// One persisted Download Job together with the download root captured when it
+/// was created.
+pub(crate) struct LoadedJob {
+    pub(crate) job: DownloadJob,
+    pub(crate) download_root: PathBuf,
+}
+
+struct RawJobRow {
+    id: String,
+    article_id: i64,
+    source_url: String,
+    status: String,
+    progress_completed: i64,
+    progress_total: Option<i64>,
+    metadata_json: Option<String>,
+    output_folder: Option<String>,
+    error_json: Option<String>,
+    download_root: String,
+}
+
+fn status_as_str(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Queued => "queued",
+        JobStatus::Resolving => "resolving",
+        JobStatus::Downloading => "downloading",
+        JobStatus::Completed => "completed",
+        JobStatus::Failed => "failed",
+    }
+}
+
+fn parse_status(raw: &str) -> Option<JobStatus> {
+    match raw {
+        "queued" => Some(JobStatus::Queued),
+        "resolving" => Some(JobStatus::Resolving),
+        "downloading" => Some(JobStatus::Downloading),
+        "completed" => Some(JobStatus::Completed),
+        "failed" => Some(JobStatus::Failed),
+        _ => None,
+    }
+}
+
+fn corrupt_job_error(db_path: &Path, job_id: &str, detail: impl std::fmt::Display) -> EngineError {
+    storage_error(format!(
+        "The stored Download Job {job_id} in {} could not be read: {detail}",
+        db_path.display()
+    ))
+    .with_path(db_path.to_string_lossy())
+}
+
+/// Load every Download Job in submission order and reset jobs that were not
+/// terminal to `queued` with zero progress.
+///
+/// The reset is committed in one transaction before the caller can publish the
+/// startup snapshot. Metadata and the captured output folder are retained so
+/// the restored list still shows what was in flight; Slide progress is not
+/// durable.
+pub(crate) fn load_and_recover_jobs(
+    conn: &mut Connection,
+    db_path: &Path,
+) -> Result<Vec<LoadedJob>, EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin recovering Download Jobs in", error))?;
+    let mut loaded = load_jobs(&transaction, db_path)?;
+    for loaded_job in &mut loaded {
+        if !loaded_job.job.status.is_terminal() {
+            loaded_job.job.status = JobStatus::Queued;
+            loaded_job.job.progress = JobProgress::default();
+            loaded_job.job.error = None;
+            update_job_row(&transaction, db_path, &loaded_job.job)?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit recovery of", error))?;
+    Ok(loaded)
+}
+
+pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJob>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, article_id, source_url, status, progress_completed, progress_total,
+                    metadata_json, output_folder, error_json, download_root
+             FROM jobs ORDER BY seq",
+        )
+        .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(RawJobRow {
+                id: row.get(0)?,
+                article_id: row.get(1)?,
+                source_url: row.get(2)?,
+                status: row.get(3)?,
+                progress_completed: row.get(4)?,
+                progress_total: row.get(5)?,
+                metadata_json: row.get(6)?,
+                output_folder: row.get(7)?,
+                error_json: row.get(8)?,
+                download_root: row.get(9)?,
+            })
+        })
+        .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
+    let mut loaded = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|error| path_error(db_path, "read a Download Job from", error))?;
+        loaded.push(decode_loaded_job(db_path, raw)?);
+    }
+    Ok(loaded)
+}
+
+fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, EngineError> {
+    let article_id = u64::try_from(raw.article_id)
+        .map_err(|_| corrupt_job_error(db_path, &raw.id, "the Article id is negative"))?;
+    let progress_completed = u32::try_from(raw.progress_completed)
+        .map_err(|_| corrupt_job_error(db_path, &raw.id, "the completed Slide count is invalid"))?;
+    let progress_total = raw
+        .progress_total
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| corrupt_job_error(db_path, &raw.id, "the total Slide count is invalid"))?;
+    let source_url = Url::parse(&raw.source_url).map_err(|error| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            format!("the source URL is invalid: {error}"),
+        )
+    })?;
+    let status = parse_status(&raw.status).ok_or_else(|| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            format!("the status {:?} is unknown", raw.status),
+        )
+    })?;
+    let metadata = raw
+        .metadata_json
+        .as_deref()
+        .map(serde_json::from_str::<ArticleMetadata>)
+        .transpose()
+        .map_err(|error| {
+            corrupt_job_error(
+                db_path,
+                &raw.id,
+                format!("the metadata is invalid: {error}"),
+            )
+        })?;
+    let error = raw
+        .error_json
+        .as_deref()
+        .map(serde_json::from_str::<EngineError>)
+        .transpose()
+        .map_err(|error| {
+            corrupt_job_error(
+                db_path,
+                &raw.id,
+                format!("the error detail is invalid: {error}"),
+            )
+        })?;
+    Ok(LoadedJob {
+        job: DownloadJob {
+            id: raw.id,
+            article_id,
+            source_url,
+            status,
+            progress: JobProgress {
+                completed: progress_completed,
+                total: progress_total,
+            },
+            metadata,
+            output_folder: raw.output_folder.map(PathBuf::from),
+            error,
+        },
+        download_root: PathBuf::from(raw.download_root),
+    })
+}
+
+/// Insert one queued Download Job and assign its restart-safe id from SQLite's
+/// AUTOINCREMENT sequence, which is never reused even if job rows are later
+/// deleted.
+pub(crate) fn insert_job(
+    conn: &mut Connection,
+    db_path: &Path,
+    article_id: u64,
+    source_url: &Url,
+    download_root: &Path,
+) -> Result<(DownloadJob, PathBuf), EngineError> {
+    let article_id_sql = i64::try_from(article_id).map_err(|_| {
+        storage_error(format!(
+            "Article id {article_id} is too large to store in SQLite."
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let download_root_sql = download_root.to_string_lossy().into_owned();
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving a Download Job in", error))?;
+    transaction
+        .execute(
+            "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                               progress_total, metadata_json, output_folder, error_json,
+                               download_root)
+             VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4)",
+            rusqlite::params![
+                article_id_sql,
+                source_url.as_str(),
+                status_as_str(JobStatus::Queued),
+                download_root_sql
+            ],
+        )
+        .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
+    let sequence = transaction.last_insert_rowid();
+    let id = format!("job-{sequence}");
+    transaction
+        .execute(
+            "UPDATE jobs SET id = ?1 WHERE seq = ?2",
+            rusqlite::params![id, sequence],
+        )
+        .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit a Download Job to", error))?;
+    let job = DownloadJob {
+        id,
+        article_id,
+        source_url: source_url.clone(),
+        status: JobStatus::Queued,
+        progress: JobProgress::default(),
+        metadata: None,
+        output_folder: None,
+        error: None,
+    };
+    Ok((job, download_root.to_path_buf()))
+}
+
+/// Persist every mutable field of a Download Job. `download_root` is immutable
+/// after creation and is intentionally not updated here.
+pub(crate) fn update_job_row(
+    conn: &Connection,
+    db_path: &Path,
+    job: &DownloadJob,
+) -> Result<(), EngineError> {
+    let metadata_json = job
+        .metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| {
+            storage_error(format!(
+                "Could not serialize Article metadata for Download Job {}: {error}",
+                job.id
+            ))
+            .with_path(db_path.to_string_lossy())
+        })?;
+    let error_json = job
+        .error
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| {
+            storage_error(format!(
+                "Could not serialize the error for Download Job {}: {error}",
+                job.id
+            ))
+            .with_path(db_path.to_string_lossy())
+        })?;
+    let output_folder = job
+        .output_folder
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let changed = conn
+        .execute(
+            "UPDATE jobs
+             SET status = ?1, progress_completed = ?2, progress_total = ?3,
+                 metadata_json = ?4, output_folder = ?5, error_json = ?6
+             WHERE id = ?7",
+            rusqlite::params![
+                status_as_str(job.status),
+                i64::from(job.progress.completed),
+                job.progress.total.map(i64::from),
+                metadata_json,
+                output_folder,
+                error_json,
+                job.id
+            ],
+        )
+        .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
+    if changed != 1 {
+        return Err(storage_error(format!(
+            "Download Job {} was not found in the database at {}.",
+            job.id,
+            db_path.display()
+        ))
+        .with_path(db_path.to_string_lossy()));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

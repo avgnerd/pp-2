@@ -1,0 +1,548 @@
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+use crate::support::{wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP};
+use hentaipaw_engine::{
+    ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus,
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn wait_for_job<F>(engine: &DownloaderEngine, job_id: &str, mut predicate: F) -> DownloadJob
+where
+    F: FnMut(&DownloadJob) -> bool,
+{
+    let mut receiver = engine.subscribe();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let snapshot = receiver.borrow_and_update().clone();
+        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
+            if predicate(job) {
+                return job.clone();
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for Download Job {job_id} to match"
+        );
+        tokio::time::timeout(remaining, receiver.changed())
+            .await
+            .expect("timed out waiting for a snapshot")
+            .expect("snapshot channel closed");
+    }
+}
+
+async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if harness.site.request_paths().iter().any(|seen| seen == path) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the fixture server to receive {path}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Publishes a one-slide Article served entirely from the local fixture server.
+fn publish_one_slide(harness: &DurableHarness, article_id: u64, title: &str) {
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(article_id);
+    article.title = title.to_string();
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness.site.publish(&article);
+}
+
+fn assert_saved_one_slide(harness: &DurableHarness, job: &DownloadJob) {
+    let folder = job
+        .output_folder
+        .clone()
+        .expect("completed job output folder");
+    assert_eq!(
+        std::fs::read(folder.join("001.webp")).expect("read saved Slide"),
+        VALID_WEBP
+    );
+    assert_eq!(
+        folder,
+        harness
+            .default_download_root
+            .join(job.article_id.to_string())
+    );
+}
+
+#[tokio::test]
+async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+
+    let completed_id = 9_300_001;
+    let completed_slides = (1..=2)
+        .map(|number| format!("/cdn/{completed_id}/{number}.webp"))
+        .collect::<Vec<_>>();
+    for path in &completed_slides {
+        harness
+            .site
+            .serve(path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    }
+    let mut completed_article = TestArticle::new(completed_id);
+    completed_article.title = "Persisted Completed Article".to_string();
+    completed_article.slide_urls = completed_slides
+        .iter()
+        .map(|path| harness.site.url(path))
+        .collect();
+    harness.site.publish(&completed_article);
+
+    let first = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{completed_id}")))
+        .await
+        .expect("submit completed Article");
+    let first_job = wait_for_terminal(harness.engine(), &first.id).await;
+    assert_eq!(
+        first_job.status,
+        JobStatus::Completed,
+        "{:?}",
+        first_job.error
+    );
+    assert_eq!(first_job.id, "job-1");
+
+    let failed_id = 9_300_002;
+    let failed_slides = (1..=2)
+        .map(|number| format!("/cdn/{failed_id}/{number}.webp"))
+        .collect::<Vec<_>>();
+    harness
+        .site
+        .serve(&failed_slides[0], TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness
+        .site
+        .serve(&failed_slides[1], TestResponse::status(500));
+    let mut failed_article = TestArticle::new(failed_id);
+    failed_article.title = "Persisted Failed Article".to_string();
+    failed_article.slide_urls = failed_slides
+        .iter()
+        .map(|path| harness.site.url(path))
+        .collect();
+    harness.site.publish(&failed_article);
+
+    let second = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{failed_id}")))
+        .await
+        .expect("submit failing Article");
+    let second_job = wait_for_terminal(harness.engine(), &second.id).await;
+    assert_eq!(second_job.status, JobStatus::Failed);
+    assert_eq!(second_job.id, "job-2");
+
+    let before = harness.engine().snapshot();
+    assert_eq!(before.jobs.len(), 2);
+    assert_eq!(before.jobs[0].id, "job-1");
+    assert_eq!(before.jobs[1].id, "job-2");
+    assert_eq!(before.jobs[0].status, JobStatus::Completed);
+    assert_eq!(before.jobs[1].status, JobStatus::Failed);
+    assert!(before.jobs[0].metadata.is_some());
+    assert!(before.jobs[1].metadata.is_some());
+    assert!(before.jobs[0].output_folder.is_some());
+    assert!(before.jobs[1].output_folder.is_some());
+    assert!(before.jobs[0].error.is_none());
+    assert_eq!(
+        before.jobs[1].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::HttpError)
+    );
+    assert_eq!(
+        before.jobs[1].progress,
+        JobProgress {
+            completed: 1,
+            total: Some(2)
+        }
+    );
+    let requests_before_restart = harness.site.request_paths().len();
+
+    harness.reopen().await;
+
+    let restored = harness.engine().snapshot();
+    assert_eq!(
+        restored.jobs, before.jobs,
+        "order, status, metadata, output folder, progress and error must survive a restart"
+    );
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_restart,
+        "completed and failed Download Jobs must not restart"
+    );
+    let folder = restored.jobs[0]
+        .output_folder
+        .as_ref()
+        .expect("completed output folder");
+    assert!(folder.join("001.webp").is_file());
+    assert!(folder.join("002.webp").is_file());
+}
+
+#[tokio::test]
+async fn a_queued_job_survives_restart_and_starts_automatically() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_300_010;
+    publish_one_slide(&harness, article_id, "Interrupted While Queued");
+
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    assert_eq!(submitted.status, JobStatus::Queued);
+    assert_eq!(
+        submitted.progress,
+        JobProgress {
+            completed: 0,
+            total: None
+        }
+    );
+
+    // On the current-thread runtime the spawned worker has not been polled yet,
+    // so closing now persists the job in its initial queued state.
+    harness.close().await;
+    assert!(
+        harness.site.request_paths().is_empty(),
+        "the queued job must not have started before the restart"
+    );
+
+    harness.open().await;
+    let initial = harness.engine().snapshot();
+    assert_eq!(initial.jobs.len(), 1);
+    let job = &initial.jobs[0];
+    assert_eq!(job.id, submitted.id);
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(job.progress, JobProgress::default());
+    assert_eq!(job.metadata, None);
+    assert_eq!(job.output_folder, None);
+    assert_eq!(job.error, None);
+
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.id, submitted.id);
+    assert_eq!(
+        completed.progress,
+        JobProgress {
+            completed: 1,
+            total: Some(1)
+        }
+    );
+    assert_saved_one_slide(&harness, &completed);
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == format!("/articles/{article_id}"))
+            .count(),
+        1,
+        "the recovered job should start once, automatically, without a new submission"
+    );
+}
+
+#[tokio::test]
+async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_automatically() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_300_011;
+    publish_one_slide(&harness, article_id, "Interrupted While Resolving");
+    let article_path = format!("/articles/{article_id}");
+    let gate = harness.site.hold_response(&article_path);
+
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&article_path))
+        .await
+        .expect("submit Article URL");
+    let resolving = wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Resolving
+    })
+    .await;
+    assert_eq!(resolving.metadata, None);
+    assert_eq!(resolving.output_folder, None);
+    wait_for_site_request(&harness, &article_path).await;
+
+    harness.close().await;
+    harness.open().await;
+
+    let initial = harness.engine().snapshot();
+    assert_eq!(initial.jobs.len(), 1);
+    let job = &initial.jobs[0];
+    assert_eq!(job.id, submitted.id);
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(job.progress, JobProgress::default());
+    assert_eq!(job.metadata, None);
+    assert_eq!(job.output_folder, None);
+    assert_eq!(job.error, None);
+
+    gate.release();
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.id, submitted.id);
+    assert_saved_one_slide(&harness, &completed);
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == article_path)
+            .count(),
+        2,
+        "a resolving job must resolve again after the restart"
+    );
+}
+
+#[tokio::test]
+async fn a_downloading_job_returns_to_queued_with_zero_progress_and_restarts_automatically() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_300_012;
+    let slide_paths = (1..=3)
+        .map(|number| format!("/cdn/{article_id}/{number}.webp"))
+        .collect::<Vec<_>>();
+    for path in &slide_paths {
+        harness
+            .site
+            .serve(path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    }
+    let mut article = TestArticle::new(article_id);
+    article.title = "Interrupted While Downloading".to_string();
+    article.slide_urls = slide_paths
+        .iter()
+        .map(|path| harness.site.url(path))
+        .collect();
+    harness.site.publish(&article);
+    let gate = harness.site.hold_response(&slide_paths[1]);
+
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let partial = wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed: 1,
+                    total: Some(3),
+                }
+    })
+    .await;
+    assert!(partial.metadata.is_some());
+    assert!(partial.output_folder.is_some());
+    let old_folder = partial.output_folder.clone().expect("output folder");
+    assert!(old_folder.join("001.webp").is_file());
+
+    harness.close().await;
+    harness.open().await;
+
+    let initial = harness.engine().snapshot();
+    assert_eq!(initial.jobs.len(), 1);
+    let job = &initial.jobs[0];
+    assert_eq!(job.id, submitted.id);
+    assert_eq!(
+        job.status,
+        JobStatus::Queued,
+        "a job interrupted while downloading must return to queued"
+    );
+    assert_eq!(
+        job.progress,
+        JobProgress {
+            completed: 0,
+            total: None
+        },
+        "per-Slide progress is not durable and must reset to zero"
+    );
+    assert_eq!(job.metadata, partial.metadata);
+    assert_eq!(job.output_folder, Some(old_folder.clone()));
+    assert_eq!(job.error, None);
+
+    gate.release();
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.id, submitted.id);
+    assert_eq!(
+        completed.progress,
+        JobProgress {
+            completed: 3,
+            total: Some(3)
+        }
+    );
+    assert_eq!(completed.metadata, partial.metadata);
+    let folder = completed.output_folder.expect("output folder");
+    assert_eq!(folder, old_folder);
+    for (index, name) in ["001.webp", "002.webp", "003.webp"].iter().enumerate() {
+        assert_eq!(
+            std::fs::read(folder.join(name)).expect("read re-downloaded Slide"),
+            VALID_WEBP,
+            "Slide {} must be downloaded again after the restart",
+            index + 1
+        );
+    }
+    let article_path = format!("/articles/{article_id}");
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == article_path)
+            .count(),
+        2,
+        "the interrupted job must re-run automatically after the restart"
+    );
+    assert_eq!(
+        harness.engine().snapshot().jobs.len(),
+        1,
+        "restarting must not duplicate the Download Job"
+    );
+}
+
+#[tokio::test]
+async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+
+    let first_id = 9_300_020;
+    publish_one_slide(&harness, first_id, "First ID");
+    let first = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{first_id}")))
+        .await
+        .expect("submit first Article");
+    assert_eq!(first.id, "job-1");
+    assert_eq!(
+        wait_for_terminal(harness.engine(), &first.id).await.status,
+        JobStatus::Completed
+    );
+
+    harness.reopen().await;
+    assert_eq!(harness.engine().snapshot().jobs[0].id, "job-1");
+
+    let second_id = 9_300_021;
+    publish_one_slide(&harness, second_id, "Second ID");
+    let second = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{second_id}")))
+        .await
+        .expect("submit second Article");
+    assert_eq!(second.id, "job-2");
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        wait_for_terminal(harness.engine(), &second.id).await.status,
+        JobStatus::Completed
+    );
+
+    harness.close().await;
+    // Simulate a future "Clear Completed List": remove every visible job row
+    // while the database and its AUTOINCREMENT sequence stay in place.
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute("DELETE FROM jobs", [])
+            .expect("remove visible jobs");
+    }
+    harness.open().await;
+    assert!(harness.engine().snapshot().jobs.is_empty());
+
+    let third_id = 9_300_022;
+    publish_one_slide(&harness, third_id, "Third ID");
+    let third = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{third_id}")))
+        .await
+        .expect("submit third Article");
+    assert_ne!(third.id, first.id);
+    assert_ne!(third.id, second.id);
+    assert_eq!(third.id, "job-3");
+    assert_eq!(
+        wait_for_terminal(harness.engine(), &third.id).await.status,
+        JobStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn a_job_is_not_published_when_the_database_insert_fails() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_300_030;
+    publish_one_slide(&harness, article_id, "Blocked Insert");
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse_job_insert BEFORE INSERT ON jobs
+                 BEGIN SELECT RAISE(ABORT, 'job insert blocked'); END;",
+            )
+            .expect("install failing insert trigger");
+    }
+
+    let error = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect_err("a failed insert must reject the submission");
+    assert_eq!(error.code, ErrorCode::StorageError);
+    assert_eq!(
+        error.path.as_deref(),
+        Some(harness.database_path().to_string_lossy().as_ref())
+    );
+    assert!(
+        error.message.contains("job insert blocked"),
+        "the SQLite failure should be explained: {}",
+        error.message
+    );
+    assert!(
+        harness.engine().snapshot().jobs.is_empty(),
+        "a job must not be published before its row commits"
+    );
+    assert!(
+        harness.site.request_paths().is_empty(),
+        "no worker may start for an unpersisted job"
+    );
+    assert_eq!(harness.engine().snapshot().revision, 0);
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch("DROP TRIGGER refuse_job_insert;")
+            .expect("drop failing insert trigger");
+    }
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submission works once the database accepts writes again");
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(harness.engine().snapshot().jobs.len(), 1);
+    harness.reopen().await;
+    assert_eq!(harness.engine().snapshot().jobs.len(), 1);
+    assert_eq!(harness.engine().snapshot().jobs[0].id, submitted.id);
+}

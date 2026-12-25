@@ -1,21 +1,26 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
 use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus};
+use crate::storage::{self, Database, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
 
 /// Configuration injected into [`DownloaderEngine`].
 ///
 /// `site_base_url` is the origin that serves Article and viewer documents.
-/// `download_root` is the folder **Download Jobs** save into; tests inject a
-/// temporary directory so they never write under the user's Downloads folder.
+/// `download_root` is the default folder **Download Jobs** save into until the
+/// user saves a different download root in Settings. Tests inject a temporary
+/// directory so they never write under the user's Downloads folder.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     site_base_url: Url,
@@ -65,49 +70,107 @@ impl EngineConfig {
 ///
 /// It has exactly two injected ports: [`SiteTransport`] and [`ClearanceProvider`].
 /// Observations flow out through [`DownloaderEngine::snapshot`] and
-/// [`DownloaderEngine::subscribe`] rather than through a third port.
-#[derive(Clone)]
+/// [`DownloaderEngine::subscribe`] rather than through a third port. Durable
+/// state lives in the SQLite database under the data root passed to
+/// [`DownloaderEngine::open`].
 pub struct DownloaderEngine {
     inner: Arc<Inner>,
 }
 
+impl Clone for DownloaderEngine {
+    fn clone(&self) -> Self {
+        self.inner.handles.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for DownloaderEngine {
+    fn drop(&mut self) {
+        if self.inner.handles.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.begin_shutdown();
+        }
+    }
+}
+
 struct Inner {
     config: EngineConfig,
+    db: Arc<Database>,
     transport: Arc<dyn SiteTransport>,
     clearance: Arc<dyn ClearanceProvider>,
     state: Mutex<State>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    handles: AtomicUsize,
+    shutting_down: AtomicBool,
 }
 
 struct State {
     revision: u64,
-    next_job_number: u64,
     jobs: Vec<DownloadJob>,
+    /// Download root captured when each job was created. This is deliberately
+    /// not part of `DownloadJob`'s UI contract.
+    job_roots: HashMap<String, PathBuf>,
 }
 
 impl DownloaderEngine {
-    pub fn new(
+    /// Open (creating if needed) the durable store under `data_root`, restore
+    /// persisted state and start any Download Jobs that were not terminal when
+    /// the app last closed.
+    ///
+    /// Must be called from within a Tokio runtime. Blocking database and
+    /// validation work runs on blocking threads, never on Tokio workers.
+    pub async fn open(
         config: EngineConfig,
+        data_root: impl Into<PathBuf>,
         transport: Arc<dyn SiteTransport>,
         clearance: Arc<dyn ClearanceProvider>,
-    ) -> Self {
+    ) -> Result<Self, EngineError> {
+        let data_root = data_root.into();
+        let database_path = storage::database_path(&data_root);
+        let database = {
+            let data_root = data_root.clone();
+            tokio::task::spawn_blocking(move || Database::open(&data_root))
+                .await
+                .map_err(|error| join_error(&database_path, error))??
+        };
+        let database = Arc::new(database);
+        let load_path = database_path.clone();
+        let (loaded_jobs, job_roots) = {
+            let database = Arc::clone(&database);
+            tokio::task::spawn_blocking(move || load_startup_state(&database, &load_path))
+                .await
+                .map_err(|error| join_error(&database_path, error))??
+        };
+        let queued_ids = loaded_jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Queued)
+            .map(|job| job.id.clone())
+            .collect::<Vec<_>>();
         let (snapshot_tx, _initial_receiver) = watch::channel(EngineSnapshot {
             revision: 0,
-            jobs: Vec::new(),
+            jobs: loaded_jobs.clone(),
         });
-        Self {
-            inner: Arc::new(Inner {
-                config,
-                transport,
-                clearance,
-                state: Mutex::new(State {
-                    revision: 0,
-                    next_job_number: 0,
-                    jobs: Vec::new(),
-                }),
-                snapshot_tx,
+        let inner = Arc::new(Inner {
+            config,
+            db: database,
+            transport,
+            clearance,
+            state: Mutex::new(State {
+                revision: 0,
+                jobs: loaded_jobs,
+                job_roots,
             }),
+            snapshot_tx,
+            tasks: Mutex::new(Vec::new()),
+            handles: AtomicUsize::new(1),
+            shutting_down: AtomicBool::new(false),
+        });
+        for job_id in queued_ids {
+            inner.spawn_job(job_id);
         }
+        Ok(Self { inner })
     }
 
     /// Latest complete view of all **Download Jobs**.
@@ -124,7 +187,8 @@ impl DownloaderEngine {
     /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
     /// start resolving and downloading it in the background.
     ///
-    /// Rejected input is a structured [`EngineError`] with
+    /// The job row is committed before the job appears in a snapshot or is
+    /// returned. Rejected input is a structured [`EngineError`] with
     /// [`ErrorCode::InvalidArticleUrl`]. Must be called from within a Tokio runtime.
     pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
         let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
@@ -132,39 +196,112 @@ impl DownloaderEngine {
             .inner
             .article_url(article_id)
             .map_err(configuration_error)?;
-        let (job, job_id) = self.inner.create_job(article_id, source_url);
-        tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
+        let (job, job_id) = self.inner.create_job(article_id, source_url).await?;
+        self.inner.spawn_job(job_id);
         Ok(job)
+    }
+
+    /// Stop background Download Job workers and wait for database work they
+    /// already started to finish. Dropping the last engine handle aborts the
+    /// workers without waiting.
+    pub async fn shutdown(&self) {
+        self.inner.begin_shutdown();
+        let handles = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .lock()
+                .expect("engine tasks mutex poisoned");
+            std::mem::take(&mut *tasks)
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        // A task aborted while a blocking database write was in flight could
+        // still be running it. Taking the connection lock waits for that write
+        // to finish before the caller may reopen the same data root.
+        let database = Arc::clone(&self.inner.db);
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(database.lock());
+        })
+        .await;
     }
 }
 
 impl Inner {
-    fn create_job(&self, article_id: u64, source_url: Url) -> (DownloadJob, String) {
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
-        state.next_job_number += 1;
-        let job_id = format!("job-{}", state.next_job_number);
-        let job = DownloadJob {
-            id: job_id.clone(),
-            article_id,
-            source_url,
-            status: JobStatus::Queued,
-            progress: JobProgress::default(),
-            metadata: None,
-            output_folder: None,
-            error: None,
-        };
-        state.jobs.push(job.clone());
-        self.publish_locked(&mut state);
-        drop(state);
-        (job, job_id)
+    async fn create_job(
+        self: &Arc<Self>,
+        article_id: u64,
+        source_url: Url,
+    ) -> Result<(DownloadJob, String), EngineError> {
+        let database_path = self.db.path().to_path_buf();
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || inner.create_job_blocking(article_id, source_url))
+            .await
+            .map_err(|error| join_error(&database_path, error))?
     }
 
-    fn update_job<F: FnOnce(&mut DownloadJob)>(&self, job_id: &str, mutate: F) {
+    fn create_job_blocking(
+        &self,
+        article_id: u64,
+        source_url: Url,
+    ) -> Result<(DownloadJob, String), EngineError> {
+        let mut connection = self.db.lock();
+        let download_root = self.config.download_root().to_path_buf();
+        let (job, download_root) = storage::insert_job(
+            &mut connection,
+            self.db.path(),
+            article_id,
+            &source_url,
+            &download_root,
+        )?;
+        let job_id = job.id.clone();
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        state.job_roots.insert(job_id.clone(), download_root);
+        state.jobs.push(job.clone());
+        self.publish_locked(&mut state);
+        Ok((job, job_id))
+    }
+
+    async fn commit_job(self: &Arc<Self>, job: DownloadJob) -> Result<(), EngineError> {
+        let database_path = self.db.path().to_path_buf();
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || inner.commit_job_blocking(job))
+            .await
+            .map_err(|error| join_error(&database_path, error))?
+    }
+
+    /// Commit the job row first, then publish the new snapshot while the
+    /// connection lock still orders this commit after any earlier write.
+    fn commit_job_blocking(&self, job: DownloadJob) -> Result<(), EngineError> {
+        let connection = self.db.lock();
+        storage::update_job_row(&connection, self.db.path(), &job)?;
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(existing) = state.jobs.iter_mut().find(|existing| existing.id == job.id) else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {} disappeared while it was being saved.",
+                    job.id
+                ),
+            ));
+        };
+        *existing = job;
+        self.publish_locked(&mut state);
+        Ok(())
+    }
+
+    /// Per-Slide progress is intentionally memory-only: ticket #4 does not
+    /// persist partially downloaded work (#6 owns resumable Slides).
+    fn update_progress(&self, job_id: &str, completed: u32) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
             return;
         };
-        mutate(job);
+        job.progress.completed = completed;
         self.publish_locked(&mut state);
     }
 
@@ -190,6 +327,15 @@ impl Inner {
             .cloned()
     }
 
+    fn job_download_root(&self, job_id: &str) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .job_roots
+            .get(job_id)
+            .cloned()
+    }
+
     fn article_url(&self, article_id: u64) -> Result<Url, String> {
         self.config
             .site_base_url
@@ -209,6 +355,47 @@ impl Inner {
                 format!("Could not build the viewer URL from the configured site base URL: {error}")
             })
     }
+
+    fn spawn_job(self: &Arc<Self>, job_id: String) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let handle = tokio::spawn(run_job(Arc::clone(self), job_id));
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        for task in tasks.iter() {
+            task.abort();
+        }
+    }
+}
+
+fn load_startup_state(
+    database: &Database,
+    database_path: &Path,
+) -> Result<(Vec<DownloadJob>, HashMap<String, PathBuf>), EngineError> {
+    let mut connection = database.lock();
+    let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
+    let mut jobs = Vec::with_capacity(loaded.len());
+    let mut job_roots = HashMap::with_capacity(loaded.len());
+    for LoadedJob { job, download_root } in loaded {
+        job_roots.insert(job.id.clone(), download_root);
+        jobs.push(job);
+    }
+    Ok((jobs, job_roots))
+}
+
+fn join_error(path: &Path, error: tokio::task::JoinError) -> EngineError {
+    EngineError::new(
+        ErrorCode::StorageError,
+        format!("The database worker did not finish: {error}"),
+    )
+    .with_path(path.to_string_lossy())
 }
 
 fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {
@@ -261,26 +448,37 @@ fn invalid_article_url(message: impl Into<String>) -> EngineError {
 
 async fn run_job(inner: Arc<Inner>, job_id: String) {
     if let Err(error) = execute_job(&inner, &job_id).await {
-        inner.update_job(&job_id, |job| {
-            job.status = JobStatus::Failed;
-            job.error = Some(error);
-        });
+        let Some(mut job) = inner.job(&job_id) else {
+            return;
+        };
+        job.status = JobStatus::Failed;
+        job.error = Some(error);
+        if let Err(commit_error) = inner.commit_job(job).await {
+            eprintln!(
+                "HentaiPaw Downloader: could not persist the failed Download Job {job_id}: {commit_error}"
+            );
+        }
     }
 }
 
-async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
-    let Some(initial) = inner.job(job_id) else {
+async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError> {
+    let Some(mut current) = inner.job(job_id) else {
         return Err(EngineError::new(
             ErrorCode::InternalError,
             format!("Download Job {job_id} disappeared before it started."),
         ));
     };
-    let article_id = initial.article_id;
+    let article_id = current.article_id;
+    let download_root = inner.job_download_root(job_id).ok_or_else(|| {
+        EngineError::new(
+            ErrorCode::InternalError,
+            format!("Download Job {job_id} has no captured download root."),
+        )
+    })?;
 
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Resolving;
-        job.error = None;
-    });
+    current.status = JobStatus::Resolving;
+    current.error = None;
+    inner.commit_job(current.clone()).await?;
 
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
@@ -293,9 +491,8 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
     let article_html = decode_html(&article_response.bytes, "Article page")?;
     let metadata = parse_article_metadata(&article_html, article_id, &article_response.final_url)
         .map_err(site_layout_job_error)?;
-    inner.update_job(job_id, |job| {
-        job.metadata = Some(metadata);
-    });
+    current.metadata = Some(metadata);
+    inner.commit_job(current.clone()).await?;
 
     let viewer_url = inner.viewer_url(article_id).map_err(configuration_error)?;
     let viewer_response = fetch_with_clearance(
@@ -319,7 +516,7 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         )
     })?;
 
-    let folder = inner.config.download_root.join(article_id.to_string());
+    let folder = download_root.join(article_id.to_string());
     std::fs::create_dir_all(&folder).map_err(|error| {
         io_error(format!(
             "Could not create the output folder {}: {error}",
@@ -327,14 +524,13 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         ))
         .with_path(folder.to_string_lossy())
     })?;
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Downloading;
-        job.progress = JobProgress {
-            completed: 0,
-            total: Some(total),
-        };
-        job.output_folder = Some(folder.clone());
-    });
+    current.status = JobStatus::Downloading;
+    current.progress = JobProgress {
+        completed: 0,
+        total: Some(total),
+    };
+    current.output_folder = Some(folder.clone());
+    inner.commit_job(current.clone()).await?;
 
     for (index, (url, filename)) in slide_urls.iter().zip(filenames.iter()).enumerate() {
         let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -358,17 +554,15 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
             .with_slide_index(position)
         })?;
         let completed = position;
-        inner.update_job(job_id, |job| {
-            job.progress.completed = completed;
-        });
+        current.progress.completed = completed;
+        inner.update_progress(job_id, completed);
     }
 
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Completed;
-        job.progress.completed = total;
-        job.progress.total = Some(total);
-        job.error = None;
-    });
+    current.status = JobStatus::Completed;
+    current.progress.completed = total;
+    current.progress.total = Some(total);
+    current.error = None;
+    inner.commit_job(current).await?;
     Ok(())
 }
 

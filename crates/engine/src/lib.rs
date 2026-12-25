@@ -14,7 +14,6 @@ mod engine;
 mod error;
 mod language;
 mod model;
-#[allow(dead_code)] // Temporary until the engine opens the database (next slice).
 mod storage;
 mod text;
 mod transport;
