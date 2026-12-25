@@ -300,7 +300,7 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
     )
     .await?;
     let article_html = decode_html(&article_response.bytes, "Article page")?;
-    let metadata = parse_article_metadata(&article_html, article_id, &inner.config.site_base_url)
+    let metadata = parse_article_metadata(&article_html, article_id, &article_response.final_url)
         .map_err(site_layout_job_error)?;
     inner.update_job(job_id, |job| {
         job.metadata = Some(metadata);

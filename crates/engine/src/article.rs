@@ -10,7 +10,7 @@ use crate::text::collapse_whitespace;
 pub(crate) fn parse_article_metadata(
     html: &str,
     article_id: u64,
-    site_base_url: &Url,
+    document_url: &Url,
 ) -> Result<ArticleMetadata, SiteLayoutError> {
     let document = Html::parse_document(html);
 
@@ -30,7 +30,7 @@ pub(crate) fn parse_article_metadata(
         .map(str::trim)
         .filter(|src| !src.is_empty())
         .ok_or_else(|| SiteLayoutError::new("Article cover image was not found"))?;
-    let cover_url = site_base_url.join(cover_src).map_err(|error| {
+    let cover_url = document_url.join(cover_src).map_err(|error| {
         SiteLayoutError::new(format!(
             "Article cover URL {cover_src:?} is invalid: {error}"
         ))

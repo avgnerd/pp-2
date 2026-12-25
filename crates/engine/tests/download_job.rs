@@ -1491,3 +1491,42 @@ async fn normal_mode_follows_redirects_to_another_origin() {
         vec![article_path, viewer_path, slide_path]
     );
 }
+
+#[tokio::test]
+async fn resolves_a_relative_cover_against_the_article_final_url() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let article_site = TestSite::start().await;
+    let article_id = 9_180_001;
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    let mut article = TestArticle::new(article_id);
+    article.cover_url = "/covers/relative-cover.webp".to_string();
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness
+        .site
+        .serve_html(&viewer_path, article.viewer_html());
+    article_site.serve_html(&article_path, article.article_html());
+    harness.site.serve(
+        &article_path,
+        TestResponse::status(302).with_header("location", &article_site.url(&article_path)),
+    );
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&article_path))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    let metadata = job.metadata.expect("metadata");
+    assert_eq!(
+        metadata.cover_url.as_str(),
+        article_site.url("/covers/relative-cover.webp"),
+        "a relative cover must resolve against the Article response's final URL, not the configured site origin"
+    );
+}
