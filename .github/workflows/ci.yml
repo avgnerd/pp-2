@@ -2,6 +2,9 @@ name: CI
 
 on:
   push:
+    branches:
+      - master
+      - 'integration/**'
   pull_request:
 
 permissions:
@@ -84,6 +87,40 @@ jobs:
 
       - name: Smoke test the built executable
         run: ./scripts/smoke-run.ps1
+
+      - name: Install NSIS package silently into a temporary directory
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'hentaipaw-install'
+          if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force }
+          $installer = Get-ChildItem -Path target/release/bundle/nsis -Filter '*-setup.exe' -File | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer was not found' }
+          $process = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Silent NSIS install failed with exit code $($process.ExitCode)" }
+          $installedExe = Join-Path $installDir 'hentaipaw-downloader.exe'
+          if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) { throw "Installed executable not found: $installedExe" }
+          Write-Host "Installed to $installDir ($((Get-Item -LiteralPath $installedExe).Length) bytes)"
+
+      - name: Smoke test the installed executable
+        run: |
+          $installedExe = Join-Path $env:RUNNER_TEMP 'hentaipaw-install\hentaipaw-downloader.exe'
+          ./scripts/smoke-run.ps1 -ExePath $installedExe
+
+      - name: Uninstall NSIS package
+        if: always()
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'hentaipaw-install'
+          $uninstaller = Join-Path $installDir 'uninstall.exe'
+          if (-not (Test-Path -LiteralPath $uninstaller)) {
+            Write-Host "No uninstaller at $uninstaller; nothing to remove"
+            exit 0
+          }
+          $process = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Silent NSIS uninstall failed with exit code $($process.ExitCode)" }
+          $installedExe = Join-Path $installDir 'hentaipaw-downloader.exe'
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path -LiteralPath $installedExe) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path -LiteralPath $installedExe) { throw "Silent uninstall did not remove $installedExe" }
+          Write-Host "Uninstalled from $installDir"
 
       - name: Upload NSIS installer
         uses: actions/upload-artifact@v7

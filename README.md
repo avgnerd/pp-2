@@ -107,6 +107,9 @@ the built executable with isolated child-process environment and verifies:
 - the app starts and its window (`HentaiPaw Downloader`) appears;
 - the data root is `<LOCALAPPDATA>\hentaipaw-downloader`, its WebView2 data
   directory is `<data root>\ui\EBWebView`, and the `.instance.lock` file exists;
+- an inherited `WEBVIEW2_USER_DATA_FOLDER` pointing at a conflicting directory
+  is neutralized at process start, so the conflicting profile is never created
+  and the profile stays under the data root;
 - a second instance on the same data root exits with code `2`
   (`EXIT_ALREADY_RUNNING`) in under 20 s and leaves the first window untouched;
 - an instance on a different data root starts alongside the first and both
@@ -126,13 +129,18 @@ Production defaults need no environment variables:
 | Variable | Default | Purpose / restriction |
 |---|---|---|
 | `LOCALAPPDATA` | Windows user setting | Standard per-user app data base; the data root is always `<LOCALAPPDATA>\hentaipaw-downloader`. Smoke sets it for the child so real app state and WebView2 profile are untouched. Must be absolute. |
-| `HENTAIPAW_SITE_BASE_URL` | `https://hentaipaw.com/` | **Smoke/dev only.** Points documents at the local fixture server. Only loopback `http(s)` origins are accepted (`127.0.0.1`, `::1`, `localhost`); remote values fail startup. |
+| `HENTAIPAW_SITE_BASE_URL` | `https://hentaipaw.com/` | **Smoke/dev only.** Points documents at the local fixture server. Only loopback `http(s)` origins are accepted (`127.0.0.1`, `::1`, `localhost`); remote values fail startup. While active, every request and every redirect hop must stay on a loopback host, so a Slide URL or redirect cannot leave the machine. Different loopback ports still work. |
 | `HENTAIPAW_DOWNLOAD_ROOT` | `<Downloads>\HentaiPaw Downloader` | **Smoke/dev only.** Injected download root; must be an absolute path inside the OS temp directory. Values outside temp or relative paths fail startup. |
 
 The overrides cannot redirect the released app to a remote site or an arbitrary
 directory; the production default remains `https://hentaipaw.com/` and the
 user's Downloads folder. `HENTAIPAW_DOWNLOAD_ROOT` and `HENTAIPAW_SITE_BASE_URL`
 are read only at startup.
+
+`WEBVIEW2_USER_DATA_FOLDER` is not an app setting: it is removed as the first
+action of `run()`, before any thread exists, because WebView2 would otherwise
+prefer it over the window's `data_directory` and move the profile outside the
+locked data root.
 
 ## Security posture
 
@@ -182,11 +190,14 @@ examples are locked by `crates/engine/tests/serialization_contract.rs`.
 Not implemented yet: persistence/SQLite/Settings, viewer-URL/intake
 normalization and deduplication, the full multi-chunk Flight decoder, retries /
 connection budgets / automatic clearance holds, the interactive verification
-window (production `ClearanceProvider` reports `Unavailable`), staging + CRC +
-magic-byte validation, `.cbz`, Metadata Sidecars, naming templates, Listings,
+window (production `ClearanceProvider` reports `Unavailable`), staging, CRC and
+full image-format validation (the walking skeleton only checks the leading
+signature), `.cbz`, Metadata Sidecars, naming templates, Listings,
 pause/cancel/open-folder, and the system tray.
 
 Downloads write directly to `<downloadRoot>\<articleId>\NNN.ext`; a failed job
 can leave partial files, and re-submitting the same Article overwrites that
-folder. CI on Windows runs the engine + shell tests, the frontend test suite
-once merged, the NSIS build and the launch smoke.
+folder. CI on Windows runs the engine + shell tests, the frontend test suite,
+the NSIS build, a smoke test of the raw executable, a silent per-user NSIS
+install into a temporary directory, the same smoke against the installed
+executable, and a silent uninstall.
