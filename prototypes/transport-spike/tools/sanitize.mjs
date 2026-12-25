@@ -18,9 +18,36 @@ for (const h of Object.values(src)) {
   for (const m of h.matchAll(/<h1 class="[^"]*text-2xl[^"]*">([^<]*)<\/h1><div id="article-tag/g)) name(m[1], i => `${samples[i % 4]} ${i}`);
   for (const m of h.matchAll(/href="\/(artists|groups|parodies|characters|tags)\/\d+"><div[^>]*>([^<]*)</g)) name(m[2], i => `sample ${m[1].replace(/ies$/, 'y').replace(/s$/, '')} ${i}`);
 }
+// Cards and localized taxonomy that exist only inside the Flight stream.
+const pushes = /self\.__next_f\.push\((\[1,"(?:[^"\\]|\\.)*"\])\)/g;
+const taxa = new Map(), spots = new Map();
+const walk = v => {
+  if (Array.isArray(v)) return v.forEach(walk);
+  if (!v || typeof v !== 'object') return;
+  for (const k of ['title', 'title_ja', 'title_zh', 'slug', 'alt']) if (typeof v[k] === 'string' && !UI.has(v[k])) name(v[k], i => k === 'slug' ? `sample-slug-${i}` : `${samples[i % 4]} ${i}`);
+  Object.values(v).forEach(walk);
+};
+const UI = new Set(JSON.parse(process.env.UI_WORDS ?? '[]'));
+for (const h of Object.values(src)) {
+  const b = Buffer.from([...h.matchAll(pushes)].map(m => JSON.parse(m[1])[1]).join(''));
+  for (let i = 0; i < b.length;) {
+    const c = b.indexOf(0x3a, i);
+    if (b[c + 1] === 0x54) { const k = b.indexOf(0x2c, c); i = k + 1 + parseInt(b.subarray(c + 2, k).toString(), 16); continue; }
+    let e = b.indexOf(0x0a, c); if (e < 0) e = b.length;
+    walk(JSON.parse(b.subarray(c + 1, e).toString().replace(/^[A-Z]+(?=[\[{"])/, ''))); i = e + 1;
+  }
+  for (const m of h.matchAll(/\/(artists|groups|parodies|characters|tags)\/(\d+)/g)) if (!taxa.has(m[2])) taxa.set(m[2], String(100001 + taxa.size));
+  for (const m of h.matchAll(/data-spots?(?:\\?":\\?"|=")([\d,]+)/g)) for (const d of m[1].split(',')) if (d && !spots.has(d)) spots.set(d, String(100001 + spots.size));
+}
 const order = [...names].sort((a, b) => b[0].length - a[0].length);
 const q = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const common = s => {
+  s = s.replace(/(\/(?:artists|groups|parodies|characters|tags)\/)(\d+)/g, (_, a, d) => a + taxa.get(d));
+  s = s.replace(/("id":)(\d+)(?=[,}])/g, (m, a, d) => taxa.has(d) ? a + taxa.get(d) : m).replace(/("new_id":)\d+/g, (_, a) => a + '100000').replace(/("count":)\d{4,}/g, (_, a) => a + '12345');
+  s = s.replace(/"(\d+)",(?=\{"href":"\/(?:artists|groups|parodies|characters|tags)\/)/g, (m, d) => `"${taxa.get(d) ?? d}",`);
+  s = s.replace(/(data-spots?(?:":"|="))([\d,]+)/g, (_, a, l) => a + l.split(',').map(d => spots.get(d) ?? d).join(','));
+  s = s.replace(/("(?:createdAt|updatedAt|publishedAt)":")[^"]*/g, (_, a) => a + '2026-01-01T00:00:00.000Z');
+  s = s.replace(/G-[A-Z0-9]{10}\b/g, 'G-0000000000').replace(/https:\/\/(?:www\.googletagmanager\.com|use\.fontawesome\.com|fonts\.googleapis\.com|fonts\.gstatic\.com)/g, 'https://assets.example');
   s = s.replace(/(?<![\dA-Za-z])\d{5,7}(?![\dA-Za-z])/g, d => ids.get(d) ?? d);
   s = s.replace(/\b[0-9a-f]{40}\b/g, h => hashes.get(h) ?? h);
   return s.replace(/ray=[0-9a-f]+/g, 'ray=0000000000000000').replace(/\/\/(?:api|vb)\.[a-z0-9]+\.com\/[\w./]+/g, '//ads.example/tag.js');
