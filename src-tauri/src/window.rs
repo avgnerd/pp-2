@@ -10,8 +10,8 @@ pub const MAIN_WINDOW_TITLE: &str = "HentaiPaw Downloader";
 pub fn build_main_window(app: &App, webview_data_dir: &Path) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
         .title(MAIN_WINDOW_TITLE)
-        .inner_size(960.0, 760.0)
-        .min_inner_size(720.0, 560.0)
+        .inner_size(860.0, 620.0)
+        .min_inner_size(560.0, 440.0)
         .center()
         .data_directory(webview_data_dir.to_path_buf())
         // HTML5 drop events (browser link drag-and-drop) need Tauri's native

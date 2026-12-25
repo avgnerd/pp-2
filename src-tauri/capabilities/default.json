@@ -1,14 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for the Rust-built main window: core defaults and event listening only.",
+  "description": "Capabilities for the Rust-built main window: only the event subscription used by the BackendAdapter. App commands are allowed by default.",
   "windows": ["main"],
-  "permissions": [
-    "core:app:default",
-    "core:event:default",
-    "core:path:default",
-    "core:resources:default",
-    "core:webview:default",
-    "core:window:default"
-  ]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }
