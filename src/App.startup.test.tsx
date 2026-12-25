@@ -90,4 +90,19 @@ describe('snapshots', () => {
     expect(rows()[0]).toHaveTextContent('확인 중')
     expect(rows()[0]).not.toHaveTextContent('대기 중')
   })
+
+  it('does not apply a revision a second time', async () => {
+    const backend = new MemoryBackend()
+    backend.addJob({ status: 'resolving' })
+    await start(backend)
+
+    // Same revision, other content: only a second application could show it.
+    const { revision, jobs } = backend.snapshot()
+    await settle(() =>
+      backend.deliver({ revision, jobs: jobs.map((job) => ({ ...job, status: 'queued' })) }),
+    )
+
+    expect(rows()[0]).toHaveTextContent('확인 중')
+    expect(rows()[0]).not.toHaveTextContent('대기 중')
+  })
 })

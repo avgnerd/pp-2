@@ -1,7 +1,7 @@
 import { screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadJob } from './backend'
-import { settle, start } from './test/app'
+import { listen, settle, start, urlInput } from './test/app'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
 beforeEach(() => {
@@ -11,7 +11,6 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const spoken = () => screen.getByRole('status').textContent
 const seconds = (count: number) => vi.advanceTimersByTime(count * 1000)
 
 /** Starts with one downloading job and collects everything that is announced. */
@@ -23,13 +22,9 @@ async function listenTo(progress: DownloadJob['progress']) {
     progress,
   })
   await start(backend)
-  const heard: string[] = []
-  const update = async (fields: Partial<DownloadJob>) => {
-    const before = screen.getByRole('status').firstChild
-    await settle(() => backend.updateJob(id, fields))
-    await settle(() => {})
-    if (screen.getByRole('status').firstChild !== before) heard.push(spoken() ?? '')
-  }
+  const heard = listen()
+  const update = (fields: Partial<DownloadJob>) =>
+    settle(() => backend.updateJob(id, fields))
   const save = (completed: number) =>
     update({ progress: { completed, total: progress.total } })
   return { backend, id, heard, update, save }
@@ -38,9 +33,31 @@ async function listenTo(progress: DownloadJob['progress']) {
 describe('screen reader announcements', () => {
   it('stays silent about jobs that ended before the window opened', async () => {
     const backend = new MemoryBackend()
-    backend.addJob({ status: 'completed', progress: { completed: 3, total: 3 } })
+    const id = backend.addJob({ status: 'completed', progress: { completed: 3, total: 3 } })
     await start(backend)
-    expect(spoken()).toBe('')
+    const heard = listen()
+    expect(screen.getByRole('status')).toHaveTextContent(/^$/)
+
+    await settle(() => backend.updateJob(id, { outputFolder: 'C:\\Out' }))
+    expect(heard).toEqual([])
+  })
+
+  it('says so again when a second job is added', async () => {
+    const user = await start(new MemoryBackend())
+    const heard = listen()
+
+    for (const articleId of [1, 2]) {
+      await user.paste(`https://hentaipaw.com/articles/${articleId}`)
+      await user.keyboard('{Enter}')
+      await waitFor(() => expect(urlInput()).toHaveValue(''))
+    }
+
+    await waitFor(() =>
+      expect(heard).toEqual([
+        '다운로드 작업이 추가되었습니다.',
+        '다운로드 작업이 추가되었습니다.',
+      ]),
+    )
   })
 
   it('reports quarters, at most every ten seconds, and not each Slide', async () => {
@@ -81,9 +98,10 @@ describe('screen reader announcements', () => {
     const backend = new MemoryBackend()
     const id = backend.addJob()
     await start(backend)
+    const heard = listen()
     await settle(() => backend.updateJob(id, { status: 'resolving' }))
     await settle(() => backend.updateJob(id, { status: 'downloading' }))
-    expect(spoken()).toBe('')
+    expect(heard).toEqual([])
   })
 
   it('reports completion at once', async () => {
@@ -105,7 +123,7 @@ describe('screen reader announcements', () => {
   })
 
   it('loses nothing when several jobs end together, or one starts and ends unseen', async () => {
-    const { backend, id } = await listenTo({ completed: 0, total: null })
+    const { backend, heard, id } = await listenTo({ completed: 0, total: null })
     await settle(() => {
       backend.updateJob(id, { status: 'completed' })
       backend.addJob({
@@ -114,10 +132,8 @@ describe('screen reader announcements', () => {
         progress: { completed: 2, total: 2 },
       })
     })
-    await waitFor(() =>
-      expect(spoken()).toBe(
-        '다운로드 완료: Quiet Harbor. 다운로드 완료: 작품 #9, 이미지 2장 저장됨.',
-      ),
-    )
+    expect(heard).toEqual([
+      '다운로드 완료: Quiet Harbor. 다운로드 완료: 작품 #9, 이미지 2장 저장됨.',
+    ])
   })
 })

@@ -4,10 +4,12 @@ import { rows, settle, start, submitButton, urlInput } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
 
 describe('submitting an Article URL', () => {
-  const articleUrl = 'http://127.0.0.1:8080/articles/1'
+  // A local test server: the interface must not insist on the public site.
+  const origin = 'http://127.0.0.1:8080'
+  const articleUrl = `${origin}/articles/1`
 
   it('sends nothing while the input is empty or blank', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
 
     expect(submitButton()).toBeDisabled()
@@ -19,7 +21,7 @@ describe('submitting an Article URL', () => {
   })
 
   it('waits for Enter after a paste, then sends the trimmed URL', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
 
     await user.paste(`  ${articleUrl} `)
@@ -36,7 +38,7 @@ describe('submitting an Article URL', () => {
   })
 
   it('shows a pending submit, keeps focus, and refuses a second one', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
     const release = backend.hold('submitArticleUrl')
 
@@ -60,7 +62,7 @@ describe('submitting an Article URL', () => {
   })
 
   it('keeps events that arrive during a submit when its older answer comes last', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
     const release = backend.hold('submitArticleUrl')
     await user.paste(articleUrl)
@@ -76,8 +78,22 @@ describe('submitting an Article URL', () => {
     expect(urlInput()).toHaveValue('')
   })
 
+  it('shows the new job from the answer when its event is late', async () => {
+    const backend = new MemoryBackend({ origin })
+    const user = await start(backend)
+    const release = backend.holdEvents()
+
+    await user.paste(articleUrl)
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(rows()).toHaveLength(1))
+    expect(rows()[0]).toHaveTextContent('작품 #1')
+
+    await settle(release)
+    expect(rows()).toHaveLength(1)
+  })
+
   it('puts the newest job first and scrolls to it, but leaves the scroll alone otherwise', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     for (let articleId = 1; articleId <= 11; articleId++) backend.addJob({ articleId })
     const user = await start(backend)
     const list = screen.getByLabelText('다운로드 작업 영역')
@@ -86,7 +102,7 @@ describe('submitting an Article URL', () => {
     await settle(() => backend.updateJob('job-2', { status: 'resolving' }))
     expect(list.scrollTop).toBe(300)
 
-    await user.paste('https://hentaipaw.com/articles/12')
+    await user.paste(`${origin}/articles/12`)
     await user.keyboard('{Enter}')
     expect(list.scrollTop).toBe(0)
     expect(rows().map((row) => /#\d+/.exec(row.textContent)?.[0])).toEqual(
@@ -95,16 +111,14 @@ describe('submitting an Article URL', () => {
   })
 
   it('explains a refused URL and keeps it for correction', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
 
     await user.paste('https://example.com/nope')
     await user.keyboard('{Enter}')
 
     expect(screen.getByRole('alert')).toHaveTextContent('올바른 작품 URL이 아닙니다.')
-    expect(
-      screen.getByText('invalid_article_url · expected an /articles/{id} URL'),
-    ).toHaveAttribute('lang', 'en')
+    expect(screen.getByText(/^invalid_article_url · Only Article URLs on/)).toHaveAttribute('lang', 'en')
     expect(urlInput()).toHaveValue('https://example.com/nope')
     expect(urlInput()).toHaveFocus()
     expect(urlInput()).toBeInvalid()
@@ -122,7 +136,7 @@ describe('submitting an Article URL', () => {
   })
 
   it('dismisses the refusal with Escape without losing the text', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
     await user.paste('nope')
     await user.keyboard('{Enter}')
@@ -149,7 +163,7 @@ describe('submitting an Article URL', () => {
       technical: 'ipc channel closed',
     },
   ])('explains $failure', async ({ reason, primary, technical }) => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     backend.failNext('submitArticleUrl', reason)
     const user = await start(backend)
 
@@ -162,7 +176,7 @@ describe('submitting an Article URL', () => {
   })
 
   it('jumps back to the URL and selects it with Ctrl+L', async () => {
-    const backend = new MemoryBackend()
+    const backend = new MemoryBackend({ origin })
     const user = await start(backend)
     await user.paste('old text')
     await user.tab()

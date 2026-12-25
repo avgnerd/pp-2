@@ -10,6 +10,21 @@ export const rows = () => screen.getAllByRole('listitem')
 /** Runs a backend change and lets the interface settle. */
 export const settle = (change: () => void) => act(async () => change())
 
+/**
+ * Collects what a screen reader is given from now on: the text of the live
+ * region after every change to it, however the change was made.
+ */
+export function listen(): string[] {
+  const region = screen.getByRole('status')
+  const heard: string[] = []
+  new MutationObserver(() => heard.push(region.textContent)).observe(region, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  })
+  return heard
+}
+
 /** Renders `<App />` and lets the first exchange with the backend settle. */
 export async function start(backend: MemoryBackend) {
   const user = userEvent.setup()
