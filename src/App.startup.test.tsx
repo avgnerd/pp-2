@@ -1,24 +1,7 @@
-import { act, render, screen } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
+import { screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { App } from './App'
+import { rows, settle, start, submitButton, urlInput } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
-
-const urlInput = () => screen.getByRole('textbox', { name: '작품 URL' })
-const submitButton = () => screen.getByRole('button', { name: '다운로드' })
-const rows = () => screen.getAllByRole('listitem')
-
-/** Runs a backend change and lets the interface settle. */
-const settle = (change: () => void) => act(async () => change())
-
-/** Renders `<App />` and waits until its first snapshot is on screen. */
-async function start(backend: MemoryBackend) {
-  const user = userEvent.setup()
-  render(<App backend={backend} />)
-  await screen.findByRole('textbox', { name: '작품 URL' })
-  await act(async () => {})
-  return user
-}
 
 describe('startup', () => {
   it('shows loading with a disabled form until the first snapshot arrives', async () => {

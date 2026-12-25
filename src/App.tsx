@@ -1,5 +1,5 @@
-import { type ReactNode, useEffect, useRef } from 'react'
-import type { BackendAdapter } from './backend'
+import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react'
+import type { BackendAdapter, DownloadJob, JobStatus } from './backend'
 import { JobRow } from './JobRow'
 import { primaryButton, SubmitForm } from './SubmitForm'
 import { text } from './text'
@@ -9,6 +9,12 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const downloader = useDownloader(backend)
   const ready = downloader.phase === 'ready'
   const populated = ready && downloader.jobs.length > 0
+
+  // Bring an accepted job into view. Nothing else moves the scroll position.
+  const queue = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (queue.current) queue.current.scrollTop = 0
+  }, [downloader.acceptedCount])
 
   return (
     <div className="flex h-full flex-col font-sans text-body">
@@ -23,16 +29,22 @@ export function App({ backend }: { backend: BackendAdapter }) {
           className="shrink-0 border-b border-divider"
         >
           <div className={`${column} px-4 py-3`}>
-            <SubmitForm disabled={!ready} />
+            <SubmitForm disabled={!ready} onSubmit={downloader.submit} />
           </div>
         </section>
         <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
           <div
+            ref={queue}
+            {...(populated && {
+              role: 'group',
+              tabIndex: 0,
+              'aria-label': text['queue.listAriaLabel'],
+            })}
             className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
           >
             <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
               {populated ? (
-                <Queue downloader={downloader} />
+                <Queue jobs={downloader.jobs} />
               ) : (
                 <>
                   <h2 id="queue-heading" className="sr-only">
@@ -47,6 +59,9 @@ export function App({ backend }: { backend: BackendAdapter }) {
           </div>
         </section>
       </main>
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        <p key={downloader.announcement.id}>{downloader.announcement.text}</p>
+      </div>
     </div>
   )
 }
@@ -54,11 +69,32 @@ export function App({ backend }: { backend: BackendAdapter }) {
 /** Keeps titles and badges close enough to scan on very wide windows. */
 const column = 'mx-auto w-full max-w-[1120px]'
 
-function Queue({ downloader: { jobs } }: { downloader: Downloader }) {
+function Queue({ jobs }: { jobs: DownloadJob[] }) {
+  const count = (...statuses: JobStatus[]) =>
+    jobs.filter((job) => statuses.includes(job.status)).length
+  const active = count('queued', 'resolving', 'downloading')
+  const completed = count('completed')
+  const failed = count('failed')
+  const summary = [
+    active > 0 && text['queue.summaryActive'](active),
+    completed > 0 && text['queue.summaryCompleted'](completed),
+    failed > 0 && text['queue.summaryFailed'](failed),
+  ].filter(Boolean)
+
   return (
     <>
-      <h2 id="queue-heading">{text['queue.heading']}</h2>
-      <ul role="list">
+      <div className="flex h-8 items-start gap-2 whitespace-nowrap">
+        <h2 id="queue-heading" className="text-body font-semibold">
+          {text['queue.heading']}
+        </h2>
+        <span className="text-meta text-secondary">{jobs.length}</span>
+        <span className="ml-auto text-meta text-secondary">{summary.join(', ')}</span>
+      </div>
+      <ul
+        role="list"
+        className="divide-y divide-divider rounded-lg border border-divider bg-card"
+      >
+        {/* Never sort by id: ids are opaque, and the order is guaranteed. */}
         {[...jobs].reverse().map((job) => (
           <JobRow key={job.id} job={job} />
         ))}

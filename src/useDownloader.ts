@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useReducer } from 'react'
 import type { BackendAdapter, DownloadJob, EngineSnapshot } from './backend'
+import { text } from './text'
 
 type Phase = 'booting' | 'unreachable' | 'reconnecting' | 'ready'
 
@@ -9,6 +10,17 @@ interface State {
   failureDetail: string | null
   /** The newest snapshot received, whichever way it arrived. */
   snapshot: EngineSnapshot
+  /** How many submits the engine has accepted. */
+  acceptedCount: number
+  /** What a screen reader should say next, and what it was last given. */
+  unspoken: string[]
+  announcement: Announcement
+}
+
+export interface Announcement {
+  /** Tells two announcements with the same text apart. */
+  id: number
+  text: string
 }
 
 type Action =
@@ -16,11 +28,16 @@ type Action =
   | { type: 'connected'; snapshot: EngineSnapshot }
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
+  | { type: 'accepted'; snapshot: EngineSnapshot }
+  | { type: 'speak' }
 
 const initialState: State = {
   phase: 'booting',
   failureDetail: null,
   snapshot: { revision: -1, jobs: [] },
+  acceptedCount: 0,
+  unspoken: [],
+  announcement: { id: 0, text: '' },
 }
 
 function reduce(state: State, action: Action): State {
@@ -33,6 +50,19 @@ function reduce(state: State, action: Action): State {
       return { ...state, phase: 'unreachable', failureDetail: action.detail }
     case 'reconnect':
       return { ...state, phase: 'reconnecting' }
+    case 'accepted':
+      return {
+        ...state,
+        snapshot: newer(state.snapshot, action.snapshot),
+        acceptedCount: state.acceptedCount + 1,
+        unspoken: [...state.unspoken, text['sr.jobAdded']],
+      }
+    case 'speak':
+      return {
+        ...state,
+        unspoken: [],
+        announcement: { id: state.announcement.id + 1, text: state.unspoken.join(' ') },
+      }
   }
 }
 
@@ -46,7 +76,11 @@ export interface Downloader {
   failureDetail: string | null
   /** Submission order, oldest first. */
   jobs: DownloadJob[]
+  acceptedCount: number
+  announcement: Announcement
   reconnect(): void
+  /** Settles like `BackendAdapter.submitArticleUrl`. */
+  submit(input: string): Promise<void>
 }
 
 /** Keeps the interface in step with the engine behind `backend`. */
@@ -89,11 +123,29 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     nextAttempt()
   }, [connecting])
 
+  const submit = useCallback(
+    async (input: string) => {
+      const snapshot = await backend.submitArticleUrl(input)
+      dispatch({ type: 'accepted', snapshot })
+    },
+    [backend],
+  )
+
+  // Several changes can land in one render; they are spoken together so that
+  // none of them replaces another unheard.
+  const hasUnspoken = state.unspoken.length > 0
+  useEffect(() => {
+    if (hasUnspoken) dispatch({ type: 'speak' })
+  }, [hasUnspoken])
+
   return {
     phase: state.phase,
     failureDetail: state.failureDetail,
     jobs: state.snapshot.jobs,
+    acceptedCount: state.acceptedCount,
+    announcement: state.announcement,
     reconnect,
+    submit,
   }
 }
 
