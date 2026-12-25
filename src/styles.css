@@ -2,13 +2,16 @@
 @source "./**/*.tsx";
 
 /* Design tokens: docs/ux/main-window.md, section 6, with the additions of
-   docs/ux/url-intake.md, section 4. */
+   docs/ux/url-intake.md, section 4, and docs/ux/settings.md, section 5. */
 :root {
   color-scheme: light dark;
 
   --bg-window: #f3f4f6;
   --bg-card: #ffffff;
   --bg-subtle: #f8f9fb;
+  --bg-hover: #eef1f5;
+  --bg-backdrop: rgba(17, 24, 39, 0.45);
+  --shadow-modal: 0 16px 40px rgba(17, 24, 39, 0.18);
   --text-primary: #111827;
   --text-secondary: #4b5563;
   --text-muted: #596370;
@@ -46,6 +49,9 @@
     --bg-window: #181a1f;
     --bg-card: #20232a;
     --bg-subtle: #262a33;
+    --bg-hover: #2c313c;
+    --bg-backdrop: rgba(0, 0, 0, 0.6);
+    --shadow-modal: 0 16px 40px rgba(0, 0, 0, 0.55);
     --text-primary: #f3f4f6;
     --text-secondary: #b8c0cc;
     --text-muted: #939dab;
@@ -87,6 +93,8 @@
   --color-window: var(--bg-window);
   --color-card: var(--bg-card);
   --color-subtle: var(--bg-subtle);
+  --color-hover: var(--bg-hover);
+  --color-backdrop: var(--bg-backdrop);
   --color-primary: var(--text-primary);
   --color-secondary: var(--text-secondary);
   --color-muted: var(--text-muted);
@@ -114,6 +122,9 @@
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 8px;
+
+  --shadow-*: initial;
+  --shadow-dialog: var(--shadow-modal);
 
   --font-*: initial;
   --font-sans:
@@ -206,6 +217,15 @@
   overflow-wrap: anywhere;
 }
 
+.settings-backdrop {
+  animation: appear var(--duration-fast) var(--easing-standard);
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
 /* The accent bar is painted: the inner edge of a border or an inset shadow
    would curve with the corners. */
 .callout {
@@ -277,16 +297,24 @@
     --focus-ring: Highlight;
   }
   textarea,
+  input,
   button,
   .pill,
   .progress {
     border: 1px solid ButtonText;
   }
-  textarea[aria-invalid='true'] {
+  textarea[aria-invalid='true'],
+  input[aria-invalid='true'] {
     border-width: 2px;
   }
   .summary {
     border: 1px solid CanvasText;
+  }
+  .settings-backdrop {
+    background: color-mix(in srgb, Canvas 75%, transparent);
+  }
+  .settings-dialog {
+    border: 2px solid CanvasText;
   }
   .drop-overlay {
     background: Canvas;

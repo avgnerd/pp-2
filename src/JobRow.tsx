@@ -1,4 +1,5 @@
 import type { ArticleMetadata, DownloadJob, JobStatus, Language, TagRef } from './backend'
+import { ProblemPath, TechnicalDetail } from './ErrorDetails'
 import { jobTitle, knownProgress } from './job'
 import { errorText, languageText, statusText, text } from './text'
 
@@ -250,16 +251,8 @@ function Failure({ job }: { job: DownloadJob }) {
       {progress.completed > 0 && outputFolder && (
         <SavedLocation folder={outputFolder} onCallout />
       )}
-      {error?.path && (
-        <p>
-          {text['failed.pathLabel']} <code className="path text-primary">{error.path}</code>
-        </p>
-      )}
-      {error && (
-        <p lang="en" className="font-mono text-tech wrap-anywhere text-muted">
-          {error.code} · {error.message}
-        </p>
-      )}
+      {error?.path && <ProblemPath path={error.path} />}
+      {error && <TechnicalDetail>{`${error.code} · ${error.message}`}</TechnicalDetail>}
     </div>
   )
 }

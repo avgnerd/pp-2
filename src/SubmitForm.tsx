@@ -1,4 +1,6 @@
 import { type FormEvent, type KeyboardEvent, useEffect, useLayoutEffect, useRef } from 'react'
+import { primaryButton } from './buttons'
+import { isComposing } from './keyboard'
 import type { Summary } from './submission'
 import { text } from './text'
 import type { Feedback, Intake } from './useIntake'
@@ -40,7 +42,7 @@ export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: In
   }
 
   function handleKey(event: KeyboardEvent) {
-    if (isComposing(event)) return
+    if (isComposing(event.nativeEvent)) return
     if (event.key === 'Escape') {
       intake.dismissFeedback()
     } else if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey) {
@@ -102,11 +104,6 @@ export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: In
       />
     </form>
   )
-}
-
-/** An Enter that commits a Hangul syllable must not also submit it. */
-function isComposing({ key, keyCode, nativeEvent }: KeyboardEvent): boolean {
-  return nativeEvent.isComposing || key === 'Process' || keyCode === 229
 }
 
 function describedBy(feedback: Feedback | null): string {
@@ -180,6 +177,3 @@ function FeedbackSlot({
     </div>
   )
 }
-
-export const primaryButton =
-  'inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md bg-accent px-4 text-body font-medium whitespace-nowrap text-accent-text transition-colors duration-(--duration-fast) hover:bg-accent-hover disabled:pointer-events-none disabled:bg-disabled disabled:text-disabled-text'

@@ -6,6 +6,7 @@ import type {
   EngineSnapshot,
   SubmissionResult,
 } from './backend'
+import { describe } from './failure'
 import { summarize } from './submission'
 
 type Phase = 'booting' | 'unreachable' | 'reconnecting' | 'ready'
@@ -195,13 +196,4 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     submit,
     tell,
   }
-}
-
-/** The raw text of something thrown by the IPC layer, if it has any. */
-export function describe(reason: unknown): string | null {
-  if (typeof reason === 'string') return reason || null
-  if (typeof reason === 'object' && reason !== null && 'message' in reason) {
-    return String(reason.message) || null
-  }
-  return null
 }

@@ -1,21 +1,19 @@
 import { useRef, useState } from 'react'
-import { isEngineError } from './backend'
+import { explain, type Failure } from './failure'
 import { isSettled, type Summary, summarize } from './submission'
 import { errorText, text } from './text'
-import { describe, type Downloader } from './useDownloader'
+import type { Downloader } from './useDownloader'
 
 /** What the user is told about the last submission, until they move on. */
 export type Feedback =
   | ({ kind: 'summary' } & Summary)
-  | {
+  | ({
       kind: 'error'
       /** The draft failed, rather than something dropped on the window. */
       ofDraft: boolean
       /** Counts failures, so that repeating one is announced again. */
       id: number
-      message: string
-      technicalDetail: string | null
-    }
+    } & Failure)
 
 export interface Intake {
   /** The text in the input. */
@@ -46,7 +44,8 @@ export function useIntake({ submit, tell }: Pick<Downloader, 'submit' | 'tell'>)
       if (ofDraft && isSettled(result)) setDraft('')
     } catch (reason) {
       failureCount.current += 1
-      setFeedback({ kind: 'error', ofDraft, id: failureCount.current, ...explain(reason) })
+      const failure = explain(reason, (error) => errorText(error, text['error.submit.unknown']))
+      setFeedback({ kind: 'error', ofDraft, id: failureCount.current, ...failure })
     } finally {
       setPending(false)
     }
@@ -73,14 +72,4 @@ export function useIntake({ submit, tell }: Pick<Downloader, 'submit' | 'tell'>)
     feedback,
     dismissFeedback: () => setFeedback(null),
   }
-}
-
-function explain(reason: unknown): { message: string; technicalDetail: string | null } {
-  if (isEngineError(reason)) {
-    return {
-      message: errorText(reason, text['error.submit.unknown']),
-      technicalDetail: `${reason.code} · ${reason.message}`,
-    }
-  }
-  return { message: text['error.ipc.unavailable'], technicalDetail: describe(reason) }
 }
