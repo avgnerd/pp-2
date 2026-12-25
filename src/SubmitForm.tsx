@@ -139,10 +139,9 @@ function FeedbackSlot({
     // Announced by the shared live region, not from here.
     return (
       <div
-        id="article-url-summary"
         className={`summary mt-1.5 flex items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-meta font-medium ${toneClasses[feedback.tone]}`}
       >
-        <p className="min-w-0">{feedback.text}</p>
+        <p id="article-url-summary" className="min-w-0">{feedback.text}</p>
         <button
           type="button"
           aria-label={text['intake.dismissAria']}

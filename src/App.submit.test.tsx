@@ -214,7 +214,12 @@ describe('submitting text', () => {
     await waitFor(() => expect(heard).toEqual([says]))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(urlInput()).toBeValid()
-    expect(urlInput()).toHaveAccessibleDescription(expect.stringContaining(says))
+    expect(urlInput()).toHaveAccessibleDescription(says)
+    // Browsers read the label of a button inside the description too, which the
+    // matcher above does not notice.
+    expect(document.getElementById(urlInput().getAttribute('aria-describedby')!)).not.toContainElement(
+      screen.getByRole('button', { name: '결과 닫기' }),
+    )
     expect(urlInput()).toHaveValue(keeps ? typed : cleared)
     expect(list.scrollTop).toBe(says.includes('추가했습니다') ? 0 : 300)
   })
