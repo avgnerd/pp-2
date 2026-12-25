@@ -110,13 +110,16 @@ jobs:
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'hentaipaw-install'
           $uninstaller = Join-Path $installDir 'uninstall.exe'
+          $installedExe = Join-Path $installDir 'hentaipaw-downloader.exe'
           if (-not (Test-Path -LiteralPath $uninstaller)) {
-            Write-Host "No uninstaller at $uninstaller; nothing to remove"
+            if (Test-Path -LiteralPath $installedExe) {
+              throw "Installed executable exists but the uninstaller is missing: $uninstaller"
+            }
+            Write-Host "No install was present at $installDir (no uninstaller or installed executable); nothing to remove"
             exit 0
           }
           $process = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Silent NSIS uninstall failed with exit code $($process.ExitCode)" }
-          $installedExe = Join-Path $installDir 'hentaipaw-downloader.exe'
           $deadline = (Get-Date).AddSeconds(60)
           while ((Test-Path -LiteralPath $installedExe) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
           if (Test-Path -LiteralPath $installedExe) { throw "Silent uninstall did not remove $installedExe" }
