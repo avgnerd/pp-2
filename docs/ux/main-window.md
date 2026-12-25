@@ -6,7 +6,11 @@
 - **Interface language:** Korean (`<html lang="ko">`), using formal polite **`합니다체`** for sentences and short noun-style labels for buttons, headings, and statuses. Never mix `해요체` (`-해요`, `-하세요`) or stiff imperative (`-하십시오`) into the interface. Keep the brand name `HentaiPaw Downloader` untranslated in the title bar and header.
 - **Domain vocabulary:** Code and this document use the English canonical terms from `GLOSSARY.md` (**Article**, **Slide**, **Slide Sequence**, **Listing**, **Listing Candidate**, **Download Job**, **Completed History**, **Clearance Session**, **Output Mode**, **Metadata Sidecar**). All on-screen Korean text follows the Glossary-to-Korean display term table below.
 
-This document has two parts. Implement everything in **Part 1** for Issue #3. Do not implement anything in **Part 2** now; Part 2 only reserves layout slots for later issues.
+This document is the shared baseline for the main window (originally built for Issue #3). Companion specifications extend or supersede specific regions:
+- [settings.md](./settings.md) — **Issue #4** (header `설정` button, Settings modal, download root, and `storage_error` handling).
+- [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
+
+Part 2 at the end tracks remaining future layout slots that are not yet designed.
 
 ---
 
@@ -50,10 +54,10 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 1. **Header bar (fixed height `44px`, non-scrolling).**
    - Background: `--bg-card`. Bottom border: `1px solid var(--border-subtle)`. Reserve the same `scrollbar-gutter: stable` space as the Main queue region so right edges stay aligned.
    - Left side: `<h1>` with text `HentaiPaw Downloader` (`text-title`).
-   - Right side: Empty flex container (`margin-left: auto`) reserved for Part 2 header controls. Render no placeholder buttons or empty labels here in Part 1.
+   - Right side: Right-aligned flex container (`margin-left: auto`) holding the `설정` button ([settings.md](./settings.md), Issue #4), with open space to its left reserved for Part 2 header controls (#5, #20).
 2. **Input bar (auto height, non-scrolling).**
    - Background: `--bg-window`. Padding: `12px 16px`. Bottom border: `1px solid var(--border-subtle)`. Reserve `scrollbar-gutter: stable` to align with the Main queue region.
-   - Contains the **Article** URL `<form>` with visible label `작품 URL`, a single-line text input (`flex: 1`, `min-width: 0`, `height: 36px`), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper or validation-error slot directly beneath the input.
+   - Contains the **Article** URL `<form>` with visible label `작품 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
 3. **Main queue region (`flex: 1`, `min-height: 0`, vertically scrollable).**
    - Background: `--bg-window`. Scroll settings: `overflow-y: auto` and `scrollbar-gutter: stable`. Padding: `16px`.
    - Renders exactly one of four window states: initial loading, startup error, empty queue, or the **Download Job** list.
@@ -63,57 +67,21 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 - **Wide windows (`> 1152px` viewport width):** Keep backgrounds full-bleed and keep the vertical scrollbar at the right edge of the Main queue region. Center the inner column of the Header bar, Input bar, and Main queue region at `max-width: 1152px` (`1120px` content width plus `16px` horizontal padding on each side, `margin-inline: auto`). Centering prevents titles on the left and status badges on the right from drifting too far apart to scan on ultrawide monitors.
 - **Narrow windows (`560px` to `680px`):** Keep the URL input and `다운로드` button on one horizontal line. Shrink the URL input (`min-width: 0`) while keeping the button at `108px` minimum width (`white-space: nowrap`). Inside each **Download Job** row, wrap the metadata line naturally (`flex-wrap: wrap`) and let the progress readout stack cleanly below the bar if needed, with zero horizontal overflow (`min-width: 0` on every flex child).
 - **Long lists and ordering:** Keep the Header bar and Input bar pinned at the top while only the Main queue region scrolls. `EngineSnapshot.jobs` is guaranteed to be in submission order (oldest first, append-only, with no removal). Display it reversed (`[...snapshot.jobs].reverse()`) so the newest **Download Job** always appears at the top. Do not sort by `job.id`, because string IDs such as `job-10` sort out of numeric order.
-- **Scroll preservation:** When the user submits a new URL and the backend accepts it, scroll the Main queue region to `scrollTop = 0` so the new **Download Job** is immediately visible. When background snapshot events update existing rows, never reset scroll position so inspecting older rows remains stable.
+- **Scroll preservation:** When a submission adds one or more new **Download Jobs**, scroll the Main queue region to `scrollTop = 0` so the newest job is immediately visible. When a submission adds zero jobs or background snapshot events update existing rows, never reset scroll position so inspecting older rows remains stable.
 
 ---
 
 ### 2. Submit interaction
 
-#### Input configuration and validation boundary
+> **Extended in Issue #13 ([url-intake.md](./url-intake.md)):** `submit_text({ input })` replaces `submit_article_url`, `<textarea id="article-url-input">` replaces the single-line `<input>`, `invalid_article_url` is removed, and window-level browser drag-and-drop uses the same intake path. See [url-intake.md](./url-intake.md) for auto-grow sizing, `Enter` / `Shift+Enter` / `Ctrl+Enter` and Korean IME rules, all 8 outcome summary sentences, input-retention rules, and drag-and-drop behavior.
 
-- Render `<form noValidate>` containing `<input id="article-url-input" type="text" inputMode="url" spellCheck={false} autoComplete="off" autoCapitalize="off" />`. Use `type="text"` with `noValidate` instead of `type="url"` so WebView2 never shows localized browser popup tooltips instead of our inline error region.
-- **Client-side guard:** Trim leading and trailing whitespace before checking emptiness and before calling the backend submit command. When the trimmed string is empty, set `disabled` on the `다운로드` button and treat pressing `Enter` as a no-op with zero backend calls.
-- **Backend-owned URL validation:** Do not check for `https://hentaipaw.com` or URL path regexes in the frontend. Send any non-empty trimmed string to the backend submit command. Issue #3 runs against a local test HTTP server, and later issues add multi-line and viewer URL extraction in the engine, so keeping URL validation in the backend prevents rejecting fixture URLs.
+Core shared rules that remain in force:
 
-#### Mouse, keyboard, and focus rules
-
-| Trigger or moment | Exact behavior | Reason |
-| --- | --- | --- |
-| Window finishes initial load (`empty` or `populated`) | Move focus to `#article-url-input`. | Users open the app to paste a URL, so `Ctrl+V` then `Enter` operates without mouse input. |
-| Window enters startup error state | Move focus to `다시 연결` button. | Gives keyboard users immediate access to the only recovery control. |
-| `Enter` inside `#article-url-input` | Submit the form if trimmed input is non-empty and no submit is pending. | Standard desktop single-field form submission. |
-| Click `다운로드` button | Submit the form if trimmed input is non-empty and no submit is pending. | Primary pointer trigger. |
-| `Ctrl+L` anywhere in the main window | Focus `#article-url-input` and select its current text (if not disabled). | Matches standard Windows URL-bar shortcut so users can jump back and replace text with one shortcut. |
-| Edit `#article-url-input` (`onChange`) | Clear any visible inline submission error and remove `aria-invalid`. | Gives immediate confirmation that the user is correcting the rejected input. |
-| `Escape` inside `#article-url-input` | Dismiss any visible inline submission error without clearing typed text. | Prevents accidental loss of a long pasted URL while still letting the user quiet an alert. |
-
-- **No auto-submit on paste:** Pasting into `#article-url-input` inserts text without submitting automatically. Requiring `Enter` or `다운로드` prevents accidental downloads from an unintended clipboard paste.
-- **Snapshot isolation:** Incoming background snapshot events update the **Download Job** list only. They never overwrite `#article-url-input` or dismiss an active inline submission error.
-
-#### Pending submission state
-
-While the submit command promise is unresolved:
-
-- Keep the typed URL visible in `#article-url-input` and set `readOnly` (do not set `disabled`). Keeping the input `readOnly` prevents WebView2 from dropping focus to `<body>` while the request runs.
-- Disable the `다운로드` button, set `aria-busy="true"` on the form, and change the button label to `추가 중...` with a `12px` inline spinner (omit spinner rotation under reduced motion). Keep `min-width: 108px` and `white-space: nowrap` so switching between `다운로드` and `추가 중...` never shifts layout.
-- Ignore duplicate clicks or `Enter` presses until the pending submit settles.
-
-#### Outcome handling
-
-- **On submit success:**
-  1. Clear `#article-url-input` to `""`.
-  2. Clear any inline submission error and `aria-invalid`.
-  3. Keep focus in `#article-url-input` so the user can paste another **Article** URL immediately.
-  4. Apply the returned `EngineSnapshot` only when its `revision` is strictly greater than the last applied revision (see Section 9).
-  5. Scroll the Main queue region to `scrollTop = 0`.
-  6. Trigger the screen-reader live announcement `sr.jobAdded` (`다운로드 작업이 추가되었습니다.`).
-- **On submit failure (backend `EngineError` rejection or frontend IPC failure):**
-  1. Keep the user's exact typed text inside `#article-url-input` without wiping it.
-  2. Keep focus in `#article-url-input` without altering cursor position so the user can edit a typo or press `Ctrl+A` then `Ctrl+V` to replace it.
-  3. Set `aria-invalid="true"` on `#article-url-input` and style its border with `2px solid var(--status-failed-border)`.
-  4. Replace the helper caption directly beneath the input with the inline error block. Put `role="alert"` and `id="article-url-error"` on the Korean message `<p>` only, keeping the secondary English technical line outside the alert so screen readers never announce English details:
-     - **Backend `EngineError` rejection:** Look up `error.code` in the 15-code `ErrorCode` table in Section 7 (for Issue #3 submission, `invalid_article_url` displays `올바른 작품 URL이 아닙니다.`). If the backend returns an unrecognized future code, display `error.submit.unknown` (`알 수 없는 오류로 URL을 추가하지 못했습니다.`). Style in `--status-failed-text` (`text-meta`, weight `500`). Outside the alert below it, render one subordinate technical line in `text-tech` (`11px`, `--font-mono`, `--text-muted`, `lang="en"`, single-line ellipsis with full text in `title`) formatted as `{code} · {message}`.
-     - **Frontend IPC transport failure (not an `ErrorCode`):** If invoking `submit_article_url` fails to reach the backend and throws without an `EngineError`, display `error.ipc.unavailable` (`다운로더 서비스가 응답하지 않습니다.`) inside `#article-url-error` (`role="alert"`, `--status-failed-text`) and, when an underlying error string exists, show it beneath outside the alert in `text-tech` (`lang="en"`). Never show raw English text as the primary error message.
+- **No client-side URL validation:** Do not validate hostnames or URL shapes in the frontend. Only check emptiness after `trim()` to disable `다운로드` and ignore empty submits.
+- **No auto-submit on paste:** Pasting into `#article-url-input` inserts text without submitting automatically.
+- **Snapshot isolation:** Incoming background snapshot events update the **Download Job** list only. They never overwrite `#article-url-input` or dismiss an active inline summary or error.
+- **Pending submission state:** While `submit_text` is unresolved, keep `#article-url-input` `readOnly` (never `disabled`), disable `다운로드` (`추가 중...` with `12px` spinner, `min-width: 108px`, `white-space: nowrap`), set `aria-busy="true"` on the form, and ignore duplicate submissions.
+- **Backend / IPC failure (when `submit_text` rejects):** Render the inline error block beneath the input with `role="alert"` and `id="article-url-error"` on the Korean message `<p>` only (`--status-failed-text`), keeping the secondary English technical line (`{code} · {message}` or raw IPC detail, `lang="en"`, `text-tech`, `--text-muted`) outside the alert. Fall back to `error.submit.unknown` for unrecognized `ErrorCode` values and `error.ipc.unavailable` for frontend IPC transport failures.
 
 ---
 
@@ -181,10 +149,12 @@ Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) 
 #### Semantic structure and focus order
 
 - Set `<html lang="ko">`. Use one `<header>` (`<h1>`), one `<main>`, one `<section aria-label="작품 URL 입력">` containing the submission `<form>`, and one `<section aria-labelledby="queue-heading">` (`<h2 id="queue-heading">`). When the window is in `booting`, `startup_error`, or `empty` states, keep `<h2 id="queue-heading" class="sr-only">다운로드 작업</h2>` in the DOM so heading levels never skip from `h1` to `h3`.
-- **Tab sequence in `empty` and `populated` states:**
-  1. `#article-url-input` (labeled by visible `<label htmlFor="article-url-input">작품 URL</label>`)
-  2. `다운로드` button (automatically skipped when disabled)
-  3. Main queue scroll container (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, present only in `populated` state so keyboard users can scroll long lists with arrow keys, `PageUp`, and `PageDown`)
+- **Tab sequence in `empty` and `populated` states (Settings closed):**
+  1. Header `설정` button ([settings.md](./settings.md), skipped when disabled)
+  2. `#article-url-input` (labeled by visible `<label htmlFor="article-url-input">작품 URL</label>`; receives initial focus on app ready)
+  3. `다운로드` button (automatically skipped when disabled)
+  4. Summary `결과 닫기` (`×`) button (present only when a submission summary is visible; see [url-intake.md](./url-intake.md))
+  5. Main queue scroll container (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, present only in `populated` state so keyboard users can scroll long lists with arrow keys, `PageUp`, and `PageDown`)
 - **Tab sequence in `startup_error` state:**
   1. `다시 연결` button
 - **Focus indicator:** Never suppress focus outlines. Apply `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }` on inputs and buttons. On the full-bleed Main queue scroll container, draw the focus ring inside its box (`outline-offset: -2px`) so all four edges stay visible inside the viewport.
@@ -195,12 +165,12 @@ Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) 
 - On every progress bar (`queued`, `resolving`, `downloading`), set `role="progressbar"` and `aria-label="다운로드 진행률: <title or fallback>"`:
   - **Determinate (`queued` and known-total `downloading`):** set `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, and `aria-valuetext` (`대기 중` when queued; `이미지 {total}장 중 {completed}장 완료, {percent}%` when downloading).
   - **Indeterminate (`resolving` and unknown-total `downloading`):** omit `aria-valuenow`, `aria-valuemin`, and `aria-valuemax`, and set `aria-valuetext` (`작품 확인 중` when resolving; `이미지 {completed}장 다운로드됨, 전체 수량 미정` when downloading with unknown total).
-- **Live region throttling:** Never put `aria-live` on the **Download Job** list or on visible progress numbers, because `4` to `10 Hz` snapshot updates would flood NVDA and Windows Narrator. Use **one visually hidden polite live region** (`role="status"`, `aria-live="polite"`, `aria-atomic="true"`) with these exact rules:
-  1. **Immediate (never throttled):** Job added on submit (`sr.jobAdded`), job enters `completed` (`sr.completedCount` or `sr.completedNoCount`), job enters `failed` (`sr.failed`, reading the Korean error message only, never the raw English detail).
-  2. **Throttled known-total progress:** Announce per job only when crossing `25%`, `50%`, or `75%` AND at least `10 seconds` have elapsed since the previous progress announcement for that job (`sr.progressKnown`).
-  3. **Throttled unknown-total progress:** Announce per job at most once every `15 seconds` when `completed` has increased since the last announcement (`sr.progressUnknown`).
-  4. **Silent micro-transitions:** Do not announce transitions between `queued`, `resolving`, and `downloading` at 0%.
-- Keep `role="alert"` exclusively for immediate error events: rejected URL submission and startup backend-unreachable card.
+- **Live region throttling and sharing:** Never put `aria-live` on the **Download Job** list or on visible progress numbers, because `4` to `10 Hz` snapshot updates would flood NVDA and Windows Narrator. Use **one visually hidden polite live region** (`role="status"`, `aria-live="polite"`, `aria-atomic="true"`), mounted outside the `inert` main-window shell so it is shared cleanly with [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements) and [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region):
+  1. **Immediate (never throttled):** Submission summary and drop notices ([url-intake.md](./url-intake.md)), Settings saved (`sr.settingsSaved`), job enters `completed` (`sr.completedCount` or `sr.completedNoCount`), job enters `failed` (`sr.failed`, reading the Korean error message only, never the raw English detail).
+  2. **Throttled known-total progress:** Announce per job only when crossing `25%`, `50%`, or `75%` AND at least `10 seconds` have elapsed since the previous progress announcement for that job (`sr.progressKnown`), suppressed for `3 seconds` after any user-triggered announcement.
+  3. **Throttled unknown-total progress:** Announce per job at most once every `15 seconds` when `completed` has increased since the last announcement (`sr.progressUnknown`), suppressed for `3 seconds` after any user-triggered announcement.
+  4. **Modal deferral & silent micro-transitions:** While Settings is open, drop throttled progress ticks and defer terminal job endings until the modal closes. Do not announce transitions between `queued`, `resolving`, and `downloading` at 0%.
+- Keep `role="alert"` exclusively for immediate error or confirmation events: submission backend/IPC failures, startup backend-unreachable card, and Settings load/save/picker errors and discard prompt.
 
 #### High contrast and reduced motion
 
@@ -280,7 +250,7 @@ Every normal text pair meets `>= 4.5:1` and every UI boundary, focus ring, and p
 | `--disabled-bg` | `#E5E7EB` | `#2B303A` | Disabled button fill | Disabled primary button background |
 | `--disabled-text` | `#5B6472` | `#949EAE` | On `--disabled-bg`: `4.83:1` / `4.89:1` | Disabled primary button label |
 
-*(Reserved for Part 2 hold banners: `--status-warn-bg` `#FEF4E2` / `#382914` and `--status-warn-text` `#8A4B00` / `#FCD34D`, contrast `6.24:1` / `9.74:1`.)*
+*(Warning tokens used by [settings.md](./settings.md#5-visual-tokens-delta-from-main-windowmd), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region), and future Part 2 hold banners: `--status-warn-bg` `#FEF4E2` / `#382914` and `--status-warn-text` `#8A4B00` / `#FCD34D`, contrast `6.24:1` / `9.74:1`. See those companion specs for modal backdrop and drop-scrim delta tokens.)*
 
 ---
 
@@ -296,7 +266,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `input.sectionAriaLabel` | `작품 URL 입력` | Accessible label for URL submission section |
 | `input.label` | `작품 URL` | Visible label above URL input |
 | `input.placeholder` | `https://hentaipaw.com/articles/123456` | Example Article URL placeholder |
-| `input.helper` | `작품 URL을 붙여넣고 Enter 키를 누르면 다운로드 작업이 시작됩니다.` | Helper caption below URL input when valid |
+| `input.helper` | *(Updated in [url-intake.md](./url-intake.md#5-centralized-interface-wording-table))* | Helper caption below `<textarea>` when idle |
 | `input.submit` | `다운로드` | Primary submit button (idle) |
 | `input.submitting` | `추가 중...` | Primary submit button (pending submit) |
 | `boot.loading` | `다운로드 작업을 불러오는 중...` | Initial startup loading message |
@@ -305,7 +275,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `boot.error.retry` | `다시 연결` | Startup error recovery button (idle) |
 | `boot.error.retrying` | `연결 중...` | Startup error recovery button (pending) |
 | `empty.title` | `다운로드 작업이 없습니다` | Empty state card heading |
-| `empty.body` | `위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.` | Empty state card body |
+| `empty.body` | *(Updated in [url-intake.md](./url-intake.md#5-centralized-interface-wording-table))* | Empty state card body |
 | `queue.heading` | `다운로드 작업` | Queue section `<h2>` heading |
 | `queue.summaryActive` | `진행 중 {count}건` | Queue header summary segment when active > 0 |
 | `queue.summaryCompleted` | `완료 {count}건` | Queue header summary segment when completed > 0 |
@@ -337,10 +307,9 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `completed.savedLabel` | `저장 위치:` | Row 3 prefix on `completed` rows (when `outputFolder` is non-null) and on `failed` rows (when `progress.completed > 0` and `outputFolder` is non-null) |
 | `completed.slideCount` | `이미지 {count}장` | Row 3 Slide count on `completed` row |
 | `failed.slideContext` | `오류 위치: 이미지 #{slideIndex}` | Row 3 context label when `error.slideIndex` is present |
-| `failed.pathLabel` | `문제 경로:` | Row 3 context prefix when `error.path` is present (`io_error`) |
+| `failed.pathLabel` | `문제 경로:` | Row 3 context prefix when `error.path` is present (`io_error`, `storage_error`, or Settings errors) |
 | `failed.stoppedKnown` | `이미지 {total}장 중 {completed}장 저장 후 중단됨` | Row 3 partial count on `failed` row when completed > 0 and total known |
 | `failed.stoppedUnknown` | `이미지 {completed}장 저장 후 중단됨` | Row 3 partial count on `failed` row when completed > 0 and total unknown |
-| `sr.jobAdded` | `다운로드 작업이 추가되었습니다.` | Polite live announcement on submit success |
 | `sr.progressKnown` | `진행 상황: {title}, 이미지 {total}장 중 {completed}장 완료, {percent}%.` | Polite live announcement on throttled known-total milestone |
 | `sr.progressUnknown` | `진행 상황: {title}, 이미지 {completed}장 다운로드됨.` | Polite live announcement on throttled unknown-total interval |
 | `sr.completedCount` | `다운로드 완료: {title}, 이미지 {count}장 저장됨.` | Polite live announcement on completion when count > 0 |
@@ -359,13 +328,12 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `lang.it` | `이탈리아어` | Core BCP 47 language label (`it`) |
 | `lang.de` | `독일어` | Core BCP 47 language label (`de`) |
 
-#### Backend `ErrorCode` strings (all 15 codes plus unknown fallbacks)
+#### Backend `ErrorCode` strings (shared job codes plus unknown fallbacks)
 
-Translate exclusively from `EngineError.code` (serialized `snake_case`), never by parsing `EngineError.message`. Show `{code} · {message}` only as secondary technical detail (`text-tech`, `--text-muted`, `lang="en"`).
+Translate exclusively from `EngineError.code` (serialized `snake_case`), never by parsing `EngineError.message`. Show `{code} · {message}` only as secondary technical detail (`text-tech`, `--text-muted`, `lang="en"`). Settings-specific download-root error codes (`download_root_*`) and Settings overrides for `storage_error` live in [settings.md Section 6](./settings.md#6-centralized-interface-wording-table). `invalid_article_url` was removed in Issue #13.
 
 | `ErrorCode` or fallback key | Korean text | English gloss |
 | --- | --- | --- |
-| `invalid_article_url` | `올바른 작품 URL이 아닙니다.` | Not a valid Article URL (`submit_article_url` rejection) |
 | `not_found` | `작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.` | Article or Slide not found (HTTP 404) |
 | `access_denied` | `사이트에서 접근을 거부했습니다.` | Site denied access (HTTP 403 without challenge) |
 | `rate_limited` (without `retryAfterSeconds` or `0`) | `서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.` | Server rate limit reached; try again later |
@@ -380,9 +348,10 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 | `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
 | `site_layout_changed` | `사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.` | Site HTML or Flight layout did not match expected structure |
 | `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | File-system write or access failure |
+| `storage_error` | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | SQLite / app data persistence failure on a **Download Job** |
 | `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.` | Engine could not build a request URL from configured site base URL |
 | `internal_error` | `앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.` | Internal engine failure before worker execution |
-| `error.submit.unknown` | `알 수 없는 오류로 URL을 추가하지 못했습니다.` | Fallback when `submit_article_url` returns an unrecognized `ErrorCode` |
+| `error.submit.unknown` | `알 수 없는 오류로 URL을 추가하지 못했습니다.` | Fallback when `submit_text` returns an unrecognized `ErrorCode` |
 | `error.job.unknown` | `알 수 없는 오류로 다운로드에 실패했습니다.` | Fallback when `DownloadJob.error` has an unrecognized `ErrorCode` |
 
 #### Displaying optional `EngineError` fields
@@ -390,7 +359,7 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 - **`retryAfterSeconds` (`rate_limited`):** Insert directly into the primary Korean message when `retryAfterSeconds > 0`. Omit when absent or `0`.
 - **`status` (`http_error`, `not_found`, `access_denied`, `rate_limited`):** Append `(HTTP {status})` to the primary Korean message on `http_error` so the specific status code is visible. On `not_found`, `access_denied`, and `rate_limited`, do not repeat the status number in the primary Korean text; it already appears in the secondary `{code} · {message}` line.
 - **`slideIndex` (1-based position in the **Slide Sequence**):** Render `오류 위치: 이미지 #{slideIndex}` (`failed.slideContext`) in `--text-secondary` below the primary Korean message. When `progress.completed > 0`, join them on one line with ` · ` (for example, `오류 위치: 이미지 #13 · 이미지 45장 중 12장 저장 후 중단됨`).
-- **`path` (`io_error`):** Render a separate context line below the primary message with `문제 경로:` (`failed.pathLabel`, `--text-secondary`) followed by `<code>` (`--font-mono`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) containing `error.path` verbatim.
+- **`path` (`io_error`, `storage_error`, `download_root_*`):** Render a separate context line below the primary message with `문제 경로:` (`failed.pathLabel`, `--text-secondary`) followed by `<code>` (`--font-mono`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) containing `error.path` verbatim.
 
 #### Frontend-side IPC transport failure (not an `ErrorCode`)
 
@@ -399,7 +368,7 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | Key | Korean text | English gloss |
 | --- | --- | --- |
 | `boot.error.title` / `boot.error.body` | `다운로더에 연결할 수 없습니다` / `시작할 때 백그라운드 서비스가 응답하지 않았습니다.` | Initial `list_jobs` IPC failure at startup |
-| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_article_url` IPC failure after startup |
+| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, or `update_settings` IPC failure after startup |
 
 ---
 
@@ -433,20 +402,20 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 +----------------------------------------------------------------------------+
 ```
 
-#### Populated window (inline rejected URL error + all five Download Job row states)
+#### Populated window (all five Download Job row states; see [url-intake.md](./url-intake.md#6-wireframes) for multi-line, summary, and drop wireframes, and [settings.md](./settings.md#7-wireframes) for Settings)
 
 ```text
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                            [_][O][X]  |
 +----------------------------------------------------------------------------+
-| HentaiPaw Downloader                                                       |
+| HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
 | 작품 URL                                                                   |
-| +=========================================================+ +------------+ |
-| | https://example.com/not-an-article                      | |  다운로드  | |
-| +=========================================================+ +------------+ |
-| ! 올바른 작품 URL이 아닙니다.                                              |
-|   invalid_article_url · expected /articles/{id} URL                        |
+| +---------------------------------------------------------+ +------------+ |
+| | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
+| +---------------------------------------------------------+ +------------+ |
+| 작품 URL이나 URL이 포함된 여러 줄 텍스트를 붙여넣거나 창에 끌어다 놓으면   |
+| 추가됩니다. (Enter: 추가, Shift+Enter: 줄바꿈)                             |
 +----------------------------------------------------------------------------+
 | 다운로드 작업  6                         진행 중 4건, 완료 1건, 실패 1건   |
 | +------------------------------------------------------------------------+ |
@@ -515,12 +484,12 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 
 The committed Tauri and engine contract (`commands.rs`, `model.rs`, `error.rs`) supplies everything Part 1 requires. No backend changes are needed for Issue #3.
 
-- **Commands and snapshots:** `list_jobs()` returns `EngineSnapshot { revision, jobs }`. `submit_article_url(input)` returns `Result<EngineSnapshot, EngineError>`. Snapshot events carry the same `EngineSnapshot`.
-- **Snapshot revision gating (`EngineSnapshot.revision`):** Track `lastAppliedRevision: number | null` in the UI. Apply an incoming snapshot from `list_jobs`, `submit_article_url`, or an event only when `lastAppliedRevision === null || incoming.revision > lastAppliedRevision`, discarding older or duplicate snapshots.
+- **Commands and snapshots:** `list_jobs()` returns `EngineSnapshot { revision, jobs }`. `submit_text({ input })` (replacing `submit_article_url`; see [url-intake.md](./url-intake.md#7-backend-contract-usage)) returns `Result<SubmissionResult, EngineError>`. Settings commands (`get_settings`, `update_settings`, `pick_download_root`) are specified in [settings.md](./settings.md#8-backend-contract-usage). Snapshot events carry `EngineSnapshot`.
+- **Snapshot revision gating (`EngineSnapshot.revision`):** Track `lastAppliedRevision: number | null` in the UI. Apply an incoming snapshot from `list_jobs`, `submit_text`, or an event only when `lastAppliedRevision === null || incoming.revision > lastAppliedRevision`, discarding older or duplicate snapshots.
 - **Submission ordering (`EngineSnapshot.jobs`):** The backend guarantees `jobs` is in submission order, oldest first, append-only, with no removal. Render `[...snapshot.jobs].reverse()` so the newest **Download Job** appears at the top. Never sort by `job.id`, because opaque string IDs such as `job-10` sort out of numeric order.
 - **Job identity and pre-metadata fields (`DownloadJob.id`, `articleId`, `sourceUrl`):** All three exist from job creation. Use `id` as the React list key, `작품 #{articleId}` as the title before `metadata` resolves, and `sourceUrl` as the hover tooltip on `작품 #{articleId}` and as Row 2 context on pre-metadata failures.
 - **Saved path (`DownloadJob.outputFolder`):** `null` until a job starts downloading, then set for the rest of the job's life (including `failed` and `completed`). Render it verbatim under `저장 위치:` on `completed` rows, and on `failed` rows whenever `progress.completed > 0` so the user can locate already-saved **Slides**. Do not render `outputFolder` on `downloading` rows or on `failed` rows with `0` saved **Slides**.
-- **Structured errors (`EngineError`):** Both `submit_article_url` rejections and `DownloadJob.error` always provide a `snake_case` `ErrorCode` (`code`) plus English `message` and optional `status`, `path`, `retryAfterSeconds`, and `slideIndex` fields.
+- **Structured errors (`EngineError`):** Both command rejections and `DownloadJob.error` always provide a `snake_case` `ErrorCode` (`code`) plus English `message` and optional `status`, `path`, `retryAfterSeconds`, and `slideIndex` fields.
 - **Tagged language (`ArticleMetadata.language`):** Tagged by `kind` (`mapped`, `unrecognized`, `missing`), with `TagRef { id, name }` entries for `artists` and `groups`.
 - **Empty window download root (dropped):** The empty window does not show the default download root in Issue #3. Because users cannot change the save directory until Settings arrives in Issue #4 and completed or partially saved jobs already show `outputFolder`, displaying a read-only default root on the empty screen adds non-actionable clutter.
 
@@ -537,15 +506,14 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] When initial `list_jobs` returns zero jobs, displays `다운로드 작업이 없습니다` (without any download-root path line) and focuses `#article-url-input`.
 - [ ] Ignores any incoming `EngineSnapshot` (from command response or event) whose `revision <= lastAppliedRevision`.
 
-#### Submission flow
+#### Submission flow (see [url-intake.md Section 8](./url-intake.md#8-observable-behavior-checklist-for-seam-2-tests) for multi-line, summary, and drag-and-drop assertions, and [settings.md Section 9](./settings.md#9-observable-behavior-checklist-for-seam-2-tests) for Settings assertions)
 - [ ] `다운로드` button stays disabled when `#article-url-input` is empty or contains only whitespace; pressing `Enter` makes zero submit calls.
-- [ ] Any non-empty trimmed string (including local test server URLs such as `http://127.0.0.1:8080/articles/1`) is passed trimmed to `submit_article_url` without client-side hostname rejection.
+- [ ] Any non-empty text (including local test server URLs such as `http://127.0.0.1:8080/articles/1`) is sent to `submit_text` without client-side URL or hostname rejection.
 - [ ] Submitting by clicking `다운로드` or pressing `Enter` keeps the input `readOnly`, changes the button to `추가 중...`, disables duplicate submissions while pending, and sets `aria-busy="true"` on the form.
-- [ ] On submit success, clears `#article-url-input`, preserves focus in `#article-url-input`, renders `EngineSnapshot.jobs` in reverse array order (so the newest appended job appears at the top, including when string IDs such as `job-2` and `job-10` would sort wrongly by `id`), scrolls the queue region to the top, and announces `다운로드 작업이 추가되었습니다.` in the polite live region.
-- [ ] On `submit_article_url` rejection with `invalid_article_url`, keeps the typed text and focus in `#article-url-input`, sets `aria-invalid="true"`, renders `올바른 작품 URL이 아닙니다.` inside `#article-url-error` (`role="alert"`, referenced by `aria-describedby`) while keeping `invalid_article_url · {message}` outside the alert as secondary technical detail (`lang="en"`), ignores unrelated snapshot events, and clears the error on `onChange` or `Escape`.
-- [ ] On `submit_article_url` rejection with an unrecognized future code, falls back to `알 수 없는 오류로 URL을 추가하지 못했습니다.`; on a frontend IPC throw without an `EngineError`, displays `다운로더 서비스가 응답하지 않습니다.`.
+- [ ] On submit with added jobs, renders `EngineSnapshot.jobs` in reverse array order (so the newest appended job appears at the top, including when string IDs such as `job-2` and `job-10` would sort wrongly by `id`) and scrolls the queue region to the top.
+- [ ] On `submit_text` rejection with an unrecognized future code, falls back to `알 수 없는 오류로 URL을 추가하지 못했습니다.`; on a frontend IPC throw without an `EngineError`, displays `다운로더 서비스가 응답하지 않습니다.`.
 - [ ] Pasting text into `#article-url-input` does not trigger submission automatically.
-- [ ] Pressing `Ctrl+L` focuses `#article-url-input` and selects its text when the input is enabled.
+- [ ] Pressing `Ctrl+L` focuses `#article-url-input` and selects its text when the input is enabled and Settings is closed.
 
 #### Download Job states, progress, and errors
 - [ ] Renders `대기 중`, `확인 중`, `다운로드 중`, `완료`, and `실패` badges and updates rows live when snapshot events arrive, displaying `작품 #{articleId}` with `sourceUrl` tooltip before `metadata` resolves.
@@ -596,9 +564,10 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 
 | Later feature | Issues | Where it attaches | Structural guardrail for Part 1 |
 | --- | --- | --- | --- |
-| **Header status badges** | #5, #20 | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge, Clipboard Watch ON/OFF toggle (`클립보드 감지`), and `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
+| **Header status badges** | #5, #20 *(Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
+| **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
 | **Queue-level banners** | #8 | Dedicated non-scrolling banner stack directly between the Input bar and the Main queue region (shows `보안 인증 필요` and `네트워크 차단됨` holds). | Keep Input bar and Main queue region as separate flex siblings so banners insert cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7, #14 | Compact horizontal icon-button slot at the right end of Row 1 beside the status badge (`폴더 열기`, `URL 복사`, `일시정지`/`재개`, `재시도`/`처음부터 다시`, `취소`, `작업 제거`). A `48 x 68px` local cover thumbnail inserts on the far left of the row flex container in Issue #14. | Structure each `<li>` as a horizontal flex container wrapping the 3-line text column (`flex: 1; min-width: 0`) so left thumbnails and right action buttons attach without rewriting row internals. |
-| **Settings** | #4, #9, #10, #11, #15, #19 | Opened from the far-right Header bar `설정` button as a modal dialog above the main window (hosts `저장 형식`, `메타데이터 파일`, naming templates, proxy, concurrency, and `완료 기록 초기화`). | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
-| **Listing selection window** | #16, #17, #18 | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar (or dropped onto the window in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `강제 재다운로드` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |
+| **Settings** | #4 *(Designed in [settings.md](./settings.md))*; later groups #9, #10, #11, #12, #15, #19 | Opened from the far-right Header bar `설정` button as a modal dialog above the main window. Issue #4 builds the `저장` group (`저장 폴더`); later tickets add `저장 형식`, naming templates, `메타데이터 파일`, proxy, concurrency, and `완료 기록 초기화` inside the same scrolling dialog body. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
+| **Listing selection window** | #16, #17, #18 | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `강제 재다운로드` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |
