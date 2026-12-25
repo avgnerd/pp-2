@@ -167,6 +167,34 @@ pub fn viewer_html_for(article_id: u64, slide_urls: &[String]) -> String {
     viewer_html_with_payload(&viewer_payload(article_id, slide_urls))
 }
 
+#[test]
+fn viewer_fixture_declares_the_flight_text_utf8_byte_length_in_hex() {
+    let mut article = TestArticle::new(9_000_001);
+    article.slide_urls = vec!["http://127.0.0.1:48777/cdn/9000001/1.webp".to_string()];
+    let html = article.viewer_html();
+    let marker = "self.__next_f.push([1,";
+    let start = html.find(marker).expect("Flight text push") + marker.len();
+    let rest = &html[start..];
+    let end = rest.find("])</script>").expect("end of Flight text push");
+    let payload: String =
+        serde_json::from_str(&rest[..end]).expect("JSON-encoded Flight payload string");
+    let (declared_hex, text) = payload
+        .strip_prefix("15:T")
+        .expect("Flight text row")
+        .split_once(',')
+        .expect("T-row length separator");
+    let declared = u64::from_str_radix(declared_hex, 16).expect("hex UTF-8 byte length");
+    assert_eq!(
+        declared,
+        text.len() as u64,
+        "the rendered viewer fixture's declared T-row length must match its UTF-8 byte length"
+    );
+    assert!(
+        text.contains("\"slides\""),
+        "the extracted T-row text should be the viewer payload: {text}"
+    );
+}
+
 #[derive(Clone)]
 pub struct TestResponse {
     pub status: u16,
@@ -472,19 +500,6 @@ impl EngineHarness {
         let site = TestSite::start().await;
         let transport = Arc::new(
             ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
-        );
-        Self::with_transport(site, outcome, transport)
-    }
-
-    pub async fn start_with_proxy(
-        outcome: ClearanceOutcome,
-        proxy: &Url,
-        loopback_only: bool,
-    ) -> Self {
-        let site = TestSite::start().await;
-        let transport = Arc::new(
-            ReqwestSiteTransport::with_proxy_for_tests(proxy.clone(), loopback_only)
-                .expect("build proxied reqwest transport"),
         );
         Self::with_transport(site, outcome, transport)
     }

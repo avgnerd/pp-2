@@ -82,7 +82,7 @@ impl ReqwestSiteTransport {
     const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub fn new() -> Result<Self, TransportInitError> {
-        Self::build(false, Self::DEFAULT_READ_TIMEOUT, None)
+        Self::build(false, Self::DEFAULT_READ_TIMEOUT)
     }
 
     /// Build the loopback-only transport used while `HENTAIPAW_SITE_BASE_URL`
@@ -90,45 +90,25 @@ impl ReqwestSiteTransport {
     /// explicitly configured) and every request and redirect hop is checked
     /// against the loopback predicate.
     pub fn loopback_only() -> Result<Self, TransportInitError> {
-        Self::build(true, Self::DEFAULT_READ_TIMEOUT, None)
+        Self::build(true, Self::DEFAULT_READ_TIMEOUT)
     }
 
     /// Build the transport with an explicit per-read timeout. Tests inject a
     /// short duration instead of waiting 30 seconds for a stalled body.
     pub fn with_read_timeout(read_timeout: Duration) -> Result<Self, TransportInitError> {
-        Self::build(false, read_timeout, None)
+        Self::build(false, read_timeout)
     }
 
-    /// Test hook: inject an explicit proxy to prove loopback mode still clears
-    /// it. Production proxy selection belongs to #19; normal mode keeps the
-    /// default reqwest proxy behaviour.
-    #[doc(hidden)]
-    pub fn with_proxy_for_tests(
-        proxy: Url,
-        loopback_only: bool,
-    ) -> Result<Self, TransportInitError> {
-        Self::build(loopback_only, Self::DEFAULT_READ_TIMEOUT, Some(proxy))
-    }
-
-    fn build(
-        loopback_only: bool,
-        read_timeout: Duration,
-        proxy: Option<Url>,
-    ) -> Result<Self, TransportInitError> {
+    fn build(loopback_only: bool, read_timeout: Duration) -> Result<Self, TransportInitError> {
         ensure_rustls_provider();
         let mut builder = reqwest::Client::builder()
             .user_agent(concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(read_timeout)
             .redirect(reqwest::redirect::Policy::none());
-        if let Some(proxy) = proxy {
-            let proxy = reqwest::Proxy::all(proxy)
-                .map_err(|error| TransportInitError(error.to_string()))?;
-            builder = builder.proxy(proxy);
-        }
         if loopback_only {
-            // Clears inherited environment/system proxies as well as the
-            // explicit proxy above: loopback fixtures must never be diverted.
+            // Loopback fixtures are local; inherited environment/system proxies
+            // must never divert them.
             builder = builder.no_proxy();
         }
         let client = builder
