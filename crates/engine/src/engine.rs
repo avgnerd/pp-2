@@ -8,7 +8,7 @@ use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
 use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus};
-use crate::transport::{is_loopback_url, SiteRequest, SiteResponse, SiteTransport};
+use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
 
 /// Configuration injected into [`DownloaderEngine`].
@@ -20,7 +20,6 @@ use crate::viewer::parse_slide_sequence;
 pub struct EngineConfig {
     site_base_url: Url,
     download_root: PathBuf,
-    loopback_only: bool,
 }
 
 impl EngineConfig {
@@ -50,17 +49,7 @@ impl EngineConfig {
         Ok(Self {
             site_base_url,
             download_root,
-            loopback_only: false,
         })
-    }
-
-    /// Refuse every request and every redirect hop that leaves loopback. Set
-    /// by the shell only while the `HENTAIPAW_SITE_BASE_URL` smoke override is
-    /// active; normal mode keeps following Slides and redirects wherever the
-    /// site points.
-    pub fn with_loopback_only(mut self) -> Self {
-        self.loopback_only = true;
-        self
     }
 
     pub fn site_base_url(&self) -> &Url {
@@ -296,7 +285,7 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
         inner,
-        SiteRequest::document(article_url).with_loopback_only(inner.config.loopback_only),
+        SiteRequest::document(article_url),
         "Article page",
         None,
     )
@@ -311,7 +300,7 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
     let viewer_url = inner.viewer_url(article_id).map_err(configuration_error)?;
     let viewer_response = fetch_with_clearance(
         inner,
-        SiteRequest::document(viewer_url).with_loopback_only(inner.config.loopback_only),
+        SiteRequest::document(viewer_url),
         "viewer document",
         None,
     )
@@ -352,7 +341,7 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         let label = format!("Slide {position} ({url})");
         let slide = fetch_with_clearance(
             inner,
-            SiteRequest::slide(url.clone()).with_loopback_only(inner.config.loopback_only),
+            SiteRequest::slide(url.clone()),
             &label,
             Some(position),
         )
@@ -389,9 +378,6 @@ async fn fetch_with_clearance(
     label: &str,
     slide_index: Option<u32>,
 ) -> Result<SiteResponse, EngineError> {
-    if request.loopback_only && !is_loopback_url(&request.url) {
-        return Err(loopback_policy_error(&request.url, label, slide_index));
-    }
     match inner.transport.fetch(request.clone()).await {
         Ok(response) => Ok(response),
         Err(TransportError::ChallengeRequired) => match inner.clearance.provide_clearance().await {
@@ -413,14 +399,6 @@ async fn fetch_with_clearance(
         },
         Err(error) => Err(transport_engine_error(error, label, slide_index)),
     }
-}
-
-fn loopback_policy_error(url: &Url, label: &str, slide_index: Option<u32>) -> EngineError {
-    EngineError::new(
-        ErrorCode::UnexpectedContent,
-        format!("Loopback-only override refused the {label}: {url} is not a loopback URL."),
-    )
-    .with_optional_slide_index(slide_index)
 }
 
 fn transport_engine_error(

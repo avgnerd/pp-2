@@ -22,7 +22,6 @@ pub enum ResourceKind {
 pub struct SiteRequest {
     pub url: Url,
     pub kind: ResourceKind,
-    pub loopback_only: bool,
 }
 
 impl SiteRequest {
@@ -30,7 +29,6 @@ impl SiteRequest {
         Self {
             url,
             kind: ResourceKind::Document,
-            loopback_only: false,
         }
     }
 
@@ -38,13 +36,7 @@ impl SiteRequest {
         Self {
             url,
             kind: ResourceKind::Slide,
-            loopback_only: false,
         }
-    }
-
-    pub fn with_loopback_only(mut self, loopback_only: bool) -> Self {
-        self.loopback_only = loopback_only;
-        self
     }
 }
 
@@ -80,6 +72,7 @@ fn ensure_rustls_provider() {
 /// Production [`SiteTransport`] backed by `reqwest` and `rustls` (`ring`).
 pub struct ReqwestSiteTransport {
     client: reqwest::Client,
+    loopback_only: bool,
 }
 
 impl ReqwestSiteTransport {
@@ -89,21 +82,62 @@ impl ReqwestSiteTransport {
     const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub fn new() -> Result<Self, TransportInitError> {
-        Self::with_read_timeout(Self::DEFAULT_READ_TIMEOUT)
+        Self::build(false, Self::DEFAULT_READ_TIMEOUT, None)
+    }
+
+    /// Build the loopback-only transport used while `HENTAIPAW_SITE_BASE_URL`
+    /// is active. Its client ignores every proxy (environment, system and
+    /// explicitly configured) and every request and redirect hop is checked
+    /// against the loopback predicate.
+    pub fn loopback_only() -> Result<Self, TransportInitError> {
+        Self::build(true, Self::DEFAULT_READ_TIMEOUT, None)
     }
 
     /// Build the transport with an explicit per-read timeout. Tests inject a
     /// short duration instead of waiting 30 seconds for a stalled body.
     pub fn with_read_timeout(read_timeout: Duration) -> Result<Self, TransportInitError> {
+        Self::build(false, read_timeout, None)
+    }
+
+    /// Test hook: inject an explicit proxy to prove loopback mode still clears
+    /// it. Production proxy selection belongs to #19; normal mode keeps the
+    /// default reqwest proxy behaviour.
+    #[doc(hidden)]
+    pub fn with_proxy_for_tests(
+        proxy: Url,
+        loopback_only: bool,
+    ) -> Result<Self, TransportInitError> {
+        Self::build(loopback_only, Self::DEFAULT_READ_TIMEOUT, Some(proxy))
+    }
+
+    fn build(
+        loopback_only: bool,
+        read_timeout: Duration,
+        proxy: Option<Url>,
+    ) -> Result<Self, TransportInitError> {
         ensure_rustls_provider();
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(read_timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = proxy {
+            let proxy = reqwest::Proxy::all(proxy)
+                .map_err(|error| TransportInitError(error.to_string()))?;
+            builder = builder.proxy(proxy);
+        }
+        if loopback_only {
+            // Clears inherited environment/system proxies as well as the
+            // explicit proxy above: loopback fixtures must never be diverted.
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|error| TransportInitError(error.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            loopback_only,
+        })
     }
 }
 
@@ -120,7 +154,7 @@ impl SiteTransport for ReqwestSiteTransport {
                     "unsupported URL scheme in {url}"
                 )));
             }
-            if request.loopback_only && !is_loopback_url(&url) {
+            if self.loopback_only && !is_loopback_host(&url) {
                 return Err(loopback_refusal(&url, None));
             }
             let response = self
@@ -157,7 +191,7 @@ impl SiteTransport for ReqwestSiteTransport {
                             "too many redirects (more than {MAX_REDIRECTS}) while fetching {url}"
                         )));
                     }
-                    if request.loopback_only && !is_loopback_url(&next) {
+                    if self.loopback_only && !is_loopback_host(&next) {
                         return Err(loopback_refusal(&next, Some(&url)));
                     }
                     redirects_followed += 1;
@@ -211,7 +245,9 @@ impl SiteTransport for ReqwestSiteTransport {
     }
 }
 
-pub(crate) fn is_loopback_url(url: &Url) -> bool {
+/// Shared loopback-host predicate for the smoke override rule in the shell and
+/// the transport's request/redirect policy.
+pub fn is_loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),

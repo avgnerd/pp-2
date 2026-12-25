@@ -24,5 +24,7 @@ pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportIn
 pub use model::{
     ArticleMetadata, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Language, TagRef,
 };
-pub use transport::{ReqwestSiteTransport, ResourceKind, SiteRequest, SiteResponse, SiteTransport};
+pub use transport::{
+    is_loopback_host, ReqwestSiteTransport, ResourceKind, SiteRequest, SiteResponse, SiteTransport,
+};
 pub use url::Url;

@@ -129,7 +129,7 @@ Production defaults need no environment variables:
 | Variable | Default | Purpose / restriction |
 |---|---|---|
 | `LOCALAPPDATA` | Windows user setting | Standard per-user app data base; the data root is always `<LOCALAPPDATA>\hentaipaw-downloader`. Smoke sets it for the child so real app state and WebView2 profile are untouched. Must be absolute. |
-| `HENTAIPAW_SITE_BASE_URL` | `https://hentaipaw.com/` | **Smoke/dev only.** Points documents at the local fixture server. Only loopback `http(s)` origins are accepted (`127.0.0.1`, `::1`, `localhost`); remote values fail startup. While active, every request and every redirect hop must stay on a loopback host, so a Slide URL or redirect cannot leave the machine. Different loopback ports still work. |
+| `HENTAIPAW_SITE_BASE_URL` | `https://hentaipaw.com/` | **Smoke/dev only.** Points documents at the local fixture server. Only loopback `http(s)` origins are accepted (`127.0.0.1`, `::1`, `localhost`); remote values fail startup. While active, a loopback-only transport ignores every proxy (environment/system as well as injected) and refuses any request or redirect hop whose host is not loopback, so a Slide URL or redirect cannot leave the machine. Different loopback ports still work. |
 | `HENTAIPAW_DOWNLOAD_ROOT` | `<Downloads>\HentaiPaw Downloader` | **Smoke/dev only.** Injected download root; must be an absolute path inside the OS temp directory. Values outside temp or relative paths fail startup. |
 
 The overrides cannot redirect the released app to a remote site or an arbitrary

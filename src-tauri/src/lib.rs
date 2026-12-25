@@ -91,12 +91,13 @@ fn start() -> Result<(), StartupError> {
     ensure_dir(&config.webview_data_dir)?;
     ensure_dir(&config.download_root)?;
 
-    let transport = ReqwestSiteTransport::new()?;
-    let mut engine_config =
+    let transport = if config.loopback_only {
+        ReqwestSiteTransport::loopback_only()?
+    } else {
+        ReqwestSiteTransport::new()?
+    };
+    let engine_config =
         EngineConfig::new(config.site_base_url.clone(), config.download_root.clone())?;
-    if config.loopback_only {
-        engine_config = engine_config.with_loopback_only();
-    }
     let engine = DownloaderEngine::new(
         engine_config,
         Arc::new(transport),

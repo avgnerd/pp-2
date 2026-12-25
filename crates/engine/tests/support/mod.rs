@@ -479,13 +479,14 @@ impl EngineHarness {
 
     pub fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
         let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
-        Self::with_transport(site, outcome, transport, false)
+        Self::with_transport(site, outcome, transport)
     }
 
     pub async fn start_loopback_override(outcome: ClearanceOutcome) -> Self {
         let site = TestSite::start().await;
-        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
-        Self::with_transport(site, outcome, transport, true)
+        let transport =
+            Arc::new(ReqwestSiteTransport::loopback_only().expect("build loopback transport"));
+        Self::with_transport(site, outcome, transport)
     }
 
     pub async fn start_with_read_timeout(
@@ -496,23 +497,31 @@ impl EngineHarness {
         let transport = Arc::new(
             ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
         );
-        Self::with_transport(site, outcome, transport, false)
+        Self::with_transport(site, outcome, transport)
+    }
+
+    pub async fn start_with_proxy(
+        outcome: ClearanceOutcome,
+        proxy: &Url,
+        loopback_only: bool,
+    ) -> Self {
+        let site = TestSite::start().await;
+        let transport = Arc::new(
+            ReqwestSiteTransport::with_proxy_for_tests(proxy.clone(), loopback_only)
+                .expect("build proxied reqwest transport"),
+        );
+        Self::with_transport(site, outcome, transport)
     }
 
     fn with_transport(
         site: TestSite,
         outcome: ClearanceOutcome,
         transport: Arc<ReqwestSiteTransport>,
-        loopback_only: bool,
     ) -> Self {
         let downloads = tempfile::tempdir().expect("create temporary download root");
         let clearance = TestClearanceProvider::new(outcome);
-        let mut config =
-            EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
-                .expect("valid engine config");
-        if loopback_only {
-            config = config.with_loopback_only();
-        }
+        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
+            .expect("valid engine config");
         let engine = DownloaderEngine::new(config, transport.clone(), clearance.clone());
         Self {
             engine,
@@ -680,4 +689,122 @@ async fn serve_raw_connection(mut stream: tokio::net::TcpStream, mode: RawBodyMo
             }
         }
     }
+}
+
+/// A local forwarding HTTP proxy that records each absolute request target and
+/// forwards the request to its origin. Used to prove proxy policy without
+/// mutating the process environment.
+pub struct ProxyRecorder {
+    url: Url,
+    targets: Arc<Mutex<Vec<String>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl ProxyRecorder {
+    pub async fn start() -> Self {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local proxy recorder");
+        let addr: SocketAddr = listener.local_addr().expect("proxy recorder address");
+        let recorded = Arc::clone(&targets);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    serve_proxy_connection(stream, recorded).await;
+                });
+            }
+        });
+        let url =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid proxy URL");
+        Self {
+            url,
+            targets,
+            accept_task,
+        }
+    }
+
+    pub fn url(&self) -> Url {
+        self.url.clone()
+    }
+
+    pub fn request_targets(&self) -> Vec<String> {
+        self.targets.lock().expect("proxy targets lock").clone()
+    }
+}
+
+impl Drop for ProxyRecorder {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_proxy_connection(
+    mut client: tokio::net::TcpStream,
+    recorded: Arc<Mutex<Vec<String>>>,
+) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match client.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let head = String::from_utf8_lossy(&request);
+    let mut request_line = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let target = request_line.next().unwrap_or_default().to_string();
+    recorded
+        .lock()
+        .expect("proxy targets lock")
+        .push(target.clone());
+
+    let Ok(url) = Url::parse(&target) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let Ok(mut upstream) = tokio::net::TcpStream::connect((host, port)).await else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    let host_header = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let forwarded =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut response = Vec::new();
+    if upstream.read_to_end(&mut response).await.is_err() {
+        return;
+    }
+    let _ = client.write_all(&response).await;
 }

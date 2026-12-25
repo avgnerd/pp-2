@@ -1,7 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use hentaipaw_engine::Url;
+use hentaipaw_engine::{is_loopback_host, Url};
 use thiserror::Error;
 
 /// Folder under `%LOCALAPPDATA%` that holds all application state.
@@ -108,9 +108,9 @@ pub struct AppConfig {
     /// `https://hentaipaw.com/`; the smoke override may only point at loopback.
     /// Origin shape validation belongs to `EngineConfig::new`.
     pub site_base_url: Url,
-    /// True only when `HENTAIPAW_SITE_BASE_URL` is active. Passed to
-    /// `EngineConfig::with_loopback_only()` so Slides and redirects cannot
-    /// leave the machine during a loopback override run.
+    /// True only when `HENTAIPAW_SITE_BASE_URL` is active. Selects the
+    /// loopback-only `ReqwestSiteTransport`, which ignores every proxy and
+    /// refuses non-loopback requests and redirect hops itself.
     pub loopback_only: bool,
 }
 
@@ -153,7 +153,7 @@ impl AppConfig {
             Some(raw) => {
                 let url = Url::parse(raw)
                     .map_err(|error| ConfigError::InvalidSiteBaseUrl(error.to_string()))?;
-                if !is_loopback_site(&url) {
+                if !is_loopback_host(&url) {
                     return Err(ConfigError::SiteBaseOverrideNotLoopback);
                 }
                 (url, true)
@@ -172,15 +172,6 @@ impl AppConfig {
             site_base_url,
             loopback_only,
         })
-    }
-}
-
-fn is_loopback_site(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        None => false,
     }
 }
 
