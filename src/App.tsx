@@ -4,17 +4,19 @@ import { JobRow } from './JobRow'
 import { primaryButton, SubmitForm } from './SubmitForm'
 import { text } from './text'
 import { type Downloader, useDownloader } from './useDownloader'
+import { useIntake } from './useIntake'
 
 export function App({ backend }: { backend: BackendAdapter }) {
   const downloader = useDownloader(backend)
+  const intake = useIntake(downloader)
   const ready = downloader.phase === 'ready'
   const populated = ready && downloader.jobs.length > 0
 
-  // Bring an accepted job into view. Nothing else moves the scroll position.
+  // Bring added jobs into view. Nothing else moves the scroll position.
   const queue = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     if (queue.current) queue.current.scrollTop = 0
-  }, [downloader.acceptedCount])
+  }, [downloader.additionCount])
 
   return (
     <div className="flex h-full flex-col font-sans text-body">
@@ -29,7 +31,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
           className={bar}
         >
           <div className={`${column} px-4 py-3`}>
-            <SubmitForm disabled={!ready} onSubmit={downloader.submit} />
+            <SubmitForm disabled={!ready} intake={intake} />
           </div>
         </section>
         <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">

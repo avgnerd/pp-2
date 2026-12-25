@@ -1,29 +1,13 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react'
-import { isEngineError } from './backend'
-import { errorText, text } from './text'
-import { describe } from './useDownloader'
+import { type FormEvent, type KeyboardEvent, useEffect, useRef } from 'react'
+import type { Summary } from './submission'
+import { text } from './text'
+import type { Feedback, Intake } from './useIntake'
 
-interface Refusal {
-  /** Counts refusals, so that repeating one is announced again. */
-  id: number
-  message: string
-  technicalDetail: string | null
-}
-
-interface SubmitFormProps {
-  disabled: boolean
-  /** Rejects with an `EngineError`, or with anything else on an IPC failure. */
-  onSubmit(url: string): Promise<void>
-}
-
-/** The Article URL field: typing, submitting, and explaining a refusal. */
-export function SubmitForm({ disabled, onSubmit }: SubmitFormProps) {
-  const input = useRef<HTMLInputElement>(null)
-  const refusalCount = useRef(0)
-  const [typed, setTyped] = useState('')
-  const [pending, setPending] = useState(false)
-  const [refusal, setRefusal] = useState<Refusal | null>(null)
-  const url = typed.trim()
+/** The text field: typing, submitting, and what came of the last submission. */
+export function SubmitForm({ disabled, intake }: { disabled: boolean; intake: Intake }) {
+  const input = useRef<HTMLTextAreaElement>(null)
+  const { draft, pending, feedback } = intake
+  const failed = feedback?.kind === 'error'
 
   useEffect(() => {
     if (!disabled) input.current?.focus()
@@ -42,26 +26,21 @@ export function SubmitForm({ disabled, onSubmit }: SubmitFormProps) {
     return () => window.removeEventListener('keydown', jumpToInput)
   }, [disabled])
 
-  async function submit(event: FormEvent) {
+  function submit(event: FormEvent) {
     event.preventDefault()
-    if (disabled || pending || !url) return
     // Reached by keyboard, the button has the focus and is about to be disabled.
     input.current?.focus()
-    setPending(true)
-    try {
-      await onSubmit(url)
-      setTyped('')
-      setRefusal(null)
-    } catch (reason) {
-      refusalCount.current += 1
-      setRefusal({ id: refusalCount.current, ...explain(reason) })
-    } finally {
-      setPending(false)
-    }
+    intake.submitDraft()
   }
 
-  function dismissRefusal(event: KeyboardEvent) {
-    if (event.key === 'Escape' && !event.nativeEvent.isComposing) setRefusal(null)
+  function handleKey(event: KeyboardEvent) {
+    if (isComposing(event)) return
+    if (event.key === 'Escape') {
+      intake.dismissFeedback()
+    } else if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey) {
+      event.preventDefault()
+      intake.submitDraft()
+    }
   }
 
   return (
@@ -73,81 +52,127 @@ export function SubmitForm({ disabled, onSubmit }: SubmitFormProps) {
         {text['input.label']}
       </label>
       <div
-        className="flex gap-2"
+        className="flex items-end gap-2"
         // A second click lands on the disabled button, which would drop the
         // focus. Disabled buttons swallow the event, so they let it through.
         onMouseDown={(event) => {
           if (event.target !== input.current) event.preventDefault()
         }}
       >
-        <input
+        <textarea
           ref={input}
           id="article-url-input"
-          type="text"
-          inputMode="url"
+          rows={1}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"
           placeholder={text['input.placeholder']}
-          aria-invalid={refusal ? true : undefined}
-          aria-describedby={refusal ? 'article-url-error' : 'article-url-help'}
+          aria-invalid={failed ? true : undefined}
+          aria-describedby={describedBy(feedback)}
           disabled={disabled}
           readOnly={pending}
-          value={typed}
-          onChange={(event) => {
-            setTyped(event.target.value)
-            setRefusal(null)
-          }}
-          onKeyDown={dismissRefusal}
-          className="h-9 min-w-0 flex-1 rounded-md border border-control bg-card px-[11px] text-body text-primary placeholder:text-muted read-only:text-secondary disabled:bg-disabled aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px]"
+          value={draft}
+          onChange={(event) => intake.edit(event.target.value)}
+          onKeyDown={handleKey}
+          // Grows with the text from one line to five, then scrolls. The thicker
+          // border of an invalid input takes its space from the padding.
+          className="field-sizing-content max-h-[116px] min-h-9 min-w-0 flex-1 resize-none rounded-md border border-control bg-card px-[11px] py-[7px] text-body text-primary placeholder:text-muted read-only:text-secondary disabled:bg-disabled aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px] aria-invalid:py-[6px]"
         />
         <button
           type="submit"
-          disabled={disabled || pending || !url}
+          disabled={disabled || pending || !draft.trim()}
           className={`${primaryButton} min-w-[108px]`}
         >
           {pending && <span aria-hidden="true" className="spinner" />}
           {pending ? text['input.submitting'] : text['input.submit']}
         </button>
       </div>
-      {refusal ? (
-        <div className="mt-1.5">
-          {/* Only the Korean message is announced, not the English detail. */}
-          <p
-            key={refusal.id}
-            id="article-url-error"
-            role="alert"
-            className="text-meta font-medium text-failed-text"
-          >
-            {refusal.message}
-          </p>
-          {refusal.technicalDetail && (
-            <p
-              lang="en"
-              title={refusal.technicalDetail}
-              className="truncate font-mono text-tech text-muted"
-            >
-              {refusal.technicalDetail}
-            </p>
-          )}
-        </div>
-      ) : (
-        <p id="article-url-help" className="mt-1.5 text-meta text-secondary">
-          {text['input.helper']}
-        </p>
-      )}
+      <FeedbackSlot
+        feedback={feedback}
+        onDismiss={() => {
+          intake.dismissFeedback()
+          input.current?.focus()
+        }}
+      />
     </form>
   )
 }
 
-function explain(reason: unknown): Omit<Refusal, 'id'> {
-  if (isEngineError(reason)) {
-    return {
-      message: errorText(reason, text['error.submit.unknown']),
-      technicalDetail: `${reason.code} · ${reason.message}`,
-    }
+/** An Enter that commits a Hangul syllable must not also submit it. */
+function isComposing({ key, keyCode, nativeEvent }: KeyboardEvent): boolean {
+  return nativeEvent.isComposing || key === 'Process' || keyCode === 229
+}
+
+function describedBy(feedback: Feedback | null): string {
+  if (!feedback) return 'article-url-help'
+  return feedback.kind === 'error' ? 'article-url-error' : 'article-url-summary'
+}
+
+const toneClasses: Record<Summary['tone'], string> = {
+  done: 'bg-done text-done-text',
+  neutral: 'bg-queued text-queued-text',
+  warn: 'bg-warn text-warn-text',
+}
+
+/** One slot below the input: the helper text, a summary, or an error. */
+function FeedbackSlot({
+  feedback,
+  onDismiss,
+}: {
+  feedback: Feedback | null
+  onDismiss(): void
+}) {
+  if (!feedback) {
+    return (
+      <p id="article-url-help" className="mt-1.5 text-meta text-secondary">
+        {text['input.helper']}
+      </p>
+    )
   }
-  return { message: text['error.ipc.unavailable'], technicalDetail: describe(reason) }
+  if (feedback.kind === 'summary') {
+    // Announced by the shared live region, not from here.
+    return (
+      <div
+        id="article-url-summary"
+        className={`summary mt-1.5 flex items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-meta font-medium ${toneClasses[feedback.tone]}`}
+      >
+        <p className="min-w-0">{feedback.text}</p>
+        <button
+          type="button"
+          aria-label={text['intake.dismissAria']}
+          title={text['intake.dismissAria']}
+          onClick={onDismiss}
+          className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-current/10"
+        >
+          <svg aria-hidden="true" width="10" height="10" stroke="currentColor" strokeWidth="1.5">
+            <path d="M1 1l8 8M9 1l-8 8" />
+          </svg>
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="mt-1.5">
+      {/* Only the Korean message is announced, not the English detail. */}
+      <p
+        key={feedback.id}
+        id="article-url-error"
+        role="alert"
+        className="text-meta font-medium text-failed-text"
+      >
+        {feedback.message}
+      </p>
+      {feedback.technicalDetail && (
+        <p
+          lang="en"
+          title={feedback.technicalDetail}
+          className="truncate font-mono text-tech text-muted"
+        >
+          {feedback.technicalDetail}
+        </p>
+      )}
+    </div>
+  )
 }
 
 export const primaryButton =

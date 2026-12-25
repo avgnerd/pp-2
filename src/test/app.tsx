@@ -5,6 +5,9 @@ import type { MemoryBackend } from './memoryBackend'
 
 export const urlInput = () => screen.getByRole('textbox', { name: '작품 URL' })
 export const submitButton = () => screen.getByRole('button', { name: '다운로드' })
+/** The inline outcome of the last submission, found by its close button. */
+export const summary = () =>
+  screen.queryByRole('button', { name: '결과 닫기' })?.parentElement ?? null
 export const rows = () => screen.getAllByRole('listitem')
 
 /** Runs a backend change and lets the interface settle. */

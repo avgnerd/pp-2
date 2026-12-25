@@ -1,6 +1,6 @@
 /**
  * Every Korean string a user can see or hear, keyed as in section 7 of
- * `docs/ux/main-window.md`.
+ * `docs/ux/main-window.md` and section 5 of `docs/ux/url-intake.md`.
  *
  * Interpolated values are never followed by a particle that depends on the
  * preceding letter (such as 은/는 or 을/를); keep it that way when editing.
@@ -13,9 +13,26 @@ export const text = {
   'input.sectionAriaLabel': '작품 URL 입력',
   'input.label': '작품 URL',
   'input.placeholder': 'https://hentaipaw.com/articles/123456',
-  'input.helper': '작품 URL을 붙여넣고 Enter 키를 누르면 다운로드 작업이 시작됩니다.',
+  'input.helper':
+    '작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)',
   'input.submit': '다운로드',
   'input.submitting': '추가 중...',
+
+  'intake.dismissAria': '결과 닫기',
+  'intake.summary.none': '추가할 수 있는 작품 URL을 찾지 못했습니다.',
+  'intake.summary.added': (added: number) => `작품 ${added}건을 추가했습니다.`,
+  'intake.summary.dupOnly': (duplicates: number) =>
+    `이미 대기·진행 중인 작품 ${duplicates}건은 중복으로 건너뛰었습니다.`,
+  'intake.summary.listingsOnly': (listings: number) =>
+    `목록 URL ${listings}개는 아직 지원하지 않습니다.`,
+  'intake.summary.addedAndDup': (added: number, duplicates: number) =>
+    `작품 ${added}건을 추가했습니다. 중복 ${duplicates}건은 건너뛰었습니다.`,
+  'intake.summary.addedAndListings': (added: number, listings: number) =>
+    `작품 ${added}건을 추가했습니다. 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
+  'intake.summary.dupAndListings': (duplicates: number, listings: number) =>
+    `중복 ${duplicates}건은 건너뛰었습니다. 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
+  'intake.summary.all': (added: number, duplicates: number, listings: number) =>
+    `작품 ${added}건을 추가했습니다. 중복 ${duplicates}건은 건너뛰었고, 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
 
   'boot.loading': '다운로드 작업을 불러오는 중...',
   'boot.error.title': '다운로더에 연결할 수 없습니다',
@@ -25,7 +42,7 @@ export const text = {
 
   'empty.title': '다운로드 작업이 없습니다',
   'empty.body':
-    "위 입력란에 작품 URL을 붙여넣고 '다운로드'를 누르면 이미지가 폴더에 저장됩니다.",
+    "위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.",
 
   'queue.heading': '다운로드 작업',
   'queue.summaryActive': (count: number) => `진행 중 ${count}건`,
@@ -72,7 +89,6 @@ export const text = {
     `이미지 ${total}장 중 ${completed}장 저장 후 중단됨`,
   'failed.stoppedUnknown': (completed: number) => `이미지 ${completed}장 저장 후 중단됨`,
 
-  'sr.jobAdded': '다운로드 작업이 추가되었습니다.',
   'sr.progressKnown': (title: string, completed: number, total: number, percent: number) =>
     `진행 상황: ${title}, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%.`,
   'sr.progressUnknown': (title: string, completed: number) =>
@@ -125,7 +141,6 @@ export function languageText(code: string, siteName: string): string {
 
 /** Leaving out a known code is a type error. */
 const errorTexts: Record<ErrorCode, string | ((error: EngineError) => string)> = {
-  invalid_article_url: '올바른 작품 URL이 아닙니다.',
   not_found: '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.',
   access_denied: '사이트에서 접근을 거부했습니다.',
   rate_limited: ({ retryAfterSeconds }) =>

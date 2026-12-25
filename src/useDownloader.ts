@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useReducer } from 'react'
 import { announceChanges, type ProgressLog } from './announcements'
-import type { BackendAdapter, DownloadJob, EngineSnapshot } from './backend'
-import { text } from './text'
+import type {
+  BackendAdapter,
+  DownloadJob,
+  EngineSnapshot,
+  SubmissionResult,
+} from './backend'
+import { summarize } from './submission'
 
 type Phase = 'booting' | 'unreachable' | 'reconnecting' | 'ready'
 
@@ -11,8 +16,8 @@ interface State {
   failureDetail: string | null
   /** The newest snapshot received, whichever way it arrived. */
   snapshot: EngineSnapshot
-  /** How many submits the engine has accepted. */
-  acceptedCount: number
+  /** How many submissions have added jobs. */
+  additionCount: number
   /** What a screen reader should say next, and what it was last given. */
   unspoken: string[]
   progressLog: ProgressLog
@@ -30,14 +35,14 @@ type Action =
   | { type: 'connected'; snapshot: EngineSnapshot }
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
-  | { type: 'accepted'; snapshot: EngineSnapshot; now: number }
+  | { type: 'submitted'; result: SubmissionResult; now: number }
   | { type: 'speak' }
 
 const initialState: State = {
   phase: 'booting',
   failureDetail: null,
   snapshot: { revision: -1, jobs: [] },
-  acceptedCount: 0,
+  additionCount: 0,
   unspoken: [],
   progressLog: new Map(),
   announcement: { id: 0, text: '' },
@@ -53,14 +58,14 @@ function reduce(state: State, action: Action): State {
       return { ...state, phase: 'unreachable', failureDetail: action.detail }
     case 'reconnect':
       return { ...state, phase: 'reconnecting' }
-    case 'accepted':
+    case 'submitted':
       return receive(
         {
           ...state,
-          acceptedCount: state.acceptedCount + 1,
-          unspoken: [...state.unspoken, text['sr.jobAdded']],
+          additionCount: state.additionCount + (action.result.added.length > 0 ? 1 : 0),
+          unspoken: [...state.unspoken, summarize(action.result).text],
         },
-        action.snapshot,
+        action.result.snapshot,
         action.now,
       )
     case 'speak':
@@ -100,11 +105,11 @@ export interface Downloader {
   failureDetail: string | null
   /** Submission order, oldest first. */
   jobs: DownloadJob[]
-  acceptedCount: number
+  additionCount: number
   announcement: Announcement
   reconnect(): void
-  /** Settles like `BackendAdapter.submitArticleUrl`. */
-  submit(input: string): Promise<void>
+  /** Settles like `BackendAdapter.submitText`. */
+  submit(input: string): Promise<SubmissionResult>
 }
 
 /** Keeps the interface in step with the engine behind `backend`. */
@@ -148,8 +153,9 @@ export function useDownloader(backend: BackendAdapter): Downloader {
 
   const submit = useCallback(
     async (input: string) => {
-      const snapshot = await backend.submitArticleUrl(input)
-      dispatch({ type: 'accepted', snapshot, now: performance.now() })
+      const result = await backend.submitText(input)
+      dispatch({ type: 'submitted', result, now: performance.now() })
+      return result
     },
     [backend],
   )
@@ -165,7 +171,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     phase: state.phase,
     failureDetail: state.failureDetail,
     jobs: state.snapshot.jobs,
-    acceptedCount: state.acceptedCount,
+    additionCount: state.additionCount,
     announcement: state.announcement,
     reconnect,
     submit,

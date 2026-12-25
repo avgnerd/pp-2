@@ -118,7 +118,7 @@ const scenarios: Record<string, () => MemoryBackend> = {
   /** Submits stay pending. */
   pending() {
     const backend = filled(everyState)
-    backend.hold('submitArticleUrl')
+    backend.hold('submitText')
     return backend
   },
 }

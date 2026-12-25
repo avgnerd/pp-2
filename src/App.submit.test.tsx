@@ -1,9 +1,9 @@
-import { screen, waitFor } from '@testing-library/react'
+import { createEvent, fireEvent, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { rows, settle, start, submitButton, urlInput } from './test/app'
+import { listen, rows, settle, start, submitButton, summary, urlInput } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
 
-describe('submitting an Article URL', () => {
+describe('submitting text', () => {
   // A local test server: the interface must not insist on the public site.
   const origin = 'http://127.0.0.1:8080'
   const articleUrl = `${origin}/articles/1`
@@ -33,14 +33,66 @@ describe('submitting an Article URL', () => {
     expect(urlInput()).toHaveValue('')
     expect(urlInput()).toHaveFocus()
     await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent('다운로드 작업이 추가되었습니다.'),
+      expect(screen.getByRole('status')).toHaveTextContent('작품 1건을 추가했습니다.'),
     )
+  })
+
+  it('takes several lines: Shift+Enter breaks the line, Enter submits them all', async () => {
+    const backend = new MemoryBackend({ origin })
+    const user = await start(backend)
+    expect(urlInput()).toHaveProperty('tagName', 'TEXTAREA')
+    expect(urlInput()).toHaveAttribute('rows', '1')
+
+    await user.keyboard('two for you{Shift>}{Enter}{/Shift}')
+    await user.paste(`${articleUrl}\n${origin}/viewer?articleId=2&page=1`)
+    expect(backend.submissions).toEqual([])
+
+    await user.keyboard('{Enter}')
+    expect(backend.submissions).toEqual([
+      `two for you\n${articleUrl}\n${origin}/viewer?articleId=2&page=1`,
+    ])
+    expect(rows()).toHaveLength(2)
+  })
+
+  it('submits with Ctrl+Enter too, unless there is only blank space', async () => {
+    const backend = new MemoryBackend({ origin })
+    const user = await start(backend)
+
+    await user.paste(' \n ')
+    await user.keyboard('{Control>}{Enter}{/Control}')
+    expect(backend.submissions).toEqual([])
+    expect(urlInput()).toHaveValue(' \n ')
+
+    await user.paste(articleUrl)
+    await user.keyboard('{Control>}{Enter}{/Control}')
+    expect(backend.submissions).toEqual([articleUrl])
+  })
+
+  it.each([
+    { sign: 'isComposing', init: { isComposing: true } },
+    { sign: 'key code 229', init: { keyCode: 229 } },
+    { sign: 'the Process key', init: { key: 'Process' } },
+  ])('leaves the keys to the Korean IME while it composes ($sign)', async ({ init }) => {
+    const backend = new MemoryBackend({ origin })
+    const user = await start(backend)
+    await user.paste('안녕')
+    await user.keyboard('{Enter}')
+    expect(summary()).toBeVisible()
+
+    for (const key of [{ key: 'Enter' }, { key: 'Enter', ctrlKey: true }, { key: 'Escape' }]) {
+      const press = createEvent.keyDown(urlInput(), { ...key, ...init })
+      fireEvent(urlInput(), press)
+      expect(press.defaultPrevented).toBe(false)
+    }
+
+    expect(backend.submissions).toHaveLength(1)
+    expect(summary()).toBeVisible()
   })
 
   it('shows a pending submit, keeps focus, and refuses a second one', async () => {
     const backend = new MemoryBackend({ origin })
     const user = await start(backend)
-    const release = backend.hold('submitArticleUrl')
+    const release = backend.hold('submitText')
 
     await user.paste(articleUrl)
     await user.click(submitButton())
@@ -53,6 +105,7 @@ describe('submitting an Article URL', () => {
     expect(urlInput()).toHaveFocus()
 
     await user.keyboard('{Enter}')
+    await user.keyboard('{Control>}{Enter}{/Control}')
     expect(backend.submissions).toEqual([articleUrl])
 
     await settle(release)
@@ -64,7 +117,7 @@ describe('submitting an Article URL', () => {
   it('keeps events that arrive during a submit when its older answer comes last', async () => {
     const backend = new MemoryBackend({ origin })
     const user = await start(backend)
-    const release = backend.hold('submitArticleUrl')
+    const release = backend.hold('submitText')
     await user.paste(articleUrl)
     await user.keyboard('{Enter}')
 
@@ -110,43 +163,143 @@ describe('submitting an Article URL', () => {
     )
   })
 
-  it('explains a refused URL and keeps it for correction', async () => {
-    const backend = new MemoryBackend({ origin })
-    const user = await start(backend)
+  const other = 'https://example.com/articles/5'
+  const active = `${origin}/articles/7`
+  const listing = `${origin}/artists/example?page=2`
+  const cleared = ''
 
-    await user.paste('https://example.com/nope')
+  it.each([
+    { found: 'nothing', lines: [other], says: '추가할 수 있는 작품 URL을 찾지 못했습니다.', keeps: true },
+    { found: 'new Articles', lines: [articleUrl, `${origin}/articles/2`], says: '작품 2건을 추가했습니다.' },
+    {
+      found: 'active Articles',
+      lines: [active],
+      says: '이미 대기·진행 중인 작품 1건은 중복으로 건너뛰었습니다.',
+    },
+    { found: 'Listings', lines: [listing], says: '목록 URL 1개는 아직 지원하지 않습니다.', keeps: true },
+    {
+      found: 'new Articles and duplicates',
+      lines: [articleUrl, articleUrl, active],
+      says: '작품 1건을 추가했습니다. 중복 2건은 건너뛰었습니다.',
+    },
+    {
+      found: 'new Articles and Listings',
+      lines: [articleUrl, listing],
+      says: '작품 1건을 추가했습니다. 목록 URL 1개는 아직 지원하지 않습니다.',
+    },
+    {
+      found: 'duplicates and Listings',
+      lines: [active, listing],
+      says: '중복 1건은 건너뛰었습니다. 목록 URL 1개는 아직 지원하지 않습니다.',
+      keeps: true,
+    },
+    {
+      found: 'all three',
+      lines: [articleUrl, active, listing],
+      says: '작품 1건을 추가했습니다. 중복 1건은 건너뛰었고, 목록 URL 1개는 아직 지원하지 않습니다.',
+    },
+  ])('sums up a text with $found', async ({ lines, says, keeps }) => {
+    const backend = new MemoryBackend({ origin })
+    backend.addJob({ articleId: 7 })
+    const user = await start(backend)
+    const heard = listen()
+    const list = screen.getByLabelText('다운로드 작업 영역')
+    list.scrollTop = 300
+    const typed = lines.join('\n')
+
+    await user.paste(typed)
     await user.keyboard('{Enter}')
 
-    expect(screen.getByRole('alert')).toHaveTextContent('올바른 작품 URL이 아닙니다.')
-    expect(screen.getByText(/^invalid_article_url · Only Article URLs on/)).toHaveAttribute('lang', 'en')
-    expect(urlInput()).toHaveValue('https://example.com/nope')
-    expect(urlInput()).toHaveFocus()
-    expect(urlInput()).toBeInvalid()
-    expect(urlInput()).toHaveAccessibleDescription('올바른 작품 URL이 아닙니다.')
-
-    await settle(() => backend.addJob())
-    expect(screen.getByRole('alert')).toBeVisible()
-
-    await user.keyboard('x')
+    expect(summary()).toHaveTextContent(says)
+    await waitFor(() => expect(heard).toEqual([says]))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(urlInput()).toBeValid()
-    expect(urlInput()).toHaveAccessibleDescription(
-      '작품 URL을 붙여넣고 Enter 키를 누르면 다운로드 작업이 시작됩니다.',
-    )
+    expect(urlInput()).toHaveAccessibleDescription(expect.stringContaining(says))
+    expect(urlInput()).toHaveValue(keeps ? typed : cleared)
+    expect(list.scrollTop).toBe(says.includes('추가했습니다') ? 0 : 300)
   })
 
-  it('dismisses the refusal with Escape without losing the text', async () => {
+  describe('a visible summary', () => {
+    async function withSummary() {
+      const backend = new MemoryBackend({ origin })
+      const user = await start(backend)
+      await user.paste('nope')
+      await user.keyboard('{Enter}')
+      expect(summary()).toBeVisible()
+      return { backend, user }
+    }
+
+    it('outlasts unrelated snapshots', async () => {
+      const { backend } = await withSummary()
+      await settle(() => backend.addJob())
+      expect(summary()).toBeVisible()
+    })
+
+    it('gives way to the helper text on typing', async () => {
+      const { user } = await withSummary()
+      await user.keyboard('x')
+      expect(summary()).toBeNull()
+      expect(urlInput()).toHaveAccessibleDescription(
+        '작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)',
+      )
+    })
+
+    it('closes with Escape, keeping the text', async () => {
+      const { user } = await withSummary()
+      await user.keyboard('{Escape}')
+      expect(summary()).toBeNull()
+      expect(urlInput()).toHaveValue('nope')
+    })
+
+    it('closes with its button, which hands the focus back', async () => {
+      const { user } = await withSummary()
+      await user.click(screen.getByRole('button', { name: '결과 닫기' }))
+      expect(summary()).toBeNull()
+      expect(urlInput()).toHaveFocus()
+      expect(urlInput()).toHaveValue('nope')
+    })
+
+    it('is gone while the next submission is pending', async () => {
+      const { backend, user } = await withSummary()
+      const release = backend.hold('submitText')
+      await user.keyboard('{Enter}')
+      expect(summary()).toBeNull()
+      await settle(release)
+      expect(summary()).toBeVisible()
+    })
+  })
+
+  it('shows a big submission newest first, with two jobs running and the rest waiting', async () => {
+    const backend = new MemoryBackend({ origin })
+    const user = await start(backend)
+    await user.paste([1, 2, 3, 4].map((id) => `${origin}/articles/${id}`).join('\n'))
+    await user.keyboard('{Enter}')
+    await settle(() => backend.startWaitingJobs())
+
+    expect(rows().map((row) => /#\d+/.exec(row.textContent)?.[0])).toEqual(['#4', '#3', '#2', '#1'])
+    expect(rows().map((row) => /대기 중|확인 중/.exec(row.textContent)?.[0])).toEqual(
+      ['대기 중', '대기 중', '확인 중', '확인 중'],
+    )
+    expect(screen.getByText('진행 중 4건')).toBeVisible()
+  })
+
+  it('drops an error on typing or Escape, keeping the text', async () => {
     const backend = new MemoryBackend({ origin })
     const user = await start(backend)
     await user.paste('nope')
-    await user.keyboard('{Enter}')
-    expect(screen.getByRole('alert')).toBeVisible()
+    for (const key of ['{Escape}', 'x']) {
+      backend.failNext('submitText', 'ipc channel closed')
+      await user.keyboard('{Enter}')
+      expect(screen.getByRole('alert')).toBeVisible()
+      expect(urlInput()).toBeInvalid()
+      await settle(() => backend.addJob())
+      expect(screen.getByRole('alert')).toBeVisible()
 
-    await user.keyboard('{Escape}')
-
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(urlInput()).toBeValid()
-    expect(urlInput()).toHaveValue('nope')
+      await user.keyboard(key)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(urlInput()).toBeValid()
+    }
+    expect(urlInput()).toHaveValue('nopex')
   })
 
   it.each([
@@ -164,7 +317,7 @@ describe('submitting an Article URL', () => {
     },
   ])('explains $failure', async ({ reason, primary, technical }) => {
     const backend = new MemoryBackend({ origin })
-    backend.failNext('submitArticleUrl', reason)
+    backend.failNext('submitText', reason)
     const user = await start(backend)
 
     await user.paste(articleUrl)
@@ -172,6 +325,9 @@ describe('submitting an Article URL', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent(primary)
     expect(screen.getByText(technical)).toHaveAttribute('lang', 'en')
+    expect(urlInput()).toHaveAccessibleDescription(primary)
+    expect(urlInput()).toBeInvalid()
+    expect(urlInput()).toHaveFocus()
     expect(urlInput()).toHaveValue(articleUrl)
   })
 

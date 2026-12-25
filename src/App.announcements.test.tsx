@@ -54,8 +54,8 @@ describe('screen reader announcements', () => {
 
     await waitFor(() =>
       expect(heard).toEqual([
-        '다운로드 작업이 추가되었습니다.',
-        '다운로드 작업이 추가되었습니다.',
+        '작품 1건을 추가했습니다.',
+        '작품 1건을 추가했습니다.',
       ]),
     )
   })
