@@ -298,8 +298,18 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
 /** What went wrong. `id` is that of the Korean message. */
 function Callout({ id, settings }: { id: string; settings: SettingsEditor }) {
   const { message, path, technicalDetail } = settings.failure as Failure
+  const callout = useRef<HTMLDivElement>(null)
+
+  // The keyboard cannot scroll to it, since nothing in it takes the focus.
+  useLayoutEffect(() => {
+    callout.current?.scrollIntoView({ block: 'nearest' })
+  }, [settings.failureId])
+
   return (
-    <div className="callout space-y-0.5 rounded-sm py-2 pr-2.5 text-meta text-secondary">
+    <div
+      ref={callout}
+      className="callout space-y-0.5 rounded-sm py-2 pr-2.5 text-meta text-secondary"
+    >
       {/* Only the Korean message is announced, not the English detail. */}
       <p key={settings.failureId} id={id} role="alert" className="font-medium text-failed-text">
         {message}

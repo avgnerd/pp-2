@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @source "./**/*.tsx";
+@source "./buttons.ts";
 
 /* Design tokens: docs/ux/main-window.md, section 6, with the additions of
    docs/ux/url-intake.md, section 4, and docs/ux/settings.md, section 5. */
