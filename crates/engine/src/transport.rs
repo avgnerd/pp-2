@@ -2,7 +2,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -44,7 +44,6 @@ impl SiteRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteResponse {
     pub bytes: Vec<u8>,
-    pub content_type: Option<String>,
     pub final_url: Url,
 }
 
@@ -123,11 +122,12 @@ impl SiteTransport for ReqwestSiteTransport {
                 status: status.as_u16(),
             });
         }
+        if status != StatusCode::OK {
+            return Err(TransportError::UnexpectedContent(format!(
+                "the server returned HTTP {status} instead of 200 OK"
+            )));
+        }
         let final_url = response.url().clone();
-        let content_type = headers
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
         let bytes = response
             .bytes()
             .await
@@ -135,11 +135,7 @@ impl SiteTransport for ReqwestSiteTransport {
                 TransportError::RequestFailed(format!("could not read response body: {error}"))
             })?
             .to_vec();
-        Ok(SiteResponse {
-            bytes,
-            content_type,
-            final_url,
-        })
+        Ok(SiteResponse { bytes, final_url })
     }
 }
 

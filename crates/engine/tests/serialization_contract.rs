@@ -2,7 +2,7 @@ mod support;
 
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 use serde_json::json;
-use support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse};
+use support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG, VALID_WEBP};
 
 /// Locks the camelCase JSON contract the Tauri commands and `jobs-changed`
 /// event expose to the UI. The snapshot includes a completed Download Job and a
@@ -19,7 +19,8 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         site.url(&format!("/cdn/{completed_id}/2.webp")),
     ];
     for (index, url) in completed_slides.iter().enumerate() {
-        site.serve_url(url, TestResponse::bytes(vec![index as u8 + 1; 4]));
+        let bytes = if index == 0 { VALID_WEBP } else { VALID_PNG };
+        site.serve_url(url, TestResponse::bytes(bytes.to_vec()));
     }
     let mut completed_article = TestArticle::new(completed_id);
     completed_article.title = "Contract Fixture".to_string();
@@ -46,7 +47,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     let failed_id = 9_810_002u64;
     let first_slide = site.url(&format!("/cdn/{failed_id}/1.webp"));
     let second_slide = site.url(&format!("/cdn/{failed_id}/2.webp"));
-    site.serve_url(&first_slide, TestResponse::bytes(vec![0xAA, 0xBB, 0xCC]));
+    site.serve_url(&first_slide, TestResponse::bytes(VALID_WEBP.to_vec()));
     site.serve_url(&second_slide, TestResponse::status(500));
     let mut failed_article = TestArticle::new(failed_id);
     failed_article.title = "Failed Contract Fixture".to_string();

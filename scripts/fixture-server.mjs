@@ -11,7 +11,7 @@
 // After listening it writes JSON to --state-file:
 //   { "baseUrl", "port", "articleUrls": { "9000001": "...", "9000002": "..." }, "slides": [...] }
 import { createServer } from 'node:http'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
 
 const HOST = '127.0.0.1'
@@ -43,6 +43,8 @@ const fixtures = new Map([
     {
       title: 'Smoke Fixture Article',
       language: '中文',
+      groups: [[501, 'Smoke Group']],
+      characters: [[601, 'Smoke Character']],
       slides: [1, 2, 3].map((index) => ({
         path: `/cdn/9000001/${index}.webp`,
         bytes: slideBytes(9000001, index),
@@ -54,6 +56,8 @@ const fixtures = new Map([
     {
       title: 'Smoke Fixture Article Two',
       language: '日本語',
+      groups: [],
+      characters: [[602, 'Second Smoke Character']],
       slides: [1, 2, 3].map((index) => ({
         path: `/cdn/9000002/${index}.webp`,
         bytes: slideBytes(9000002, index),
@@ -63,9 +67,9 @@ const fixtures = new Map([
 ])
 
 function slideBytes(articleId, index) {
-  const header = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x00, 0xff, 0x10, 0x80])
-  const marker = Buffer.from(`hentaipaw-smoke-${articleId}-${index}`, 'utf8')
-  return Buffer.concat([header, marker, Buffer.from([0x00, 0xfe])])
+  return readFileSync(
+    new URL(`./fixtures/slides/${articleId}-${index}.webp`, import.meta.url),
+  )
 }
 
 function escapeHtml(value) {
@@ -94,9 +98,9 @@ function articleHtml(articleId) {
   const title = escapeHtml(fixture.title)
   const fields = [
     metadataField('Artists', 'artists', [[44557, 'Smoke Artist']]),
-    metadataField('Groups', 'groups', []),
+    metadataField('Groups', 'groups', fixture.groups),
     metadataField('Parodies', 'parodies', [[2807, 'Smoke Parody']]),
-    metadataField('Characters', 'characters', []),
+    metadataField('Characters', 'characters', fixture.characters),
     metadataField('Tags', 'tags', [
       [165, 'smoke tag one'],
       [181, 'smoke tag two'],

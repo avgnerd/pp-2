@@ -1,7 +1,7 @@
 mod support;
 
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
-use support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse};
+use support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP};
 
 const MAPPED_LANGUAGES: &[(&str, &str)] = &[
     ("中文", "zh"),
@@ -40,7 +40,7 @@ async fn maps_native_and_english_language_names_to_bcp47_codes() {
         let slide_path = format!("/cdn/{article_id}/1.webp");
         harness
             .site
-            .serve(&slide_path, TestResponse::bytes(vec![1, 2, 3]));
+            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
         let mut article = TestArticle::new(article_id);
         article.language = Some((*label).to_string());
         article.slide_urls = vec![harness.site.url(&slide_path)];
@@ -74,7 +74,7 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     let slide_path = format!("/cdn/{article_id}/1.webp");
     harness
         .site
-        .serve(&slide_path, TestResponse::bytes(vec![7]));
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
     let mut article = TestArticle::new(article_id);
     article.language = Some("Klingon".to_string());
     article.slide_urls = vec![harness.site.url(&slide_path)];
@@ -106,7 +106,7 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     let slide_path = format!("/cdn/{article_id}/1.webp");
     harness
         .site
-        .serve(&slide_path, TestResponse::bytes(vec![8]));
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
     let mut article = TestArticle::new(article_id);
     article.language = None;
     article.slide_urls = vec![harness.site.url(&slide_path)];

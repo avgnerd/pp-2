@@ -6,7 +6,8 @@ use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef}
 use serde_json::json;
 use support::{
     collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
-    EngineHarness, TestArticle, TestResponse, TestSite, VALID_WEBP,
+    EngineHarness, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG,
+    VALID_PNG, VALID_WEBP,
 };
 
 #[tokio::test]
@@ -18,15 +19,9 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
         site.url("/cdn/9000001/b2.jpg"),
         site.url("/cdn/9000001/c3.png"),
     ];
-    let slide_bytes: Vec<Vec<u8>> = vec![
-        vec![
-            0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x02, 0xff, 0xfe, 0x80, 0x0a, 0x0d, 0x00,
-        ],
-        (0u8..=255).collect::<Vec<u8>>(),
-        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff],
-    ];
+    let slide_bytes: [&[u8]; 3] = [VALID_WEBP, VALID_JPEG, VALID_PNG];
     for (url, bytes) in slide_urls.iter().zip(&slide_bytes) {
-        site.serve_url(url, TestResponse::bytes(bytes.clone()));
+        site.serve_url(url, TestResponse::bytes(bytes.to_vec()));
     }
 
     let mut article = TestArticle::new(9000001);
@@ -98,12 +93,14 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
         vec!["001.webp", "002.jpg", "003.png"]
     );
     for (name, expected) in [
-        ("001.webp", &slide_bytes[0]),
-        ("002.jpg", &slide_bytes[1]),
-        ("003.png", &slide_bytes[2]),
+        ("001.webp", slide_bytes[0]),
+        ("002.jpg", slide_bytes[1]),
+        ("003.png", slide_bytes[2]),
     ] {
         assert_eq!(
-            &std::fs::read(folder.join(name)).expect("read saved Slide"),
+            std::fs::read(folder.join(name))
+                .expect("read saved Slide")
+                .as_slice(),
             expected
         );
     }
@@ -189,10 +186,7 @@ async fn expands_slide_filename_padding_for_a_thousand_slides() {
     article.title = "Thousand Slides".to_string();
     for index in 1..=1000u32 {
         let path = format!("/cdn/9001000/{index}.webp");
-        site.serve(
-            &path,
-            TestResponse::bytes(format!("slide-bytes-{index}").into_bytes()),
-        );
+        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
         article.slide_urls.push(site.url(&path));
     }
     site.publish(&article);
@@ -217,12 +211,12 @@ async fn expands_slide_filename_padding_for_a_thousand_slides() {
     assert_eq!(names[998], "0999.webp");
     assert_eq!(names[999], "1000.webp");
     assert_eq!(
-        std::fs::read(folder.join("0001.webp")).unwrap(),
-        b"slide-bytes-1"
+        std::fs::read(folder.join("0001.webp")).unwrap().as_slice(),
+        VALID_WEBP
     );
     assert_eq!(
-        std::fs::read(folder.join("1000.webp")).unwrap(),
-        b"slide-bytes-1000"
+        std::fs::read(folder.join("1000.webp")).unwrap().as_slice(),
+        VALID_WEBP
     );
 }
 
@@ -234,10 +228,7 @@ async fn keeps_three_digit_padding_below_one_thousand_slides() {
     article.title = "Nine Hundred Ninety-Nine Slides".to_string();
     for index in 1..=999u32 {
         let path = format!("/cdn/9000999/{index}.webp");
-        site.serve(
-            &path,
-            TestResponse::bytes(format!("slide-{index}").into_bytes()),
-        );
+        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
         article.slide_urls.push(site.url(&path));
     }
     site.publish(&article);
@@ -268,7 +259,7 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
         let slide_path = format!("/cdn/{article_id}/1.webp");
         harness
             .site
-            .serve(&slide_path, TestResponse::bytes(vec![0xAA, 0xBB]));
+            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
         let mut article = TestArticle::new(article_id);
         article.slide_urls = vec![harness.site.url(&slide_path)];
         harness.site.publish(&article);
@@ -310,8 +301,8 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
         );
         let folder = job.output_folder.expect("output folder");
         assert_eq!(
-            std::fs::read(folder.join("001.webp")).unwrap(),
-            vec![0xAA, 0xBB]
+            std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
+            VALID_WEBP
         );
     }
 }
@@ -335,7 +326,7 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
         let slide_path = format!("/cdn/{article_id}/1.webp");
         harness
             .site
-            .serve(&slide_path, TestResponse::bytes(vec![1, 2, 3]));
+            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
         let mut article = TestArticle::new(article_id);
         article.slide_urls = vec![harness.site.url(&slide_path)];
         harness.site.publish(&article);
@@ -388,10 +379,7 @@ async fn honors_absolute_slide_urls_on_another_origin() {
     let article_id = 9_600_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
     let slide_url = slides_site.url(&slide_path);
-    slides_site.serve(
-        &slide_path,
-        TestResponse::bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-    );
+    slides_site.serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
 
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![slide_url];
@@ -416,8 +404,8 @@ async fn honors_absolute_slide_urls_on_another_origin() {
     assert_eq!(slides_site.request_paths(), vec![slide_path]);
     let folder = job.output_folder.expect("output folder");
     assert_eq!(
-        std::fs::read(folder.join("001.webp")).unwrap(),
-        vec![0xDE, 0xAD, 0xBE, 0xEF]
+        std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
+        VALID_WEBP
     );
 }
 
@@ -481,7 +469,7 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     let second = format!("/cdn/{article_id}/2.webp");
     harness
         .site
-        .serve(&first, TestResponse::bytes(vec![1, 2, 3]));
+        .serve(&first, TestResponse::bytes(VALID_WEBP.to_vec()));
     harness.site.serve(&second, TestResponse::status(500));
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![harness.site.url(&first), harness.site.url(&second)];
@@ -513,8 +501,8 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     let folder = job.output_folder.expect("output folder recorded");
     assert_eq!(list_dir_sorted(&folder), vec!["001.webp"]);
     assert_eq!(
-        std::fs::read(folder.join("001.webp")).unwrap(),
-        vec![1, 2, 3]
+        std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
+        VALID_WEBP
     );
 }
 
@@ -685,7 +673,7 @@ async fn reports_io_errors_with_the_failing_path() {
     let slide_path = format!("/cdn/{article_id}/1.webp");
     harness
         .site
-        .serve(&slide_path, TestResponse::bytes(vec![1, 2, 3]));
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
@@ -783,7 +771,7 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
     let slide_path = format!("/cdn/{article_id}/1.webp");
     harness
         .site
-        .serve(&slide_path, TestResponse::bytes(vec![1]));
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
@@ -900,7 +888,10 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
         assert!(submitted_jobs.contains(&job.id));
     }
     assert!(
-        final_snapshot.jobs.iter().all(|job| job.status.is_terminal()),
+        final_snapshot
+            .jobs
+            .iter()
+            .all(|job| job.status.is_terminal()),
         "the final snapshot must show every job terminal: {:?}",
         final_snapshot
             .jobs
@@ -908,4 +899,233 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
             .map(|job| (job.id.clone(), job.status))
             .collect::<Vec<_>>()
     );
+}
+
+#[tokio::test]
+async fn accepts_slides_with_webp_jpeg_png_gif_or_avif_signatures() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let article_id = 9_120_001;
+    let formats: [(&str, &[u8]); 5] = [
+        ("webp", VALID_WEBP),
+        ("jpg", VALID_JPEG),
+        ("png", VALID_PNG),
+        ("gif", VALID_GIF),
+        ("avif", VALID_AVIF),
+    ];
+    let mut article = TestArticle::new(article_id);
+    for (index, (extension, bytes)) in formats.iter().enumerate() {
+        let path = format!("/cdn/{article_id}/{}.{extension}", index + 1);
+        harness
+            .site
+            .serve(&path, TestResponse::bytes(bytes.to_vec()));
+        article.slide_urls.push(harness.site.url(&path));
+    }
+    harness.site.publish(&article);
+
+    let submitted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.completed, 5);
+    let folder = job.output_folder.expect("output folder");
+    let names = ["001.webp", "002.jpg", "003.png", "004.gif", "005.avif"];
+    assert_eq!(list_dir_sorted(&folder), names);
+    for ((_, expected), name) in formats.iter().zip(names) {
+        assert_eq!(
+            std::fs::read(folder.join(name))
+                .expect("read saved Slide")
+                .as_slice(),
+            *expected,
+            "{name} must be saved byte-for-byte"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
+    let cases: Vec<(&str, u32, TestResponse, &str, Vec<String>)> = vec![
+        (
+            "200 text/html",
+            2,
+            TestResponse::html("<!doctype html><title>not an image</title>"),
+            "image",
+            vec!["001.webp".to_string()],
+        ),
+        (
+            "204 empty",
+            2,
+            TestResponse::status(204),
+            "204",
+            vec!["001.webp".to_string()],
+        ),
+        (
+            "206 partial",
+            2,
+            TestResponse {
+                status: 206,
+                content_type: "image/webp".to_string(),
+                headers: Vec::new(),
+                body: VALID_WEBP[..12].to_vec(),
+            },
+            "206",
+            vec!["001.webp".to_string()],
+        ),
+        (
+            "200 empty",
+            1,
+            TestResponse::bytes(Vec::new()),
+            "empty",
+            Vec::new(),
+        ),
+        (
+            "200 unknown bytes",
+            1,
+            TestResponse::bytes(vec![
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+            ]),
+            "image",
+            Vec::new(),
+        ),
+        (
+            "200 RIFF but not WebP",
+            1,
+            TestResponse::bytes(b"RIFF\x10\x00\x00\x00WAVEfmt ".to_vec()),
+            "image",
+            Vec::new(),
+        ),
+    ];
+
+    for (index, (label, invalid_slide, invalid_response, message_fragment, expected_files)) in
+        cases.into_iter().enumerate()
+    {
+        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let article_id = 9_130_000 + index as u64;
+        let mut article = TestArticle::new(article_id);
+        for slide_number in 1..=3u32 {
+            let path = format!("/cdn/{article_id}/{slide_number}.webp");
+            let response = if slide_number == invalid_slide {
+                invalid_response.clone()
+            } else {
+                TestResponse::bytes(VALID_WEBP.to_vec())
+            };
+            harness.site.serve(&path, response);
+            article.slide_urls.push(harness.site.url(&path));
+        }
+        harness.site.publish(&article);
+
+        let submitted = harness
+            .engine
+            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+            .await
+            .expect("submit Article URL");
+        let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+        assert_eq!(job.status, JobStatus::Failed, "{label}");
+        let error = job.error.expect("explicit Slide rejection");
+        assert_eq!(
+            error.code,
+            ErrorCode::UnexpectedContent,
+            "{label}: {error:?}"
+        );
+        assert_eq!(error.slide_index, Some(invalid_slide), "{label}");
+        assert_eq!(error.status, None, "{label}");
+        assert_eq!(error.path, None, "{label}");
+        assert!(
+            error.message.to_lowercase().contains(message_fragment),
+            "{label}: message should explain the rejection: {}",
+            error.message
+        );
+        assert_eq!(job.progress.completed, invalid_slide - 1, "{label}");
+        assert_eq!(job.progress.total, Some(3), "{label}");
+        let folder = job.output_folder.expect("output folder recorded");
+        assert_eq!(
+            list_dir_sorted(&folder),
+            expected_files,
+            "{label}: the rejected Slide must not be written"
+        );
+        for name in &expected_files {
+            assert_eq!(
+                std::fs::read(folder.join(name))
+                    .expect("read earlier Slide")
+                    .as_slice(),
+                VALID_WEBP,
+                "{label}: earlier Slides must stay intact"
+            );
+        }
+        assert!(
+            !folder.join(format!("{invalid_slide:03}.webp")).exists(),
+            "{label}: no file may exist for the rejected Slide"
+        );
+        assert_eq!(
+            harness
+                .site
+                .request_paths()
+                .iter()
+                .filter(|path| path.ends_with(".webp"))
+                .count(),
+            invalid_slide as usize,
+            "{label}: the job must stop at the rejected Slide"
+        );
+    }
+}
+
+#[tokio::test]
+async fn documents_require_status_200_ok() {
+    for (label, target, status) in [
+        ("article 204", "article", 204u16),
+        ("viewer 206", "viewer", 206),
+    ] {
+        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let article_id = 9_140_000 + status as u64;
+        let slide_path = format!("/cdn/{article_id}/1.webp");
+        harness
+            .site
+            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        let mut article = TestArticle::new(article_id);
+        article.slide_urls = vec![harness.site.url(&slide_path)];
+        harness.site.publish(&article);
+        let document_path = if target == "article" {
+            format!("/articles/{article_id}")
+        } else {
+            format!("/viewer?articleId={article_id}&page=1")
+        };
+        harness
+            .site
+            .serve(&document_path, TestResponse::status(status));
+
+        let submitted = harness
+            .engine
+            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+            .await
+            .expect("submit Article URL");
+        let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+        assert_eq!(job.status, JobStatus::Failed, "{label}");
+        let error = job.error.expect("explicit document rejection");
+        assert_eq!(
+            error.code,
+            ErrorCode::UnexpectedContent,
+            "{label}: {error:?}"
+        );
+        assert_eq!(error.slide_index, None, "{label}");
+        assert_eq!(error.status, None, "{label}");
+        assert!(
+            error.message.contains(&status.to_string()),
+            "{label}: message should include the actual status: {}",
+            error.message
+        );
+        assert_eq!(job.output_folder, None, "{label}");
+        assert!(!harness.download_root().exists(), "{label}");
+        let expected_metadata = target == "viewer";
+        assert_eq!(job.metadata.is_some(), expected_metadata, "{label}");
+        assert_eq!(
+            harness.site.request_paths().last().map(String::as_str),
+            Some(document_path.as_str()),
+            "{label}: no Slide request may follow a rejected document"
+        );
+    }
 }

@@ -336,6 +336,7 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
             Some(position),
         )
         .await?;
+        accept_slide_body(position, url, &slide.bytes)?;
         let target = folder.join(filename);
         std::fs::write(&target, &slide.bytes).map_err(|error| {
             io_error(format!(
@@ -475,6 +476,42 @@ fn decode_html(bytes: &[u8], label: &str) -> Result<String, EngineError> {
                 format!("The {label} was not valid UTF-8: {error}"),
             )
         })
+}
+
+fn accept_slide_body(position: u32, url: &Url, bytes: &[u8]) -> Result<(), EngineError> {
+    let detail = if bytes.is_empty() {
+        "the body is empty".to_string()
+    } else if !has_known_image_signature(bytes) {
+        "the body does not start with a recognized WebP, JPEG, PNG, GIF, or AVIF image signature"
+            .to_string()
+    } else {
+        return Ok(());
+    };
+    Err(EngineError::new(
+        ErrorCode::UnexpectedContent,
+        format!("Unexpected content for the Slide {position} ({url}): {detail}."),
+    )
+    .with_slide_index(position))
+}
+
+/// Walking-skeleton content check only: real format validation (CRC, lengths,
+/// decoding) belongs to ticket #6.
+fn has_known_image_signature(bytes: &[u8]) -> bool {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const JPEG: &[u8] = &[0xff, 0xd8, 0xff];
+    if bytes.starts_with(PNG)
+        || bytes.starts_with(JPEG)
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+    {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
 }
 
 fn slide_filenames(slide_urls: &[Url]) -> Result<Vec<String>, EngineError> {
