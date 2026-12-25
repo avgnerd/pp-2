@@ -253,11 +253,10 @@ fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineEr
         .map(|segments| segments.collect::<Vec<_>>())
         .unwrap_or_default();
     let article_id = match segments.as_slice() {
-        ["articles", raw] | ["articles", raw, ""] => {
-            raw.parse::<u64>()
-                .ok()
-                .filter(|article_id| *article_id > 0 && *article_id <= MAX_JAVASCRIPT_SAFE_INTEGER)
-        }
+        ["articles", raw] | ["articles", raw, ""] => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|article_id| *article_id > 0 && *article_id <= MAX_JAVASCRIPT_SAFE_INTEGER),
         _ => None,
     };
     article_id.ok_or_else(|| {

@@ -1,5 +1,5 @@
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 use crate::support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP};
+use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 
 const MAPPED_LANGUAGES: &[(&str, &str)] = &[
     ("中文", "zh"),

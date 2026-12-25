@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use hentaipaw_engine::{ClearanceOutcome, DownloadJob, ErrorCode, JobStatus, Language, TagRef};
-use serde_json::json;
 use crate::support::{
     collect_states_until_terminal, list_dir_sorted, viewer_html_with_payload, wait_for_terminal,
     EngineHarness, RawBodyServer, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF,
     VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
+use hentaipaw_engine::{ClearanceOutcome, DownloadJob, ErrorCode, JobStatus, Language, TagRef};
+use serde_json::json;
 
 #[tokio::test]
 async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
@@ -1554,9 +1554,7 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
     harness
         .site
         .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
-    harness
-        .site
-        .serve_html(&viewer_path, article.viewer_html());
+    harness.site.serve_html(&viewer_path, article.viewer_html());
     article_site.serve_html(&article_path, article.article_html());
     harness.site.serve(
         &article_path,

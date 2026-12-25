@@ -143,7 +143,8 @@ fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    let text = format!("{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}");
+    let text =
+        format!("{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}");
     format!("15:T{:x},{text}", text.len())
 }
 
@@ -334,7 +335,13 @@ impl TestSite {
     }
 
     pub fn release_response(&self, path: &str) {
-        let gate = self.state.gates.lock().expect("gates lock").get(path).cloned();
+        let gate = self
+            .state
+            .gates
+            .lock()
+            .expect("gates lock")
+            .get(path)
+            .cloned();
         if let Some(gate) = gate {
             gate.notify_one();
         }

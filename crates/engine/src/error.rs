@@ -109,7 +109,7 @@ pub struct EngineError {
 }
 
 impl EngineError {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -120,27 +120,27 @@ impl EngineError {
         }
     }
 
-    pub fn with_status(mut self, status: u16) -> Self {
+    pub(crate) fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
         self
     }
 
-    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+    pub(crate) fn with_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
         self
     }
 
-    pub fn with_retry_after_seconds(mut self, seconds: u64) -> Self {
+    pub(crate) fn with_retry_after_seconds(mut self, seconds: u64) -> Self {
         self.retry_after_seconds = Some(seconds);
         self
     }
 
-    pub fn with_slide_index(mut self, slide_index: u32) -> Self {
+    pub(crate) fn with_slide_index(mut self, slide_index: u32) -> Self {
         self.slide_index = Some(slide_index);
         self
     }
 
-    pub fn with_optional_slide_index(mut self, slide_index: Option<u32>) -> Self {
+    pub(crate) fn with_optional_slide_index(mut self, slide_index: Option<u32>) -> Self {
         self.slide_index = slide_index;
         self
     }
