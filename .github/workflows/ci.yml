@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows tests, NSIS build and launch smoke
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          cache: false
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck frontend
+        run: npm run typecheck
+
+      - name: Test frontend
+        run: npm test
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Verify engine crate has no Tauri dependency
+        run: |
+          $tree = cargo tree -p hentaipaw-engine --edges normal,dev,build --prefix none
+          $tauriLines = @($tree | Select-String -Pattern '^tauri(?:-|$)')
+          if ($tauriLines.Count -gt 0) {
+            $tauriLines | ForEach-Object { Write-Host $_.Line }
+            throw 'hentaipaw-engine must not depend on Tauri'
+          }
+          Write-Host 'hentaipaw-engine has no Tauri dependency'
+
+      - name: Build NSIS installer
+        run: npm run tauri build
+
+      - name: Assert NSIS installer exists
+        run: |
+          $installers = @(Get-ChildItem -Path target/release/bundle/nsis -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -eq 0) { throw 'NSIS installer was not produced' }
+          $installers | ForEach-Object { Write-Host "NSIS installer: $($_.FullName) ($($_.Length) bytes)" }
+
+      - name: Smoke test the built executable
+        run: ./scripts/smoke-run.ps1
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: hentaipaw-downloader-nsis
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
