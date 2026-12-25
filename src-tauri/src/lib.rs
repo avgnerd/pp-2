@@ -116,17 +116,18 @@ fn start() -> Result<(), StartupError> {
         .manage(state)
         .setup(move |app| {
             let app_handle = app.handle().clone();
-            let engine = app.state::<AppState>().engine.clone();
-            // Bridge engine snapshots to the frontend as a single Tauri event.
+            // Subscribe synchronously: recovered jobs are already running, and
+            // subscribing only when the bridge task is first polled could miss
+            // a snapshot published after `list_jobs` read an older revision.
+            let mut receiver = app.state::<AppState>().engine.subscribe();
             tauri::async_runtime::spawn(async move {
-                let mut receiver = engine.subscribe();
                 loop {
-                    if receiver.changed().await.is_err() {
-                        break;
-                    }
                     let snapshot = receiver.borrow_and_update().clone();
                     if let Err(error) = app_handle.emit("jobs-changed", &snapshot) {
                         eprintln!("Failed to emit jobs-changed: {error}");
+                    }
+                    if receiver.changed().await.is_err() {
+                        break;
                     }
                 }
             });

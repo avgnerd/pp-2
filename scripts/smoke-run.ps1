@@ -226,6 +226,10 @@ try {
   Write-Host "     data root:        $($firstReady.DataRoot)"
   Write-Host "     WebView2 dir:     $($firstReady.WebView2Dir)"
   Write-Host "     download root:    $($firstReady.DownloadRoot)"
+  if (Test-Path -LiteralPath $downloadsA) {
+    throw "startup created the download root before any Download Job: $downloadsA"
+  }
+  Write-Host '[ok] startup did not create the download root'
   if (Test-Path -LiteralPath $conflictingWebViewProfile) {
     throw "inherited WEBVIEW2_USER_DATA_FOLDER was used: $conflictingWebViewProfile exists"
   }
