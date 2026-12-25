@@ -1,3 +1,4 @@
+use std::fs;
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -545,4 +546,149 @@ async fn a_job_is_not_published_when_the_database_insert_fails() {
     harness.reopen().await;
     assert_eq!(harness.engine().snapshot().jobs.len(), 1);
     assert_eq!(harness.engine().snapshot().jobs[0].id, submitted.id);
+}
+
+#[tokio::test]
+async fn reopening_a_newer_database_is_refused_without_modifying_it() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_300_040;
+    publish_one_slide(&harness, article_id, "Existing Before Newer Schema");
+    let submitted = harness
+        .engine()
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("submit Article URL");
+    assert_eq!(
+        wait_for_terminal(harness.engine(), &submitted.id)
+            .await
+            .status,
+        JobStatus::Completed
+    );
+    harness.close().await;
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .pragma_update(None, "user_version", 2i64)
+            .expect("simulate a database written by a newer app version");
+    }
+    let before = fs::read(harness.database_path()).expect("read newer database before refusal");
+    let error = match harness.try_open().await {
+        Ok(_) => panic!("a newer database must be refused by DownloaderEngine::open"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, ErrorCode::StorageError);
+    assert_eq!(
+        error.path.as_deref(),
+        Some(harness.database_path().to_string_lossy().as_ref())
+    );
+    assert!(
+        error.message.to_lowercase().contains("newer") && error.message.contains("schema version"),
+        "the startup error should explain the newer schema: {}",
+        error.message
+    );
+    assert_eq!(
+        fs::read(harness.database_path()).expect("read newer database after refusal"),
+        before,
+        "refusing the newer database must not modify it"
+    );
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .pragma_update(None, "user_version", 1i64)
+            .expect("restore the schema version for cleanup");
+    }
+    harness.open().await;
+    let restored = harness.engine().snapshot();
+    assert_eq!(restored.jobs.len(), 1);
+    assert_eq!(restored.jobs[0].id, submitted.id);
+    assert_eq!(restored.jobs[0].status, JobStatus::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submissions_are_persisted_in_snapshot_order() {
+    const JOB_COUNT: u64 = 24;
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    for index in 0..JOB_COUNT {
+        publish_one_slide(
+            &harness,
+            9_300_100 + index,
+            &format!("Concurrent Persistence {index}"),
+        );
+    }
+
+    let mut tasks = Vec::new();
+    for index in 0..JOB_COUNT {
+        let engine = harness.engine().clone();
+        let url = harness
+            .site
+            .url(&format!("/articles/{}", 9_300_100 + index));
+        tasks.push(tokio::spawn(async move {
+            engine
+                .submit_article_url(&url)
+                .await
+                .expect("submit one concurrent Article")
+        }));
+    }
+    let mut submitted = Vec::new();
+    for task in tasks {
+        submitted.push(task.await.expect("join a concurrent submission"));
+    }
+    for article_id in 9_300_100..9_300_100 + JOB_COUNT {
+        let job_id = submitted
+            .iter()
+            .find(|job| job.article_id == article_id)
+            .expect("submitted job")
+            .id
+            .clone();
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(15),
+            wait_for_terminal(harness.engine(), &job_id),
+        )
+        .await
+        .expect("timed out waiting for a concurrently submitted job");
+        assert_eq!(
+            terminal.status,
+            JobStatus::Completed,
+            "{}: {:?}",
+            terminal.id,
+            terminal.error
+        );
+    }
+
+    let before = harness.engine().snapshot();
+    assert_eq!(before.jobs.len(), JOB_COUNT as usize);
+    let expected_ids = (1..=JOB_COUNT)
+        .map(|n| format!("job-{n}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        before
+            .jobs
+            .iter()
+            .map(|job| job.id.clone())
+            .collect::<Vec<_>>(),
+        expected_ids,
+        "job sequence numbers are assigned in serialized commit order"
+    );
+    let mut unique = before
+        .jobs
+        .iter()
+        .map(|job| job.article_id)
+        .collect::<Vec<_>>();
+    unique.sort_unstable();
+    assert_eq!(
+        unique,
+        (9_300_100..9_300_100 + JOB_COUNT).collect::<Vec<_>>(),
+        "every concurrent submission is present exactly once"
+    );
+
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().snapshot().jobs,
+        before.jobs,
+        "the persisted list order and content match the last snapshot"
+    );
 }

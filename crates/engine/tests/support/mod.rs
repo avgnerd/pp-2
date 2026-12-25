@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
-    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig,
+    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
     EngineSnapshot, ReqwestSiteTransport, Url,
 };
 use tempfile::TempDir;
@@ -564,18 +564,33 @@ impl DurableHarness {
 
     pub async fn open_with_default_download_root(&mut self, default_download_root: PathBuf) {
         assert!(self.engine.is_none(), "close the current engine first");
+        let engine = self
+            .open_engine(default_download_root)
+            .await
+            .expect("open durable engine");
+        self.engine = Some(engine);
+    }
+
+    async fn open_engine(
+        &self,
+        default_download_root: PathBuf,
+    ) -> Result<DownloaderEngine, EngineError> {
         let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
         let config = EngineConfig::new(self.site.base_url().clone(), default_download_root)
             .expect("valid engine config");
-        let engine = DownloaderEngine::open(
+        DownloaderEngine::open(
             config,
             self.data_root.clone(),
             transport,
             self.clearance.clone(),
         )
         .await
-        .expect("open durable engine");
-        self.engine = Some(engine);
+    }
+
+    /// Try opening an engine on the same data root without replacing any
+    /// currently open harness engine; used to assert a refused startup.
+    pub async fn try_open(&self) -> Result<DownloaderEngine, EngineError> {
+        self.open_engine(self.default_download_root.clone()).await
     }
 
     pub fn engine(&self) -> &DownloaderEngine {
