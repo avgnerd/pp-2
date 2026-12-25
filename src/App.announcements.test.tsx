@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadJob } from './backend'
 import { listen, settle, start, urlInput } from './test/app'
+import { dragOf, dragOnto, send } from './test/drag'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
 beforeEach(() => {
@@ -162,6 +163,23 @@ describe('screen reader announcements', () => {
       expect(heard.slice(1)).toEqual([
         '진행 상황: Quiet Harbor, 이미지 100장 중 50장 완료, 50%.',
       ])
+    })
+
+    it('holds progress back after an empty drop too', async () => {
+      const { heard, save } = await listenTo({ completed: 0, total: 100 })
+      const drag = dragOf({ 'text/plain': ' ' })
+      await dragOnto(document.body, drag)
+      await send('drop', document.body, drag)
+      const notice = '끌어다 놓은 항목에 텍스트나 URL이 없습니다.'
+      expect(heard).toEqual([notice])
+
+      vi.advanceTimersByTime(2999)
+      await save(25)
+      expect(heard).toEqual([notice])
+
+      vi.advanceTimersByTime(1)
+      await save(50)
+      expect(heard).toHaveLength(2)
     })
 
     it('holds progress of an unknown total back as well', async () => {

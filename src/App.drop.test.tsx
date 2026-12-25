@@ -52,6 +52,11 @@ describe('dropping text on the window', () => {
       submits: article(12),
     },
     {
+      carrying: 'a link that the text mentions among other words',
+      data: { 'text/uri-list': article(12), 'text/plain': `추천 ${article(12)}` },
+      submits: `추천 ${article(12)}`,
+    },
+    {
       carrying: 'a link whose URL begins another one in the text',
       data: { 'text/uri-list': article(12), 'text/plain': `see ${article(123)}` },
       submits: `see ${article(123)}\n${article(12)}`,
