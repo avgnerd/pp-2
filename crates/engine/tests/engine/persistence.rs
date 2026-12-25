@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use crate::support::{wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP};
 use hentaipaw_engine::{
     ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus,
+    CURRENT_SCHEMA_VERSION,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -570,7 +571,7 @@ async fn reopening_a_newer_database_is_refused_without_modifying_it() {
     {
         let connection = Connection::open(harness.database_path()).expect("open database");
         connection
-            .pragma_update(None, "user_version", 2i64)
+            .pragma_update(None, "user_version", i64::from(CURRENT_SCHEMA_VERSION + 1))
             .expect("simulate a database written by a newer app version");
     }
     let before = fs::read(harness.database_path()).expect("read newer database before refusal");
@@ -597,7 +598,7 @@ async fn reopening_a_newer_database_is_refused_without_modifying_it() {
     {
         let connection = Connection::open(harness.database_path()).expect("open database");
         connection
-            .pragma_update(None, "user_version", 1i64)
+            .pragma_update(None, "user_version", i64::from(CURRENT_SCHEMA_VERSION))
             .expect("restore the schema version for cleanup");
     }
     harness.open().await;
@@ -690,5 +691,39 @@ async fn concurrent_submissions_are_persisted_in_snapshot_order() {
         harness.engine().snapshot().jobs,
         before.jobs,
         "the persisted list order and content match the last snapshot"
+    );
+}
+
+#[tokio::test]
+async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publishing() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_300_050;
+    publish_one_slide(&harness, article_id, "Submitted After Shutdown");
+    let engine = harness.engine().clone();
+    engine.shutdown().await;
+
+    let error = engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect_err("a shut down engine must reject new submissions");
+    assert_eq!(error.code, ErrorCode::InternalError);
+    assert!(
+        error.message.to_lowercase().contains("shutting down"),
+        "{}",
+        error.message
+    );
+    assert!(engine.snapshot().jobs.is_empty());
+    assert!(
+        harness.site.request_paths().is_empty(),
+        "a rejected submission must not touch the network"
+    );
+    drop(engine);
+    harness.close().await;
+
+    harness.open().await;
+    assert!(
+        harness.engine().snapshot().jobs.is_empty(),
+        "the rejected submission must not leave a persisted Download Job"
     );
 }

@@ -91,7 +91,9 @@ impl Clone for DownloaderEngine {
 impl Drop for DownloaderEngine {
     fn drop(&mut self) {
         if self.inner.handles.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.inner.begin_shutdown();
+            for handle in self.inner.begin_shutdown() {
+                handle.abort();
+            }
         }
     }
 }
@@ -104,8 +106,69 @@ struct Inner {
     state: Mutex<State>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Serializes accepting new submissions with starting shutdown.
+    lifecycle: tokio::sync::RwLock<()>,
+    /// Tracks blocking database closures so shutdown can wait for work that
+    /// was queued on the blocking pool but not yet started when a task was
+    /// aborted.
+    db_ops: Arc<ActiveDbOps>,
     handles: AtomicUsize,
     shutting_down: AtomicBool,
+}
+
+struct ActiveDbOps {
+    count: Mutex<usize>,
+    changed: watch::Sender<usize>,
+}
+
+impl ActiveDbOps {
+    fn new() -> Arc<Self> {
+        let (changed, _receiver) = watch::channel(0);
+        Arc::new(Self {
+            count: Mutex::new(0),
+            changed,
+        })
+    }
+
+    fn enter(self: &Arc<Self>) -> ActiveDbOpGuard {
+        let mut count = self
+            .count
+            .lock()
+            .expect("database operation count mutex poisoned");
+        *count += 1;
+        self.changed.send_replace(*count);
+        ActiveDbOpGuard {
+            active: Arc::clone(self),
+        }
+    }
+
+    fn leave(&self) {
+        let mut count = self
+            .count
+            .lock()
+            .expect("database operation count mutex poisoned");
+        *count = count.saturating_sub(1);
+        self.changed.send_replace(*count);
+    }
+
+    async fn wait_idle(&self) {
+        let mut receiver = self.changed.subscribe();
+        while *receiver.borrow() > 0 {
+            if receiver.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct ActiveDbOpGuard {
+    active: Arc<ActiveDbOps>,
+}
+
+impl Drop for ActiveDbOpGuard {
+    fn drop(&mut self) {
+        self.active.leave();
+    }
 }
 
 struct State {
@@ -175,11 +238,14 @@ impl DownloaderEngine {
             }),
             snapshot_tx,
             tasks: Mutex::new(Vec::new()),
+            lifecycle: tokio::sync::RwLock::new(()),
+            db_ops: ActiveDbOps::new(),
             handles: AtomicUsize::new(1),
             shutting_down: AtomicBool::new(false),
         });
         for job_id in queued_ids {
-            inner.spawn_job(job_id);
+            let spawned = inner.spawn_job(job_id);
+            debug_assert!(spawned, "a fresh engine must not be shutting down");
         }
         Ok(Self { inner })
     }
@@ -214,11 +280,7 @@ impl DownloaderEngine {
     /// untouched; a database failure leaves both the persisted and active
     /// setting untouched.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
-        let database_path = self.inner.db.path().to_path_buf();
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || inner.update_settings_blocking(settings))
-            .await
-            .map_err(|error| join_error(&database_path, error))?
+        self.inner.update_settings(settings).await
     }
 
     /// Read every **Completed History** record, ordered by Article id.
@@ -226,15 +288,7 @@ impl DownloaderEngine {
     /// History is independent of the visible Download Job list and of the files
     /// on disk: this method never checks whether the saved folders still exist.
     pub async fn completed_history(&self) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
-        let database_path = self.inner.db.path().to_path_buf();
-        let error_path = database_path.clone();
-        let database = Arc::clone(&self.inner.db);
-        tokio::task::spawn_blocking(move || {
-            let connection = database.lock();
-            storage::read_completed_history(&connection, &database_path)
-        })
-        .await
-        .map_err(|error| join_error(&error_path, error))?
+        self.inner.completed_history().await
     }
 
     /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
@@ -244,13 +298,21 @@ impl DownloaderEngine {
     /// returned. Rejected input is a structured [`EngineError`] with
     /// [`ErrorCode::InvalidArticleUrl`]. Must be called from within a Tokio runtime.
     pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
+        let _lifecycle = self.inner.lifecycle.read().await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                "The download engine is shutting down.",
+            ));
+        }
         let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
         let source_url = self
             .inner
             .article_url(article_id)
             .map_err(configuration_error)?;
         let (job, job_id) = self.inner.create_job(article_id, source_url).await?;
-        self.inner.spawn_job(job_id);
+        let spawned = self.inner.spawn_job(job_id);
+        debug_assert!(spawned, "submission holds the lifecycle read gate");
         Ok(job)
     }
 
@@ -258,43 +320,50 @@ impl DownloaderEngine {
     /// already started to finish. Dropping the last engine handle aborts the
     /// workers without waiting.
     pub async fn shutdown(&self) {
-        self.inner.begin_shutdown();
-        let handles = {
-            let mut tasks = self
-                .inner
-                .tasks
-                .lock()
-                .expect("engine tasks mutex poisoned");
-            std::mem::take(&mut *tasks)
-        };
+        // Wait for an in-flight submission to finish creating and registering
+        // its worker, and reject later submissions.
+        let _lifecycle = self.inner.lifecycle.write().await;
+        let handles = self.inner.begin_shutdown();
         for handle in &handles {
             handle.abort();
         }
         for handle in handles {
             let _ = handle.await;
         }
-        // A task aborted while a blocking database write was in flight could
-        // still be running it. Taking the connection lock waits for that write
-        // to finish before the caller may reopen the same data root.
-        let database = Arc::clone(&self.inner.db);
-        let _ = tokio::task::spawn_blocking(move || {
-            drop(database.lock());
-        })
-        .await;
+        // A task aborted while a blocking database write was queued could
+        // still run it. Wait for every tracked database closure to finish
+        // before the caller may reopen the same data root.
+        self.inner.db_ops.wait_idle().await;
     }
 }
 
 impl Inner {
+    /// Run one blocking database operation on the blocking pool while tracking
+    /// it so [`DownloaderEngine::shutdown`] can wait for work that was queued
+    /// before a task was aborted but has not started yet.
+    async fn run_db_op<T, F>(self: &Arc<Self>, operation: F) -> Result<T, EngineError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Arc<Self>) -> Result<T, EngineError> + Send + 'static,
+    {
+        let guard = self.db_ops.enter();
+        let inner = Arc::clone(self);
+        let database_path = self.db.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            operation(&inner)
+        })
+        .await
+        .map_err(|error| join_error(&database_path, error))?
+    }
+
     async fn create_job(
         self: &Arc<Self>,
         article_id: u64,
         source_url: Url,
     ) -> Result<(DownloadJob, String), EngineError> {
-        let database_path = self.db.path().to_path_buf();
-        let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || inner.create_job_blocking(article_id, source_url))
+        self.run_db_op(move |inner| inner.create_job_blocking(article_id, source_url))
             .await
-            .map_err(|error| join_error(&database_path, error))?
     }
 
     fn create_job_blocking(
@@ -326,11 +395,8 @@ impl Inner {
     }
 
     async fn commit_job(self: &Arc<Self>, job: DownloadJob) -> Result<(), EngineError> {
-        let database_path = self.db.path().to_path_buf();
-        let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || inner.commit_job_blocking(job))
+        self.run_db_op(move |inner| inner.commit_job_blocking(job))
             .await
-            .map_err(|error| join_error(&database_path, error))?
     }
 
     /// Commit the job row first, then publish the new snapshot while the
@@ -354,18 +420,17 @@ impl Inner {
     }
 
     async fn complete_job(self: &Arc<Self>, job: DownloadJob) -> Result<(), EngineError> {
-        let database_path = self.db.path().to_path_buf();
-        let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || inner.complete_job_blocking(job))
+        self.run_db_op(move |inner| inner.complete_job_blocking(job))
             .await
-            .map_err(|error| join_error(&database_path, error))?
     }
 
     /// Commit the completed job row and its Completed History record in one
     /// transaction before publishing the Completed snapshot.
     fn complete_job_blocking(&self, job: DownloadJob) -> Result<(), EngineError> {
-        let completed_at = time::OffsetDateTime::now_utc();
         let mut connection = self.db.lock();
+        // Timestamp after taking the single writer lock, so the record written
+        // last for an Article also carries the later completion time.
+        let completed_at = time::OffsetDateTime::now_utc();
         storage::complete_job_with_history(&mut connection, self.db.path(), &job, completed_at)?;
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         let Some(existing) = state.jobs.iter_mut().find(|existing| existing.id == job.id) else {
@@ -382,6 +447,14 @@ impl Inner {
         Ok(())
     }
 
+    async fn update_settings(
+        self: &Arc<Self>,
+        settings: Settings,
+    ) -> Result<Settings, EngineError> {
+        self.run_db_op(move |inner| inner.update_settings_blocking(settings))
+            .await
+    }
+
     fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
         crate::settings::validate_download_root(&settings.download_root)?;
         let connection = self.db.lock();
@@ -389,6 +462,16 @@ impl Inner {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         state.settings = settings.clone();
         Ok(settings)
+    }
+
+    async fn completed_history(
+        self: &Arc<Self>,
+    ) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+        self.run_db_op(|inner| {
+            let connection = inner.db.lock();
+            storage::read_completed_history(&connection, inner.db.path())
+        })
+        .await
     }
 
     /// Per-Slide progress is intentionally memory-only: ticket #4 does not
@@ -453,22 +536,21 @@ impl Inner {
             })
     }
 
-    fn spawn_job(self: &Arc<Self>, job_id: String) {
+    fn spawn_job(self: &Arc<Self>, job_id: String) -> bool {
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         if self.shutting_down.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         let handle = tokio::spawn(run_job(Arc::clone(self), job_id));
-        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
+        true
     }
 
-    fn begin_shutdown(&self) {
+    fn begin_shutdown(&self) -> Vec<JoinHandle<()>> {
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         self.shutting_down.store(true, Ordering::SeqCst);
-        let tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
-        for task in tasks.iter() {
-            task.abort();
-        }
+        std::mem::take(&mut *tasks)
     }
 }
 
