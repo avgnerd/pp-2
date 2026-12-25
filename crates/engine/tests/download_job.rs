@@ -1523,10 +1523,62 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
-    let metadata = job.metadata.expect("metadata");
+    let metadata = job.metadata.as_ref().expect("metadata");
     assert_eq!(
         metadata.cover_url.as_str(),
         article_site.url("/covers/relative-cover.webp"),
         "a relative cover must resolve against the Article response's final URL, not the configured site origin"
+    );
+}
+
+#[tokio::test]
+async fn rejects_article_ids_above_the_javascript_safe_integer_boundary() {
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let slide_path = format!("/cdn/{MAX_SAFE_INTEGER}/1.webp");
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(MAX_SAFE_INTEGER);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness.site.publish(&article);
+
+    let accepted = harness
+        .engine
+        .submit_article_url(&harness.site.url(&format!("/articles/{MAX_SAFE_INTEGER}")))
+        .await
+        .expect("the largest JavaScript-safe integer Article ID must be accepted");
+    assert_eq!(accepted.article_id, MAX_SAFE_INTEGER);
+    let job = wait_for_terminal(&harness.engine, &accepted.id).await;
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    let metadata = job.metadata.as_ref().expect("metadata");
+    assert_eq!(metadata.article_id, MAX_SAFE_INTEGER);
+    assert_eq!(
+        serde_json::to_value(&job).expect("serialize job")["articleId"].as_u64(),
+        Some(MAX_SAFE_INTEGER),
+        "the Article ID must remain exactly representable as a JavaScript number"
+    );
+
+    let rejected_ids = [MAX_SAFE_INTEGER + 1, u64::MAX];
+    for rejected in rejected_ids {
+        let error = harness
+            .engine
+            .submit_article_url(&harness.site.url(&format!("/articles/{rejected}")))
+            .await
+            .expect_err("Article IDs above the JavaScript-safe range must be rejected");
+        assert_eq!(error.code, ErrorCode::InvalidArticleUrl, "{rejected}");
+        assert_eq!(error.status, None, "{rejected}");
+        assert_eq!(error.slide_index, None, "{rejected}");
+    }
+    assert_eq!(
+        harness.engine.snapshot().jobs.len(),
+        1,
+        "rejected IDs must not create Download Jobs"
+    );
+    let expected_article_path = format!("/articles/{MAX_SAFE_INTEGER}");
+    assert_eq!(
+        harness.site.request_paths().first().map(String::as_str),
+        Some(expected_article_path.as_str()),
+        "only the accepted boundary Article may hit the network"
     );
 }

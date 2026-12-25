@@ -223,6 +223,7 @@ impl Inner {
 }
 
 fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {
+    const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(invalid_article_url(
@@ -253,7 +254,9 @@ fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineEr
         .unwrap_or_default();
     let article_id = match segments.as_slice() {
         ["articles", raw] | ["articles", raw, ""] => {
-            raw.parse::<u64>().ok().filter(|article_id| *article_id > 0)
+            raw.parse::<u64>()
+                .ok()
+                .filter(|article_id| *article_id > 0 && *article_id <= MAX_JAVASCRIPT_SAFE_INTEGER)
         }
         _ => None,
     };
