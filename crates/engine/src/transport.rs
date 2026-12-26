@@ -336,9 +336,9 @@ impl ReqwestSiteTransport {
             ));
         }
         if !self.site_origin.matches(verify_url) {
-            return Err(TransportError::UnexpectedContent(format!(
-                "the clearance verification URL {verify_url} is outside the configured site origin"
-            )));
+            return Err(TransportError::UnexpectedContent(
+                "the clearance verification URL is outside the configured site origin".to_string(),
+            ));
         }
         let request = SiteRequest::document(verify_url.clone());
         let verification = async {
@@ -442,16 +442,15 @@ impl ReqwestSiteTransport {
         const MAX_REDIRECTS: usize = 10;
 
         let mut url = request.url.clone();
-        let initial_url = &request.url;
         let mut redirects_followed = 0usize;
         loop {
             if !matches!(url.scheme(), "http" | "https") {
-                return Err(TransportError::UnexpectedContent(format!(
-                    "unsupported URL scheme while fetching {initial_url}"
-                )));
+                return Err(TransportError::UnexpectedContent(
+                    "unsupported URL scheme".to_string(),
+                ));
             }
             if self.loopback_only && !is_loopback_host(&url) {
-                return Err(loopback_refusal(initial_url, false));
+                return Err(loopback_refusal(false));
             }
             let response = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
@@ -473,27 +472,28 @@ impl ReqwestSiteTransport {
             if is_redirect {
                 if let Some(location) = headers.get(LOCATION) {
                     let location = location.to_str().map_err(|_| {
-                        TransportError::UnexpectedContent(format!(
-                            "redirect from {initial_url} has a non-text Location header"
-                        ))
+                        TransportError::UnexpectedContent(
+                            "redirect has a non-text Location header".to_string(),
+                        )
                     })?;
                     let next = url.join(location.trim()).map_err(|_| {
-                        TransportError::UnexpectedContent(format!(
-                            "redirect from {initial_url} has an invalid Location URL"
-                        ))
+                        TransportError::UnexpectedContent(
+                            "redirect has an invalid Location URL".to_string(),
+                        )
                     })?;
                     if !follow_off_site_redirects && !self.site_origin.matches(&next) {
-                        return Err(TransportError::UnexpectedContent(format!(
-                            "the clearance verification redirect from {initial_url} leaves the configured site origin"
-                        )));
+                        return Err(TransportError::UnexpectedContent(
+                            "the clearance verification redirect leaves the configured site origin"
+                                .to_string(),
+                        ));
                     }
                     if redirects_followed >= MAX_REDIRECTS {
                         return Err(TransportError::RequestFailed(format!(
-                            "too many redirects (more than {MAX_REDIRECTS}) while fetching {initial_url}"
+                            "too many redirects (more than {MAX_REDIRECTS})"
                         )));
                     }
                     if self.loopback_only && !is_loopback_host(&next) {
-                        return Err(loopback_refusal(initial_url, true));
+                        return Err(loopback_refusal(true));
                     }
                     redirects_followed += 1;
                     url = next;
@@ -600,15 +600,13 @@ pub fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-fn loopback_refusal(initial_url: &Url, redirected: bool) -> TransportError {
-    let action = if redirected {
-        "redirect from"
+fn loopback_refusal(redirected: bool) -> TransportError {
+    let detail = if redirected {
+        "the loopback-only override refused a redirect outside loopback"
     } else {
-        "request to"
+        "the loopback-only override refused a request outside loopback"
     };
-    TransportError::UnexpectedContent(format!(
-        "the loopback-only override refused a {action} {initial_url} outside loopback"
-    ))
+    TransportError::UnexpectedContent(detail.to_string())
 }
 
 fn is_challenge(headers: &HeaderMap) -> bool {

@@ -1233,6 +1233,114 @@ async fn a_challenge_header_wins_over_an_off_origin_redirect_without_requesting_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_errors_never_echo_a_cookie_bearing_verify_url() {
+    let other =
+        TestServer::start(|_| HttpReply::html("the off-origin server must stay unrequested")).await;
+    let other_target = other.url("/landing").to_string();
+    let site = {
+        let other_target = other_target.clone();
+        TestServer::start(move |request| {
+            let path = request.path.split('?').next().unwrap_or_default();
+            match path {
+                "/verify-offsite" => redirect_with_received_cookie(request, &other_target),
+                "/verify-http" => HttpReply::text(503, "unavailable"),
+                _ => HttpReply::text(404, "missing"),
+            }
+        })
+        .await
+    };
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let candidate = session(
+        &[("cf_clearance", OLD_SECRET), ("__cf_bm", BAD_SECRET)],
+        WEBVIEW_UA,
+    );
+    let cookie_query = format!("cf_clearance={OLD_SECRET}&__cf_bm={BAD_SECRET}");
+
+    // (a) 확인 URL 자체에 쿠키가 든 채 출처 밖 리다이렉트를 받는다.
+    let verify_url = site.url(&format!("/verify-offsite?{cookie_query}"));
+    let error = transport
+        .verify_session(candidate.clone(), &verify_url)
+        .await
+        .expect_err("an off-origin verification redirect must fail");
+    assert!(
+        matches!(&error, TransportError::UnexpectedContent(_)),
+        "an off-origin verification redirect must be UnexpectedContent, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify off-origin redirect with a cookie-bearing verify_url",
+    );
+    assert_eq!(
+        other.requests().len(),
+        0,
+        "the off-origin redirect target must not receive a request"
+    );
+
+    // (b) 확인 URL 자체에 쿠키가 든 채 HTTP 오류를 받는다.
+    let verify_url = site.url(&format!("/verify-http?{cookie_query}"));
+    let error = transport
+        .verify_session(candidate.clone(), &verify_url)
+        .await
+        .expect_err("an HTTP error must fail verification");
+    assert!(
+        matches!(&error, TransportError::HttpError { status: 503 }),
+        "an HTTP error must be HttpError(503), got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify HTTP error with a cookie-bearing verify_url",
+    );
+
+    // (c) 확인 URL 자체에 쿠키가 든 채 연결이 실패한다.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a port that will be closed");
+    let closed_port = listener.local_addr().expect("closed port address").port();
+    drop(listener);
+    let closed_origin =
+        Url::parse(&format!("http://127.0.0.1:{closed_port}/")).expect("valid closed origin");
+    let closed_transport = ReqwestSiteTransport::new(
+        SiteOrigin::from_url(&closed_origin).expect("valid closed site origin"),
+    )
+    .expect("build transport for the closed port");
+    let verify_url = closed_origin
+        .join(&format!("verify?{cookie_query}"))
+        .expect("valid verify URL");
+    let error = closed_transport
+        .verify_session(candidate.clone(), &verify_url)
+        .await
+        .expect_err("connecting to the closed port must fail verification");
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "a connection failure must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify connection failure with a cookie-bearing verify_url",
+    );
+
+    // (d) 확인 URL 자체가 출처 밖이고 쿠키가 쿼리에 들어 있다.
+    let verify_url = other.url(&format!("/verify?{cookie_query}"));
+    let error = transport
+        .verify_session(candidate, &verify_url)
+        .await
+        .expect_err("a verify URL outside the configured site origin must fail");
+    assert!(
+        matches!(&error, TransportError::UnexpectedContent(_)),
+        "a verify URL outside the configured site origin must be UnexpectedContent, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify URL outside the site origin with a cookie-bearing query",
+    );
+    assert_eq!(
+        other.requests().len(),
+        0,
+        "a verify URL outside the configured site origin must not be requested"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
     let server = TestServer::start(|request| match request.path.as_str() {
         "/verify" => match request.cookie() {
