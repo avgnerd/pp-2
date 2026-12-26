@@ -230,16 +230,19 @@ impl ClearanceCoordinator {
     }
 
     /// 번호 등록 → 만들기 → 표시 → 상태 반영을 한 곳에서 실행한다. 만들기·표시는
-    /// 상태 잠금 밖에서 부르고, 실패하면 등록을 해제해 만든 창을 함께 돌려준다.
-    fn open_window_in_order<W, B, S>(
+    /// 상태 잠금 밖에서 부르고, `remember`는 상태를 반영하는 잠금 안에서 창
+    /// 핸들을 기억한다. 실패하면 등록을 해제해 만든 창을 함께 돌려준다.
+    fn open_window_in_order<W, B, S, R>(
         &self,
         new_window: NewWindow,
         build: B,
         show: S,
+        remember: R,
     ) -> Result<(u64, W), (EngineError, Option<W>)>
     where
         B: FnOnce(u64) -> Result<W, String>,
         S: FnOnce(&W) -> Result<(), String>,
+        R: FnOnce(&mut Runtime, &W),
     {
         let window_id = self.lock_runtime().register_window_for_open();
         let window = match build(window_id) {
@@ -263,6 +266,7 @@ impl ClearanceCoordinator {
                 )),
                 Ok(()) => {
                     let status = runtime.machine.window_opened(new_window);
+                    remember(&mut runtime, &window);
                     runtime.cancel_check();
                     Ok(status)
                 }
@@ -371,8 +375,9 @@ impl ClearanceCoordinator {
                 Ok(window)
             },
             |window| window.show().map_err(|error| error.to_string()),
+            |runtime, window| runtime.open_window = Some(window.clone()),
         );
-        let (window_id, window) = match opened {
+        let (_, window) = match opened {
             Ok(opened) => opened,
             Err((error, window)) => {
                 if let Some(window) = window {
@@ -381,13 +386,6 @@ impl ClearanceCoordinator {
                 return Err(error);
             }
         };
-        // 상태 반영과 같은 번호가 아직 현재 창일 때만 핸들을 기억한다.
-        {
-            let mut runtime = self.lock_runtime();
-            if runtime.is_current_window(window_id) {
-                runtime.open_window = Some(window.clone());
-            }
-        }
 
         if let Err(error) = window.set_focus() {
             eprintln!("Clearance: could not focus the clearance window: {error}");
@@ -974,6 +972,7 @@ mod tests {
                 plan,
                 |window_id| Ok(TestWindow { id: window_id }),
                 |_| Ok(()),
+                |_, _| {},
             )
             .expect("shown");
         window_id
@@ -1139,6 +1138,7 @@ mod tests {
                 assert_eq!(window.id, built_id.get());
                 Ok(())
             },
+            |_, _| {},
         );
 
         let (window_id, window) = result.expect("the window opens");
@@ -1146,6 +1146,89 @@ mod tests {
         assert_eq!(window.id, window_id);
         assert_eq!(coordinator.status().state, ClearanceState::Verifying);
         assert!(coordinator.lock_runtime().is_current_window(window_id));
+    }
+
+    #[test]
+    fn open_window_in_order_stores_the_window_handle_under_the_verifying_lock() {
+        let coordinator = test_coordinator();
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let stored = Arc::new(Mutex::new(None::<u64>));
+        let saved_at_verifying = Arc::new(Mutex::new(Vec::new()));
+        let observer_handle = Arc::new(Mutex::new(None));
+        let result = coordinator.open_window_in_order(
+            plan,
+            |window_id| Ok(TestWindow { id: window_id }),
+            {
+                let coordinator = Arc::clone(&coordinator);
+                let stored = Arc::clone(&stored);
+                let saved_at_verifying = Arc::clone(&saved_at_verifying);
+                let observer_handle = Arc::clone(&observer_handle);
+                move |_: &TestWindow| {
+                    let handle = std::thread::spawn(move || {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            if coordinator.status().state == ClearanceState::Verifying {
+                                saved_at_verifying
+                                    .lock()
+                                    .expect("saved_at_verifying lock")
+                                    .push(stored.lock().expect("stored lock").is_some());
+                                return;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                saved_at_verifying
+                                    .lock()
+                                    .expect("saved_at_verifying lock")
+                                    .push(false);
+                                return;
+                            }
+                            std::thread::yield_now();
+                        }
+                    });
+                    *observer_handle.lock().expect("observer_handle lock") = Some(handle);
+                    Ok(())
+                }
+            },
+            {
+                let coordinator = Arc::clone(&coordinator);
+                let stored = Arc::clone(&stored);
+                move |runtime: &mut Runtime, window: &TestWindow| {
+                    assert_eq!(
+                        runtime.machine.status().state,
+                        ClearanceState::Verifying,
+                        "상태 전이 뒤 같은 잠금 안에서 핸들을 저장한다"
+                    );
+                    assert!(
+                        coordinator.runtime.try_lock().is_err(),
+                        "창 핸들은 상태 잠금을 쥔 채 저장해야 한다"
+                    );
+                    *stored.lock().expect("stored lock") = Some(window.id);
+                }
+            },
+        );
+        let (window_id, _) = result.expect("the window opens");
+        assert_eq!(coordinator.status().state, ClearanceState::Verifying);
+        assert_eq!(
+            *stored.lock().expect("stored lock"),
+            Some(window_id),
+            "밖에서 verifying을 보는 시점에 핸들이 이미 저장돼 있다"
+        );
+        let observer = observer_handle
+            .lock()
+            .expect("observer_handle lock")
+            .take()
+            .expect("the observer thread was started while showing");
+        observer.join().expect("the observer thread finishes");
+        assert_eq!(
+            *saved_at_verifying.lock().expect("saved_at_verifying lock"),
+            vec![true],
+            "the observer saw verifying with the handle already stored"
+        );
     }
 
     #[test]
@@ -1157,6 +1240,7 @@ mod tests {
             plan.clone(),
             |window_id| Ok(TestWindow { id: window_id }),
             |_| Err("simulated show failure".to_string()),
+            |_, _| {},
         );
         let (error, window) = result.expect_err("a show failure must be rejected");
         assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
@@ -1180,6 +1264,7 @@ mod tests {
                 shown = true;
                 Ok(())
             },
+            |_, _| {},
         );
         let (window_id, window) = result.expect("shown");
         assert!(shown);
@@ -1204,6 +1289,7 @@ mod tests {
                 shown = true;
                 Ok(())
             },
+            |_, _| {},
         );
 
         let (error, window) = result.expect_err("a build failure must be rejected");
@@ -1233,6 +1319,7 @@ mod tests {
                 assert!(!runtime.is_current_window(window.id));
                 Ok(())
             },
+            |_, _| {},
         );
 
         let (error, window) = result.expect_err("a window closed while showing must be rejected");
@@ -1254,6 +1341,7 @@ mod tests {
                 assert!(!coordinator.lock_runtime().is_current_window(window.id));
                 Ok(())
             },
+            |_, _| {},
         );
 
         let (error, window) =
@@ -1629,6 +1717,7 @@ mod tests {
             next,
             |window_id| Ok(TestWindow { id: window_id }),
             |_| Err("simulated show failure".to_string()),
+            |_, _| {},
         );
         assert!(shown.is_err());
         {
@@ -1716,6 +1805,7 @@ mod tests {
                 plan,
                 |window_id| Ok(TestWindow { id: window_id }),
                 |_| Ok(()),
+                |_, _| {},
             )
             .expect("the challenge window opens");
 
@@ -1761,6 +1851,7 @@ mod tests {
                 plan,
                 |window_id| Ok(TestWindow { id: window_id }),
                 |_| Ok(()),
+                |_, _| {},
             )
             .expect("the manual window opens");
 
