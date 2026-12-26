@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { ClearanceState, EngineError } from './backend'
 import {
@@ -89,6 +89,68 @@ describe('보안 인증 배지', () => {
 
     await settle(() => backend.setClearance('ready'))
     expect(badge()).toHaveTextContent('보안 인증 완료')
+  })
+
+  it('구독하지 못해도 첫 상태를 읽고, 배지를 누르면 다시 구독한다', async () => {
+    const backend = new MemoryBackend()
+    backend.setClearance('required')
+    backend.failNext('onClearanceChanged', 'IPC error')
+    const user = await start(backend)
+    expect(badge()).toHaveTextContent('보안 인증 필요')
+    expect(backend.clearanceSubscriptions).toBe(0)
+
+    // 듣지 못한 변화는 다시 조회해야 알 수 있다.
+    await settle(() => backend.setClearance('verifying'))
+    expect(badge()).toHaveTextContent('보안 인증 필요')
+    await user.click(badge())
+    await settle(() => {})
+    expect(badge()).toHaveTextContent('인증 창 열림')
+    expect(popover()).toHaveAccessibleName('인증 창 열림')
+
+    await settle(() => backend.setClearance('ready'))
+    expect(badge()).toHaveTextContent('보안 인증 완료')
+  })
+
+  it('조회만 실패했으면 배지를 누를 때 조회만 다시 한다', async () => {
+    const backend = new MemoryBackend()
+    backend.setClearance('required')
+    backend.failNext('getClearanceStatus', 'IPC error')
+    const user = await start(backend)
+    await user.click(badge())
+    await settle(() => {})
+    expect(badge()).toHaveTextContent('보안 인증 필요')
+    expect(backend.clearanceSubscriptions).toBe(1)
+  })
+
+  it('배지를 여러 번 눌러도 구독은 하나다', async () => {
+    const backend = new MemoryBackend()
+    backend.failNext('onClearanceChanged', 'IPC error')
+    const user = await start(backend)
+    const release = backend.hold('onClearanceChanged')
+    await user.click(badge())
+    await user.click(badge())
+    await settle(release)
+    await user.click(badge())
+    await settle(() => {})
+    expect(backend.clearanceSubscriptions).toBe(1)
+  })
+
+  it('화면이 사라지면 구독을 끝낸다', async () => {
+    const backend = new MemoryBackend()
+    await start(backend)
+    expect(backend.clearanceSubscriptions).toBe(1)
+    cleanup()
+    expect(backend.clearanceSubscriptions).toBe(0)
+  })
+
+  it('구독이 끝나기 전에 화면이 사라져도 구독을 남기지 않는다', async () => {
+    const backend = new MemoryBackend()
+    const release = backend.hold('onClearanceChanged')
+    await start(backend)
+    expect(backend.clearanceSubscriptions).toBe(1)
+    cleanup()
+    await settle(release)
+    expect(backend.clearanceSubscriptions).toBe(0)
   })
 
   it('늦게 도착한 첫 응답보다 먼저 온 이벤트를 따른다', async () => {

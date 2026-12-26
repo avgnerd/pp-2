@@ -20,6 +20,7 @@ type Command =
   | 'pickDownloadRoot'
   | 'getClearanceStatus'
   | 'openClearanceWindow'
+  | 'onClearanceChanged'
 
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
@@ -136,8 +137,15 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   async onClearanceChanged(listener: (status: ClearanceStatus) => void): Promise<() => void> {
-    this.#clearanceListeners.add(listener)
-    return () => this.#clearanceListeners.delete(listener)
+    return this.#answer('onClearanceChanged', () => {
+      this.#clearanceListeners.add(listener)
+      return () => this.#clearanceListeners.delete(listener)
+    })
+  }
+
+  /** 보안 인증 상태를 듣고 있는 구독의 수. */
+  get clearanceSubscriptions(): number {
+    return this.#clearanceListeners.size
   }
 
   /** 상태를 바꾸고 새 `revision`으로 알린다. */

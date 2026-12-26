@@ -83,6 +83,7 @@ function newsOf(before: ClearanceState, { state, error }: ClearanceStatus): stri
 }
 
 export interface Clearance extends State {
+  /** 팝오버를 여닫는다. 상태를 듣지 못하고 있었으면 다시 연결해 본다. */
   toggle(): void
   close(): void
   /** 인증 창을 열거나 앞으로 가져온다. 답을 기다리거나 확인하는 동안에는 무시한다. */
@@ -130,29 +131,44 @@ export function useClearance(
     else tell(message)
   })
 
+  /** 구독이나 첫 조회 중 실패한 것을 다시 시도한다. 없으면 아무 일도 하지 않는다. */
+  const retry = useRef<(() => void) | null>(null)
+
   useEffect(() => {
     if (!connected) return
     let active = true
     let stopListening: (() => void) | undefined
 
+    // 인증 상태를 몰라도 다운로드는 할 수 있으므로, 실패를 따로 알리지 않는다.
     async function connect() {
+      retry.current = null
+      let failed = false
       try {
         // 듣기 전에 보낸 이벤트는 사라지므로 먼저 듣는다.
-        const stop = await backend.onClearanceChanged((status) => {
-          if (active) receive(status, true)
-        })
-        if (!active) return stop()
-        stopListening = stop
+        if (!stopListening) {
+          const stop = await backend.onClearanceChanged((status) => {
+            if (active) receive(status, true)
+          })
+          if (!active) return stop()
+          stopListening = stop
+        }
+      } catch {
+        failed = true
+      }
+      if (!active) return
+      try {
         const status = await backend.getClearanceStatus()
         if (active) receive(status, false)
       } catch {
-        // 인증 상태를 몰라도 다운로드는 할 수 있다. 다음 이벤트까지 `idle`로 둔다.
+        failed = true
       }
+      if (active && failed) retry.current = () => void connect()
     }
     void connect()
 
     return () => {
       active = false
+      retry.current = null
       stopListening?.()
     }
   }, [backend, connected])
@@ -161,7 +177,10 @@ export function useClearance(
 
   return {
     ...state,
-    toggle: () => dispatch({ type: 'toggle' }),
+    toggle() {
+      dispatch({ type: 'toggle' })
+      retry.current?.()
+    },
     close,
     async openWindow() {
       if (state.opening || state.status.state === 'checking') return
