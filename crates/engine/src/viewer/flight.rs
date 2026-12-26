@@ -266,7 +266,8 @@ fn insert_model_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), Site
 /// 요청한 **Article** 의 **Slide Sequence** 원문 URL 들을 찾는다.
 ///
 /// 반환값은 URL 검증 전의 문자열이다. URL 파싱과 스킴 검사는 `viewer.rs` 가
-/// 기존 오류 메시지와 `slide_index` 계약을 지키며 수행한다.
+/// 기존 오류 메시지와 `slide_index` 계약을 지키며 수행한다. 원문 `src` 의
+/// 바이트 길이 합이 본문 버퍼를 넘으면 복제하기 전에 실패한다.
 pub(super) fn decode_slide_sources(
     buffer: &[u8],
     article_id: u64,
@@ -278,7 +279,21 @@ pub(super) fn decode_slide_sources(
         [] => Err(SiteLayoutError::new(format!(
             "The Slide Sequence for Article {article_id} was not found in the viewer Flight payload"
         ))),
-        [candidate] => resolver.extract_slide_sources(candidate, article_id),
+        [candidate] => {
+            let sources = resolver.extract_slide_sources(candidate, article_id)?;
+            let mut total_src_len = 0usize;
+            for src in &sources {
+                total_src_len = total_src_len
+                    .checked_add(src.len())
+                    .filter(|&total| total <= buffer.len())
+                    .ok_or_else(|| {
+                        layout_error(format!(
+                            "the total Slide \"src\" length for Article {article_id} exceeds the Flight payload"
+                        ))
+                    })?;
+            }
+            Ok(sources.into_iter().map(str::to_owned).collect())
+        }
         candidates => Err(SiteLayoutError::new(format!(
             "The Slide Sequence for Article {article_id} is ambiguous: {} different matching objects were found in the viewer Flight payload",
             candidates.len()
@@ -411,11 +426,13 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Slide `src` 원문을 본문에서 빌린 채로 모은다. 복제와 합계 검사는
+    /// 호출자가 맡는다.
     fn extract_slide_sources(
         &mut self,
         article: &'a Value,
         article_id: u64,
-    ) -> Result<Vec<String>, SiteLayoutError> {
+    ) -> Result<Vec<&'a str>, SiteLayoutError> {
         let Some(slides_value) = article.get("slides") else {
             return Err(SiteLayoutError::new(format!(
                 "The Slide Sequence for Article {article_id} has no \"slides\" array"
@@ -478,7 +495,7 @@ impl<'a> Resolver<'a> {
                     ),
                 )
             })?;
-            sources.push(src.to_owned());
+            sources.push(src);
         }
         Ok(sources)
     }
