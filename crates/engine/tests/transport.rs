@@ -326,6 +326,43 @@ fn parse_request(head: &str) -> RecordedRequest {
     }
 }
 
+fn redirect_with_received_cookie(request: &RecordedRequest, target: &str) -> HttpReply {
+    let cookie = request
+        .cookie()
+        .expect("request must carry the session cookies");
+    let separator = if target.contains('?') { '&' } else { '?' };
+    HttpReply::redirect(&format!(
+        "{target}{separator}received={}",
+        cookie.replace(' ', "%20")
+    ))
+}
+
+fn assert_errors_do_not_echo_server_addresses_or_cookies(error: &TransportError, label: &str) {
+    let engine = error.clone().into_engine_error("viewer document");
+    for (kind, rendered) in [
+        ("transport display", format!("{error}")),
+        ("transport debug", format!("{error:?}")),
+        ("engine display", format!("{engine}")),
+        ("engine debug", format!("{engine:?}")),
+    ] {
+        for forbidden in [
+            "cf_clearance",
+            "__cf_bm",
+            OLD_SECRET,
+            NEW_SECRET,
+            BAD_SECRET,
+            "received=",
+            "leak-",
+            "outside.invalid",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{label}: {kind} leaked {forbidden:?}: {rendered}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 헤더와 본문
 // ---------------------------------------------------------------------------
@@ -799,6 +836,400 @@ async fn a_same_origin_redirect_during_verification_is_followed() {
     );
     assert_eq!(server.requests_for("/verify").len(), 1);
     assert_eq!(server.requests_for("/verify-final").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_verification_errors_hide_cookie_bearing_redirect_targets() {
+    let other = TestServer::start(|request| match request.path.as_str() {
+        path if path.starts_with("/leak-offsite-ok") => HttpReply::html("other landing"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let other_ok = other.url("/leak-offsite-ok").to_string();
+    let site = {
+        let other_ok = other_ok.clone();
+        TestServer::start(move |request| {
+            let path = request.path.split('?').next().unwrap_or_default();
+            match path {
+                "/verify-ok" => HttpReply::html("verified"),
+                "/verify-offsite" => redirect_with_received_cookie(request, &other_ok),
+                "/verify-http" => redirect_with_received_cookie(request, "/leak-http-target"),
+                "/verify-body" => redirect_with_received_cookie(request, "/leak-body-target"),
+                "/verify-loop" => redirect_with_received_cookie(request, "/verify-loop"),
+                "/verify-challenge" => {
+                    redirect_with_received_cookie(request, "/leak-challenge-target")
+                }
+                "/leak-http-target" => HttpReply::text(503, "unavailable"),
+                "/leak-body-target" => HttpReply::text(200, "short")
+                    .with_declared_length(100)
+                    .close(),
+                "/leak-challenge-target" => {
+                    HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge")
+                }
+                _ => HttpReply::text(404, "missing"),
+            }
+        })
+        .await
+    };
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let candidate = session(
+        &[("cf_clearance", OLD_SECRET), ("__cf_bm", BAD_SECRET)],
+        WEBVIEW_UA,
+    );
+
+    // (a) 출처 밖 리다이렉트: 대상 서버에 요청하지 않고 실패한다.
+    let error = transport
+        .verify_session(candidate.clone(), &site.url("/verify-offsite"))
+        .await
+        .expect_err("an off-origin verification redirect must fail");
+    assert!(
+        matches!(&error, TransportError::UnexpectedContent(_)),
+        "an off-origin verification redirect must be UnexpectedContent, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(&error, "verify off-origin redirect");
+    assert_eq!(
+        other.requests().len(),
+        0,
+        "the off-origin redirect target must not receive a request"
+    );
+
+    // (b) 같은 출처 리다이렉트 뒤 HTTP 오류.
+    let error = transport
+        .verify_session(candidate.clone(), &site.url("/verify-http"))
+        .await
+        .expect_err("an HTTP error after a same-origin redirect must fail verification");
+    assert!(
+        matches!(&error, TransportError::HttpError { status: 503 }),
+        "an HTTP error after a same-origin redirect must be HttpError(503), got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify HTTP error after redirect",
+    );
+
+    // (b) 같은 출처 리다이렉트 뒤 본문 읽기 실패.
+    let error = transport
+        .verify_session(candidate.clone(), &site.url("/verify-body"))
+        .await
+        .expect_err("a body read failure after a same-origin redirect must fail verification");
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "a body read failure must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify body failure after redirect",
+    );
+    assert_eq!(
+        site.requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/leak-body-target"))
+            .count(),
+        1
+    );
+
+    // (b) 같은 출처 리다이렉트 횟수 초과.
+    let error = transport
+        .verify_session(candidate.clone(), &site.url("/verify-loop"))
+        .await
+        .expect_err("a redirect loop must fail verification");
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "too many verification redirects must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(&error, "verify redirect limit");
+    assert_eq!(
+        site.requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/verify-loop"))
+            .count(),
+        11,
+        "the initial request plus ten followed redirects"
+    );
+
+    // (c) 같은 출처 리다이렉트 뒤 챌린지: 오류는 챌린지 URL을 들고 있지만
+    // 표시·디버그 문자열에는 그 주소도 쿠키도 나오지 않는다.
+    let challenge_target = site.url("/leak-challenge-target").to_string();
+    let error = transport
+        .verify_session(candidate, &site.url("/verify-challenge"))
+        .await
+        .expect_err("a challenge after a same-origin redirect must fail verification");
+    match &error {
+        TransportError::ChallengeRequired(url) => {
+            assert!(
+                url.as_str().starts_with(&challenge_target),
+                "the challenge URL must be the redirected target: {url}"
+            );
+            assert!(url.as_str().contains("received="), "{url}");
+            assert!(url.as_str().contains(OLD_SECRET), "{url}");
+            assert!(url.as_str().contains(BAD_SECRET), "{url}");
+        }
+        other => panic!("a challenge after a redirect must be ChallengeRequired, got {other:?}"),
+    }
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify challenge after redirect",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_errors_hide_cookie_bearing_redirect_targets() {
+    let other = TestServer::start(|request| match request.path.as_str() {
+        path if path.starts_with("/leak-offsite-broken") => HttpReply::text(200, "short")
+            .with_declared_length(100)
+            .close(),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let other_broken = other.url("/leak-offsite-broken").to_string();
+    let reset_peer = failling_tcp_server(false).await;
+    let reset_target = format!("http://127.0.0.1:{}/leak-offsite-reset", reset_peer.port);
+    let site = {
+        let other_broken = other_broken.clone();
+        let reset_target = reset_target.clone();
+        TestServer::start(move |request| {
+            let path = request.path.split('?').next().unwrap_or_default();
+            match path {
+                "/verify-ok" => HttpReply::html("verified"),
+                "/go-offsite-broken" => redirect_with_received_cookie(request, &other_broken),
+                "/go-offsite-reset" => redirect_with_received_cookie(request, &reset_target),
+                "/go-offsite-loopback" => redirect_with_received_cookie(
+                    request,
+                    "http://outside.invalid/leak-outside-target",
+                ),
+                "/go-http" => redirect_with_received_cookie(request, "/leak-http-target"),
+                "/go-body" => redirect_with_received_cookie(request, "/leak-body-target"),
+                "/go-loop" => redirect_with_received_cookie(request, "/go-loop"),
+                "/go-challenge" => redirect_with_received_cookie(request, "/leak-challenge-target"),
+                "/leak-http-target" => HttpReply::text(503, "unavailable"),
+                "/leak-body-target" => HttpReply::text(200, "short")
+                    .with_declared_length(100)
+                    .close(),
+                "/leak-challenge-target" => {
+                    HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge")
+                }
+                _ => HttpReply::text(404, "missing"),
+            }
+        })
+        .await
+    };
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let candidate = session(
+        &[("cf_clearance", OLD_SECRET), ("__cf_bm", BAD_SECRET)],
+        WEBVIEW_UA,
+    );
+    let verified = transport
+        .verify_session(candidate.clone(), &site.url("/verify-ok"))
+        .await
+        .expect("the old session verifies");
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
+
+    // (a) 출처 밖 리다이렉트는 다운로드에서도 따라가지만, 그 뒤 실패의 오류
+    // 문자열에는 대상 주소와 쿠키가 나오지 않는다.
+    let error = transport
+        .fetch(SiteRequest::document(site.url("/go-offsite-broken")))
+        .await
+        .expect_err("a body failure at the off-origin redirect target must fail the download");
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "a body failure at the off-origin target must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "download off-origin target body failure",
+    );
+    assert_eq!(
+        other
+            .requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/leak-offsite-broken"))
+            .count(),
+        1,
+        "a download follows an off-origin redirect"
+    );
+
+    // (a) loopback 전용 전송은 출처 밖 홉을 거부하며 대상 주소를 오류에 남기지 않는다.
+    let loopback = ReqwestSiteTransport::loopback_only(site.origin()).expect("build loopback");
+    let loopback_verified = loopback
+        .verify_session(candidate, &site.url("/verify-ok"))
+        .await
+        .expect("the old session verifies on the loopback transport");
+    loopback
+        .install_session(loopback_verified)
+        .expect("verified session installs on the loopback transport");
+    let error = loopback
+        .fetch(SiteRequest::document(site.url("/go-offsite-loopback")))
+        .await
+        .expect_err("the loopback policy must refuse the off-origin redirect hop");
+    assert!(
+        matches!(&error, TransportError::UnexpectedContent(_)),
+        "a loopback redirect refusal must be UnexpectedContent, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(&error, "download loopback refusal");
+
+    // (a) 출처 밖 리다이렉트 대상과의 연결이 실패한 경우(map_request_error).
+    let error = transport
+        .fetch(SiteRequest::document(site.url("/go-offsite-reset")))
+        .await
+        .expect_err(
+            "a connection failure at the off-origin redirect target must fail the download",
+        );
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "an off-origin target connection failure must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "download off-origin connection failure",
+    );
+
+    // (b) 같은 출처 리다이렉트 뒤 HTTP 오류.
+    let error = transport
+        .fetch(SiteRequest::document(site.url("/go-http")))
+        .await
+        .expect_err("an HTTP error after a same-origin redirect must fail the download");
+    assert!(
+        matches!(&error, TransportError::HttpError { status: 503 }),
+        "an HTTP error after a same-origin redirect must be HttpError(503), got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "download HTTP error after redirect",
+    );
+
+    // (b) 같은 출처 리다이렉트 뒤 본문 읽기 실패.
+    let error = transport
+        .fetch(SiteRequest::document(site.url("/go-body")))
+        .await
+        .expect_err("a body read failure after a same-origin redirect must fail the download");
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "a body read failure must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "download body failure after redirect",
+    );
+    assert_eq!(
+        site.requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/leak-body-target"))
+            .count(),
+        1
+    );
+
+    // (b) 같은 출처 리다이렉트 횟수 초과.
+    let error = transport
+        .fetch(SiteRequest::document(site.url("/go-loop")))
+        .await
+        .expect_err("a redirect loop must fail the download");
+    assert!(
+        matches!(&error, TransportError::RequestFailed(_)),
+        "too many download redirects must be RequestFailed, got {error:?}"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(&error, "download redirect limit");
+    assert_eq!(
+        site.requests()
+            .iter()
+            .filter(|request| request.path.starts_with("/go-loop"))
+            .count(),
+        11,
+        "the initial request plus ten followed redirects"
+    );
+
+    // (c) 같은 출처 리다이렉트 뒤 챌린지.
+    let challenge_target = site.url("/leak-challenge-target").to_string();
+    let error = transport
+        .fetch(SiteRequest::document(site.url("/go-challenge")))
+        .await
+        .expect_err("a challenge after a same-origin redirect must fail the download");
+    match &error {
+        TransportError::ChallengeRequired(url) => {
+            assert!(
+                url.as_str().starts_with(&challenge_target),
+                "the challenge URL must be the redirected target: {url}"
+            );
+            assert!(url.as_str().contains("received="), "{url}");
+            assert!(url.as_str().contains(OLD_SECRET), "{url}");
+            assert!(url.as_str().contains(BAD_SECRET), "{url}");
+        }
+        other => panic!("a challenge after a redirect must be ChallengeRequired, got {other:?}"),
+    }
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "download challenge after redirect",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_challenge_header_wins_over_an_off_origin_redirect_without_requesting_the_target() {
+    let other =
+        TestServer::start(|_| HttpReply::html("the redirect target must stay unrequested")).await;
+    let target = other.url("/leak-offsite-target").to_string();
+    let site = {
+        let target = target.clone();
+        TestServer::start(move |request| {
+            let path = request.path.split('?').next().unwrap_or_default();
+            match path {
+                "/verify-ok" => HttpReply::html("verified"),
+                "/challenge-redirect-verify" | "/challenge-redirect-download" => {
+                    redirect_with_received_cookie(request, &target)
+                        .with_header("cf-mitigated", "challenge")
+                }
+                _ => HttpReply::text(404, "missing"),
+            }
+        })
+        .await
+    };
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let candidate = session(
+        &[("cf_clearance", OLD_SECRET), ("__cf_bm", BAD_SECRET)],
+        WEBVIEW_UA,
+    );
+
+    let verify_url = site.url("/challenge-redirect-verify");
+    let error = transport
+        .verify_session(candidate.clone(), &verify_url)
+        .await
+        .expect_err("a challenged off-origin redirect response must fail verification");
+    assert_eq!(
+        error,
+        TransportError::ChallengeRequired(verify_url),
+        "the challenge header must take precedence over the off-origin redirect"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "verify challenge header precedence",
+    );
+
+    let verified = transport
+        .verify_session(candidate, &site.url("/verify-ok"))
+        .await
+        .expect("the old session verifies");
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
+    let download_url = site.url("/challenge-redirect-download");
+    let error = transport
+        .fetch(SiteRequest::document(download_url.clone()))
+        .await
+        .expect_err("a challenged off-origin redirect response must fail the download");
+    assert_eq!(
+        error,
+        TransportError::ChallengeRequired(download_url),
+        "the challenge header must take precedence over the off-origin redirect"
+    );
+    assert_errors_do_not_echo_server_addresses_or_cookies(
+        &error,
+        "download challenge header precedence",
+    );
+    assert_eq!(
+        other.requests().len(),
+        0,
+        "the off-origin redirect target must not receive any request"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

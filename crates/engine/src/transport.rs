@@ -165,16 +165,6 @@ pub struct VerifiedSession {
     origin: SiteOrigin,
 }
 
-/// 리다이렉트를 따라갈 범위.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RedirectScope {
-    /// 다운로드 요청: 다른 출처로 가는 리다이렉트도 따라간다. 쿠키는 목적지
-    /// 출처가 설정된 사이트와 같을 때만 붙는다.
-    Any,
-    /// 세션 확인: 사이트 출처 밖으로 가는 리다이렉트는 요청하지 않고 실패한다.
-    SiteOriginOnly,
-}
-
 impl fmt::Debug for VerifiedSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("VerifiedSession")
@@ -301,7 +291,7 @@ impl ReqwestSiteTransport {
         }
         let client = builder
             .build()
-            .map_err(|error| TransportInitError(error.to_string()))?;
+            .map_err(|error| TransportInitError(error.without_url().to_string()))?;
         Ok(Self {
             client,
             site_origin,
@@ -352,7 +342,7 @@ impl ReqwestSiteTransport {
         }
         let request = SiteRequest::document(verify_url.clone());
         let verification = async {
-            self.fetch_with_session(&request, Some(&session), RedirectScope::SiteOriginOnly)
+            self.fetch_with_session(&request, Some(&session), false)
                 .await?;
             Ok(VerifiedSession {
                 session,
@@ -442,24 +432,26 @@ impl ReqwestSiteTransport {
         Ok(builder)
     }
 
+    /// `follow_off_site_redirects`가 거짓이면 사이트 출처 밖 리다이렉트를 따르지 않는다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
         session: Option<&ClearanceSession>,
-        redirects: RedirectScope,
+        follow_off_site_redirects: bool,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
 
         let mut url = request.url.clone();
+        let initial_url = &request.url;
         let mut redirects_followed = 0usize;
         loop {
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(TransportError::UnexpectedContent(format!(
-                    "unsupported URL scheme in {url}"
+                    "unsupported URL scheme while fetching {initial_url}"
                 )));
             }
             if self.loopback_only && !is_loopback_host(&url) {
-                return Err(loopback_refusal(&url, None));
+                return Err(loopback_refusal(initial_url, false));
             }
             let response = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
@@ -482,28 +474,26 @@ impl ReqwestSiteTransport {
                 if let Some(location) = headers.get(LOCATION) {
                     let location = location.to_str().map_err(|_| {
                         TransportError::UnexpectedContent(format!(
-                            "redirect from {url} has a non-text Location header"
+                            "redirect from {initial_url} has a non-text Location header"
                         ))
                     })?;
-                    let next = url.join(location.trim()).map_err(|error| {
+                    let next = url.join(location.trim()).map_err(|_| {
                         TransportError::UnexpectedContent(format!(
-                            "redirect Location {location:?} from {url} is not a valid URL: {error}"
+                            "redirect from {initial_url} has an invalid Location URL"
                         ))
                     })?;
-                    if redirects == RedirectScope::SiteOriginOnly
-                        && !self.site_origin.matches(&next)
-                    {
+                    if !follow_off_site_redirects && !self.site_origin.matches(&next) {
                         return Err(TransportError::UnexpectedContent(format!(
-                            "the clearance verification redirect from {url} to {next} leaves the configured site origin"
+                            "the clearance verification redirect from {initial_url} leaves the configured site origin"
                         )));
                     }
                     if redirects_followed >= MAX_REDIRECTS {
                         return Err(TransportError::RequestFailed(format!(
-                            "too many redirects (more than {MAX_REDIRECTS}) while fetching {url}"
+                            "too many redirects (more than {MAX_REDIRECTS}) while fetching {initial_url}"
                         )));
                     }
                     if self.loopback_only && !is_loopback_host(&next) {
-                        return Err(loopback_refusal(&next, Some(&url)));
+                        return Err(loopback_refusal(initial_url, true));
                     }
                     redirects_followed += 1;
                     url = next;
@@ -537,15 +527,14 @@ impl ReqwestSiteTransport {
                 .bytes()
                 .await
                 .map_err(|error| {
-                    if error.is_timeout() {
-                        TransportError::RequestFailed(format!(
-                            "timed out while reading the response body: {error}"
-                        ))
+                    let timed_out = error.is_timeout();
+                    let error = error.without_url();
+                    let detail = if timed_out {
+                        "timed out while reading the response body"
                     } else {
-                        TransportError::RequestFailed(format!(
-                            "could not read response body: {error}"
-                        ))
-                    }
+                        "could not read response body"
+                    };
+                    TransportError::RequestFailed(format!("{detail}: {error}"))
                 })?
                 .to_vec();
             return Ok(SiteResponse { bytes, final_url });
@@ -595,7 +584,7 @@ impl ReqwestSiteTransport {
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
         let session = self.current_session();
-        self.fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
+        self.fetch_with_session(&request, session.as_ref(), true)
             .await
     }
 }
@@ -611,14 +600,15 @@ pub fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
-fn loopback_refusal(url: &Url, redirected_from: Option<&Url>) -> TransportError {
-    let detail = match redirected_from {
-        Some(from) => format!(
-            "the loopback-only override refused a redirect from {from} to non-loopback URL {url}"
-        ),
-        None => format!("the loopback-only override refused a request to non-loopback URL {url}"),
+fn loopback_refusal(initial_url: &Url, redirected: bool) -> TransportError {
+    let action = if redirected {
+        "redirect from"
+    } else {
+        "request to"
     };
-    TransportError::UnexpectedContent(detail)
+    TransportError::UnexpectedContent(format!(
+        "the loopback-only override refused a {action} {initial_url} outside loopback"
+    ))
 }
 
 fn is_challenge(headers: &HeaderMap) -> bool {
@@ -718,6 +708,7 @@ fn is_retryable_connect_failure(error: &reqwest::Error) -> bool {
 }
 
 fn map_request_error(error: reqwest::Error) -> TransportError {
+    let error = error.without_url();
     if error.is_dns() {
         TransportError::RequestFailed(format!("could not resolve the site host: {error}"))
     } else if error.is_connect() {

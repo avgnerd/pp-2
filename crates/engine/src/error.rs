@@ -1,3 +1,4 @@
+use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -10,13 +11,13 @@ use url::Url;
 pub struct ConfigError(pub String);
 
 /// Typed failures produced by a [`crate::SiteTransport`] implementation.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Clone, PartialEq, Eq, Error)]
 pub enum TransportError {
     /// 사이트가 `cf-mitigated: challenge`로 응답했다.
     ///
     /// 챌린지를 받은 요청 또는 리다이렉트 홉의 URL을 싣는다. 호출자는 이 URL로
     /// 설정된 사이트 출처의 챌린지와 다른 출처(예: 이미지 서버)에서 온 챌린지를
-    /// 구분할 수 있다.
+    /// 구분할 수 있다. 이 URL은 [`fmt::Debug`]에 나오지 않는다.
     #[error("the site requires a Clearance Session (challenge response)")]
     ChallengeRequired(Url),
     /// The site answered HTTP 403 without a challenge header.
@@ -40,6 +41,21 @@ pub enum TransportError {
     /// The request could not be completed (connection, timeout, body read).
     #[error("request failed: {0}")]
     RequestFailed(String),
+}
+
+impl fmt::Debug for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChallengeRequired(_) => f.write_str("ChallengeRequired(<URL redacted>)"),
+            Self::AccessDenied => f.write_str("AccessDenied"),
+            Self::ConnectionResetExhausted => f.write_str("ConnectionResetExhausted"),
+            Self::RateLimited { retry_after } => write!(f, "RateLimited({retry_after:?})"),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::UnexpectedContent(detail) => write!(f, "UnexpectedContent({detail:?})"),
+            Self::HttpError { status } => write!(f, "HttpError {{ status: {status} }}"),
+            Self::RequestFailed(detail) => write!(f, "RequestFailed({detail:?})"),
+        }
+    }
 }
 
 /// The HTTP adapter could not be constructed.
@@ -419,5 +435,18 @@ mod tests {
                 .message,
             "The site returned HTTP 503 for the clearance verification."
         );
+    }
+
+    #[test]
+    fn challenge_error_debug_hides_its_url() {
+        let challenged =
+            Url::parse("https://hentaipaw.com/articles/1?cf_clearance=SECRET_DEBUG_COOKIE")
+                .expect("valid challenged URL");
+        let error = TransportError::ChallengeRequired(challenged.clone());
+        assert_eq!(error, TransportError::ChallengeRequired(challenged));
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains("cf_clearance"), "{rendered}");
+        assert!(!rendered.contains("SECRET_DEBUG_COOKIE"), "{rendered}");
+        assert!(!rendered.contains("https://"), "{rendered}");
     }
 }
