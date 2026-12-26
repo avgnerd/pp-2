@@ -974,6 +974,81 @@ async fn keeps_the_same_slide_url_at_both_positions() {
 }
 
 #[tokio::test]
+async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_flight_payload() {
+    let article_id = 9_100_035;
+    let slide_count = 256;
+    let long_path = format!("/cdn/9100035/{}.webp", "x".repeat(512));
+    let paths = vec![long_path.as_str(); slide_count];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let slides = (0..slide_count)
+            .map(|_| serde_json::json!({"src": "$a"}))
+            .collect::<Vec<_>>();
+        let article = serde_json::json!({
+            "articleId": article_id.to_string(),
+            "slides": slides,
+        });
+        let buffer = format!("{}1:{article}\n", t_row(0xa, &urls[0]));
+        assert!(
+            slide_count * urls[0].len() > buffer.len(),
+            "the shared src total must exceed the Flight payload"
+        );
+        viewer_document(&[FlightChunk::Text(&buffer)])
+    })
+    .await;
+
+    assert_layout_changed(&harness, &job, None);
+    let error = job.error.as_ref().expect("explicit layout failure");
+    let long_url = harness.site.url(long_path.as_str());
+    assert!(
+        error.message.len() < 256,
+        "the layout error must stay short: {} bytes",
+        error.message.len()
+    );
+    assert!(
+        !error.message.contains(&long_url) && !error.message.contains(&"x".repeat(64)),
+        "the layout error must not echo the shared src: {}",
+        error.message
+    );
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepts_short_shared_slide_sources_within_the_flight_payload() {
+    let article_id = 9_100_036;
+    let short_path = "/cdn/9100036/shared-short.webp";
+    let paths = [short_path, short_path];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let article = serde_json::json!({
+            "articleId": article_id.to_string(),
+            "slides": [{"src": "$a"}, {"src": "$a"}],
+        });
+        let buffer = format!("{}1:{article}\n", t_row(0xa, &urls[0]));
+        assert!(
+            2 * urls[0].len() <= buffer.len(),
+            "the shared short src total must fit in the Flight payload"
+        );
+        viewer_document(&[FlightChunk::Text(&buffer)])
+    })
+    .await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.completed, 2);
+    assert_eq!(job.progress.total, Some(2));
+    assert_requested_slides(&harness, article_id, &paths);
+    let files = read_saved_files(&harness, &job);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["001.webp", "002.webp"]
+    );
+    assert_eq!(files[0].1, slide_body(0));
+    assert_eq!(files[1].1, slide_body(0));
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn ignores_escaped_dollar_prefixed_article_id_without_matching() {
     let article_id = 9_100_006;
     let paths = ["/cdn/9100006/real.webp"];
