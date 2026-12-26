@@ -12,6 +12,16 @@ Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, 
 
 Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/agents/domain.md`.
 
+## 작성 언어
+
+모든 에이전트에 적용한다. 사람이 읽는 글은 한국어로 쓴다.
+
+- **대상**: 코드 주석과 문서 주석, 커밋 메시지, GitHub 이슈·PR·리뷰·댓글, `docs/`와 `README.md` 등 저장소 문서.
+- **원문 그대로 두는 것**: 코드 식별자, 파일 이름, 브랜치 이름, 명령어, 로그와 오류 원문, 오류 코드, 라이브러리 이름, 커밋 유형 접두사(`feat(engine):`), `Co-Authored-By` 같은 정해진 꼬리말, 트리아지 레이블.
+- **도메인 용어**: `GLOSSARY.md`의 영어 용어(**Download Job** 등)를 그대로 쓴다. 화면 문구에는 `docs/ux/main-window.md`의 한국어 표시 용어를 쓴다.
+- **기존 영어 글**: 일괄 번역하지 않는다. 내용을 고치는 문단이나 주석부터 한국어로 바꾼다.
+- 외부에서 가져온 `.agents/skills/`는 번역하지 않는다.
+
 ## 오케스트레이터 운영 규칙
 
 최상위 오케스트레이터에게만 적용한다. "병합"은 티켓 브랜치가 통합 브랜치에 들어간 것을 뜻한다.
