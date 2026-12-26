@@ -138,11 +138,12 @@ export function useClearance(
     if (!connected) return
     let active = true
     let stopListening: (() => void) | undefined
+    /** 구독했고, 그 뒤의 상태도 읽었다. */
+    let following = false
 
     // 인증 상태를 몰라도 다운로드는 할 수 있으므로, 실패를 따로 알리지 않는다.
     async function connect() {
-      retry.current = null
-      let failed = false
+      if (!active || following) return
       try {
         // 듣기 전에 보낸 이벤트는 사라지므로 먼저 듣는다.
         if (!stopListening) {
@@ -152,19 +153,20 @@ export function useClearance(
           if (!active) return stop()
           stopListening = stop
         }
-      } catch {
-        failed = true
-      }
+      } catch {}
       if (!active) return
       try {
         const status = await backend.getClearanceStatus()
-        if (active) receive(status, false)
-      } catch {
-        failed = true
-      }
-      if (active && failed) retry.current = () => void connect()
+        if (!active) return
+        receive(status, false)
+        following = stopListening !== undefined
+      } catch {}
     }
-    void connect()
+    // 한 번에 하나씩 이어서 시도하므로 구독이 겹치지 않고, 시도 중의 요청도 남는다.
+    let attempts = connect()
+    retry.current = () => {
+      attempts = attempts.then(connect)
+    }
 
     return () => {
       active = false

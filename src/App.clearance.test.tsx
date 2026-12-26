@@ -135,6 +135,49 @@ describe('보안 인증 배지', () => {
     expect(backend.clearanceSubscriptions).toBe(1)
   })
 
+  it('구독에 실패하고 첫 조회를 기다리는 동안 누른 배지도 다시 구독한다', async () => {
+    const backend = new MemoryBackend()
+    backend.setClearance('required')
+    backend.failNext('onClearanceChanged', 'IPC error')
+    const release = backend.hold('getClearanceStatus')
+    const user = await start(backend)
+    // 보류한 응답은 이보다 오래된 상태를 담고 있다.
+    await settle(() => backend.setClearance('verifying'))
+    await user.click(badge())
+    await settle(release)
+    expect(badge()).toHaveTextContent('인증 창 열림')
+    expect(backend.clearanceSubscriptions).toBe(1)
+
+    await settle(() => backend.setClearance('ready'))
+    expect(badge()).toHaveTextContent('보안 인증 완료')
+
+    cleanup()
+    expect(backend.clearanceSubscriptions).toBe(0)
+  })
+
+  it('구독이 거부되기 전에 누른 배지도 다시 구독한다', async () => {
+    const backend = new MemoryBackend()
+    backend.failNext('onClearanceChanged', 'IPC error')
+    const release = backend.hold('onClearanceChanged')
+    const user = await start(backend)
+    await user.click(badge())
+    await settle(release)
+    expect(backend.clearanceSubscriptions).toBe(1)
+    await settle(() => backend.setClearance('required'))
+    expect(badge()).toHaveTextContent('보안 인증 필요')
+  })
+
+  it('다시 시도하기 전에 화면이 사라지면 구독하지 않는다', async () => {
+    const backend = new MemoryBackend()
+    backend.failNext('onClearanceChanged', 'IPC error')
+    const release = backend.hold('getClearanceStatus')
+    const user = await start(backend)
+    await user.click(badge())
+    cleanup()
+    await settle(release)
+    expect(backend.clearanceSubscriptions).toBe(0)
+  })
+
   it('화면이 사라지면 구독을 끝낸다', async () => {
     const backend = new MemoryBackend()
     await start(backend)
