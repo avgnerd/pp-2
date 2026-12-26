@@ -184,13 +184,15 @@ impl ClearanceCoordinator {
             ));
         };
 
-        // 닫기 처리(쿠키 읽기·창 제거·최종 상태 반영)가 끝나기를 기다린다.
-        self.wait_for_close_sequence().await?;
-
         // 이미 열려 있으면 앞으로 가져온다. 상태와 네이티브 창이 어긋났으면(파괴
         // 이벤트가 아직 처리되지 않은 경우) 정리하고 다시 계획한다. 기계에는 창이
-        // 없는데 네이티브 창이 남아 있으면(자동 닫힘 직후 등) 사라질 때까지 기다린다.
+        // 없는데 네이티브 창이 남아 있으면(닫기·자동 닫힘 처리 중) 창이 사라지고
+        // 닫기 처리가 끝날 때까지 기다린 뒤 다시 계획한다.
         let plan = loop {
+            // 닫기 처리(쿠키 읽기·창 제거·최종 상태 반영)가 끝나기를 기다린다.
+            // 이 사이 상태가 바뀌었을 수 있으므로 계획도 매번 다시 세운다. 이
+            // 재확인이 없으면 늦은 finalize_close가 새 창의 상태를 덮어쓴다.
+            self.wait_for_close_sequence().await?;
             let existing = app.get_webview_window(CLEARANCE_WINDOW_LABEL);
             let plan = {
                 let mut runtime = self.lock_runtime();
@@ -218,6 +220,11 @@ impl ClearanceCoordinator {
                 }
             };
             if existing.is_none() {
+                // 계획을 세우는 사이에 닫기가 시작됐다면 그 결과를 반영한 뒤 다시
+                // 계획한다. 창이 없으면 그 사이 새 닫기 요청은 시작될 수 없다.
+                if self.lock_runtime().closing {
+                    continue;
+                }
                 break plan;
             }
             if !wait_until_window_gone(&app).await {
@@ -225,6 +232,8 @@ impl ClearanceCoordinator {
                     "The previous clearance window did not close in time.",
                 ));
             }
+            // 창이 사라진 직후에는 아직 finalize_close 전일 수 있다. 루프 처음으로
+            // 돌아가 closing이 풀릴 때까지 기다린다.
         };
         let OpenPlan::Create(new_window) = plan else {
             return Err(internal_error("The clearance window could not be planned."));
@@ -618,13 +627,13 @@ async fn wait_until_window_gone(app: &AppHandle) -> bool {
     true
 }
 
-/// 확보한 창을 앞으로 가져온다. 위치·크기는 건드리지 않는다.
+/// 확보한 창을 앞으로 가져온다. 위치·크기는 건드리지 않고 최소화만 되돌린다.
+/// 숨김은 되돌리지 않는다: 숨겨진 창은 닫는 중이므로 열기 요청은 새 창을 기다린다.
 fn focus_clearance_window(window: &WebviewWindow) -> Result<(), EngineError> {
     let result = (|| -> tauri::Result<()> {
         if window.is_minimized().unwrap_or(false) {
             window.unminimize()?;
         }
-        window.show()?;
         window.set_focus()?;
         Ok(())
     })();
