@@ -1,7 +1,7 @@
-//! 메인 창·인증 창의 공통 창 기하, 로컬 E2E용 CDP 훅, 메인 창 종료 처리.
+//! 메인 창·인증 창의 공통 창 기하와 메인 창 종료 처리.
 //!
 //! 인증 창 자체의 빌더와 이벤트 처리는 `clearance` 모듈에 둔다. 이 모듈은 두 창이
-//! 같이 쓰는 순수 계산(배치·E2E 인자)과 메인 창의 생성·종료만 맡는다.
+//! 같이 쓰는 순수 계산(배치)과 메인 창의 생성·종료만 맡는다.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,27 +25,9 @@ pub const CLEARANCE_WINDOW_HEIGHT: f64 = 600.0;
 pub const CLEARANCE_WINDOW_MIN_WIDTH: f64 = 420.0;
 pub const CLEARANCE_WINDOW_MIN_HEIGHT: f64 = 480.0;
 
-/// 로컬 창 E2E 드라이버가 붙을 CDP 포트 환경변수. `HENTAIPAW_SITE_BASE_URL`
-/// loopback 설정이 활성일 때만 읽는다.
-pub const E2E_CDP_PORT_MAIN_ENV: &str = "HENTAIPAW_E2E_CDP_PORT_MAIN";
-pub const E2E_CDP_PORT_CLEARANCE_ENV: &str = "HENTAIPAW_E2E_CDP_PORT_CLEARANCE";
-
-/// wry 0.58.2가 `additional_browser_args`를 지정하지 않았을 때 넘기는 기본 인자.
-///
-/// `additional_browser_args`를 한 번이라도 지정하면 wry는 이 기본값을 대체하므로,
-/// CDP 인자를 붙일 때도 이 값을 그대로 앞에 둬야 한다.
-const WRY_DEFAULT_BROWSER_ARGS: &str =
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-
 /// 메인 창을 Rust로 만든다. WebView2 user-data 디렉터리는 `<data_root>\ui`다.
-///
-/// `browser_args`는 loopback 로컬 E2E에서만 채워진다(아래 E2E 훅 참고).
-pub fn build_main_window(
-    app: &App,
-    webview_data_dir: &Path,
-    browser_args: Option<&str>,
-) -> tauri::Result<()> {
-    let mut builder =
+pub fn build_main_window(app: &App, webview_data_dir: &Path) -> tauri::Result<()> {
+    let window =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
             .title(MAIN_WINDOW_TITLE)
             .inner_size(860.0, 620.0)
@@ -59,11 +41,8 @@ pub fn build_main_window(
             // With Tauri's handler disabled, Chrome/Edge link and text drops arrive
             // as normal HTML5 drop events for the frontend to handle. (The separate
             // `WindowBuilder::drag_and_drop` setting is not this flag.)
-            .disable_drag_drop_handler();
-    if let Some(browser_args) = browser_args {
-        builder = builder.additional_browser_args(browser_args);
-    }
-    let window = builder.build()?;
+            .disable_drag_drop_handler()
+            .build()?;
 
     // 메인 창이 닫히거나 파괴되면 인증 창이 남아 있어도 앱 전체를 끝낸다.
     let app_handle = window.app_handle().clone();
@@ -102,43 +81,6 @@ fn exit_application(app: &AppHandle, exiting: &AtomicBool) {
     // `AppHandle::exit`은 RunEvent::ExitRequested/Exit를 거쳐 이벤트 루프를 끝낸다.
     // 다른 창이 남아 있어도 프로세스가 종료된다.
     app.exit(0);
-}
-
-/// 로컬 창 E2E용 CDP 인자를 만든다.
-///
-/// `HENTAIPAW_SITE_BASE_URL`이 loopback일 때(`loopback_only`)만 동작한다. 프로덕션
-/// 실행에서는 호출자가 `None`을 넘기고 환경변수도 읽지 않으므로 DevTools 포트가
-/// 열리지 않는다. wry는 `additional_browser_args`가 있으면 기본 인자를 대체하므로,
-/// 기본 인자 세 개를 그대로 포함한 뒤 CDP 인자를 덧붙인다. 메인 창과 인증 창은
-/// WebView2 데이터 폴더가 달라 별도 브라우저 프로세스이므로 포트가 각각 필요하다.
-pub fn e2e_browser_args(loopback_only: bool, raw_port: Option<&str>) -> Option<String> {
-    if !loopback_only {
-        return None;
-    }
-    let port = parse_cdp_port(raw_port?)?;
-    Some(format!(
-        "{WRY_DEFAULT_BROWSER_ARGS} --remote-debugging-port={port} --remote-allow-origins=*"
-    ))
-}
-
-/// 환경변수에서 CDP 인자를 읽는다. loopback이 아니면 환경변수를 아예 읽지 않는다.
-pub fn e2e_browser_args_from_env(loopback_only: bool, env_name: &str) -> Option<String> {
-    if !loopback_only {
-        return None;
-    }
-    let raw = std::env::var(env_name).ok();
-    let args = e2e_browser_args(loopback_only, raw.as_deref());
-    if args.is_none() && raw.is_some_and(|value| !value.trim().is_empty()) {
-        eprintln!(
-            "HentaiPaw Downloader: ignoring {env_name}; expected an integer port in 1..=65535"
-        );
-    }
-    args
-}
-
-fn parse_cdp_port(raw: &str) -> Option<u16> {
-    let port: u16 = raw.trim().parse().ok()?;
-    (port != 0).then_some(port)
 }
 
 /// 논리 픽셀(DIP) 사각형. 모니터 작업 영역과 메인 창 외곽을 비교할 때 쓴다.
@@ -327,42 +269,6 @@ mod tests {
         let work = rect(0.0, 0.0, 1280.0, 680.0);
         let nan_main = rect(f64::NAN, 0.0, 860.0, 620.0);
         assert_eq!(clearance_position(Some(nan_main), work), (360.0, 40.0));
-    }
-
-    #[test]
-    fn e2e_cdp_args_keep_wry_defaults_and_add_a_loopback_debugging_port() {
-        let args = e2e_browser_args(true, Some("9222")).expect("valid loopback port");
-        assert_eq!(
-            args,
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=9222 --remote-allow-origins=*"
-        );
-    }
-
-    #[test]
-    fn e2e_cdp_args_are_disabled_outside_loopback_mode() {
-        assert_eq!(e2e_browser_args(false, Some("9222")), None);
-        // loopback이라도 값이 없으면 인자를 붙이지 않는다.
-        assert_eq!(e2e_browser_args(true, None), None);
-        assert_eq!(e2e_browser_args(true, Some("  ")), None);
-    }
-
-    #[test]
-    fn e2e_cdp_args_reject_invalid_ports() {
-        for raw in ["0", "65536", "-1", "abc", "9222x", "1.5"] {
-            assert_eq!(e2e_browser_args(true, Some(raw)), None, "{raw:?}");
-        }
-        assert_eq!(
-            e2e_browser_args(true, Some(" 65535 ")),
-            Some(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=65535 --remote-allow-origins=*".to_string()
-            )
-        );
-        assert_eq!(
-            e2e_browser_args(true, Some("1")),
-            Some(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port=1 --remote-allow-origins=*".to_string()
-            )
-        );
     }
 
     #[test]

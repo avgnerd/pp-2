@@ -28,7 +28,6 @@ fn test_coordinator() -> Arc<ClearanceCoordinator> {
         site_home,
         site_origin,
         std::env::temp_dir().join("hentaipaw-acl-test-clearance"),
-        None,
         transport,
     ))
 }

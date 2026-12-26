@@ -29,10 +29,7 @@ use clearance::ClearanceCoordinator;
 use commands::AppState;
 use config::{AppConfig, ConfigInputs};
 use instance_lock::{InstanceLock, InstanceLockError};
-use window::{
-    build_main_window, e2e_browser_args_from_env, E2E_CDP_PORT_CLEARANCE_ENV,
-    E2E_CDP_PORT_MAIN_ENV, MAIN_WINDOW_LABEL,
-};
+use window::{build_main_window, MAIN_WINDOW_LABEL};
 
 /// Exit code used when a second instance targets a data root that is already locked.
 pub const EXIT_ALREADY_RUNNING: i32 = 2;
@@ -180,19 +177,12 @@ fn start() -> Result<(), StartupError> {
     // unavailable drive, and that must not stop the app from starting.
     ensure_dir(&config.webview_data_dir)?;
 
-    // 로컬 창 E2E용 CDP 인자는 loopback smoke 설정에서만 읽는다. 프로덕션에서는
-    // 환경변수가 있어도 무시되어 DevTools 포트가 열리지 않는다.
-    let main_browser_args = e2e_browser_args_from_env(config.loopback_only, E2E_CDP_PORT_MAIN_ENV);
-    let clearance_browser_args =
-        e2e_browser_args_from_env(config.loopback_only, E2E_CDP_PORT_CLEARANCE_ENV);
-
     // 다운로드용 전송은 엔진과 인증 확인이 같은 인스턴스를 공유한다. 확인을
     // 통과한 세션만 이 전송의 메모리 세션으로 교체된다.
     let clearance = Arc::new(ClearanceCoordinator::new(
         config.engine_config.site_base_url().clone(),
         site_origin,
         config.clearance_data_dir.clone(),
-        clearance_browser_args,
         Arc::clone(&transport),
     ));
     let transport_dyn: Arc<dyn SiteTransport> = transport.clone();
@@ -242,9 +232,7 @@ fn start() -> Result<(), StartupError> {
                     }
                 }
             });
-            if let Err(error) =
-                build_main_window(app, &webview_data_dir, main_browser_args.as_deref())
-            {
+            if let Err(error) = build_main_window(app, &webview_data_dir) {
                 return Err(
                     Box::new(StartupError::Window(error.to_string())) as Box<dyn std::error::Error>
                 );
