@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
-    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig,
+    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
     EngineSnapshot, ReqwestSiteTransport, Url,
 };
 use tempfile::TempDir;
@@ -478,19 +478,19 @@ pub struct EngineHarness {
 impl EngineHarness {
     pub async fn start(outcome: ClearanceOutcome) -> Self {
         let site = TestSite::start().await;
-        Self::with_site(site, outcome)
+        Self::with_site(site, outcome).await
     }
 
-    pub fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
+    pub async fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
         let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
-        Self::with_transport(site, outcome, transport)
+        Self::with_transport(site, outcome, transport).await
     }
 
     pub async fn start_loopback_override(outcome: ClearanceOutcome) -> Self {
         let site = TestSite::start().await;
         let transport =
             Arc::new(ReqwestSiteTransport::loopback_only().expect("build loopback transport"));
-        Self::with_transport(site, outcome, transport)
+        Self::with_transport(site, outcome, transport).await
     }
 
     pub async fn start_with_read_timeout(
@@ -501,10 +501,10 @@ impl EngineHarness {
         let transport = Arc::new(
             ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
         );
-        Self::with_transport(site, outcome, transport)
+        Self::with_transport(site, outcome, transport).await
     }
 
-    fn with_transport(
+    async fn with_transport(
         site: TestSite,
         outcome: ClearanceOutcome,
         transport: Arc<ReqwestSiteTransport>,
@@ -513,7 +513,11 @@ impl EngineHarness {
         let clearance = TestClearanceProvider::new(outcome);
         let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
             .expect("valid engine config");
-        let engine = DownloaderEngine::new(config, transport.clone(), clearance.clone());
+        let data_root = downloads.path().join("data");
+        let engine =
+            DownloaderEngine::open(config, data_root, transport.clone(), clearance.clone())
+                .await
+                .expect("open durable test engine");
         Self {
             engine,
             site,
@@ -524,6 +528,97 @@ impl EngineHarness {
 
     pub fn download_root(&self) -> PathBuf {
         self.downloads.path().join("downloads")
+    }
+}
+
+/// A test harness that can close an engine and reopen one on the same data root,
+/// which is how persistence tests simulate an application restart.
+pub struct DurableHarness {
+    pub site: TestSite,
+    pub data_root: PathBuf,
+    pub default_download_root: PathBuf,
+    clearance: Arc<TestClearanceProvider>,
+    engine: Option<DownloaderEngine>,
+    _temp: TempDir,
+}
+
+impl Drop for DurableHarness {
+    fn drop(&mut self) {
+        // Stop the engine before the temporary directory is removed: SQLite
+        // files cannot be deleted on Windows while the connection is still open.
+        self.engine = None;
+    }
+}
+
+impl DurableHarness {
+    pub async fn start(outcome: ClearanceOutcome) -> Self {
+        let temp = tempfile::tempdir().expect("create durable test root");
+        let data_root = temp.path().join("data");
+        let default_download_root = temp.path().join("downloads");
+        Self {
+            site: TestSite::start().await,
+            data_root,
+            default_download_root,
+            clearance: TestClearanceProvider::new(outcome),
+            _temp: temp,
+            engine: None,
+        }
+    }
+
+    pub async fn open(&mut self) {
+        self.open_with_default_download_root(self.default_download_root.clone())
+            .await;
+    }
+
+    pub async fn open_with_default_download_root(&mut self, default_download_root: PathBuf) {
+        assert!(self.engine.is_none(), "close the current engine first");
+        let engine = self
+            .open_engine(default_download_root)
+            .await
+            .expect("open durable engine");
+        self.engine = Some(engine);
+    }
+
+    async fn open_engine(
+        &self,
+        default_download_root: PathBuf,
+    ) -> Result<DownloaderEngine, EngineError> {
+        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        let config = EngineConfig::new(self.site.base_url().clone(), default_download_root)
+            .expect("valid engine config");
+        DownloaderEngine::open(
+            config,
+            self.data_root.clone(),
+            transport,
+            self.clearance.clone(),
+        )
+        .await
+    }
+
+    /// Try opening an engine on the same data root without replacing any
+    /// currently open harness engine; used to assert a refused startup.
+    pub async fn try_open(&self) -> Result<DownloaderEngine, EngineError> {
+        self.open_engine(self.default_download_root.clone()).await
+    }
+
+    pub fn engine(&self) -> &DownloaderEngine {
+        self.engine.as_ref().expect("engine is open")
+    }
+
+    pub async fn close(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            engine.shutdown().await;
+            drop(engine);
+        }
+    }
+
+    pub async fn reopen(&mut self) {
+        self.close().await;
+        self.open().await;
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        hentaipaw_engine::database_path(&self.data_root)
     }
 }
 
@@ -588,6 +683,9 @@ where
             seen.push((snapshot.revision, job.clone()));
             on_job(job);
             if job.status.is_terminal() {
+                // terminal 스냅샷은 worker의 마지막 데이터베이스 쓰기 안에서
+                // 발행된다. 호출자가 worker가 엔진 참조를 놓칠 때까지 기다릴 수
+                // 있도록 여기서는 바로 반환하고, 대기 메서드가 그 동기화를 맡는다.
                 return (job.clone(), seen);
             }
         }

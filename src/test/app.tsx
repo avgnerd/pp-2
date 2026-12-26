@@ -45,3 +45,15 @@ export async function start(backend: MemoryBackend) {
   await settle(() => {})
   return user
 }
+
+export const settingsButton = () => screen.getByRole('button', { name: '설정' })
+export const settingsDialog = () => screen.queryByRole('dialog', { name: '설정' })
+export const rootInput = () => screen.getByRole('textbox', { name: '저장 폴더' })
+export const button = (name: string) => screen.getByRole('button', { name })
+
+/** Starts the app and opens Settings. */
+export async function startInSettings(backend: MemoryBackend) {
+  const user = await start(backend)
+  await user.click(settingsButton())
+  return user
+}

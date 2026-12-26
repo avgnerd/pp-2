@@ -22,11 +22,12 @@ pub const DEFAULT_SITE_BASE_URL: &str = "https://hentaipaw.com/";
 /// requests and redirect hops.
 pub const SITE_BASE_URL_ENV: &str = "HENTAIPAW_SITE_BASE_URL";
 
-/// Smoke/development-only override for the download root.
+/// Smoke/development-only override for the default download root.
 ///
-/// The user cannot choose a folder yet; production defaults to
-/// `<Downloads>\HentaiPaw Downloader`. The override exists for smoke tests and
-/// local fixture runs and accepts only absolute paths inside the OS temp
+/// Production defaults to `<Downloads>\HentaiPaw Downloader`. The user can
+/// choose a download root in Settings, and a saved setting wins over this
+/// default. The override only replaces the default; it exists for smoke tests
+/// and local fixture runs and accepts only absolute paths inside the OS temp
 /// directory, so the released app cannot be pointed at arbitrary directories
 /// through its environment.
 pub const DOWNLOAD_ROOT_ENV: &str = "HENTAIPAW_DOWNLOAD_ROOT";

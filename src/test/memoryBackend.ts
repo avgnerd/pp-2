@@ -2,13 +2,20 @@ import type {
   ArticleMetadata,
   BackendAdapter,
   DownloadJob,
+  EngineError,
   EngineSnapshot,
   JobStatus,
+  Settings,
   SubmissionResult,
 } from '../backend'
 
 type Listing = SubmissionResult['listings'][number]
-type Command = 'listJobs' | 'submitText'
+type Command =
+  | 'listJobs'
+  | 'submitText'
+  | 'getSettings'
+  | 'updateSettings'
+  | 'pickDownloadRoot'
 
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
@@ -24,6 +31,10 @@ export class MemoryBackend implements BackendAdapter {
   readonly #listings: Listing[]
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
+  /** What is saved. Assign it to start from other settings. */
+  settings: Settings = { downloadRoot: 'C:\\Downloads\\HentaiPaw' }
+  /** What the user chooses in the folder picker, or `null` to cancel it. */
+  folderToPick: string | null = null
 
   #revision = 0
   #jobs: DownloadJob[] = []
@@ -75,6 +86,32 @@ export class MemoryBackend implements BackendAdapter {
   async onJobsChanged(listener: (snapshot: EngineSnapshot) => void): Promise<() => void> {
     this.#listeners.add(listener)
     return () => this.#listeners.delete(listener)
+  }
+
+  async getSettings(): Promise<Settings> {
+    return this.#answer('getSettings', () => ({ ...this.settings }))
+  }
+
+  /**
+   * Only refuses paths that are not absolute. Whether a folder can be used is
+   * up to the disk; let `failNext` say so.
+   */
+  async updateSettings({ downloadRoot }: Settings): Promise<Settings> {
+    return this.#answer('updateSettings', () => {
+      if (!/^([a-z]:[\\/]|\\\\[^\\])/i.test(downloadRoot)) {
+        throw {
+          code: 'download_root_not_absolute',
+          message: 'the download root is not an absolute path',
+          path: downloadRoot,
+        } satisfies EngineError
+      }
+      this.settings = { downloadRoot }
+      return { ...this.settings }
+    })
+  }
+
+  async pickDownloadRoot(): Promise<string | null> {
+    return this.#answer('pickDownloadRoot', () => this.folderToPick)
   }
 
   /**

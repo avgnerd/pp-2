@@ -1,0 +1,1536 @@
+//! SQLite persistence for Download Jobs, Settings and Completed History.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use url::Url;
+
+use crate::error::{EngineError, ErrorCode};
+use crate::model::{ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus};
+
+/// Name of the SQLite database file created directly under the data root.
+pub const DATABASE_FILE_NAME: &str = "hentaipaw.db";
+
+/// Minimum bundled SQLite version required at startup.
+pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
+const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
+
+/// Latest schema version understood by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DRIVE_REMOTE: u32 = 4;
+const SQLITE_HEADER_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Path of the SQLite database that belongs to a data root.
+pub fn database_path(data_root: &Path) -> PathBuf {
+    data_root.join(DATABASE_FILE_NAME)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalMode {
+    Wal,
+    Delete,
+}
+
+impl JournalMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wal => "WAL",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// The one SQLite connection owned by an engine.
+///
+/// Every read and write goes through the mutex-protected connection, so writes
+/// are serialized by construction; callers only touch it from blocking threads.
+pub(crate) struct Database {
+    path: PathBuf,
+    connection: Mutex<Connection>,
+}
+
+impl Database {
+    /// Open (creating if necessary), validate and migrate the database for
+    /// `data_root`.
+    ///
+    /// This performs blocking file and SQLite work and must be called from a
+    /// blocking thread, never directly on a Tokio worker.
+    pub(crate) fn open(data_root: &Path) -> Result<Self, EngineError> {
+        if data_root.as_os_str().is_empty() {
+            return Err(storage_error("The data root must not be empty."));
+        }
+        let path = database_path(data_root);
+        assert_sqlite_version(&path)?;
+        fs::create_dir_all(data_root).map_err(|error| {
+            storage_error(format!(
+                "Could not create the data root {}: {error}",
+                data_root.display()
+            ))
+            .with_path(data_root.to_string_lossy())
+        })?;
+
+        refuse_newer_database_file(&path)?;
+        let mut connection =
+            Connection::open(&path).map_err(|error| path_error(&path, "open", error))?;
+        configure_connection(&mut connection, data_root, &path)?;
+        Ok(Self {
+            path,
+            connection: Mutex::new(connection),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn assert_sqlite_version(path: &Path) -> Result<(), EngineError> {
+    if rusqlite::version_number() < MINIMUM_SQLITE_VERSION_NUMBER {
+        return Err(storage_error(format!(
+            "The bundled SQLite library is {} but HentaiPaw Downloader requires at least {MINIMUM_SQLITE_VERSION}.",
+            rusqlite::version()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+fn storage_error(message: impl Into<String>) -> EngineError {
+    EngineError::new(ErrorCode::StorageError, message)
+}
+
+fn path_error(path: &Path, action: &str, error: impl std::fmt::Display) -> EngineError {
+    storage_error(format!(
+        "Could not {action} the database at {}: {error}",
+        path.display()
+    ))
+    .with_path(path.to_string_lossy())
+}
+
+/// 종료 영속화 단계 안에서 `rusqlite::Error`를 보존하는 실패.
+///
+/// busy 여부는 오류 문자열이 아니라 SQLite가 돌려준 typed error code로
+/// 판단한다. 이 타입은 storage 경계를 벗어나기 전에 [`EngineError`]로 바꿔
+/// 사용자에게 보이는 메시지와 path는 그대로 유지한다.
+#[derive(Debug)]
+enum StorageWriteError {
+    Sqlite {
+        path: PathBuf,
+        action: &'static str,
+        source: rusqlite::Error,
+    },
+    Engine(EngineError),
+}
+
+impl StorageWriteError {
+    fn sqlite(path: &Path, action: &'static str, source: rusqlite::Error) -> Self {
+        Self::Sqlite {
+            path: path.to_path_buf(),
+            action,
+            source,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite { source, .. }
+                if matches!(
+                    source.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                )
+        )
+    }
+
+    fn into_engine_error(self) -> EngineError {
+        match self {
+            Self::Sqlite {
+                path,
+                action,
+                source,
+            } => path_error(&path, action, source),
+            Self::Engine(error) => error,
+        }
+    }
+}
+
+impl From<EngineError> for StorageWriteError {
+    fn from(error: EngineError) -> Self {
+        Self::Engine(error)
+    }
+}
+
+/// Read the SQLite header without opening a SQLite connection, so a database
+/// written by a newer app version is refused before SQLite can touch it.
+fn refuse_newer_database_file(path: &Path) -> Result<(), EngineError> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(path_error(path, "inspect", error)),
+    };
+    if !metadata.is_file() {
+        return Err(path_error(
+            path,
+            "open",
+            "the database path exists but is not a file",
+        ));
+    }
+    if metadata.len() == 0 {
+        return Ok(());
+    }
+
+    let mut header = [0u8; 100];
+    let mut file = File::open(path).map_err(|error| path_error(path, "read", error))?;
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(path_error(path, "read", error)),
+        }
+    }
+    if filled < SQLITE_HEADER_MAGIC.len()
+        || &header[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
+    {
+        return Err(storage_error(format!(
+            "The file at {} is not a SQLite database; refusing to use it as application storage.",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    let header_version = if filled >= 64 {
+        i32::from_be_bytes([header[60], header[61], header[62], header[63]])
+    } else {
+        0
+    };
+    refuse_newer_schema_version(path, header_version)?;
+    // A newer version may have committed its migration only to an
+    // uncheckpointed WAL, leaving the main file header stale. Inspect an
+    // isolated copy in that case so the original files are never recovered or
+    // checkpointed before the version check completes.
+    if let Some(wal_version) = schema_version_from_pending_wal(path)? {
+        refuse_newer_schema_version(path, wal_version)?;
+    }
+    Ok(())
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// WAL 사이드카에만 커밋된 schema version을 검사한다. WAL 파일이 없거나 비어
+/// 있을 때만 "검사할 WAL 없음"으로 보고, 그 밖의 메타데이터 오류는 저장소
+/// 오류로 전파한다.
+fn schema_version_from_pending_wal(path: &Path) -> Result<Option<i32>, EngineError> {
+    let wal_path = sidecar_path(path, "-wal");
+    match fs::metadata(&wal_path) {
+        Ok(metadata) if metadata.len() > 0 => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(path_error(path, "inspect the pending WAL of", error)),
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("hentaipaw-wal-check-")
+        .tempdir()
+        .map_err(|error| {
+            path_error(
+                path,
+                "create a temporary copy for inspecting the pending WAL of",
+                error,
+            )
+        })?;
+    let copy_path = temp.path().join(DATABASE_FILE_NAME);
+    fs::copy(path, &copy_path).map_err(|error| {
+        path_error(
+            path,
+            "copy the database for inspecting the pending WAL of",
+            error,
+        )
+    })?;
+    fs::copy(&wal_path, sidecar_path(&copy_path, "-wal")).map_err(|error| {
+        path_error(
+            path,
+            "copy the pending WAL for inspecting the database at",
+            error,
+        )
+    })?;
+    let shm_path = sidecar_path(path, "-shm");
+    if shm_path.is_file() {
+        let _ = fs::copy(&shm_path, sidecar_path(&copy_path, "-shm"));
+    }
+    let copy = Connection::open(&copy_path)
+        .map_err(|error| path_error(path, "inspect the pending WAL of", error))?;
+    let version: i32 = copy
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "read the pending WAL schema version of", error))?;
+    Ok(Some(version))
+}
+
+fn refuse_newer_schema_version(path: &Path, version: i32) -> Result<(), EngineError> {
+    if version < 0 || version > CURRENT_SCHEMA_VERSION as i32 {
+        let detail = if version > 0 {
+            format!(
+                "was written by a newer version of HentaiPaw Downloader (schema version {version}); this build supports schema version {CURRENT_SCHEMA_VERSION} and earlier"
+            )
+        } else {
+            format!("has an unrecognized schema version ({version})")
+        };
+        return Err(storage_error(format!(
+            "The database at {} {detail}. Update HentaiPaw Downloader to open it; the database was not modified.",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+fn configure_connection(
+    connection: &mut Connection,
+    data_root: &Path,
+    path: &Path,
+) -> Result<(), EngineError> {
+    let stored_version: i32 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "read the schema version of", error))?;
+    refuse_newer_schema_version(path, stored_version)?;
+
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(|error| path_error(path, "configure", error))?;
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .map_err(|error| path_error(path, "configure foreign keys for", error))?;
+    let foreign_keys: i64 = connection
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "verify foreign keys for", error))?;
+    if foreign_keys != 1 {
+        return Err(path_error(
+            path,
+            "configure",
+            "SQLite did not enable foreign key enforcement",
+        ));
+    }
+
+    apply_journal_mode(connection, journal_mode_for_data_root(data_root), path)?;
+    migrate(connection, path)?;
+    Ok(())
+}
+
+fn apply_journal_mode(
+    connection: &Connection,
+    mode: JournalMode,
+    path: &Path,
+) -> Result<(), EngineError> {
+    let applied: String = connection
+        .pragma_update_and_check(None, "journal_mode", mode.as_str(), |row| row.get(0))
+        .map_err(|error| path_error(path, "set the journal mode of", error))?;
+    if !applied.eq_ignore_ascii_case(mode.as_str()) {
+        return Err(storage_error(format!(
+            "Could not set the SQLite journal mode of {} to {}; SQLite reported {applied}.",
+            path.display(),
+            mode.as_str()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+fn journal_mode_for_data_root(data_root: &Path) -> JournalMode {
+    if is_network_path(data_root)
+        || fs::canonicalize(data_root)
+            .map(|resolved| is_network_path(&resolved))
+            .unwrap_or(false)
+    {
+        JournalMode::Delete
+    } else {
+        JournalMode::Wal
+    }
+}
+
+#[cfg(windows)]
+fn is_network_path(path: &Path) -> bool {
+    is_network_path_with(path, windows_drive_type)
+}
+
+#[cfg(not(windows))]
+fn is_network_path(path: &Path) -> bool {
+    is_network_path_with(path, |_| None)
+}
+
+/// UNC paths and drive letters backed by `DRIVE_REMOTE` are network paths.
+///
+/// `drive_type` is injected so the classification can be tested without a
+/// mapped drive; production passes Windows' `GetDriveTypeW`.
+fn is_network_path_with(path: &Path, drive_type: impl FnOnce(char) -> Option<u32>) -> bool {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let candidate = match raw.strip_prefix(r"\\?\") {
+        Some(rest) => {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"UNC\\") {
+                return true;
+            }
+            rest
+        }
+        None => raw.as_str(),
+    };
+    if candidate.starts_with(r"\\") {
+        return true;
+    }
+    let mut characters = candidate.chars();
+    match (characters.next(), characters.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+            drive_type(drive.to_ascii_uppercase()) == Some(DRIVE_REMOTE)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn windows_drive_type(drive: char) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let root: Vec<u16> = format!("{}:\\", drive.to_ascii_uppercase())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 path that stays alive for the call.
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    (drive_type != 0).then_some(drive_type)
+}
+
+const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_1)];
+
+fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
+    let mut version: i32 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| path_error(path, "read the schema version of", error))?;
+    for &(target, sql) in MIGRATIONS {
+        if target as i32 <= version {
+            continue;
+        }
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| path_error(path, "begin a migration of", error))?;
+        transaction.execute_batch(sql).map_err(|error| {
+            path_error(path, &format!("apply schema migration {target} to"), error)
+        })?;
+        transaction
+            .pragma_update(None, "user_version", i64::from(target))
+            .map_err(|error| path_error(path, "record the schema version of", error))?;
+        transaction
+            .commit()
+            .map_err(|error| path_error(path, "commit a migration of", error))?;
+        version = target as i32;
+    }
+    if version != CURRENT_SCHEMA_VERSION as i32 {
+        return Err(storage_error(format!(
+            "The database at {} is at schema version {version}, which this build cannot migrate to {CURRENT_SCHEMA_VERSION}.",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+const MIGRATION_1: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'completed', 'failed')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL
+);
+
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT NOT NULL,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+"#;
+
+/// One persisted Download Job together with the download root captured when it
+/// was created.
+pub(crate) struct LoadedJob {
+    pub(crate) job: DownloadJob,
+    pub(crate) download_root: PathBuf,
+}
+
+struct RawJobRow {
+    id: String,
+    article_id: i64,
+    source_url: String,
+    status: String,
+    progress_completed: i64,
+    progress_total: Option<i64>,
+    metadata_json: Option<String>,
+    output_folder: Option<String>,
+    error_json: Option<String>,
+    download_root: String,
+}
+
+fn status_as_str(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Queued => "queued",
+        JobStatus::Resolving => "resolving",
+        JobStatus::Downloading => "downloading",
+        JobStatus::Completed => "completed",
+        JobStatus::Failed => "failed",
+    }
+}
+
+fn parse_status(raw: &str) -> Option<JobStatus> {
+    match raw {
+        "queued" => Some(JobStatus::Queued),
+        "resolving" => Some(JobStatus::Resolving),
+        "downloading" => Some(JobStatus::Downloading),
+        "completed" => Some(JobStatus::Completed),
+        "failed" => Some(JobStatus::Failed),
+        _ => None,
+    }
+}
+
+fn corrupt_job_error(db_path: &Path, job_id: &str, detail: impl std::fmt::Display) -> EngineError {
+    storage_error(format!(
+        "The stored Download Job {job_id} in {} could not be read: {detail}",
+        db_path.display()
+    ))
+    .with_path(db_path.to_string_lossy())
+}
+
+fn parse_persisted_download_root(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    if raw.is_empty() || !path.is_absolute() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+/// 모든 Download Job을 제출 순서대로 불러오고, Article마다 가장 최신 행만
+/// `queued`로 되돌려 재시작한다.
+///
+/// 같은 Article에 더 새로운 행이 있으면 이전 미완료 행은 새 시도가 시작되기
+/// 전에 끝났던 작업이다. 그런 오래된 행은 `failed(storage_error)`로 기록하고
+/// 실행하지 않는다. 사용자는 이미 그 시도를 실패로 보았고, 최신 행의 결과가
+/// Completed History를 덮어쓰지 않게 하기 위해서다.
+///
+/// 재시작할 최신 행은 진행률을 0으로 되돌리고 error를 지운다. 메타데이터와
+/// 캡처한 output folder는 남아 있어 복원된 목록에서 무엇이 진행 중이었는지
+/// 보여 준다. Slide 진행률은 내구성이 없다. 초기화는 호출자가 시작 스냅샷을
+/// 발행하기 전에 한 트랜잭션으로 커밋한다.
+pub(crate) fn load_and_recover_jobs(
+    conn: &mut Connection,
+    db_path: &Path,
+) -> Result<Vec<LoadedJob>, EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin recovering Download Jobs in", error))?;
+    let mut loaded = load_jobs(&transaction, db_path)?;
+    let mut newest_by_article: HashMap<u64, usize> = HashMap::new();
+    for (index, loaded_job) in loaded.iter().enumerate() {
+        newest_by_article.insert(loaded_job.job.article_id, index);
+    }
+    for (index, loaded_job) in loaded.iter_mut().enumerate() {
+        if loaded_job.job.status.is_terminal() {
+            continue;
+        }
+        if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
+            loaded_job.job.status = JobStatus::Queued;
+            loaded_job.job.progress = JobProgress::default();
+            loaded_job.job.error = None;
+        } else {
+            loaded_job.job.status = JobStatus::Failed;
+            loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
+        }
+        update_job_row(&transaction, db_path, &loaded_job.job)?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit recovery of", error))?;
+    Ok(loaded)
+}
+
+fn superseded_recovery_error(db_path: &Path, job_id: &str) -> EngineError {
+    storage_error(format!(
+        "Download Job {job_id} was left unfinished when its terminal state could not be saved. A newer Download Job for the same Article replaced it, so this older attempt is marked failed during recovery."
+    ))
+    .with_path(db_path.to_string_lossy())
+}
+
+pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJob>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, article_id, source_url, status, progress_completed, progress_total,
+                    metadata_json, output_folder, error_json, download_root
+             FROM jobs ORDER BY seq",
+        )
+        .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(RawJobRow {
+                id: row.get(0)?,
+                article_id: row.get(1)?,
+                source_url: row.get(2)?,
+                status: row.get(3)?,
+                progress_completed: row.get(4)?,
+                progress_total: row.get(5)?,
+                metadata_json: row.get(6)?,
+                output_folder: row.get(7)?,
+                error_json: row.get(8)?,
+                download_root: row.get(9)?,
+            })
+        })
+        .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
+    let mut loaded = Vec::new();
+    for row in rows {
+        let raw = row.map_err(|error| path_error(db_path, "read a Download Job from", error))?;
+        loaded.push(decode_loaded_job(db_path, raw)?);
+    }
+    Ok(loaded)
+}
+
+fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, EngineError> {
+    let article_id = u64::try_from(raw.article_id)
+        .map_err(|_| corrupt_job_error(db_path, &raw.id, "the Article id is negative"))?;
+    let progress_completed = u32::try_from(raw.progress_completed)
+        .map_err(|_| corrupt_job_error(db_path, &raw.id, "the completed Slide count is invalid"))?;
+    let progress_total = raw
+        .progress_total
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| corrupt_job_error(db_path, &raw.id, "the total Slide count is invalid"))?;
+    let source_url = Url::parse(&raw.source_url).map_err(|error| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            format!("the source URL is invalid: {error}"),
+        )
+    })?;
+    let status = parse_status(&raw.status).ok_or_else(|| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            format!("the status {:?} is unknown", raw.status),
+        )
+    })?;
+    let metadata = raw
+        .metadata_json
+        .as_deref()
+        .map(serde_json::from_str::<ArticleMetadata>)
+        .transpose()
+        .map_err(|error| {
+            corrupt_job_error(
+                db_path,
+                &raw.id,
+                format!("the metadata is invalid: {error}"),
+            )
+        })?;
+    let error = raw
+        .error_json
+        .as_deref()
+        .map(serde_json::from_str::<EngineError>)
+        .transpose()
+        .map_err(|error| {
+            corrupt_job_error(
+                db_path,
+                &raw.id,
+                format!("the error detail is invalid: {error}"),
+            )
+        })?;
+    let download_root = parse_persisted_download_root(&raw.download_root).ok_or_else(|| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            "the download root is empty or not an absolute path",
+        )
+    })?;
+    Ok(LoadedJob {
+        job: DownloadJob {
+            id: raw.id,
+            article_id,
+            source_url,
+            status,
+            progress: JobProgress {
+                completed: progress_completed,
+                total: progress_total,
+            },
+            metadata,
+            output_folder: raw.output_folder.map(PathBuf::from),
+            error,
+        },
+        download_root,
+    })
+}
+
+/// Insert one Download Job row inside the caller's transaction (or directly on
+/// `conn` when no transaction is open) and assign its restart-safe id from
+/// SQLite's AUTOINCREMENT sequence, which is never reused even if job rows are
+/// later deleted.
+fn insert_job_row(
+    conn: &Connection,
+    db_path: &Path,
+    article_id: u64,
+    source_url: &Url,
+    download_root: &Path,
+    status: JobStatus,
+) -> Result<(DownloadJob, PathBuf), EngineError> {
+    let article_id_sql = i64::try_from(article_id).map_err(|_| {
+        storage_error(format!(
+            "Article id {article_id} is too large to store in SQLite."
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let download_root_sql = download_root.to_string_lossy().into_owned();
+    conn.execute(
+        "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                           progress_total, metadata_json, output_folder, error_json,
+                           download_root)
+         VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4)",
+        rusqlite::params![
+            article_id_sql,
+            source_url.as_str(),
+            status_as_str(status),
+            download_root_sql
+        ],
+    )
+    .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
+    let sequence = conn.last_insert_rowid();
+    let id = format!("job-{sequence}");
+    conn.execute(
+        "UPDATE jobs SET id = ?1 WHERE seq = ?2",
+        rusqlite::params![id, sequence],
+    )
+    .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
+    let job = DownloadJob {
+        id,
+        article_id,
+        source_url: source_url.clone(),
+        status,
+        progress: JobProgress::default(),
+        metadata: None,
+        output_folder: None,
+        error: None,
+    };
+    Ok((job, download_root.to_path_buf()))
+}
+
+/// One new Download Job to insert as part of a submission batch. Its initial
+/// status is decided in memory before the single batch transaction commits.
+pub(crate) struct NewJobSpec {
+    pub article_id: u64,
+    pub source_url: Url,
+    pub status: JobStatus,
+}
+
+/// Persist one whole `submit_text` batch in a single Immediate transaction:
+/// first move any already-queued jobs that just claimed freed slots to
+/// `resolving`, then insert every new job with its initial status.
+///
+/// If any row fails, the transaction rolls back every write: the caller can
+/// then publish nothing and report `storage_error`.
+pub(crate) fn persist_submission_jobs(
+    conn: &mut Connection,
+    db_path: &Path,
+    download_root: &Path,
+    claimed_existing: &[DownloadJob],
+    new_jobs: &[NewJobSpec],
+) -> Result<Vec<DownloadJob>, EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving a submission in", error))?;
+    for job in claimed_existing {
+        update_job_row(&transaction, db_path, job)?;
+    }
+    let mut created = Vec::with_capacity(new_jobs.len());
+    for spec in new_jobs {
+        let (job, _root) = insert_job_row(
+            &transaction,
+            db_path,
+            spec.article_id,
+            &spec.source_url,
+            download_root,
+            spec.status,
+        )?;
+        created.push(job);
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit a submission to", error))?;
+    Ok(created)
+}
+
+/// Persist jobs that were just claimed from the recovered queue. Recovery
+/// claims at most the free slots; if the write fails the engine falls back to
+/// an in-memory claim so recovery never stalls.
+pub(crate) fn persist_claimed_jobs(
+    conn: &mut Connection,
+    db_path: &Path,
+    claimed: &[DownloadJob],
+) -> Result<(), EngineError> {
+    persist_claimed_jobs_typed(conn, db_path, claimed).map_err(StorageWriteError::into_engine_error)
+}
+
+fn persist_claimed_jobs_typed(
+    conn: &mut Connection,
+    db_path: &Path,
+    claimed: &[DownloadJob],
+) -> Result<(), StorageWriteError> {
+    if claimed.is_empty() {
+        return Ok(());
+    }
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| {
+            StorageWriteError::sqlite(db_path, "begin saving claimed Download Jobs in", error)
+        })?;
+    for job in claimed {
+        update_job_row_typed(&transaction, db_path, job)?;
+    }
+    transaction.commit().map_err(|error| {
+        StorageWriteError::sqlite(db_path, "commit claimed Download Jobs to", error)
+    })?;
+    Ok(())
+}
+
+/// Persist every mutable field of a Download Job. `download_root` is immutable
+/// after creation and is intentionally not updated here.
+pub(crate) fn update_job_row(
+    conn: &Connection,
+    db_path: &Path,
+    job: &DownloadJob,
+) -> Result<(), EngineError> {
+    update_job_row_typed(conn, db_path, job).map_err(StorageWriteError::into_engine_error)
+}
+
+fn update_job_row_typed(
+    conn: &Connection,
+    db_path: &Path,
+    job: &DownloadJob,
+) -> Result<(), StorageWriteError> {
+    let metadata_json = job
+        .metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| -> StorageWriteError {
+            storage_error(format!(
+                "Could not serialize Article metadata for Download Job {}: {error}",
+                job.id
+            ))
+            .with_path(db_path.to_string_lossy())
+            .into()
+        })?;
+    let error_json = job
+        .error
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| -> StorageWriteError {
+            storage_error(format!(
+                "Could not serialize the error for Download Job {}: {error}",
+                job.id
+            ))
+            .with_path(db_path.to_string_lossy())
+            .into()
+        })?;
+    let output_folder = job
+        .output_folder
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let changed = conn
+        .execute(
+            "UPDATE jobs
+             SET status = ?1, progress_completed = ?2, progress_total = ?3,
+                 metadata_json = ?4, output_folder = ?5, error_json = ?6
+             WHERE id = ?7",
+            rusqlite::params![
+                status_as_str(job.status),
+                i64::from(job.progress.completed),
+                job.progress.total.map(i64::from),
+                metadata_json,
+                output_folder,
+                error_json,
+                job.id
+            ],
+        )
+        .map_err(|error| StorageWriteError::sqlite(db_path, "save a Download Job in", error))?;
+    if changed != 1 {
+        return Err(storage_error(format!(
+            "Download Job {} was not found in the database at {}.",
+            job.id,
+            db_path.display()
+        ))
+        .with_path(db_path.to_string_lossy())
+        .into());
+    }
+    Ok(())
+}
+
+/// Read the saved download root. `None` means the user has never saved
+/// Settings, so the configured default still applies.
+pub(crate) fn load_download_root(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Option<PathBuf>, EngineError> {
+    let saved = conn
+        .query_row(
+            "SELECT download_root FROM settings WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| path_error(db_path, "read Settings from", error))?;
+    match saved {
+        None => Ok(None),
+        Some(raw) => match parse_persisted_download_root(&raw) {
+            Some(path) => Ok(Some(path)),
+            None => Err(storage_error(format!(
+                "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
+                db_path.display()
+            ))
+            .with_path(db_path.to_string_lossy())),
+        },
+    }
+}
+
+pub(crate) fn save_download_root(
+    conn: &Connection,
+    db_path: &Path,
+    download_root: &Path,
+) -> Result<(), EngineError> {
+    let saved = download_root.to_string_lossy().into_owned();
+    conn.execute(
+        "INSERT INTO settings (id, download_root) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET download_root = excluded.download_root",
+        rusqlite::params![saved],
+    )
+    .map_err(|error| path_error(db_path, "save Settings to", error))?;
+    Ok(())
+}
+
+/// Mark `job` completed and upsert its Completed History record inside the
+/// caller's transaction. If either write fails, the caller rolls both back.
+fn write_completed_job_and_history(
+    conn: &Connection,
+    db_path: &Path,
+    job: &DownloadJob,
+    completed_at: OffsetDateTime,
+) -> Result<(), StorageWriteError> {
+    let title = job
+        .metadata
+        .as_ref()
+        .map(|metadata| metadata.title.clone())
+        .ok_or_else(|| {
+            storage_error(format!(
+                "Download Job {} cannot be completed without Article metadata.",
+                job.id
+            ))
+            .with_path(db_path.to_string_lossy())
+        })?;
+    let output_folder = job.output_folder.as_ref().ok_or_else(|| {
+        storage_error(format!(
+            "Download Job {} cannot be completed without an output folder.",
+            job.id
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let slide_count = job.progress.total.ok_or_else(|| {
+        storage_error(format!(
+            "Download Job {} cannot be completed without a Slide count.",
+            job.id
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let article_id_sql = i64::try_from(job.article_id).map_err(|_| {
+        storage_error(format!(
+            "Article id {} is too large to store in SQLite.",
+            job.article_id
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let output_folder_sql = output_folder.to_string_lossy().into_owned();
+    let completed_at_sql = completed_at
+        .to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|error| {
+            storage_error(format!(
+                "Could not format the completion time for Article {}: {error}",
+                job.article_id
+            ))
+            .with_path(db_path.to_string_lossy())
+        })?;
+
+    update_job_row_typed(conn, db_path, job)?;
+    conn.execute(
+        "INSERT INTO completed_history
+                 (article_id, title, source_url, output_folder, slide_count, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(article_id) DO UPDATE SET
+                 title = excluded.title,
+                 source_url = excluded.source_url,
+                 output_folder = excluded.output_folder,
+                 slide_count = excluded.slide_count,
+                 completed_at = excluded.completed_at",
+        rusqlite::params![
+            article_id_sql,
+            title,
+            job.source_url.as_str(),
+            output_folder_sql,
+            i64::from(slide_count),
+            completed_at_sql
+        ],
+    )
+    .map_err(|error| StorageWriteError::sqlite(db_path, "save Completed History in", error))?;
+    Ok(())
+}
+
+/// Persist a Download Job ending and every waiting job that claimed the freed
+/// slot in one Immediate transaction. A successful ending writes both the job
+/// row and its Completed History record; a failed ending writes only the job.
+/// Any failure rolls back both the terminal row and all claims.
+fn persist_job_ending(
+    conn: &mut Connection,
+    db_path: &Path,
+    ending: &DownloadJob,
+    claimed: &[DownloadJob],
+    completed_at: OffsetDateTime,
+) -> Result<(), StorageWriteError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| {
+            StorageWriteError::sqlite(db_path, "begin saving the completion of", error)
+        })?;
+    if ending.status == JobStatus::Completed {
+        write_completed_job_and_history(&transaction, db_path, ending, completed_at)?;
+    } else {
+        update_job_row_typed(&transaction, db_path, ending)?;
+    }
+    for job in claimed {
+        update_job_row_typed(&transaction, db_path, job)?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| StorageWriteError::sqlite(db_path, "commit the completion of", error))?;
+    Ok(())
+}
+
+/// 작업 종료 영속화 연산이 SQLite에 실제로 커밋한 내용.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndingOutcome {
+    /// 요청한 종료(Completed + 히스토리, 또는 원래의 Failed)와 모든 클레임이
+    /// 커밋되었다.
+    EndingAndClaims,
+    /// 요청한 종료는 커밋되었지만 클레임은 커밋되지 않았다.
+    EndingOnly,
+    /// 성공한 완료를 영속화하지 못해 대신 `failed(storage_error)` 종료와 모든
+    /// 클레임이 커밋되었다.
+    FailedInsteadOfCompletedAndClaims,
+    /// 요청한 완료 대신 `failed(storage_error)` 종료가 커밋되었지만 클레임은
+    /// 커밋되지 않았다.
+    FailedInsteadOfCompletedOnly,
+    /// 아무것도 커밋되지 않았다. 종료 상태와 클레임은 메모리에만 있다.
+    Nothing,
+}
+
+/// 메모리에 표시할 최종 종료 상태, SQLite가 받아들인 결과, 그리고 폴백을
+/// 일으킨 마지막 오류.
+pub(crate) struct EndingPersistence {
+    pub(crate) ending: DownloadJob,
+    pub(crate) outcome: EndingOutcome,
+    pub(crate) fallback_error: Option<EngineError>,
+}
+
+impl EndingPersistence {
+    fn new(
+        ending: DownloadJob,
+        outcome: EndingOutcome,
+        fallback_error: Option<EngineError>,
+    ) -> Self {
+        Self {
+            ending,
+            outcome,
+            fallback_error,
+        }
+    }
+}
+
+/// busy 실패 뒤에는 더 시도하지 않고 슬롯을 메모리에서 비운다. 요청한 종료가
+/// Completed였더라도 이제 Failed(storage_error)로 보여 준다.
+fn release_after_busy(mut ending: DownloadJob, error: StorageWriteError) -> EndingPersistence {
+    let error = error.into_engine_error();
+    if ending.status == JobStatus::Completed {
+        ending.status = JobStatus::Failed;
+        ending.error = Some(error.clone());
+    }
+    EndingPersistence::new(ending, EndingOutcome::Nothing, Some(error))
+}
+
+/// 작업 종료를 영속화하고, busy가 아닌 쓰기 실패에는 단계적으로 폴백한다.
+/// 완료 히스토리나 터미널 UPDATE를 거부하는 트리거처럼 첫 시도가 실패하면
+/// 터미널 상태만 먼저 커밋하고, Completed를 저장할 수 없으면 Failed 상태로
+/// 다시 시도한다.
+///
+/// 반환값은 메모리에 적용할 최종 종료 상태, 실제로 커밋된 내용을 나타내는
+/// [`EndingOutcome`], 폴백을 일으킨 마지막 오류다. 이 함수는 로그를 남기지
+/// 않으며 호출자가 outcome으로 로그 한 줄을 만든다.
+///
+/// busy 실패는 한 번의 5초 busy timeout 뒤 즉시 멈추고 나머지 폴백 시도를
+/// 실행하지 않는다. 따라서 최악의 경우에도 작업 종료당 busy 대기는 한 번뿐이고
+/// 네 번까지 반복되지 않는다.
+pub(crate) fn persist_ending_with_fallback(
+    conn: &mut Connection,
+    db_path: &Path,
+    requested_ending: &DownloadJob,
+    claimed: &[DownloadJob],
+    completed_at: OffsetDateTime,
+) -> EndingPersistence {
+    let requested_success = requested_ending.status == JobStatus::Completed;
+    let mut ending = requested_ending.clone();
+    let claims_requested = !claimed.is_empty();
+
+    let first_error = match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
+        Ok(()) => return EndingPersistence::new(ending, EndingOutcome::EndingAndClaims, None),
+        Err(error) => error,
+    };
+    if first_error.is_busy() {
+        return release_after_busy(ending, first_error);
+    }
+    let first_error = first_error.into_engine_error();
+
+    // 클레임 행(또는 히스토리 삽입)이 거부되어도 터미널 상태는 쓸 수 있을 수
+    // 있다. 종료의 의미를 바꾸기 전에 터미널 상태만 먼저 커밋한다.
+    let terminal_error = match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
+        Ok(()) => {
+            if !claims_requested {
+                return EndingPersistence::new(
+                    ending,
+                    EndingOutcome::EndingAndClaims,
+                    Some(first_error),
+                );
+            }
+            return match persist_claimed_jobs_typed(conn, db_path, claimed) {
+                Ok(()) => EndingPersistence::new(
+                    ending,
+                    EndingOutcome::EndingAndClaims,
+                    Some(first_error),
+                ),
+                Err(claim_error) => EndingPersistence::new(
+                    ending,
+                    EndingOutcome::EndingOnly,
+                    Some(claim_error.into_engine_error()),
+                ),
+            };
+        }
+        Err(error) => error,
+    };
+    if terminal_error.is_busy() {
+        return release_after_busy(ending, terminal_error);
+    }
+    let terminal_error = terminal_error.into_engine_error();
+    if !requested_success {
+        return EndingPersistence::new(ending, EndingOutcome::Nothing, Some(terminal_error));
+    }
+
+    // 요청한 Completed 상태나 히스토리를 쓸 수 없으므로 이 작업은
+    // Failed(storage_error)로 끝난다. 사용자에게 보여 준 상태와 같다.
+    ending.status = JobStatus::Failed;
+    ending.error = Some(terminal_error.clone());
+    match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
+        Ok(()) => EndingPersistence::new(
+            ending,
+            EndingOutcome::FailedInsteadOfCompletedAndClaims,
+            Some(terminal_error),
+        ),
+        Err(error) if error.is_busy() => release_after_busy(ending, error),
+        Err(error) => {
+            let error = error.into_engine_error();
+            match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
+                Ok(()) => EndingPersistence::new(
+                    ending,
+                    EndingOutcome::FailedInsteadOfCompletedOnly,
+                    Some(error),
+                ),
+                Err(error) => EndingPersistence::new(
+                    ending,
+                    EndingOutcome::Nothing,
+                    Some(error.into_engine_error()),
+                ),
+            }
+        }
+    }
+}
+struct RawHistoryRow {
+    article_id: i64,
+    title: String,
+    source_url: String,
+    output_folder: String,
+    slide_count: i64,
+    completed_at: String,
+}
+
+fn corrupt_history_error(
+    db_path: &Path,
+    article_id: i64,
+    detail: impl std::fmt::Display,
+) -> EngineError {
+    storage_error(format!(
+        "The stored Completed History record for Article {article_id} in {} could not be read: {detail}",
+        db_path.display()
+    ))
+    .with_path(db_path.to_string_lossy())
+}
+
+/// Read every Completed History record, ordered by Article id.
+pub(crate) fn read_completed_history(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT article_id, title, source_url, output_folder, slide_count, completed_at
+             FROM completed_history ORDER BY article_id",
+        )
+        .map_err(|error| path_error(db_path, "read Completed History from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(RawHistoryRow {
+                article_id: row.get(0)?,
+                title: row.get(1)?,
+                source_url: row.get(2)?,
+                output_folder: row.get(3)?,
+                slide_count: row.get(4)?,
+                completed_at: row.get(5)?,
+            })
+        })
+        .map_err(|error| path_error(db_path, "read Completed History from", error))?;
+    let mut records = Vec::new();
+    for row in rows {
+        let raw = row
+            .map_err(|error| path_error(db_path, "read a Completed History record from", error))?;
+        let article_id = u64::try_from(raw.article_id).map_err(|_| {
+            corrupt_history_error(db_path, raw.article_id, "the Article id is negative")
+        })?;
+        let source_url = Url::parse(&raw.source_url).map_err(|error| {
+            corrupt_history_error(
+                db_path,
+                raw.article_id,
+                format!("the source URL is invalid: {error}"),
+            )
+        })?;
+        let slide_count = u32::try_from(raw.slide_count).map_err(|_| {
+            corrupt_history_error(db_path, raw.article_id, "the Slide count is invalid")
+        })?;
+        let completed_at = OffsetDateTime::parse(&raw.completed_at, &Rfc3339).map_err(|error| {
+            corrupt_history_error(
+                db_path,
+                raw.article_id,
+                format!("the completion time is invalid: {error}"),
+            )
+        })?;
+        records.push(CompletedHistoryRecord {
+            article_id,
+            title: raw.title,
+            source_url,
+            output_folder: PathBuf::from(raw.output_folder),
+            slide_count,
+            completed_at: completed_at.to_offset(time::UtcOffset::UTC),
+        });
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::error::ErrorCode;
+
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .expect("query sqlite_master");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("map table names");
+        rows.map(|name| name.expect("table name")).collect()
+    }
+
+    #[test]
+    fn bundled_sqlite_meets_the_minimum_version() {
+        assert!(
+            rusqlite::version_number() >= MINIMUM_SQLITE_VERSION_NUMBER,
+            "bundled SQLite {} is older than {MINIMUM_SQLITE_VERSION}",
+            rusqlite::version()
+        );
+        assert!(assert_sqlite_version(Path::new("probe.db")).is_ok());
+    }
+
+    #[test]
+    fn creates_a_migrated_wal_database_directly_under_the_data_root() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        assert!(
+            !data_root.exists(),
+            "the database open creates the data root"
+        );
+
+        let database = Database::open(&data_root).expect("open database");
+        assert_eq!(database.path(), data_root.join(DATABASE_FILE_NAME));
+        assert_eq!(database.path(), database_path(&data_root));
+        assert!(database.path().is_file());
+
+        let conn = database.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(
+            journal_mode.to_ascii_lowercase(),
+            "wal",
+            "a database on a local disk must use WAL"
+        );
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign keys pragma");
+        assert_eq!(foreign_keys, 1, "foreign keys must be on");
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("busy timeout pragma");
+        assert_eq!(busy_timeout, 5000, "busy timeout must be 5 seconds");
+
+        let tables = table_names(&conn);
+        assert_eq!(
+            tables,
+            vec!["completed_history", "jobs", "settings", "sqlite_sequence"]
+        );
+    }
+
+    #[test]
+    fn reopening_keeps_the_schema_and_data_without_rerunning_migrations() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        {
+            let database = Database::open(&data_root).expect("open database");
+            let conn = database.lock();
+            conn.execute(
+                "INSERT INTO settings (id, download_root) VALUES (1, ?1)",
+                [r"C:\saved"],
+            )
+            .expect("insert setting");
+        }
+        let database = Database::open(&data_root).expect("reopen database");
+        let conn = database.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+        let saved: String = conn
+            .query_row(
+                "SELECT download_root FROM settings WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("saved setting survived reopening");
+        assert_eq!(saved, r"C:\saved");
+        assert_eq!(
+            table_names(&conn),
+            vec!["completed_history", "jobs", "settings", "sqlite_sequence"]
+        );
+    }
+
+    #[test]
+    fn refuses_a_newer_schema_version_that_exists_only_in_the_wal_without_modifying_files() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        let database = Database::open(&data_root).expect("open database");
+        let path = database.path().to_path_buf();
+        drop(database);
+
+        // Simulate a newer build that committed its migration only to the WAL
+        // and left it uncheckpointed. Keeping the writer connection open keeps
+        // the committed frame in -wal (the same on-disk shape a crash leaves).
+        let writer = Connection::open(&path).expect("newer writer connection");
+        writer
+            .execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE future_only (id INTEGER PRIMARY KEY);
+                 PRAGMA user_version = {};",
+                CURRENT_SCHEMA_VERSION + 1
+            ))
+            .expect("write a newer schema into the WAL");
+        let header = fs::read(&path).expect("read main header");
+        let header_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+        assert_eq!(
+            header_version, CURRENT_SCHEMA_VERSION as i32,
+            "the main header must still look old while the newer version lives only in WAL"
+        );
+        let wal_path = sidecar_path(&path, "-wal");
+        let shm_path = sidecar_path(&path, "-shm");
+        assert!(
+            fs::metadata(&wal_path).expect("wal metadata").len() > 0,
+            "the test needs a non-empty WAL"
+        );
+        let database_before = fs::read(&path).expect("read main database");
+        let wal_before = fs::read(&wal_path).expect("read WAL");
+        let shm_before = fs::read(&shm_path).expect("read shared-memory file");
+
+        let error = match Database::open(&data_root) {
+            Ok(_) => panic!("a newer schema version committed only to WAL must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::StorageError);
+        let lower = error.message.to_lowercase();
+        assert!(
+            lower.contains("newer") && lower.contains("schema version"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            fs::read(&path).expect("read main database after refusal"),
+            database_before,
+            "refusal must not recover or checkpoint the database into the main file"
+        );
+        assert_eq!(
+            fs::read(&wal_path).expect("read WAL after refusal"),
+            wal_before,
+            "refusal must not modify or remove the pending WAL"
+        );
+        assert_eq!(
+            fs::read(&shm_path).expect("read shared-memory file after refusal"),
+            shm_before,
+            "refusal must not modify the shared-memory sidecar"
+        );
+        drop(writer);
+    }
+
+    #[test]
+    fn local_paths_use_wal_and_unc_and_remote_drive_paths_use_delete() {
+        let fixed = |_: char| Some(3u32);
+        let remote = |_: char| Some(4u32);
+        let unknown = |_: char| None;
+
+        let local_temp = tempdir().expect("tempdir");
+        assert_eq!(
+            journal_mode_for_data_root(local_temp.path()),
+            JournalMode::Wal,
+            "a temporary directory on a local disk uses WAL"
+        );
+
+        for unc in [
+            r"\\server\share\data",
+            r"\\server\share",
+            r"\\?\UNC\server\share\data",
+            "//server/share/data",
+        ] {
+            assert_eq!(
+                journal_mode_for_data_root(Path::new(unc)),
+                JournalMode::Delete,
+                "{unc} is a UNC network path"
+            );
+        }
+
+        assert!(
+            is_network_path_with(Path::new(r"Z:\data"), remote),
+            "a mapped network drive is remote"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"c:\data"), fixed),
+            "a local drive is not remote"
+        );
+        assert!(
+            is_network_path_with(Path::new(r"\\?\Z:\data"), remote),
+            "an extended-path form of a mapped network drive is remote"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"\\?\C:\data"), fixed),
+            "an extended local path is not remote"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"Z:\data"), unknown),
+            "an unclassifiable drive is treated as local"
+        );
+        assert!(
+            !is_network_path_with(Path::new(r"data\relative"), remote),
+            "a relative path is not classified as a network path"
+        );
+    }
+
+    #[test]
+    fn the_delete_journal_mode_pragma_is_applied_for_network_filesystems() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("delete-mode.db");
+        let conn = Connection::open(&path).expect("open raw connection");
+        apply_journal_mode(&conn, JournalMode::Delete, &path).expect("switch to DELETE");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+
+        apply_journal_mode(&conn, JournalMode::Wal, &path).expect("switch to WAL");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn pending_wal_metadata_errors_other_than_not_found_are_reported() {
+        let temp = tempdir().expect("tempdir");
+        let missing = temp.path().join(DATABASE_FILE_NAME);
+        assert_eq!(
+            schema_version_from_pending_wal(&missing).expect("missing WAL is not an error"),
+            None
+        );
+        fs::write(sidecar_path(&missing, "-wal"), b"").expect("write an empty WAL");
+        assert_eq!(
+            schema_version_from_pending_wal(&missing).expect("empty WAL is not an error"),
+            None
+        );
+
+        let invalid = PathBuf::from("bad\0wal-path").join(DATABASE_FILE_NAME);
+        let error = schema_version_from_pending_wal(&invalid)
+            .expect_err("metadata errors other than NotFound must not look like no WAL");
+        assert_eq!(error.code, ErrorCode::StorageError);
+    }
+}

@@ -6,7 +6,11 @@ import type {
   EngineSnapshot,
   SubmissionResult,
 } from './backend'
+import { describe } from './failure'
 import { summarize } from './submission'
+
+/** How long progress stays silent after an answer to something the user did. */
+const QUIET_WINDOW = 3_000
 
 type Phase = 'booting' | 'unreachable' | 'reconnecting' | 'ready'
 
@@ -20,6 +24,8 @@ interface State {
   additionCount: number
   /** What a screen reader should say next, and what it was last given. */
   unspoken: string[]
+  /** Job endings to report once a dialog closes, or `null` while none is open. */
+  deferred: string[] | null
   progressLog: ProgressLog
   /** When the user was last told what came of their own action. */
   userAnnouncementAt: number
@@ -39,6 +45,8 @@ type Action =
   | { type: 'reconnect' }
   | { type: 'submitted'; result: SubmissionResult; now: number }
   | { type: 'told'; message: string; now: number }
+  | { type: 'pause_job_news' }
+  | { type: 'resume_job_news' }
   | { type: 'speak' }
 
 const initialState: State = {
@@ -47,6 +55,7 @@ const initialState: State = {
   snapshot: { revision: -1, jobs: [] },
   additionCount: 0,
   unspoken: [],
+  deferred: null,
   progressLog: new Map(),
   userAnnouncementAt: -Infinity,
   announcement: { id: 0, text: '' },
@@ -73,6 +82,14 @@ function reduce(state: State, action: Action): State {
       )
     case 'told':
       return tellUser(state, action.message, action.now)
+    case 'pause_job_news':
+      return { ...state, deferred: state.deferred ?? [] }
+    case 'resume_job_news':
+      return {
+        ...state,
+        unspoken: [...state.unspoken, ...(state.deferred ?? [])],
+        deferred: null,
+      }
     case 'speak':
       return {
         ...state,
@@ -96,12 +113,14 @@ function receive(state: State, incoming: EngineSnapshot, now: number): State {
     snapshot.jobs,
     state.progressLog,
     now,
-    state.userAnnouncementAt,
+    state.deferred !== null || now - state.userAnnouncementAt < QUIET_WINDOW,
   )
   return {
     ...state,
     snapshot,
-    unspoken: [...state.unspoken, ...messages],
+    ...(state.deferred
+      ? { deferred: [...state.deferred, ...messages] }
+      : { unspoken: [...state.unspoken, ...messages] }),
     progressLog: log,
   }
 }
@@ -123,6 +142,12 @@ export interface Downloader {
   submit(input: string): Promise<SubmissionResult>
   /** Has a screen reader say `message`, an answer to something the user did. */
   tell(message: string): void
+  /**
+   * Keeps job announcements from talking over a dialog. Progress is dropped
+   * until `resumeJobNews`, which then reports the endings.
+   */
+  pauseJobNews(): void
+  resumeJobNews(): void
 }
 
 /** Keeps the interface in step with the engine behind `backend`. */
@@ -178,6 +203,9 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     [],
   )
 
+  const pauseJobNews = useCallback(() => dispatch({ type: 'pause_job_news' }), [])
+  const resumeJobNews = useCallback(() => dispatch({ type: 'resume_job_news' }), [])
+
   // Several changes can land in one render; they are spoken together so that
   // none of them replaces another unheard.
   const hasUnspoken = state.unspoken.length > 0
@@ -194,14 +222,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     reconnect,
     submit,
     tell,
+    pauseJobNews,
+    resumeJobNews,
   }
-}
-
-/** The raw text of something thrown by the IPC layer, if it has any. */
-export function describe(reason: unknown): string | null {
-  if (typeof reason === 'string') return reason || null
-  if (typeof reason === 'object' && reason !== null && 'message' in reason) {
-    return String(reason.message) || null
-  }
-  return null
 }

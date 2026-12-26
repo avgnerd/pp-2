@@ -71,6 +71,8 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
         }
     })
     .await;
+    // terminal 스냅샷을 확인한 뒤 shutdown이 worker와 남은 데이터베이스 작업을 기다린다.
+    harness.engine.shutdown().await;
     assert_eq!(
         released, 3,
         "each gated Slide response should be released only after its expected progress was observed"
@@ -267,6 +269,7 @@ async fn progress_gate_release_works_before_or_after_the_request_arrives() {
             "release_before_request={release_before_request}: {:?}",
             job.error
         );
+        harness.engine.shutdown().await;
     }
 }
 
@@ -306,6 +309,7 @@ async fn expands_slide_filename_padding_for_a_thousand_slides() {
         std::fs::read(folder.join("1000.webp")).unwrap().as_slice(),
         VALID_WEBP
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -333,6 +337,7 @@ async fn keeps_three_digit_padding_below_one_thousand_slides() {
     assert_eq!(names.len(), 999);
     assert_eq!(names[0], "001.webp");
     assert_eq!(names[998], "999.webp");
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -388,6 +393,7 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
             std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
             VALID_WEBP
         );
+        harness.engine.shutdown().await;
     }
 }
 
@@ -449,6 +455,7 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
         assert_eq!(job.progress.total, None);
         assert_eq!(job.progress.completed, 0);
         assert!(!harness.download_root().exists());
+        harness.engine.shutdown().await;
     }
 }
 
@@ -487,6 +494,7 @@ async fn honors_absolute_slide_urls_on_another_origin() {
         std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
         VALID_WEBP
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -511,6 +519,7 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
         vec!["/articles/9999999".to_string()]
     );
 
+    harness.engine.shutdown().await;
     let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
     harness
         .site
@@ -533,6 +542,7 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
         harness.site.request_paths(),
         vec!["/articles/9999998".to_string()]
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -556,6 +566,7 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     )
     .await;
     let (job, seen) = collect_states_until_terminal(rx, &submitted.id).await;
+    harness.engine.shutdown().await;
 
     assert_eq!(job.status, JobStatus::Failed);
     assert!(
@@ -646,6 +657,7 @@ async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
         !harness.download_root().exists(),
         "no output folder should be created when the Slide Sequence is missing"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -682,6 +694,7 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
         vec!["/articles/9999997".to_string()],
         "this walking skeleton does not retry a rate-limited request"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -719,6 +732,7 @@ async fn reports_io_errors_with_the_failing_path() {
     assert_eq!(error.retry_after_seconds, None);
     assert!(error.message.contains("output folder"), "{}", error.message);
     assert!(job.output_folder.is_none());
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -756,6 +770,7 @@ async fn reports_slide_layout_errors_with_the_slide_index() {
         ],
         "filename validation should fail before any Slide request or folder creation"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -777,6 +792,7 @@ async fn reports_unexpected_content_for_non_utf8_documents() {
     assert_eq!(error.retry_after_seconds, None);
     assert_eq!(error.slide_index, None);
     assert!(error.message.contains("UTF-8"), "{}", error.message);
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -826,6 +842,7 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
         job.output_folder,
         Some(harness.download_root().join(article_id.to_string()))
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -914,6 +931,7 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
             .map(|job| (job.id.clone(), job.status))
             .collect::<Vec<_>>()
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -958,6 +976,7 @@ async fn accepts_slides_with_webp_jpeg_png_gif_or_avif_signatures() {
             "{name} must be saved byte-for-byte"
         );
     }
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1085,6 +1104,7 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
             invalid_slide as usize,
             "{label}: the job must stop at the rejected Slide"
         );
+        harness.engine.shutdown().await;
     }
 }
 
@@ -1142,6 +1162,7 @@ async fn documents_require_status_200_ok() {
             Some(document_path.as_str()),
             "{label}: no Slide request may follow a rejected document"
         );
+        harness.engine.shutdown().await;
     }
 }
 
@@ -1188,15 +1209,18 @@ async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
         list_dir_sorted(&folder).is_empty(),
         "a stalled Slide must not leave a file"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
-    let read_timeout = Duration::from_millis(150);
+    // Keep a wide margin between the per-read timeout and the trickle gap so
+    // this stays reliable when the whole test binary runs under load.
+    let read_timeout = Duration::from_millis(800);
     let harness =
         EngineHarness::start_with_read_timeout(ClearanceOutcome::Unavailable, read_timeout).await;
     let trickling =
-        RawBodyServer::trickle(VALID_WEBP.to_vec(), 3, Duration::from_millis(100)).await;
+        RawBodyServer::trickle(VALID_WEBP.to_vec(), 9, Duration::from_millis(100)).await;
     let article_id = 9_150_002;
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![trickling.url(&format!("/cdn/{article_id}/1.webp"))];
@@ -1228,6 +1252,7 @@ async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
             .as_slice(),
         VALID_WEBP
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1271,6 +1296,7 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
         "values that merely contain challenge must not invoke the ClearanceProvider"
     );
 
+    harness.engine.shutdown().await;
     let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
     let article_id = 9_160_001;
     let path = format!("/articles/{article_id}");
@@ -1298,6 +1324,7 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
             .count(),
         2
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1360,6 +1387,7 @@ async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
         assert_eq!(job.output_folder, None);
         assert_eq!(job.progress.total, None);
         assert!(!harness.download_root().exists());
+        harness.engine.shutdown().await;
     }
 }
 
@@ -1390,6 +1418,7 @@ async fn loopback_override_allows_loopback_slides_on_another_port() {
         VALID_WEBP
     );
     assert_eq!(slides_site.request_paths(), vec![slide_path]);
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1434,6 +1463,7 @@ async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
         vec![article_path, viewer_path],
         "documents are loopback; the remote Slide must never be requested"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1482,6 +1512,7 @@ async fn loopback_override_refuses_a_redirect_hop_to_a_non_loopback_host() {
         "the loopback hop may be followed, but the non-loopback hop must never be requested"
     );
     assert!(!harness.download_root().exists());
+    harness.engine.shutdown().await;
 }
 
 struct RedirectedArticle {
@@ -1544,6 +1575,7 @@ async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
         harness.site.request_paths(),
         vec![setup.article_path, setup.viewer_path, setup.slide_path]
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1565,6 +1597,7 @@ async fn normal_mode_follows_redirects_to_another_origin() {
         harness.site.request_paths(),
         vec![setup.article_path, setup.viewer_path, setup.slide_path]
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1585,6 +1618,7 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
         "img/cover.webp must resolve relative to the Article document URL {}, not against the origin root",
         setup.article_path
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1639,4 +1673,5 @@ async fn ignores_article_ids_above_the_javascript_safe_integer_boundary() {
         Some(expected_article_path.as_str()),
         "only the accepted boundary Article may hit the network"
     );
+    harness.engine.shutdown().await;
 }

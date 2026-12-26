@@ -60,11 +60,14 @@ async fn run_child_download(case: &str) {
     .expect("build child transport");
     let config =
         EngineConfig::new(site_base.clone(), &download_root).expect("valid child engine config");
-    let engine = DownloaderEngine::new(
+    let engine = DownloaderEngine::open(
         config,
+        download_root.join("data"),
         Arc::new(transport),
         TestClearanceProvider::new(ClearanceOutcome::Unavailable),
-    );
+    )
+    .await
+    .expect("open child engine");
     let article_url = site_base
         .join(&format!("articles/{article_id}"))
         .expect("valid child Article URL");

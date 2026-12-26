@@ -1,0 +1,188 @@
+import { fireEvent, screen } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import {
+  button,
+  rootInput,
+  settingsButton,
+  settingsDialog,
+  settle,
+  start,
+  startInSettings,
+  urlInput,
+} from './test/app'
+import { MemoryBackend } from './test/memoryBackend'
+
+const prompt = () => screen.queryByText('저장하지 않은 변경 사항이 있습니다.')
+const backdrop = () => settingsDialog()!.parentElement!
+
+/** Opens Settings and changes the path to `D:\Comics`. */
+async function edited(backend = new MemoryBackend()) {
+  const user = await startInSettings(backend)
+  await user.clear(rootInput())
+  await user.paste('D:\\Comics')
+  return user
+}
+
+describe('closing Settings with unsaved changes', () => {
+  it.each(['취소', '닫기', 'Escape', 'the backdrop'])('asks first with %s', async (way) => {
+    const user = await edited()
+    if (way === 'Escape') await user.keyboard('{Escape}')
+    else if (way === 'the backdrop') await user.click(backdrop())
+    else await user.click(button(way))
+
+    expect(screen.getByRole('alert')).toBe(prompt())
+    expect(button('계속 편집')).toHaveFocus()
+    expect(screen.queryByRole('button', { name: '저장' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '취소' })).not.toBeInTheDocument()
+
+    // The second click of a double-click must not discard anything.
+    await user.click(backdrop())
+    expect(prompt()).toBeVisible()
+    expect(button('계속 편집')).toHaveFocus()
+  })
+
+  it('asks about a cleared field too', async () => {
+    const user = await startInSettings(new MemoryBackend())
+    await user.clear(rootInput())
+    await user.keyboard('{Escape}')
+    expect(prompt()).toBeVisible()
+  })
+
+  it.each(['계속 편집', 'Escape'])('goes back to the draft with %s', async (way) => {
+    const user = await edited()
+    await user.keyboard('{Escape}')
+    if (way === 'Escape') await user.keyboard('{Escape}')
+    else await user.click(button(way))
+
+    expect(prompt()).toBeNull()
+    expect(rootInput()).toHaveValue('D:\\Comics')
+    expect(rootInput()).toHaveFocus()
+    expect(button('저장')).toBeEnabled()
+  })
+
+  it('goes back to editing as soon as the path is edited', async () => {
+    const user = await edited()
+    await user.keyboard('{Escape}')
+    await user.type(rootInput(), '2')
+    expect(prompt()).toBeNull()
+    expect(rootInput()).toHaveValue('D:\\Comics2')
+    expect(rootInput()).toHaveFocus()
+  })
+
+  it('goes back to editing when another folder is chosen', async () => {
+    const backend = new MemoryBackend()
+    const user = await edited(backend)
+    await user.keyboard('{Escape}')
+    const release = backend.hold('pickDownloadRoot')
+    await user.click(button('찾아보기...'))
+    expect(prompt()).toBeNull()
+    expect(button('취소')).toBeDisabled()
+    await settle(release)
+    expect(rootInput()).toHaveValue('D:\\Comics')
+  })
+
+  it('still saves with Enter in the field', async () => {
+    const backend = new MemoryBackend()
+    const user = await edited(backend)
+    await user.keyboard('{Escape}')
+    await user.click(rootInput())
+    await user.keyboard('{Enter}')
+    expect(settingsDialog()).toBeNull()
+    expect(backend.settings.downloadRoot).toBe('D:\\Comics')
+  })
+
+  it('discards the draft on request', async () => {
+    const backend = new MemoryBackend()
+    const user = await edited(backend)
+    await user.keyboard('{Escape}')
+    await user.click(button('저장하지 않고 닫기'))
+    expect(settingsDialog()).toBeNull()
+    expect(settingsButton()).toHaveFocus()
+
+    await user.click(settingsButton())
+    expect(rootInput()).toHaveValue('C:\\Downloads\\HentaiPaw')
+  })
+
+  it('leaves an Escape that cancels a Hangul syllable alone', async () => {
+    await edited()
+    for (const composing of [{ isComposing: true }, { key: 'Process' }, { keyCode: 229 }]) {
+      await settle(() => fireEvent.keyDown(rootInput(), { key: 'Escape', ...composing }))
+    }
+    expect(prompt()).toBeNull()
+    expect(settingsDialog()).toBeVisible()
+  })
+})
+
+describe('the keyboard in Settings', () => {
+  /**
+   * Presses Tab, or Shift+Tab, once per stop. Going round is complete when the
+   * last stop is the one the focus started from.
+   */
+  async function goesThrough(
+    user: Awaited<ReturnType<typeof start>>,
+    stops: (() => HTMLElement)[],
+    { shift = false } = {},
+  ) {
+    expect(stops.at(-1)!()).toHaveFocus()
+    for (const stop of stops) {
+      await user.tab({ shift })
+      expect(stop()).toHaveFocus()
+    }
+  }
+  const close = () => button('닫기')
+  const browse = () => button('찾아보기...')
+  const cancel = () => button('취소')
+  const save = () => button('저장')
+  const retry = () => button('다시 불러오기')
+  const keepEditing = () => button('계속 편집')
+  const discard = () => button('저장하지 않고 닫기')
+
+  it('stays inside, whichever controls there are', async () => {
+    const backend = new MemoryBackend()
+    backend.addJob()
+    backend.failNext('getSettings', 'no answer')
+    const user = await startInSettings(backend)
+    await goesThrough(user, [cancel, close, retry])
+
+    await user.click(retry())
+    await goesThrough(user, [browse, cancel, close, rootInput])
+
+    await user.keyboard('2')
+    await goesThrough(user, [browse, cancel, save, close, rootInput])
+    await goesThrough(user, [close, save, cancel, browse, rootInput], { shift: true })
+
+    await user.keyboard('{Escape}')
+    await goesThrough(user, [discard, close, rootInput, browse, keepEditing])
+  })
+
+  it('starts from either end while the dialog itself has the focus', async () => {
+    const backend = new MemoryBackend()
+    backend.hold('getSettings')
+    const user = await startInSettings(backend)
+    await user.tab({ shift: true })
+    expect(button('취소')).toHaveFocus()
+    settingsDialog()!.focus()
+    await user.tab()
+    expect(button('닫기')).toHaveFocus()
+  })
+
+  it('has nowhere else to go while saving', async () => {
+    const backend = new MemoryBackend()
+    const user = await edited(backend)
+    backend.hold('updateSettings')
+    await user.keyboard('{Enter}')
+    await user.tab()
+    expect(rootInput()).toHaveFocus()
+    await user.tab({ shift: true })
+    expect(rootInput()).toHaveFocus()
+  })
+
+  it('does not jump to the URL input behind the dialog', async () => {
+    const user = await startInSettings(new MemoryBackend())
+    await user.keyboard('{Control>}l{/Control}')
+    expect(rootInput()).toHaveFocus()
+
+    await user.keyboard('{Escape}{Control>}l{/Control}')
+    expect(urlInput()).toHaveFocus()
+  })
+})

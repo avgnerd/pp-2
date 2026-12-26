@@ -2,7 +2,16 @@ import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadJob } from './backend'
-import { keepBusy, listen, settle, start, urlInput } from './test/app'
+import {
+  button,
+  keepBusy,
+  listen,
+  rootInput,
+  settingsButton,
+  settle,
+  start,
+  urlInput,
+} from './test/app'
 import { dragOf, dragOnto, send } from './test/drag'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
@@ -41,6 +50,21 @@ describe('screen reader announcements', () => {
     expect(screen.getByRole('status')).toHaveTextContent(/^$/)
 
     await settle(() => backend.updateJob(id, { outputFolder: 'C:\\Out' }))
+    expect(heard).toEqual([])
+  })
+
+  it('stays silent about an earlier session, and about what starts over from it', async () => {
+    const backend = new MemoryBackend()
+    backend.addJob({ status: 'completed', progress: { completed: 3, total: 3 } })
+    backend.addJob({ status: 'failed', error: { code: 'storage_error', message: 'locked' } })
+    const id = backend.addJob()
+    await start(backend)
+    const heard = listen()
+    expect(screen.getByRole('status')).toHaveTextContent(/^$/)
+
+    await settle(() => backend.updateJob(id, { status: 'resolving' }))
+    await settle(() => backend.updateJob(id, { status: 'downloading' }))
+    await settle(() => backend.updateJob(id, { progress: { completed: 0, total: 40 } }))
     expect(heard).toEqual([])
   })
 
@@ -214,6 +238,94 @@ describe('screen reader announcements', () => {
       expect(heard).toEqual([`${added} 다운로드 완료: Quiet Harbor.`])
       await settle(releaseEvents)
       expect(heard).toHaveLength(1)
+    })
+  })
+
+  describe('while Settings is open', () => {
+    const settingsSaved = '설정이 저장되었습니다.'
+    const harborDone = '다운로드 완료: Quiet Harbor, 이미지 4장 저장됨.'
+    const done = { status: 'completed', progress: { completed: 4, total: 4 } } as const
+
+    async function openSettings() {
+      const user = userEvent.setup()
+      await user.click(settingsButton())
+      return user
+    }
+
+    it('drops progress for good and keeps endings until it closes', async () => {
+      const { backend, heard, save, update } = await listenTo({ completed: 0, total: 4 })
+      const user = await openSettings()
+      await save(2)
+      await update(done)
+      await settle(() =>
+        backend.addJob({ articleId: 9, status: 'failed', error: { code: 'not_found', message: '' } }),
+      )
+      expect(heard).toEqual([])
+
+      await user.keyboard('{Escape}')
+      expect(heard).toEqual([
+        `${harborDone} 다운로드 실패: 작품 #9. 작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.`,
+      ])
+
+      await openSettings()
+      await user.keyboard('{Escape}')
+      expect(heard).toHaveLength(1)
+    })
+
+    it('says nothing on closing when nothing ended', async () => {
+      const { heard, save } = await listenTo({ completed: 0, total: 100 })
+      const user = await openSettings()
+      await save(30)
+      await user.keyboard('{Escape}')
+      await save(31)
+      expect(heard).toEqual([])
+
+      await save(50)
+      expect(heard).toEqual(['진행 상황: Quiet Harbor, 이미지 100장 중 50장 완료, 50%.'])
+    })
+
+    it('reports the save first, and holds progress back for three seconds', async () => {
+      const { backend, heard, update } = await listenTo({ completed: 0, total: 4 })
+      const other = backend.addJob({
+        articleId: 9,
+        status: 'downloading',
+        progress: { completed: 0, total: 100 },
+      })
+      const user = await openSettings()
+      await update(done)
+      await user.type(rootInput(), '2')
+      await user.click(button('저장'))
+      await settle(() => {})
+      expect(heard).toEqual([`${settingsSaved} ${harborDone}`])
+
+      vi.advanceTimersByTime(2999)
+      const save = (completed: number) =>
+        settle(() => backend.updateJob(other, { progress: { completed, total: 100 } }))
+      await save(25)
+      expect(heard).toHaveLength(1)
+
+      vi.advanceTimersByTime(1)
+      await save(50)
+      expect(heard.slice(1)).toEqual([
+        '진행 상황: Placeholder Title, 이미지 100장 중 50장 완료, 50%.',
+      ])
+    })
+
+    it('still answers a submission that was on its way', async () => {
+      const { backend, heard, update } = await listenTo({ completed: 0, total: 4 })
+      const user = userEvent.setup()
+      const release = backend.hold('submitText')
+      await user.click(urlInput())
+      await user.paste('nothing here')
+      await user.keyboard('{Enter}')
+      await openSettings()
+      await update(done)
+      await settle(release)
+      expect(heard).toEqual(['추가할 수 있는 작품 URL을 찾지 못했습니다.'])
+      expect(rootInput()).toHaveFocus()
+
+      await user.keyboard('{Escape}')
+      expect(heard.slice(1)).toEqual([harborDone])
     })
   })
 })

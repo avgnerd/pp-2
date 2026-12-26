@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::EngineError;
@@ -85,6 +86,33 @@ pub struct DownloadJob {
 pub struct EngineSnapshot {
     pub revision: u64,
     pub jobs: Vec<DownloadJob>,
+}
+
+/// Persistent user Settings.
+///
+/// Serialized as `{ "downloadRoot": "..." }`; later tickets add fields to this
+/// struct and to the single-row `settings` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub download_root: PathBuf,
+}
+
+/// One persistent **Completed History** record, keyed by Article id.
+///
+/// It is independent of the visible Download Job list and of whether the saved
+/// files still exist. `completed_at` is stored and serialized in UTC as RFC
+/// 3339.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedHistoryRecord {
+    pub article_id: u64,
+    pub title: String,
+    pub source_url: Url,
+    pub output_folder: PathBuf,
+    pub slide_count: u32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub completed_at: OffsetDateTime,
 }
 
 /// A newly created **Download Job** reported by `submit_text`.

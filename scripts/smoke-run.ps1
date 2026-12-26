@@ -127,7 +127,6 @@ function Wait-AppReady {
   $sawWebview = $false
   $sawWindow = $false
   $sawLock = $false
-  $sawDownloadRoot = $false
   $title = ''
 
   while ((Get-Date) -lt $deadline) {
@@ -137,11 +136,12 @@ function Wait-AppReady {
     $sawData = Test-Path -LiteralPath $dataRoot
     $sawWebview = Test-Path -LiteralPath $webviewDir
     $sawLock = Test-Path -LiteralPath $lockFile
-    $sawDownloadRoot = Test-Path -LiteralPath $DownloadRoot
     $live = Get-Process -Id $Process.Id -ErrorAction SilentlyContinue
     if ($live) { $title = [string]$live.MainWindowTitle }
     $sawWindow = ($title -like '*HentaiPaw Downloader*')
-    if ($sawData -and $sawWebview -and $sawLock -and $sawDownloadRoot -and $sawWindow) {
+    # The download root is not created at startup: a saved setting may point
+    # at an unavailable drive, and the app must still start in that state.
+    if ($sawData -and $sawWebview -and $sawLock -and $sawWindow) {
       return [pscustomobject]@{
         Process = $Process
         DataRoot = $dataRoot
@@ -152,7 +152,7 @@ function Wait-AppReady {
     }
     Start-Sleep -Milliseconds 250
   }
-  throw "$Label did not become ready within $TimeoutSeconds s (dataRoot=$sawData webview2=$sawWebview lock=$sawLock downloadRoot=$sawDownloadRoot window=$sawWindow title='$title')"
+  throw "$Label did not become ready within $TimeoutSeconds s (dataRoot=$sawData webview2=$sawWebview lock=$sawLock window=$sawWindow title='$title')"
 }
 
 function Assert-RejectedStartup {
@@ -226,6 +226,10 @@ try {
   Write-Host "     data root:        $($firstReady.DataRoot)"
   Write-Host "     WebView2 dir:     $($firstReady.WebView2Dir)"
   Write-Host "     download root:    $($firstReady.DownloadRoot)"
+  if (Test-Path -LiteralPath $downloadsA) {
+    throw "startup created the download root before any Download Job: $downloadsA"
+  }
+  Write-Host '[ok] startup did not create the download root'
   if (Test-Path -LiteralPath $conflictingWebViewProfile) {
     throw "inherited WEBVIEW2_USER_DATA_FOLDER was used: $conflictingWebViewProfile exists"
   }

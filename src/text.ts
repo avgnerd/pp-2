@@ -1,6 +1,7 @@
 /**
  * Every Korean string a user can see or hear, keyed as in section 7 of
- * `docs/ux/main-window.md` and section 5 of `docs/ux/url-intake.md`.
+ * `docs/ux/main-window.md`, section 5 of `docs/ux/url-intake.md` and section 6 of
+ * `docs/ux/settings.md`.
  *
  * Interpolated values are never followed by a particle that depends on the
  * preceding letter (such as 은/는 or 을/를); keep it that way when editing.
@@ -9,6 +10,27 @@ import type { EngineError, ErrorCode, JobStatus } from './backend'
 
 export const text = {
   'app.title': 'HentaiPaw Downloader',
+
+  'header.settings': '설정',
+
+  'settings.title': '설정',
+  'settings.closeAria': '닫기',
+  'settings.loading': '설정을 불러오는 중...',
+  'settings.retryLoad': '다시 불러오기',
+  'settings.retryingLoad': '불러오는 중...',
+  'settings.group.storage': '저장',
+  'settings.downloadRoot.label': '저장 폴더',
+  'settings.downloadRoot.browse': '찾아보기...',
+  'settings.downloadRoot.scopeHelp':
+    '변경한 저장 폴더는 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 저장 폴더를 유지합니다.',
+  'settings.cancel': '취소',
+  'settings.save': '저장',
+  'settings.saving': '저장 중...',
+  'settings.discard.prompt': '저장하지 않은 변경 사항이 있습니다.',
+  'settings.discard.keepEditing': '계속 편집',
+  'settings.discard.confirm': '저장하지 않고 닫기',
+  'settings.picker.failed':
+    '폴더 선택 창을 열지 못했습니다. 경로를 직접 입력할 수 있습니다.',
 
   'input.sectionAriaLabel': '작품 URL 입력',
   'input.label': '작품 URL',
@@ -103,9 +125,15 @@ export const text = {
     `다운로드 완료: ${title}, 이미지 ${count}장 저장됨.`,
   'sr.completedNoCount': (title: string) => `다운로드 완료: ${title}.`,
   'sr.failed': (title: string, message: string) => `다운로드 실패: ${title}. ${message}`,
+  'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
+  'sr.settingsSaved': '설정이 저장되었습니다.',
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
+  'error.settings.storage':
+    '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+  'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
+  'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
   'error.ipc.unavailable': '다운로더 서비스가 응답하지 않습니다.',
 } as const
 
@@ -172,6 +200,13 @@ const errorTexts: Record<ErrorCode, string | ((error: EngineError) => string)> =
     '파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
   configuration_error:
     '앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.',
+  storage_error:
+    '앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+  download_root_not_absolute: '저장 폴더는 전체 경로여야 합니다. (예: C:\\Downloads)',
+  download_root_not_a_folder: '지정한 경로는 폴더가 아니라 파일입니다.',
+  download_root_unavailable:
+    '지정한 저장 폴더에 접근할 수 없습니다. 드라이브가 연결되어 있지 않거나 경로를 사용할 수 없습니다.',
+  download_root_not_writable: '지정한 저장 폴더에 쓰기 권한이 없어 저장할 수 없습니다.',
   internal_error: '앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.',
 }
 
@@ -180,4 +215,21 @@ export function errorText(error: EngineError | null, fallback: string): string {
   if (!error || !Object.hasOwn(errorTexts, error.code)) return fallback
   const entry = errorTexts[error.code as ErrorCode]
   return typeof entry === 'string' ? entry : entry(error)
+}
+
+/** Error codes that are about the settings themselves, not about a job. */
+const settingsErrors: ReadonlySet<string> = new Set<ErrorCode>([
+  'download_root_not_absolute',
+  'download_root_not_a_folder',
+  'download_root_unavailable',
+  'download_root_not_writable',
+])
+
+/**
+ * Like `errorText`, for a failed settings command. Codes worded for a Download
+ * Job get the fallback.
+ */
+export function settingsErrorText(error: EngineError, fallback: string): string {
+  if (error.code === 'storage_error') return text['error.settings.storage']
+  return settingsErrors.has(error.code) ? errorText(error, fallback) : fallback
 }

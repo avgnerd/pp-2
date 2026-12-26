@@ -1,0 +1,153 @@
+//! Settings의 download root 검증.
+//!
+//! 저장은 실제로 폴더를 사용해 봐야 한다. 필요한 폴더를 만들고, 그 안에 고유한
+//! 이름의 하위 폴더를 만든 뒤 파일을 쓰기·sync·삭제하고, 마지막으로 하위 폴더를
+//! 지운다. 다운로드가 Article 하위 폴더를 만들기 때문에 파일만 만들 수 있는
+//! 폴더는 충분하지 않다. 어느 단계든 실패하면 [`ErrorCode`]로 보고한다.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{EngineError, ErrorCode};
+
+const PROBE_FILE_PREFIX: &str = ".hentaipaw-download-root-probe-";
+static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn validate_download_root(path: &Path) -> Result<(), EngineError> {
+    let display = path.to_string_lossy().into_owned();
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(root_error(
+            ErrorCode::DownloadRootNotAbsolute,
+            &display,
+            format!("The download folder must be an absolute path, got {display:?}."),
+        ));
+    }
+
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err(root_error(
+                    ErrorCode::DownloadRootNotAFolder,
+                    &display,
+                    format!(
+                        "The download folder path exists but is not a folder (it is a file): {display}."
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(create_error) = fs::create_dir_all(path) {
+                return Err(root_error(
+                    ErrorCode::DownloadRootUnavailable,
+                    &display,
+                    format!(
+                        "The download folder {display} is unavailable: its drive or parent folder cannot be reached or created ({create_error})."
+                    ),
+                ));
+            }
+        }
+        Err(error) => {
+            return Err(root_error(
+                ErrorCode::DownloadRootUnavailable,
+                &display,
+                format!(
+                    "The download folder {display} is unavailable: its drive or parent folder cannot be reached ({error})."
+                ),
+            ));
+        }
+    }
+
+    probe_write_access(path, &display)
+}
+
+/// 다운로드가 실제로 하는 일과 같은 형태로 하위 폴더 생성과 내부 파일 쓰기를
+/// 확인한다. 가능한 실패 경로에서는 만든 파일과 하위 폴더를 지우려고 시도한다.
+fn probe_write_access(path: &Path, display: &str) -> Result<(), EngineError> {
+    for _ in 0..8 {
+        let sequence = PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let probe_dir = path.join(format!(
+            "{PROBE_FILE_PREFIX}{}-{nanos}-{sequence}.dir",
+            std::process::id()
+        ));
+        match fs::create_dir(&probe_dir) {
+            Ok(()) => return probe_inside_directory(&probe_dir, display),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(not_writable(
+                    display,
+                    format!("a probe subfolder could not be created ({error})"),
+                ));
+            }
+        }
+    }
+    Err(not_writable(
+        display,
+        "a unique probe subfolder could not be created".to_string(),
+    ))
+}
+
+fn probe_inside_directory(probe_dir: &Path, display: &str) -> Result<(), EngineError> {
+    let probe_file = probe_dir.join("probe.tmp");
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_file)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = fs::remove_dir(probe_dir);
+            return Err(not_writable(
+                display,
+                format!("a probe file inside the download folder could not be created ({error})"),
+            ));
+        }
+    };
+    let written = file
+        .write_all(b"hentaipaw-download-root-write-probe\n")
+        .and_then(|_| file.sync_all());
+    drop(file);
+    let removed_file = fs::remove_file(&probe_file);
+    let removed_dir = fs::remove_dir(probe_dir);
+    match (written, removed_file, removed_dir) {
+        (Ok(()), Ok(()), Ok(())) => Ok(()),
+        (Err(error), _, _) => {
+            let _ = fs::remove_file(&probe_file);
+            let _ = fs::remove_dir(probe_dir);
+            Err(not_writable(
+                display,
+                format!("a probe file could not be written ({error})"),
+            ))
+        }
+        (Ok(()), Err(error), _) => {
+            let _ = fs::remove_file(&probe_file);
+            let _ = fs::remove_dir(probe_dir);
+            Err(not_writable(
+                display,
+                format!("a probe file could not be removed ({error})"),
+            ))
+        }
+        (Ok(()), Ok(()), Err(error)) => Err(not_writable(
+            display,
+            format!("a probe subfolder could not be removed ({error})"),
+        )),
+    }
+}
+
+fn not_writable(display: &str, detail: String) -> EngineError {
+    root_error(
+        ErrorCode::DownloadRootNotWritable,
+        display,
+        format!("The download folder {display} is not writable: {detail}."),
+    )
+}
+
+fn root_error(code: ErrorCode, path: &str, message: String) -> EngineError {
+    EngineError::new(code, message).with_path(path)
+}

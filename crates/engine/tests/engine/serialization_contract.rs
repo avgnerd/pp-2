@@ -207,6 +207,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
             "title",
         ]
     );
+    harness.engine.shutdown().await;
 }
 
 #[test]
@@ -264,6 +265,23 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
         (ErrorCode::SiteLayoutChanged, "site_layout_changed"),
         (ErrorCode::IoError, "io_error"),
         (ErrorCode::ConfigurationError, "configuration_error"),
+        (
+            ErrorCode::DownloadRootNotAbsolute,
+            "download_root_not_absolute",
+        ),
+        (
+            ErrorCode::DownloadRootNotAFolder,
+            "download_root_not_a_folder",
+        ),
+        (
+            ErrorCode::DownloadRootUnavailable,
+            "download_root_unavailable",
+        ),
+        (
+            ErrorCode::DownloadRootNotWritable,
+            "download_root_not_writable",
+        ),
+        (ErrorCode::StorageError, "storage_error"),
         (ErrorCode::InternalError, "internal_error"),
     ] {
         assert_eq!(
@@ -363,6 +381,7 @@ async fn serializes_the_submission_result_contract() {
     assert_eq!(listing_keys, vec!["kind", "url"]);
 
     wait_for_terminal(&harness.engine, &job_id).await;
+    harness.engine.shutdown().await;
 }
 
 #[test]

@@ -8,27 +8,22 @@ export type ProgressLog = ReadonlyMap<string, { at: number; completed: number }>
 const KNOWN_TOTAL_INTERVAL = 10_000
 const UNKNOWN_TOTAL_INTERVAL = 15_000
 
-/** How long progress stays silent after an answer to something the user did. */
-const QUIET_WINDOW = 3_000
-
 /**
  * What a screen reader should hear when the job list changes from `before` to
  * `after` at `now` (milliseconds). Snapshots arrive several times a second, so
  * endings are always reported, progress only now and then, and other status
- * changes never. Progress is dropped right after `userAnnouncementAt`, when the
- * user was last told what came of their own action.
+ * changes never. While `quiet`, progress is dropped altogether.
  */
 export function announceChanges(
   before: DownloadJob[],
   after: DownloadJob[],
   log: ProgressLog,
   now: number,
-  userAnnouncementAt: number,
+  quiet: boolean,
 ): { messages: string[]; log: ProgressLog } {
   const previous = new Map(before.map((job) => [job.id, job]))
   const messages: string[] = []
   const nextLog = new Map(log)
-  const quiet = now - userAnnouncementAt < QUIET_WINDOW
 
   for (const job of after) {
     const earlier = previous.get(job.id)

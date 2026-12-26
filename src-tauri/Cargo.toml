@@ -22,8 +22,14 @@ dirs.workspace = true
 hentaipaw-engine = { path = "../crates/engine" }
 serde.workspace = true
 tauri = { version = "2.13", features = [] }
+tauri-plugin-dialog = "2.9"
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
