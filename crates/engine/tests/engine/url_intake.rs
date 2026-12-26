@@ -60,8 +60,8 @@ async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
         "   ".to_string(),
         "just chatting, no links here".to_string(),
         "https://example.com/articles/9000001".to_string(),
-        format!("{base}articles/not-a-number"),
-        format!("{base}articles/0"),
+        format!("{base}/articles/not-a-number"),
+        format!("{base}/articles/0"),
     ];
 
     for case in &cases {
@@ -1025,6 +1025,7 @@ async fn applies_the_url_extraction_contract() {
         case("examples 8: viewer with conflicting articleIds", format!("{v}&articleId=43"), NOTHING),
         // Examples rows 9-14: Listings, trim and home.
         case("examples 9: Listing type value ends at Korean", format!("{s}keyword=한글&type=popular입니다"), listing(Search, "/articles/search", &[("keyword", "한글"), ("type", "popular")])),
+        case("examples 9: Unicode numeric character stays in a keyword", "https://hentaipaw.com/articles/search?keyword=란마½&type=popular", listing(Search, "/articles/search", &[("keyword", "란마½"), ("type", "popular")])),
         case("examples 10: angle-wrapped search", format!("<{s}keyword=K-ON!>"), listing(Search, "/articles/search", &[("keyword", "K-ON!")])),
         case("examples 10: Markdown-wrapped search", format!("[검색]({s}keyword=K-ON!)"), listing(Search, "/articles/search", &[("keyword", "K-ON!")])),
         case("examples 11: rank with trailing period", "https://hentaipaw.com/articles/rank.", listing(Rank, "/articles/rank", &[])),
@@ -1072,7 +1073,9 @@ async fn applies_the_url_extraction_contract() {
         case("rule 6: a control character ends the query", "https://hentaipaw.com/tags/100003?keyword=cat\u{0001}dog", TAG_CAT),
         case("rule 6: a non-ASCII non-letter ends the query", "https://hentaipaw.com/tags/100003?keyword=cat😀dog", TAG_CAT),
         case("rule 6: a balanced parenthesis pair stays in the query", format!("{s}keyword=cat(dog)"), listing(Search, "/articles/search", &[("keyword", "cat(dog)")])),
+        case("rule 6: parenthesis depth decreases after a match", "https://hentaipaw.com/articles/search?keyword=cat(dog))more", listing(Search, "/articles/search", &[("keyword", "cat(dog)")])),
         case("rule 6: a balanced square bracket pair stays in the query", format!("{s}keyword=cat[dog]"), listing(Search, "/articles/search", &[("keyword", "cat[dog]")])),
+        case("rule 6: bracket depth decreases after a match", "https://hentaipaw.com/articles/search?keyword=cat[dog]]more", listing(Search, "/articles/search", &[("keyword", "cat[dog]")])),
         case("rule 6: an unmatched closing parenthesis ends the query", format!("{s}keyword=cat)dog"), SEARCH_CAT),
         case("rule 6: an unmatched closing bracket ends the query", format!("{s}keyword=cat]dog"), SEARCH_CAT),
         case("rule 6: an unmatched opening parenthesis stays in the query", format!("{s}keyword=cat(dog"), listing(Search, "/articles/search", &[("keyword", "cat(dog")])),
@@ -1086,6 +1089,8 @@ async fn applies_the_url_extraction_contract() {
         case("rule 7: viewer articleId percent-decodes to an invalid id", "https://hentaipaw.com/viewer?articleId=42%61", NOTHING),
         case("rule 7: viewer articleId is percent-decoded", "https://hentaipaw.com/viewer?articleId=%34%32", articles(&[42])),
         case("rule 7: decoded viewer articleIds conflict", "https://hentaipaw.com/viewer?articleId=42&articleId=4%33", NOTHING),
+        case("rule 7/9: rule 9 does not apply to viewer URLs", "https://hentaipaw.com/viewer?page=2!&articleId=42", articles(&[42])),
+        case("rule 7: every repeated articleId must be valid", "https://hentaipaw.com/viewer?articleId=42&articleId=bad", NOTHING),
         // Rule 8: path run, empty path, and the query equals condition.
         case("rule 8: query without an equals sign is dropped", "https://hentaipaw.com/tags/100003?foo", listing(Tag, "/tags/100003", &[])),
         case("rule 8: path run accepts letters, digits and -._~%+/", "https://hentaipaw.com/tags/a-b_c.d~e%20f+g?page=1", listing(Tag, "/tags/a-b_c.d~e%20f+g", &[("page", "1")])),
@@ -1458,9 +1463,18 @@ async fn normalizes_production_listing_urls_without_touching_the_network() {
 
 #[tokio::test]
 async fn hostile_inputs_stay_linear_time() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    use std::time::{Duration, Instant};
+    use ListingKind::{Home, Rank, Search, Tag};
 
+    enum Expectation {
+        Nothing,
+        Listing(ListingKind, &'static str),
+        LongListing(ListingKind, usize),
+    }
+
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let base = site_base(&harness.site);
+
     let questions = format!("{base}/?{}", "?".repeat(100_000));
     let ampersands = format!("{base}/?page=1{}", "&".repeat(100_000));
     let parentheses = format!("{base}/tags/1?keyword={}", "(".repeat(100_000));
@@ -1476,59 +1490,101 @@ async fn hostile_inputs_stay_linear_time() {
         "_~*{base}/articles/search?keyword=cat{}",
         "_~*".repeat(100_000)
     );
-    let started = std::time::Instant::now();
-
-    let result = submit_text_or_panic(&harness.engine, "questions", &questions).await;
-    assert!(result.added.is_empty() && result.listings.is_empty());
-
-    let result = submit_text_or_panic(&harness.engine, "ampersands", &ampersands).await;
-    assert!(result.added.is_empty());
-    assert_eq!(result.listings.len(), 1);
-    assert_eq!(result.listings[0].kind, ListingKind::Home);
-    assert_eq!(result.listings[0].url, harness.site.url("/?page=1"));
-
-    let result = submit_text_or_panic(&harness.engine, "parentheses", &parentheses).await;
-    assert!(result.added.is_empty());
-    assert_eq!(result.listings.len(), 1);
-    assert_eq!(result.listings[0].kind, ListingKind::Tag);
-    assert!(result.listings[0].url.len() >= 100_000);
-
-    let result = submit_text_or_panic(&harness.engine, "schemes", &schemes).await;
-    assert!(result.added.is_empty() && result.listings.is_empty());
-
-    let result = submit_text_or_panic(&harness.engine, "entities", &entities).await;
-    assert!(result.added.is_empty());
-    assert_eq!(result.listings.len(), 1);
-    assert_eq!(
-        result.listings,
-        vec![Listing {
-            kind: ListingKind::Tag,
-            url: harness.site.url("/tags/1?keyword=cat"),
-        }]
+    let marks_before = format!("{}_", "*".repeat(1_000_000));
+    let mark_multiply = format!(
+        "{marks_before}{base}/articles/rank{}",
+        "_".repeat(1_000_000)
     );
 
-    let result = submit_text_or_panic(&harness.engine, "origins", &origins).await;
-    assert!(result.added.is_empty() && result.listings.is_empty());
+    let cases = [
+        ("questions", questions, 20, Expectation::Nothing),
+        (
+            "ampersands",
+            ampersands,
+            20,
+            Expectation::Listing(Home, "/?page=1"),
+        ),
+        (
+            "parentheses",
+            parentheses,
+            20,
+            Expectation::LongListing(Tag, 100_000),
+        ),
+        ("schemes", schemes, 20, Expectation::Nothing),
+        (
+            "entities",
+            entities,
+            20,
+            Expectation::Listing(Tag, "/tags/1?keyword=cat"),
+        ),
+        ("origins", origins, 20, Expectation::Nothing),
+        (
+            "long_query",
+            long_query,
+            20,
+            Expectation::LongListing(Tag, 200_000),
+        ),
+        (
+            "trailing",
+            trailing,
+            20,
+            Expectation::Listing(Search, "/articles/search?keyword=cat"),
+        ),
+        (
+            "emphasis",
+            emphasis,
+            20,
+            Expectation::Listing(Search, "/articles/search?keyword=cat"),
+        ),
+        (
+            "mark_multiply",
+            mark_multiply,
+            30,
+            Expectation::Listing(Rank, "/articles/rank"),
+        ),
+    ];
 
-    let result = submit_text_or_panic(&harness.engine, "long_query", &long_query).await;
-    assert!(result.added.is_empty());
-    assert_eq!(result.listings.len(), 1);
-    assert_eq!(result.listings[0].kind, ListingKind::Tag);
-    assert!(result.listings[0].url.len() >= 200_000);
-
-    let search_cat = Listing {
-        kind: ListingKind::Search,
-        url: harness.site.url("/articles/search?keyword=cat"),
-    };
-    for (name, input) in [("trailing", &trailing), ("emphasis", &emphasis)] {
-        let result = submit_text_or_panic(&harness.engine, name, input).await;
-        assert!(result.added.is_empty());
-        assert_eq!(result.listings, vec![search_cat.clone()]);
+    for (name, input, limit_seconds, expectation) in cases {
+        let started = Instant::now();
+        let result = submit_text_or_panic(&harness.engine, name, &input).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(limit_seconds),
+            "{name}: hostile input must scan linearly; limit {limit_seconds}s, took {elapsed:?}"
+        );
+        assert!(
+            result.added.is_empty(),
+            "{name}: unexpected added {:?}",
+            result.added
+        );
+        assert!(
+            result.duplicates.is_empty(),
+            "{name}: unexpected duplicates {:?}",
+            result.duplicates
+        );
+        match expectation {
+            Expectation::Nothing => assert!(
+                result.listings.is_empty(),
+                "{name}: unexpected listings {:?}",
+                result.listings
+            ),
+            Expectation::Listing(kind, path) => assert_eq!(
+                result.listings,
+                vec![Listing {
+                    kind,
+                    url: harness.site.url(path),
+                }],
+                "{name}"
+            ),
+            Expectation::LongListing(kind, min_len) => {
+                assert_eq!(result.listings.len(), 1, "{name}");
+                assert_eq!(result.listings[0].kind, kind, "{name}");
+                assert!(
+                    result.listings[0].url.len() >= min_len,
+                    "{name}: URL length {} is below {min_len}",
+                    result.listings[0].url.len()
+                );
+            }
+        }
     }
-
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(20),
-        "hostile inputs must scan in linear time; generous limit is 20 s, took {elapsed:?}"
-    );
 }

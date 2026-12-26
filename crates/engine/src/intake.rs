@@ -20,7 +20,9 @@
 //!    digits + `;`.
 //! 6. In the same scan, also end the query at whitespace, a control character,
 //!    any of `< > " ` | \ ^ { } # , ;`, a `)` or `]` with no opener inside the
-//!    query, or a non-ASCII character that is not a letter or digit.
+//!    query, or a non-ASCII character that is not a letter or a number. Letters
+//!    and numbers are Unicode's alphabetic and numeric characters, so `½` in a
+//!    keyword stays.
 //! 7. Viewer: `/viewer`, an optional `/`, then a query with at least one
 //!    `articleId`, where every decoded `articleId` value gives the same id
 //!    under rule 3.
@@ -40,12 +42,17 @@
 //! Known limits, accepted:
 //!
 //! - A chat-shortened link, `https://hentaipaw.com/articles/12…`, starts 12.
-//! - Attached text stays in a keyword: `Skeyword=cat!`, `Skeyword=cat입니다`,
-//!   `'Skeyword=cat'입니다`.
-//! - A bare comma (`Skeyword=a,b`), or a keyword with a symbol such as `・`,
-//!   cuts the keyword there.
-//! - A Listing inside another URL (`F?next=Skeyword=a&utm=1`) keeps the outer
-//!   parameters.
+//! - Attached text stays in a keyword:
+//!   `https://hentaipaw.com/articles/search?keyword=cat!`,
+//!   `https://hentaipaw.com/articles/search?keyword=cat입니다`, and
+//!   `'https://hentaipaw.com/articles/search?keyword=cat'입니다`.
+//! - A bare comma (`https://hentaipaw.com/articles/search?keyword=a,b`), or a
+//!   keyword with a symbol such as `・`
+//!   (`https://hentaipaw.com/articles/search?keyword=cat・dog`), cuts the
+//!   keyword there.
+//! - A Listing inside another URL
+//!   (`https://example.org/?next=https://hentaipaw.com/articles/search?keyword=a&utm=1`)
+//!   keeps the outer parameters.
 //! - Raw HTML or JSON around a query, such as `&#39;` or `\u0026`, ends the
 //!   query there.
 
@@ -357,9 +364,17 @@ fn is_listing_path_byte(byte: u8) -> bool {
 }
 
 fn trim_listing_end(candidate: &mut String, prefix: &str) {
+    let has_star = prefix.contains('*');
+    let has_underscore = prefix.contains('_');
+    let has_tilde = prefix.contains('~');
     while let Some(last) = candidate.chars().next_back() {
-        let strip = matches!(last, '.' | ':' | '?' | '&' | '\'')
-            || (matches!(last, '*' | '_' | '~') && prefix.contains(last));
+        let strip = match last {
+            '.' | ':' | '?' | '&' | '\'' => true,
+            '*' => has_star,
+            '_' => has_underscore,
+            '~' => has_tilde,
+            _ => false,
+        };
         if !strip {
             break;
         }
