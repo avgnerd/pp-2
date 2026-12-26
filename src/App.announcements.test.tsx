@@ -2,7 +2,16 @@ import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadJob } from './backend'
-import { button, listen, rootInput, settingsButton, settle, start, urlInput } from './test/app'
+import {
+  button,
+  keepBusy,
+  listen,
+  rootInput,
+  settingsButton,
+  settle,
+  start,
+  urlInput,
+} from './test/app'
 import { dragOf, dragOnto, send } from './test/drag'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
@@ -113,12 +122,14 @@ describe('screen reader announcements', () => {
 
   it('stays silent between queued, resolving and the first Slide', async () => {
     const backend = new MemoryBackend()
+    const makeRoom = keepBusy(backend)
     const id = backend.addJob()
     await start(backend)
     const heard = listen()
-    await settle(() => backend.updateJob(id, { status: 'resolving' }))
+    await settle(makeRoom)
     await settle(() => backend.updateJob(id, { status: 'downloading' }))
-    expect(heard).toEqual([])
+    // Only the job that made room is mentioned.
+    expect(heard).toEqual(['다운로드 완료: Placeholder Title, 이미지 3장 저장됨.'])
   })
 
   it('reports completion at once', async () => {
@@ -144,13 +155,13 @@ describe('screen reader announcements', () => {
     await settle(() => {
       backend.updateJob(id, { status: 'completed' })
       backend.addJob({
-        articleId: 9,
+        metadata: metadata({ title: 'Evening Tide' }),
         status: 'completed',
         progress: { completed: 2, total: 2 },
       })
     })
     expect(heard).toEqual([
-      '다운로드 완료: Quiet Harbor. 다운로드 완료: 작품 #9, 이미지 2장 저장됨.',
+      '다운로드 완료: Quiet Harbor. 다운로드 완료: Evening Tide, 이미지 2장 저장됨.',
     ])
   })
 
@@ -295,7 +306,9 @@ describe('screen reader announcements', () => {
 
       vi.advanceTimersByTime(1)
       await save(50)
-      expect(heard.slice(1)).toEqual(['진행 상황: 작품 #9, 이미지 100장 중 50장 완료, 50%.'])
+      expect(heard.slice(1)).toEqual([
+        '진행 상황: Placeholder Title, 이미지 100장 중 50장 완료, 50%.',
+      ])
     })
 
     it('still answers a submission that was on its way', async () => {

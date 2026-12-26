@@ -1,10 +1,69 @@
-use std::borrow::Cow;
+//! URL intake for the approved URL extraction contract.
+//!
+//! Source of truth: the comment "Decision: URL extraction contract" on
+//! avgnerd/hentaipaw-downloader#13; the contract wins over this comment, the
+//! code and the tests. Input is plain text.
+//!
+//! 1. Cut the text at every `http://` or `https://` (any case). Each piece runs
+//!    to the next scheme or the end of the text.
+//! 2. Keep a piece only if it starts with the exact configured site origin (any
+//!    case, optional default port) directly followed by `/` or `?`. Text before
+//!    a piece never affects this.
+//! 3. An id is the whole leading ASCII digit run, within the current valid
+//!    range, and not followed by an ASCII letter or digit.
+//! 4. Article: `/articles/` plus an id. One `/` may follow, but not with an
+//!    ASCII letter or digit after it. Anything else may follow. Ids are read
+//!    directly as digits; no query is scanned for an Article.
+//! 5. Scan a query once, left to right. Replace `&amp;` (any case) with `&` and
+//!    decode nothing else. End the query before any other HTML entity: `&` +
+//!    ASCII letters + `;`, `&#` + ASCII digits + `;`, or `&#x` + ASCII hex
+//!    digits + `;`.
+//! 6. In the same scan, also end the query at whitespace, a control character,
+//!    any of `< > " ` | \ ^ { } # , ;`, a `)` or `]` with no opener inside the
+//!    query, or a non-ASCII character that is not a letter or a number. Letters
+//!    and numbers are Unicode's alphabetic and numeric characters, so `½` in a
+//!    keyword stays.
+//! 7. Viewer: `/viewer`, an optional `/`, then a query with at least one
+//!    `articleId`, where every decoded `articleId` value gives the same id
+//!    under rule 3.
+//! 8. Listing: the path is the run of ASCII letters, digits and `-._~%+/`; an
+//!    empty path directly before `?` counts as `/`. If `?` follows directly and
+//!    the query contains `=`, keep the query, otherwise drop it.
+//! 9. In a Listing query, values of the exact parameters `page` and `type` are
+//!    runs of ASCII letters, digits, `_` and `-`. Anything after them except `&`
+//!    ends the URL.
+//! 10. Listing trim, repeated until stable: strip trailing `. : ? & '`, and
+//!     strip `* _ ~` only if the same character is in the run of those marks
+//!     directly before the URL. Keep `!`. Then apply the current Listing route
+//!     checks, including a numeric `page` for the home Listing.
+//! 11. Site URLs inside other URLs are therefore extracted. Site URLs that are
+//!     percent-encoded, escaped or written without a scheme are not supported.
+//!
+//! Known limits, accepted:
+//!
+//! - A chat-shortened link, `https://hentaipaw.com/articles/12…`, starts 12.
+//! - Attached text stays in a keyword:
+//!   `https://hentaipaw.com/articles/search?keyword=cat!`,
+//!   `https://hentaipaw.com/articles/search?keyword=cat입니다`, and
+//!   `'https://hentaipaw.com/articles/search?keyword=cat'입니다`.
+//! - A bare comma (`https://hentaipaw.com/articles/search?keyword=a,b`), or a
+//!   keyword with a symbol such as `・`
+//!   (`https://hentaipaw.com/articles/search?keyword=cat・dog`), cuts the
+//!   keyword there.
+//! - A Listing inside another URL
+//!   (`https://example.org/?next=https://hentaipaw.com/articles/search?keyword=a&utm=1`)
+//!   keeps the outer parameters.
+//! - Raw HTML or JSON around a query, such as `&#39;` or `\u0026`, ends the
+//!   query there.
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{form_urlencoded, Url};
 
-/// Largest integer that is exactly representable as a JavaScript number.
+/// JavaScript's largest safe integer (`Number.MAX_SAFE_INTEGER`): every integer
+/// in `[-(2^53 - 1), 2^53 - 1]` is exactly and uniquely represented as a JS
+/// number. Larger integers can still be represented exactly, but are not safe.
 pub(crate) const MAX_ARTICLE_ID: u64 = 9_007_199_254_740_991;
 
 /// A supported **Listing** view on the configured site origin.
@@ -30,57 +89,82 @@ pub struct Listing {
 }
 
 /// URLs recognized in one submission, in order of appearance.
+#[derive(Default)]
 pub(crate) struct Intake {
     /// Every Article occurrence, including repeats and viewer-URL equivalents.
     pub articles: Vec<u64>,
     /// Supported Listing URLs, deduplicated by normalized URL.
     pub listings: Vec<Listing>,
+    seen_listings: HashSet<String>,
+}
+
+struct Site<'a> {
+    origin: &'a str,
+    origin_with_default_port: Option<&'a str>,
+}
+
+impl Site<'_> {
+    fn matches_authority(&self, authority: &str) -> bool {
+        authority.eq_ignore_ascii_case(self.origin)
+            || self
+                .origin_with_default_port
+                .is_some_and(|alternate| authority.eq_ignore_ascii_case(alternate))
+    }
 }
 
 pub(crate) fn extract_intake(input: &str, site_base_url: &Url) -> Intake {
-    let mut articles = Vec::new();
-    let mut listings = Vec::new();
-    let mut seen_listings = HashSet::new();
+    let origin = site_base_url.origin().ascii_serialization();
+    let default_port = if site_base_url.scheme() == "https" {
+        443
+    } else {
+        80
+    };
+    let origin_with_default_port = (site_base_url.port_or_known_default() == Some(default_port))
+        .then(|| format!("{origin}:{default_port}"));
+    let site = Site {
+        origin: &origin,
+        origin_with_default_port: origin_with_default_port.as_deref(),
+    };
+    let mut intake = Intake::default();
     let bytes = input.as_bytes();
-    let mut cursor = 0;
-
-    while cursor < bytes.len() {
-        let Some(start) = find_next_scheme(bytes, cursor) else {
-            break;
-        };
-        if !is_plausible_start(bytes, start) {
-            cursor = start + 1;
-            continue;
-        }
-        let on_site = candidate_origin_is_site(input, start, site_base_url);
-        let end = scan_candidate_end(bytes, start, on_site);
-        let decoded = decode_html_ampersands(&input[start..end]);
-        let candidate = trim_trailing_punctuation(&decoded);
-        if let Ok(url) = Url::parse(candidate) {
-            if url.origin() == site_base_url.origin() {
-                match classify_url(&url) {
-                    Some(ClassifiedUrl::Article(article_id)) => articles.push(article_id),
-                    Some(ClassifiedUrl::Listing(listing)) => {
-                        if seen_listings.insert(listing.url.clone()) {
-                            listings.push(listing);
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-        cursor = end.max(start + 1);
+    let mut scheme = find_scheme(bytes, 0);
+    while let Some(start) = scheme {
+        let len = scheme_length(&bytes[start..]).expect("a found scheme has a known length");
+        scheme = find_scheme(bytes, start + len);
+        let end = scheme.unwrap_or(bytes.len());
+        let marks = marks_len(bytes, start);
+        classify_piece(
+            &input[start..end],
+            &input[start - marks..start],
+            &site,
+            &mut intake,
+        );
     }
-
-    Intake { articles, listings }
+    intake
 }
 
-/// Finds the next `http://` or `https://` occurrence, case-insensitively.
-fn find_next_scheme(bytes: &[u8], from: usize) -> Option<usize> {
+fn marks_len(bytes: &[u8], start: usize) -> usize {
+    bytes[..start]
+        .iter()
+        .rev()
+        .take_while(|byte| matches!(byte, b'*' | b'_' | b'~'))
+        .count()
+}
+
+fn scheme_length(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn find_scheme(bytes: &[u8], from: usize) -> Option<usize> {
     let mut index = from;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if (byte == b'h' || byte == b'H') && starts_with_scheme(&bytes[index..]) {
+    while index + 7 <= bytes.len() {
+        if matches!(bytes[index], b'h' | b'H') && scheme_length(&bytes[index..]).is_some() {
             return Some(index);
         }
         index += 1;
@@ -88,334 +172,252 @@ fn find_next_scheme(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-fn starts_with_scheme(bytes: &[u8]) -> bool {
-    (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
-        || (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+/// Index just past the configured origin when `piece` starts with it + `/` or `?`.
+fn origin_end(piece: &str, site: &Site<'_>) -> Option<usize> {
+    let scheme_len = scheme_length(piece.as_bytes())?;
+    let offset = piece[scheme_len..].find(['/', '?'])?;
+    let end = scheme_len + offset;
+    site.matches_authority(&piece[..end]).then_some(end)
 }
 
-/// Rejects a scheme that is only part of a longer word or of another URL's
-/// query/path, such as `nothttps://` or `evil.test/?next=https://...`.
-fn is_plausible_start(bytes: &[u8], start: usize) -> bool {
-    if start == 0 {
-        return true;
-    }
-    let previous = bytes[start - 1];
-    if previous.is_ascii_alphanumeric() || matches!(previous, b'+' | b'-' | b'_') {
-        return false;
-    }
-    if matches!(previous, b'=' | b'&' | b'?' | b'/' | b'%') && looks_like_outer_url(bytes, start) {
-        return false;
-    }
-    true
-}
-
-fn looks_like_outer_url(bytes: &[u8], start: usize) -> bool {
-    let prefix_start = start.saturating_sub(512);
-    let mut cursor = start;
-    while cursor > prefix_start {
-        let byte = bytes[cursor - 1];
-        let boundary = byte.is_ascii_whitespace()
-            || !byte.is_ascii()
-            || matches!(
-                byte,
-                b'<' | b'>'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b'('
-                    | b'['
-                    | b'{'
-                    | b')'
-                    | b']'
-                    | b'}'
-                    | b'|'
-                    | b'\\'
-                    | b'^'
-            );
-        if boundary {
-            break;
-        }
-        cursor -= 1;
-    }
-    let prefix = &bytes[cursor..start];
-    prefix
-        .iter()
-        .any(|&byte| matches!(byte, b'.' | b'/' | b'?' | b'&' | b':'))
-}
-
-/// Decides whether the candidate beginning at `start` is on the configured
-/// origin without scanning its whole path/query. A non-site candidate is
-/// consumed as one token, so a site URL inside another site's query is never
-/// extracted.
-fn candidate_origin_is_site(input: &str, start: usize, site_base_url: &Url) -> bool {
-    let rest = &input[start..];
-    let Some(scheme_end) = rest.find("://").map(|index| index + 3) else {
-        return false;
+fn classify_piece(piece: &str, prefix: &str, site: &Site<'_>, intake: &mut Intake) {
+    let Some(end) = origin_end(piece, site) else {
+        return;
     };
-    let tail = &rest[scheme_end..];
-    let authority_len = authority_length(tail);
-    if authority_len == 0 {
-        return false;
+    let rest = &piece[end..];
+    if let Some(article_id) = article_id(rest).or_else(|| viewer_article_id(rest)) {
+        intake.articles.push(article_id);
+    } else if let Some(listing) = listing_url(rest, prefix, site) {
+        if intake.seen_listings.insert(listing.url.clone()) {
+            intake.listings.push(listing);
+        }
     }
-    let authority_url = format!("{}/", &rest[..scheme_end + authority_len]);
-    Url::parse(&authority_url)
-        .map(|url| url.origin() == site_base_url.origin())
-        .unwrap_or(false)
 }
 
-fn authority_length(tail: &str) -> usize {
-    let bytes = tail.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'[' {
-            // An IPv6 host literal keeps its brackets and optional port.
-            index += 1;
-            while index < bytes.len() && bytes[index] != b']' {
-                index += 1;
+fn starts_ascii_alnum(text: &str) -> bool {
+    text.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// Rule 4: `/articles/` + id, with an optional trailing `/` lookahead.
+fn article_id(rest: &str) -> Option<u64> {
+    let after = rest.strip_prefix("/articles/")?;
+    let (id, end) = leading_id(after)?;
+    if after[end..]
+        .strip_prefix('/')
+        .is_some_and(starts_ascii_alnum)
+    {
+        return None;
+    }
+    Some(id)
+}
+
+/// Rule 3: the whole leading ASCII digit run, in range, not followed by ASCII alnum.
+fn leading_id(text: &str) -> Option<(u64, usize)> {
+    let end = text.bytes().take_while(u8::is_ascii_digit).count();
+    let id = text[..end]
+        .parse::<u64>()
+        .ok()
+        .filter(|id| (1..=MAX_ARTICLE_ID).contains(id))?;
+    if starts_ascii_alnum(&text[end..]) {
+        return None;
+    }
+    Some((id, end))
+}
+
+/// Rule 7: `/viewer`, optional `/`, query; every decoded `articleId` gives the same id.
+fn viewer_article_id(rest: &str) -> Option<u64> {
+    let after = rest.strip_prefix("/viewer")?;
+    let raw_query = after.strip_prefix('/').unwrap_or(after).strip_prefix('?')?;
+    let query = scan_query(raw_query);
+    let mut found = None;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if key.as_ref() == "articleId" {
+            let (article_id, _) = leading_id(value.as_ref())?;
+            if found.is_some_and(|existing| existing != article_id) {
+                return None;
             }
-            if index < bytes.len() {
-                index += 1;
-            }
-            continue;
+            found = Some(article_id);
         }
-        if !is_authority_byte(bytes[index]) {
+    }
+    found
+}
+
+/// Rules 5 and 6: scan a query once; only `&amp;` decodes.
+fn scan_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut query = String::new();
+    let (mut index, mut parens, mut brackets) = (0usize, 0usize, 0usize);
+    while index < bytes.len() {
+        let ch = raw[index..].chars().next().expect("query cursor");
+        if ch == '&' {
+            if bytes[index..].len() >= 5 && bytes[index..index + 5].eq_ignore_ascii_case(b"&amp;") {
+                query.push('&');
+                index += 5;
+                continue;
+            }
+            if starts_other_entity(&bytes[index..]) {
+                break;
+            }
+        }
+        if ends_query(ch) {
             break;
         }
-        index += 1;
-    }
-    index
-}
-
-fn is_authority_byte(byte: u8) -> bool {
-    byte.is_ascii_graphic()
-        && !matches!(
-            byte,
-            b'/' | b'?'
-                | b'#'
-                | b'\\'
-                | b'('
-                | b')'
-                | b'['
-                | b']'
-                | b','
-                | b';'
-                | b'<'
-                | b'>'
-                | b'"'
-                | b'\''
-                | b'`'
-                | b'{'
-                | b'}'
-                | b'|'
-                | b'^'
-        )
-}
-
-/// Scans one URL candidate in a single forward pass. Whitespace and non-ASCII
-/// text end the candidate (so Korean particles after a URL are not included);
-/// quotes and angle brackets are delimiters; parentheses and square brackets
-/// may appear inside the URL while balanced. On a site-origin candidate, a
-/// comma or semicolon followed immediately by another scheme ends the URL so
-/// several URLs can share a line without spaces.
-fn scan_candidate_end(bytes: &[u8], start: usize, on_site: bool) -> usize {
-    let mut index = start;
-    let mut paren_depth: usize = 0;
-    let mut bracket_depth: usize = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if !is_url_byte(byte) {
-            break;
-        }
-        match byte {
-            b'(' => paren_depth += 1,
-            b')' => {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-            }
-            b'[' => bracket_depth += 1,
-            b']' => {
-                if bracket_depth == 0 {
-                    break;
-                }
-                bracket_depth -= 1;
-            }
-            b',' | b';' if on_site && starts_with_scheme(&bytes[index + 1..]) => break,
+        match ch {
+            '(' => parens += 1,
+            '[' => brackets += 1,
+            ')' if parens > 0 => parens -= 1,
+            ']' if brackets > 0 => brackets -= 1,
+            ')' | ']' => break,
             _ => {}
         }
-        index += 1;
+        if !ch.is_ascii() && !ch.is_alphanumeric() {
+            break;
+        }
+        query.push(ch);
+        index += ch.len_utf8();
     }
-    index
+    query
 }
 
-fn is_url_byte(byte: u8) -> bool {
-    byte.is_ascii_graphic()
-        && !matches!(
-            byte,
-            b'<' | b'>' | b'"' | b'\'' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^'
-        )
+fn ends_query(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control() || "<>\"`|\\^{}#,;".contains(ch)
 }
 
-/// Restores HTML-escaped ampersands in a candidate before URL parsing.
-fn decode_html_ampersands(input: &str) -> Cow<'_, str> {
-    if !input.contains('&') {
-        return Cow::Borrowed(input);
+/// Other HTML entity: `&` letters `;`, `&#` digits `;`, or `&#x` hex `;`.
+fn starts_other_entity(bytes: &[u8]) -> bool {
+    if bytes.first() != Some(&b'&') {
+        return false;
     }
-    let mut output = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(index) = rest.find('&') {
-        output.push_str(&rest[..index]);
-        let tail = &rest[index..];
-        match decode_entity(tail) {
-            Some((length, decoded)) => {
-                output.push(decoded);
-                rest = &tail[length..];
-            }
-            None => {
-                output.push('&');
-                rest = &tail[1..];
+    let (mut end, allowed): (usize, fn(&u8) -> bool) = match bytes.get(1) {
+        Some(b'#') if bytes.get(2) == Some(&b'x') => (3, |byte| byte.is_ascii_hexdigit()),
+        Some(b'#') => (2, |byte| byte.is_ascii_digit()),
+        _ => (1, |byte| byte.is_ascii_alphabetic()),
+    };
+    let start = end;
+    while bytes.get(end).is_some_and(allowed) {
+        end += 1;
+    }
+    end > start && bytes.get(end) == Some(&b';')
+}
+
+/// Rule 9: cut a scanned Listing query at its first bad `page` or `type` value.
+fn cut_listing_query(query: String) -> String {
+    let bytes = query.as_bytes();
+    let mut start = 0;
+    while start <= bytes.len() {
+        let end = bytes[start..]
+            .iter()
+            .position(|&byte| byte == b'&')
+            .map_or(bytes.len(), |offset| start + offset);
+        let parameter = &query[start..end];
+        if let Some((key, value)) = parameter.split_once('=') {
+            if matches!(key, "page" | "type") {
+                let run = value
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                    .count();
+                let bad = start + key.len() + 1 + run;
+                if bad < bytes.len() && bytes[bad] != b'&' {
+                    return query[..bad].to_owned();
+                }
             }
         }
+        if end == bytes.len() {
+            break;
+        }
+        start = end + 1;
     }
-    output.push_str(rest);
-    Cow::Owned(output)
+    query
 }
 
-fn decode_entity(tail: &str) -> Option<(usize, char)> {
-    for (entity, decoded) in [("&amp;", '&'), ("&#38;", '&'), ("&#x26;", '&')] {
-        if tail.len() >= entity.len() && tail[..entity.len()].eq_ignore_ascii_case(entity) {
-            return Some((entity.len(), decoded));
+/// Rules 8 and 10: Listing path/query, rule 9 cut, trim, then route checks.
+fn listing_url(rest: &str, prefix: &str, site: &Site<'_>) -> Option<Listing> {
+    let (path, raw_query) = split_listing_path(rest);
+    let mut candidate = String::with_capacity(path.len() + 1);
+    candidate.push_str(path);
+    if let Some(raw_query) = raw_query {
+        let query = cut_listing_query(scan_query(raw_query));
+        if query.contains('=') {
+            candidate.push('?');
+            candidate.push_str(&query);
+        }
+    }
+    trim_listing_end(&mut candidate, prefix);
+    classify_listing(&candidate, site)
+}
+
+fn split_listing_path(rest: &str) -> (&str, Option<&str>) {
+    if let Some(query) = rest.strip_prefix('?') {
+        return ("/", Some(query));
+    }
+    let end = rest
+        .bytes()
+        .position(|byte| !is_listing_path_byte(byte))
+        .unwrap_or(rest.len());
+    (&rest[..end], rest[end..].strip_prefix('?'))
+}
+
+fn is_listing_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'%' | b'+' | b'/')
+}
+
+fn trim_listing_end(candidate: &mut String, prefix: &str) {
+    let has_star = prefix.contains('*');
+    let has_underscore = prefix.contains('_');
+    let has_tilde = prefix.contains('~');
+    while let Some(last) = candidate.chars().next_back() {
+        let strip = match last {
+            '.' | ':' | '?' | '&' | '\'' => true,
+            '*' => has_star,
+            '_' => has_underscore,
+            '~' => has_tilde,
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        candidate.pop();
+    }
+}
+
+fn classify_listing(candidate: &str, site: &Site<'_>) -> Option<Listing> {
+    let url = Url::parse(&format!("{}{candidate}", site.origin)).ok()?;
+    let kind = listing_kind_for_path(url.path()).or_else(|| {
+        (url.path() == "/" && has_numeric_page_query(&url)).then_some(ListingKind::Home)
+    })?;
+    Some(Listing {
+        kind,
+        url: url.to_string(),
+    })
+}
+
+fn listing_kind_for_path(path: &str) -> Option<ListingKind> {
+    let has_identifier = |rest: &str| !rest.split('/').next().unwrap_or("").is_empty();
+    if matches!(path, "/articles/search" | "/articles/search/") {
+        return Some(ListingKind::Search);
+    }
+    if matches!(path, "/articles/rank" | "/articles/rank/") {
+        return Some(ListingKind::Rank);
+    }
+    for (prefix, kind) in [
+        ("/artists/", ListingKind::Artist),
+        ("/tags/", ListingKind::Tag),
+        ("/parodies/", ListingKind::Parody),
+        ("/groups/", ListingKind::Group),
+        ("/characters/", ListingKind::Character),
+        ("/categories/", ListingKind::Category),
+    ] {
+        if path.strip_prefix(prefix).is_some_and(has_identifier) {
+            return Some(kind);
         }
     }
     None
-}
-
-/// Drops sentence punctuation that trails a URL and closing brackets that are
-/// not balanced inside it. Runs in linear time over the candidate.
-fn trim_trailing_punctuation(candidate: &str) -> &str {
-    let bytes = candidate.as_bytes();
-    let mut end = bytes.len();
-    let mut paren_balance: i64 = bytes
-        .iter()
-        .map(|&byte| match byte {
-            b'(' => 1,
-            b')' => -1,
-            _ => 0,
-        })
-        .sum();
-    let mut bracket_balance: i64 = bytes
-        .iter()
-        .map(|&byte| match byte {
-            b'[' => 1,
-            b']' => -1,
-            _ => 0,
-        })
-        .sum();
-
-    loop {
-        let before = end;
-        while end > 0
-            && matches!(
-                bytes[end - 1],
-                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'*'
-            )
-        {
-            end -= 1;
-        }
-        while end > 0 && bytes[end - 1] == b')' && paren_balance < 0 {
-            end -= 1;
-            paren_balance += 1;
-        }
-        while end > 0 && bytes[end - 1] == b']' && bracket_balance < 0 {
-            end -= 1;
-            bracket_balance += 1;
-        }
-        if end == before {
-            break;
-        }
-    }
-    &candidate[..end]
-}
-
-fn classify_article(url: &Url) -> Option<u64> {
-    let segments = url.path_segments()?.collect::<Vec<_>>();
-    match segments.as_slice() {
-        ["articles", raw] | ["articles", raw, ""] => parse_article_id(raw),
-        _ => None,
-    }
-}
-
-/// A URL on the configured origin that the intake knows how to route.
-enum ClassifiedUrl {
-    Article(u64),
-    Listing(Listing),
-}
-
-fn classify_url(url: &Url) -> Option<ClassifiedUrl> {
-    if let Some(article_id) = classify_article(url).or_else(|| classify_viewer_article(url)) {
-        return Some(ClassifiedUrl::Article(article_id));
-    }
-    classify_listing(url).map(ClassifiedUrl::Listing)
-}
-
-/// `/viewer?articleId={digits}` is the same Article as `/articles/{digits}`.
-/// `page` is optional and may appear in any parameter order; other parameters
-/// are ignored for identity. Repeated `articleId` values must agree.
-fn classify_viewer_article(url: &Url) -> Option<u64> {
-    let segments = url.path_segments()?.collect::<Vec<_>>();
-    if !matches!(segments.as_slice(), ["viewer"] | ["viewer", ""]) {
-        return None;
-    }
-    let mut raw_ids = url
-        .query_pairs()
-        .filter(|(key, _)| key == "articleId")
-        .map(|(_, value)| value.into_owned());
-    let first = raw_ids.next()?;
-    let article_id = parse_article_id(&first)?;
-    if raw_ids.all(|other| other == first) {
-        Some(article_id)
-    } else {
-        None
-    }
-}
-
-fn classify_listing(url: &Url) -> Option<Listing> {
-    let segments = url.path_segments()?.collect::<Vec<_>>();
-    let kind = match segments.as_slice() {
-        ["artists", ..] => Some(ListingKind::Artist),
-        ["tags", ..] => Some(ListingKind::Tag),
-        ["parodies", ..] => Some(ListingKind::Parody),
-        ["groups", ..] => Some(ListingKind::Group),
-        ["characters", ..] => Some(ListingKind::Character),
-        ["categories", ..] => Some(ListingKind::Category),
-        ["articles", "search"] | ["articles", "search", ""] => Some(ListingKind::Search),
-        ["articles", "rank"] | ["articles", "rank", ""] => Some(ListingKind::Rank),
-        _ => None,
-    }
-    .or_else(|| (url.path() == "/" && has_numeric_page_query(url)).then_some(ListingKind::Home))?;
-
-    // Normalization keeps the path and the query in their original order but
-    // drops a fragment, which never identifies a different Listing.
-    let mut normalized = url.clone();
-    normalized.set_fragment(None);
-    Some(Listing {
-        kind,
-        url: normalized.to_string(),
-    })
 }
 
 fn has_numeric_page_query(url: &Url) -> bool {
     url.query_pairs().any(|(key, value)| {
         key == "page" && !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
     })
-}
-
-fn parse_article_id(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u64>()
-        .ok()
-        .filter(|article_id| *article_id > 0 && *article_id <= MAX_ARTICLE_ID)
 }

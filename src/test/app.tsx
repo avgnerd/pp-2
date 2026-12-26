@@ -10,6 +10,16 @@ export const summary = () =>
   screen.queryByRole('button', { name: '결과 닫기' })?.parentElement ?? null
 export const rows = () => screen.getAllByRole('listitem')
 
+/**
+ * Occupies both places for running jobs, so that new ones have to wait. The
+ * returned function completes one of them, which lets the next job start.
+ */
+export function keepBusy(backend: MemoryBackend): () => void {
+  const id = backend.addJob({ status: 'downloading' })
+  backend.addJob({ status: 'downloading' })
+  return () => backend.updateJob(id, { status: 'completed' })
+}
+
 /** Runs a backend change and lets the interface settle. */
 export const settle = (change: () => void) => act(async () => change())
 

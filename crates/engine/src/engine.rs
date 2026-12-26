@@ -526,7 +526,7 @@ impl Inner {
                 .insert(job.id.clone(), download_root.clone());
         }
         state.jobs.extend(created.iter().cloned());
-        let snapshot = self.publish_locked(&mut state);
+        let snapshot = self.publish_snapshot_locked(&mut state);
 
         let added = created
             .iter()
@@ -867,15 +867,26 @@ impl Inner {
         self.publish_locked(&mut state);
     }
 
-    /// The state mutex must remain held until `send_replace` returns so that
-    /// snapshots are published in revision order and the latest publication
-    /// always matches the mutated state.
-    fn publish_locked(&self, state: &mut State) -> EngineSnapshot {
+    fn next_snapshot(state: &mut State) -> EngineSnapshot {
         state.revision += 1;
-        let snapshot = EngineSnapshot {
+        EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
-        };
+        }
+    }
+
+    /// The state mutex must remain held until `send_replace` returns so that
+    /// snapshots are published in revision order and the latest publication
+    /// always matches the mutated state. The queue is cloned once; callers
+    /// that need the snapshot use [`Self::publish_snapshot_locked`].
+    fn publish_locked(&self, state: &mut State) {
+        self.snapshot_tx.send_replace(Self::next_snapshot(state));
+    }
+
+    /// Publishes like [`Self::publish_locked`] and returns the snapshot to a
+    /// caller that needs it, cloning the queue once more for that caller.
+    fn publish_snapshot_locked(&self, state: &mut State) -> EngineSnapshot {
+        let snapshot = Self::next_snapshot(state);
         self.snapshot_tx.send_replace(snapshot.clone());
         snapshot
     }

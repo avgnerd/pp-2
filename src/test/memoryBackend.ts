@@ -4,6 +4,7 @@ import type {
   DownloadJob,
   EngineError,
   EngineSnapshot,
+  JobStatus,
   Settings,
   SubmissionResult,
 } from '../backend'
@@ -20,7 +21,8 @@ type Command =
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
  * and the development preview. It keeps the real contract: jobs are appended
  * oldest first, every change raises the revision once and publishes a complete
- * snapshot, waiting jobs start as soon as fewer than two are running, and snapshots published while nobody listens are lost.
+ * snapshot, a waiting job starts as soon as fewer than two are running, and
+ * snapshots published while nobody listens are lost.
  */
 export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
@@ -62,21 +64,21 @@ export class MemoryBackend implements BackendAdapter {
     return this.#answer('submitText', () => {
       const { articleIds, listings } = this.#extract(input)
       const active = new Set(this.#jobs.filter(isActive).map((job) => job.articleId))
-      const added: SubmissionResult['added'] = []
+      const mentions = new Map<number, number>()
+      for (const id of articleIds) mentions.set(id, (mentions.get(id) ?? 0) + 1)
+      const jobs: DownloadJob[] = []
       const duplicates: SubmissionResult['duplicates'] = []
 
-      for (const articleId of new Set(articleIds)) {
+      for (const [articleId, count] of mentions) {
         if (active.has(articleId)) {
           duplicates.push({ articleId, reason: 'already_active' })
           continue
         }
-        added.push({ jobId: this.#append({ articleId }), articleId })
-        if (articleIds.filter((id) => id === articleId).length > 1) {
-          duplicates.push({ articleId, reason: 'repeated_in_submission' })
-        }
+        jobs.push(this.#newJob(this.#jobs.length + jobs.length + 1, { articleId }))
+        if (count > 1) duplicates.push({ articleId, reason: 'repeated_in_submission' })
       }
-      const started = this.#startWaitingJobs()
-      if (added.length > 0 || started) this.#publish()
+      if (jobs.length > 0) this.#append(jobs)
+      const added = jobs.map(({ id, articleId }) => ({ jobId: id, articleId }))
       return { snapshot: this.snapshot(), added, duplicates, listings }
     })
   }
@@ -113,17 +115,16 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   /**
-   * Puts a job in the list as it is, `queued` unless `fields` say otherwise, and
-   * returns its id. Nothing starts because of it, so any state can be set up.
+   * Appends a job and returns its id. It waits, or starts if there is room, unless
+   * `fields` put it in a later state. What they leave out fits that state.
    */
   addJob(fields: Partial<DownloadJob> = {}): string {
-    const id = this.#append(fields)
-    this.#publish()
-    return id
+    const job = this.#newJob(this.#jobs.length + 1, fields)
+    this.#append([job])
+    return job.id
   }
 
-  #append(fields: Partial<DownloadJob>): string {
-    const number = this.#jobs.length + 1
+  #newJob(number: number, fields: Partial<DownloadJob>): DownloadJob {
     const articleId = fields.articleId ?? 1000 + number
     const job: DownloadJob = {
       id: `job-${number}`,
@@ -134,24 +135,30 @@ export class MemoryBackend implements BackendAdapter {
       metadata: null,
       outputFolder: null,
       error: null,
-      ...fields,
     }
-    this.#jobs = [...this.#jobs, job]
-    return job.id
+    return change(job, fields)
   }
 
-  /** Changes a job. One that ends makes room for the next in the same revision. */
-  updateJob(id: string, fields: Partial<DownloadJob>): void {
-    const before = this.#jobs.find((job) => job.id === id)
-    if (!before) throw new Error(`There is no ${id}`)
-    const after = { ...before, ...fields }
-    this.#jobs = this.#jobs.map((job) => (job === before ? after : job))
-    if (isActive(before) && !isActive(after)) this.#startWaitingJobs()
+  #append(jobs: DownloadJob[]): void {
+    this.#jobs = [...this.#jobs, ...jobs]
+    this.#startWaitingJobs()
     this.#publish()
   }
 
-  /** Oldest first, up to two running jobs. Tells whether any was started. */
-  #startWaitingJobs(): boolean {
+  /**
+   * Changes a job. What `fields` leave out fits its new status. A job that ends
+   * makes room for the next in the same revision.
+   */
+  updateJob(id: string, fields: Partial<DownloadJob>): void {
+    const before = this.#jobs.find((job) => job.id === id)
+    if (!before) throw new Error(`There is no ${id}`)
+    this.#jobs = this.#jobs.map((job) => (job === before ? change(job, fields) : job))
+    this.#startWaitingJobs()
+    this.#publish()
+  }
+
+  /** Oldest first, up to two running jobs. */
+  #startWaitingJobs(): void {
     const running = this.#jobs.filter((job) => isActive(job) && job.status !== 'queued').length
     const starting = this.#jobs
       .filter((job) => job.status === 'queued')
@@ -159,7 +166,6 @@ export class MemoryBackend implements BackendAdapter {
     this.#jobs = this.#jobs.map((job) =>
       starting.includes(job) ? { ...job, status: 'resolving' } : job,
     )
-    return starting.length > 0
   }
 
   /** Sends any snapshot to the listeners, for example one that arrives late. */
@@ -210,8 +216,9 @@ export class MemoryBackend implements BackendAdapter {
       articleIds: words
         .filter((word) => word.startsWith(articlePrefix))
         .map((word) => word.slice(articlePrefix.length))
-        .filter((id) => /^[1-9]\d*$/.test(id))
-        .map(Number),
+        .filter((id) => /^\d+$/.test(id))
+        .map(Number)
+        .filter((id) => id > 0 && Number.isSafeInteger(id)),
       listings: this.#listings.filter(({ url }) => words.includes(url)),
     }
   }
@@ -235,6 +242,34 @@ export class MemoryBackend implements BackendAdapter {
 }
 
 const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
+
+/**
+ * Applies `fields`, and whatever else the engine has set once a job is that far.
+ * The metadata always describes the job's own Article.
+ */
+function change(job: DownloadJob, fields: Partial<DownloadJob>): DownloadJob {
+  const next = { ...job, ...(fields.status && setBy(fields.status, job)), ...fields }
+  if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
+  return next
+}
+
+function setBy(status: JobStatus, job: DownloadJob): Partial<DownloadJob> {
+  if (status === 'failed') {
+    return { error: { code: 'network_error', message: 'the connection was closed' } }
+  }
+  if (status !== 'downloading' && status !== 'completed') return {}
+
+  const { metadata: known, outputFolder, progress } = job.outputFolder
+    ? job
+    : {
+        metadata: job.metadata ?? metadata(),
+        outputFolder: `C:\\Downloads\\${job.articleId}`,
+        progress: { completed: 0, total: 3 },
+      }
+  if (status === 'downloading') return { metadata: known, outputFolder, progress }
+  const total = progress.total ?? progress.completed
+  return { metadata: known, outputFolder, progress: { completed: total, total } }
+}
 
 /** Article metadata with placeholder values. */
 export function metadata(fields: Partial<ArticleMetadata> = {}): ArticleMetadata {

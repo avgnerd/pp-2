@@ -84,11 +84,11 @@ describe('snapshots', () => {
     await start(backend)
     const older = backend.snapshot()
 
-    await settle(() => backend.updateJob(id, { status: 'resolving' }))
+    await settle(() => backend.updateJob(id, { status: 'downloading' }))
     await settle(() => backend.deliver(older))
 
-    expect(rows()[0]).toHaveTextContent('확인 중')
-    expect(rows()[0]).not.toHaveTextContent('대기 중')
+    expect(rows()[0]).toHaveTextContent('다운로드 중')
+    expect(rows()[0]).not.toHaveTextContent('확인 중')
   })
 
   it('does not apply a revision a second time', async () => {
