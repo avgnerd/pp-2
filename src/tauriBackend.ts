@@ -1,6 +1,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import type { BackendAdapter, EngineSnapshot, Settings, SubmissionResult } from './backend'
+import type {
+  BackendAdapter,
+  ClearanceStatus,
+  EngineSnapshot,
+  Settings,
+  SubmissionResult,
+} from './backend'
 
 /** The production adapter, and the only module that knows about Tauri. */
 export const tauriBackend: BackendAdapter = {
@@ -11,4 +17,8 @@ export const tauriBackend: BackendAdapter = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSettings: (settings) => invoke<Settings>('update_settings', { settings }),
   pickDownloadRoot: () => invoke<string | null>('pick_download_root'),
+  getClearanceStatus: () => invoke<ClearanceStatus>('get_clearance_status'),
+  openClearanceWindow: () => invoke<void>('open_clearance_window'),
+  onClearanceChanged: (listener) =>
+    listen<ClearanceStatus>('clearance-changed', (event) => listener(event.payload)),
 }

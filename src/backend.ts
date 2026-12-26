@@ -110,6 +110,23 @@ export interface Settings {
   downloadRoot: string
 }
 
+export type ClearanceState =
+  | 'idle'
+  | 'required'
+  | 'verifying'
+  | 'checking'
+  | 'ready'
+  | 'failed'
+
+/** **Clearance Session**이 지금 어디까지 왔는지. */
+export interface ClearanceStatus {
+  /** 커질 때만 반영한다. */
+  revision: number
+  state: ClearanceState
+  /** `state`가 `'failed'`일 때만 있다. */
+  error?: EngineError
+}
+
 export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
@@ -130,6 +147,17 @@ export interface BackendAdapter {
   updateSettings(settings: Settings): Promise<Settings>
   /** Lets the user choose a folder. `null` if they cancel. Saves nothing. */
   pickDownloadRoot(): Promise<string | null>
+  getClearanceStatus(): Promise<ClearanceStatus>
+  /**
+   * 인증 창을 열거나, 이미 열려 있으면 앞으로 가져온다. 인증이 끝날 때까지
+   * 기다리지 않는다. 거부되는 두 가지 경우는 `submitText`와 같다.
+   */
+  openClearanceWindow(): Promise<void>
+  /**
+   * 듣기 시작하면 이행한다. 그 전에 보낸 상태는 받을 수 없으므로
+   * `getClearanceStatus`보다 먼저 부른다.
+   */
+  onClearanceChanged(listener: (status: ClearanceStatus) => void): Promise<() => void>
 }
 
 export function isEngineError(reason: unknown): reason is EngineError {
