@@ -165,10 +165,9 @@ impl ReqwestSiteTransport {
         )
     }
 
-    /// Build the loopback-only transport used while `HENTAIPAW_SITE_BASE_URL`
-    /// is active. Its client ignores every proxy (environment, system and
-    /// explicitly configured) and every request and redirect hop is checked
-    /// against the loopback predicate.
+    /// `HENTAIPAW_SITE_BASE_URL` override가 활성일 때 쓰는 loopback 전용 전송을
+    /// 만든다. 클라이언트는 모든 프록시(환경·시스템·명시 설정)를 무시하고, 모든
+    /// 요청과 리다이렉트 홉을 loopback 조건으로 검사한다.
     pub fn loopback_only(site_origin: SiteOrigin) -> Result<Self, TransportInitError> {
         Self::build(
             site_origin,
@@ -179,23 +178,10 @@ impl ReqwestSiteTransport {
         )
     }
 
-    /// Build the transport with an explicit per-read timeout. Tests inject a
-    /// short duration instead of waiting 30 seconds for a stalled body.
-    pub fn with_read_timeout(
-        site_origin: SiteOrigin,
-        read_timeout: Duration,
-    ) -> Result<Self, TransportInitError> {
-        Self::build(
-            site_origin,
-            false,
-            read_timeout,
-            RetryPolicy::default(),
-            Vec::new(),
-        )
-    }
-
-    /// Build the transport with explicit read timeout and connection-retry
-    /// policy. Tests use small budgets and intervals.
+    /// 읽기 제한과 연결 재시도 정책을 명시해 전송을 만든다.
+    ///
+    /// 테스트는 짧은 `read_timeout`과 작은 `retry` 예산으로 실제 대기 시간을
+    /// 줄인다. 기본값이면 [`Self::new`]를 쓴다.
     pub fn with_policy(
         site_origin: SiteOrigin,
         read_timeout: Duration,
@@ -643,19 +629,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-
-    // 테스트 전용 로컬 루트 CA와 127.0.0.1용 서버 인증서. 실제 사이트나 신뢰
-    // 저장소와는 무관하며, 이 테스트의 전송에만 추가 루트로 넣는다.
-    const ROOT_DER: &[u8] = include_bytes!("../tests/fixtures/transport/local-root.der");
-    const SERVER_DER: &[u8] = include_bytes!("../tests/fixtures/transport/local-server.der");
-    const SERVER_KEY_PK8: &[u8] =
-        include_bytes!("../tests/fixtures/transport/local-server-key.pk8");
 
     #[test]
     fn default_retry_policy_keeps_attempt_timeout_well_below_the_budget() {
@@ -740,23 +723,57 @@ mod tests {
         ));
     }
 
+    /// 테스트 때마다 로컬 루트 CA와 127.0.0.1용 서버 leaf 인증서·개인키를
+    /// 메모리에서 만든다. 실제 사이트나 신뢰 저장소와는 무관하며, CA DER은 이
+    /// 테스트의 전송에만 추가 루트로 넣고 개인키는 서버에만 쓴다.
     #[allow(deprecated)] // ring은 Windows에서 NASM 없이 쓰는 선택한 제공자다.
-    fn tls_acceptor() -> TlsAcceptor {
+    fn local_tls_material() -> (Vec<u8>, TlsAcceptor) {
         ensure_rustls_provider();
-        let certificate = rustls::pki_types::CertificateDer::from(SERVER_DER.to_vec());
+        let ca_key = KeyPair::generate().expect("generate local test CA key");
+        let mut ca_params =
+            CertificateParams::new(Vec::<String>::new()).expect("empty CA SAN list is valid");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+        ];
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "HentaiPaw local test CA");
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .expect("self-sign local test CA");
+        let root_der = ca_cert.der().to_vec();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let server_key = KeyPair::generate().expect("generate local test server key");
+        let mut server_params = CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .expect("127.0.0.1 is a valid server SAN");
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "127.0.0.1");
+        server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        server_params.use_authority_key_identifier_extension = true;
+        let server_cert = server_params
+            .signed_by(&server_key, &issuer)
+            .expect("sign local test server certificate");
+
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(SERVER_KEY_PK8.to_vec()),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()),
         );
         let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)
+            .with_single_cert(vec![server_cert.der().clone()], key)
             .expect("valid local TLS server certificate");
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        TlsAcceptor::from(Arc::new(config))
+        (root_der, TlsAcceptor::from(Arc::new(config)))
     }
 
     struct TlsTestServer {
         port: u16,
+        root_der: Vec<u8>,
         accepts: Arc<AtomicUsize>,
         task: JoinHandle<()>,
     }
@@ -775,7 +792,7 @@ mod tests {
             .expect("bind TLS test server");
         let port = listener.local_addr().expect("TLS address").port();
         let accepts = Arc::new(AtomicUsize::new(0));
-        let acceptor = tls_acceptor();
+        let (root_der, acceptor) = local_tls_material();
         let task = {
             let accepts = Arc::clone(&accepts);
             tokio::spawn(async move {
@@ -819,6 +836,7 @@ mod tests {
         };
         TlsTestServer {
             port,
+            root_der,
             accepts,
             task,
         }
@@ -833,7 +851,8 @@ mod tests {
         let server = start_tls_server(2).await;
         let url = tls_url(server.port);
         let origin = SiteOrigin::from_url(&url).expect("valid origin");
-        let root = reqwest::Certificate::from_der(ROOT_DER).expect("valid local root certificate");
+        let root =
+            reqwest::Certificate::from_der(&server.root_der).expect("valid local root certificate");
         let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
             origin,
             Duration::from_secs(2),
@@ -866,7 +885,7 @@ mod tests {
         let server = start_tls_server(0).await;
         let url = tls_url(server.port);
         let origin = SiteOrigin::from_url(&url).expect("valid origin");
-        let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
+        let transport = ReqwestSiteTransport::with_policy(
             origin,
             Duration::from_secs(2),
             RetryPolicy::new(
@@ -874,7 +893,6 @@ mod tests {
                 Duration::from_millis(20),
                 Duration::from_millis(500),
             ),
-            Vec::new(),
         )
         .expect("build transport without the local root");
 

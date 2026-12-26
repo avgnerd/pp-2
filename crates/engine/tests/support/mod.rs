@@ -12,7 +12,7 @@ use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
     ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
-    EngineSnapshot, ReqwestSiteTransport, SiteOrigin, Url,
+    EngineSnapshot, ReqwestSiteTransport, RetryPolicy, SiteOrigin, Url,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -577,9 +577,10 @@ impl EngineHarness {
     ) -> Self {
         let site = TestSite::start().await;
         let transport = Arc::new(
-            ReqwestSiteTransport::with_read_timeout(
+            ReqwestSiteTransport::with_policy(
                 SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
                 read_timeout,
+                RetryPolicy::default(),
             )
             .expect("build reqwest transport"),
         );

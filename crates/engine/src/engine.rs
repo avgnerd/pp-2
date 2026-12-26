@@ -1283,59 +1283,9 @@ fn transport_engine_error(
     label: &str,
     slide_index: Option<u32>,
 ) -> EngineError {
-    let error = match error {
-        TransportError::ChallengeRequired(_) => EngineError::new(
-            ErrorCode::ChallengeRequired,
-            format!("The site requires a Clearance Session for the {label} (challenge response)."),
-        ),
-        TransportError::AccessDenied => EngineError::new(
-            ErrorCode::AccessDenied,
-            format!("The site denied access to the {label} (HTTP 403)."),
-        )
-        .with_status(403),
-        TransportError::ConnectionResetExhausted => EngineError::new(
-            ErrorCode::ConnectionResetExhausted,
-            format!(
-                "The connection was reset repeatedly while fetching the {label}. Check your network or proxy and try again."
-            ),
-        ),
-        TransportError::RateLimited { retry_after } => {
-            let error = EngineError::new(
-                ErrorCode::RateLimited,
-                match retry_after {
-                    Some(delay) => format!(
-                        "The site rate-limited the request for the {label} (HTTP 429; retry after {}s).",
-                        delay.as_secs()
-                    ),
-                    None => format!("The site rate-limited the request for the {label} (HTTP 429)."),
-                },
-            )
-            .with_status(429);
-            match retry_after {
-                Some(delay) => error.with_retry_after_seconds(delay.as_secs()),
-                None => error,
-            }
-        }
-        TransportError::NotFound => EngineError::new(
-            ErrorCode::NotFound,
-            format!("The {label} was not found (HTTP 404)."),
-        )
-        .with_status(404),
-        TransportError::UnexpectedContent(detail) => EngineError::new(
-            ErrorCode::UnexpectedContent,
-            format!("Unexpected content for the {label}: {detail}"),
-        ),
-        TransportError::HttpError { status } => EngineError::new(
-            ErrorCode::HttpError,
-            format!("The site returned HTTP {status} for the {label}."),
-        )
-        .with_status(status),
-        TransportError::RequestFailed(detail) => EngineError::new(
-            ErrorCode::NetworkError,
-            format!("Could not fetch the {label}: {detail}"),
-        ),
-    };
-    error.with_optional_slide_index(slide_index)
+    error
+        .into_engine_error(label)
+        .with_optional_slide_index(slide_index)
 }
 
 fn configuration_error(message: String) -> EngineError {
@@ -1442,4 +1392,42 @@ fn slide_extension(url: &Url) -> Option<String> {
         return None;
     }
     Some(extension.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn transport_engine_error_delegates_to_the_shared_mapping_and_adds_slide_index() {
+        let slide_url = "https://cdn.example/2.webp";
+        let error = transport_engine_error(
+            TransportError::RateLimited {
+                retry_after: Some(Duration::from_secs(9)),
+            },
+            &format!("Slide 2 ({slide_url})"),
+            Some(2),
+        );
+        assert_eq!(error.code, ErrorCode::RateLimited);
+        assert_eq!(error.status, Some(429));
+        assert_eq!(error.retry_after_seconds, Some(9));
+        assert_eq!(error.slide_index, Some(2));
+        assert_eq!(
+            error.message,
+            format!(
+                "The site rate-limited the request for the Slide 2 ({slide_url}) (HTTP 429; retry after 9s)."
+            )
+        );
+
+        let document = transport_engine_error(TransportError::NotFound, "Article page", None);
+        assert_eq!(document.code, ErrorCode::NotFound);
+        assert_eq!(document.status, Some(404));
+        assert_eq!(document.slide_index, None);
+        assert_eq!(
+            document.message,
+            "The Article page was not found (HTTP 404)."
+        );
+    }
 }
