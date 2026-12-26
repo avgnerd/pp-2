@@ -353,3 +353,90 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
         .expect("read history after restart")
         .is_empty());
 }
+
+#[tokio::test]
+async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_with_history() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_500_010u64;
+    publish_article(
+        &harness,
+        article_id,
+        "Recovered After Failed Closing Writes",
+        1,
+    );
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse_history_insert_after_fallback
+                 BEFORE INSERT ON completed_history
+                 BEGIN SELECT RAISE(ABORT, 'history insert blocked'); END;
+                 CREATE TRIGGER refuse_failed_state_update
+                 BEFORE UPDATE ON jobs
+                 WHEN NEW.status = 'failed'
+                 BEGIN SELECT RAISE(ABORT, 'failed state blocked'); END;",
+            )
+            .expect("install the two closing-write triggers");
+    }
+
+    let receiver = harness.engine().subscribe();
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
+    let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(
+        job.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::StorageError)
+    );
+    assert!(
+        seen.iter()
+            .all(|(_, state)| state.status != JobStatus::Completed),
+        "no snapshot may report Completed when writing its history failed"
+    );
+    assert!(harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read history while triggers are installed")
+        .is_empty());
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch(
+                "DROP TRIGGER refuse_history_insert_after_fallback;
+                 DROP TRIGGER refuse_failed_state_update;",
+            )
+            .expect("remove the closing-write triggers");
+    }
+    let requests_before_reopen = harness.site.request_paths().len();
+    harness.reopen().await;
+    let recovered = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        recovered.status,
+        JobStatus::Completed,
+        "the unfinished row must be recovered once writes succeed again: {:?}",
+        recovered.error
+    );
+    assert!(
+        harness.site.request_paths().len() > requests_before_reopen,
+        "the recovered job should run again"
+    );
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read history after recovery");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].article_id, article_id);
+    assert_eq!(
+        history[0].output_folder,
+        harness.default_download_root.join(article_id.to_string())
+    );
+    assert_eq!(harness.engine().snapshot().jobs.len(), 1);
+    harness.close().await;
+}

@@ -9,6 +9,7 @@ mod config;
 mod download_job;
 mod durable_queue;
 mod history;
+mod journal_mode;
 mod persisted_roots;
 mod persistence;
 mod proxy;
