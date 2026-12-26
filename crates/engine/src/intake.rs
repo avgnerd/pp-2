@@ -49,12 +49,16 @@ pub(crate) fn extract_intake(input: &str, site_base_url: &Url) -> Intake {
     let mut listings = Vec::new();
     let mut seen_listings = HashSet::new();
     let mut cursor = 0;
+    let mut fed = 0;
+    let mut token = TokenContext::default();
 
     while cursor < bytes.len() {
         let Some(start) = find_next_scheme(bytes, cursor) else {
             break;
         };
-        if !is_plausible_start(text, bytes, start, site_base_url) {
+        token.advance(text, bytes, fed, start);
+        fed = start;
+        if !is_plausible_start(bytes, start, &token) {
             cursor = start + 1;
             continue;
         }
@@ -80,6 +84,11 @@ pub(crate) fn extract_intake(input: &str, site_base_url: &Url) -> Intake {
             }
         }
         cursor = scan.end.max(start + 1);
+        // The candidate was consumed to its end (or rejected as an unusable
+        // URL), so text from before it must not make a later scheme look like
+        // part of the same schemeless outer query.
+        token.reset();
+        fed = cursor;
     }
 
     Intake { articles, listings }
@@ -112,9 +121,93 @@ fn starts_with_scheme(bytes: &[u8]) -> bool {
     scheme_length(bytes).is_some()
 }
 
+/// Forward-only token state recorded as the scan passes over the text.
+///
+/// The previous implementation looked back up to 512 bytes for a token
+/// boundary, which could split a multi-byte character and could forget an
+/// outer query longer than that window. Recording the boundary and query
+/// state while scanning forward handles any length in linear time and never
+/// slices back into a character.
+#[derive(Default)]
+struct TokenContext {
+    /// Whether the current token has seen a URL-like character (`.`, `/`, `:`).
+    saw_url_char: bool,
+    /// Whether the most recent `?` in the current token had a URL-like prefix.
+    inside_outer_query: bool,
+}
+
+impl TokenContext {
+    fn reset(&mut self) {
+        self.saw_url_char = false;
+        self.inside_outer_query = false;
+    }
+
+    /// Advances token state over `text[from..to]`; both indices must be UTF-8
+    /// character boundaries and only move forward.
+    fn advance(&mut self, text: &str, bytes: &[u8], from: usize, to: usize) {
+        let mut index = from;
+        while index < to {
+            let byte = bytes[index];
+            if byte >= 0x80 {
+                let character = text[index..]
+                    .chars()
+                    .next()
+                    .expect("forward scan indices are UTF-8 boundaries");
+                index += character.len_utf8();
+                if character.is_whitespace() {
+                    self.reset();
+                }
+                continue;
+            }
+            if is_token_boundary_byte(byte) {
+                self.reset();
+                index += 1;
+                continue;
+            }
+            if matches!(byte, b',' | b';') && starts_with_scheme(&bytes[index + 1..]) {
+                self.reset();
+                index += 1;
+                continue;
+            }
+            match byte {
+                b'?' => self.inside_outer_query = self.saw_url_char,
+                b'.' | b'/' | b':' => self.saw_url_char = true,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    fn is_inside_outer_query(&self) -> bool {
+        self.inside_outer_query
+    }
+}
+
+fn is_token_boundary_byte(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || byte < 0x20
+        || byte == 0x7f
+        || matches!(
+            byte,
+            b'<' | b'>'
+                | b'"'
+                | b'\''
+                | b'`'
+                | b'('
+                | b'['
+                | b'{'
+                | b')'
+                | b']'
+                | b'}'
+                | b'|'
+                | b'\\'
+                | b'^'
+        )
+}
+
 /// Rejects a scheme that is only part of a longer word, or a site URL embedded
 /// in a schemeless outer query such as `evil.test/?next=https://...`.
-fn is_plausible_start(text: &str, bytes: &[u8], start: usize, site_base_url: &Url) -> bool {
+fn is_plausible_start(bytes: &[u8], start: usize, token: &TokenContext) -> bool {
     if start == 0 {
         return true;
     }
@@ -122,87 +215,7 @@ fn is_plausible_start(text: &str, bytes: &[u8], start: usize, site_base_url: &Ur
     if previous.is_ascii_alphanumeric() || matches!(previous, b'+' | b'-') {
         return false;
     }
-    if !previous.is_ascii() {
-        if text[..start]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-        {
-            return true;
-        }
-        return !looks_like_foreign_schemeless_query_prefix(text, start, site_base_url);
-    }
-    let check_outer = matches!(
-        previous,
-        b'=' | b'&' | b'?' | b'/' | b'%' | b'_' | b'*' | b'~'
-    );
-    !(check_outer && looks_like_outer_query_prefix(text, start))
-}
-
-fn token_prefix(text: &str, start: usize) -> &str {
-    let bytes = text.as_bytes();
-    let lower = start.saturating_sub(512);
-    let mut cursor = start;
-    while cursor > lower {
-        let byte = bytes[cursor - 1];
-        let boundary = byte.is_ascii_whitespace()
-            || byte < 0x20
-            || byte == 0x7f
-            || matches!(
-                byte,
-                b'<' | b'>'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b'('
-                    | b'['
-                    | b'{'
-                    | b')'
-                    | b']'
-                    | b'}'
-                    | b'|'
-                    | b'\\'
-                    | b'^'
-            );
-        if boundary {
-            break;
-        }
-        cursor -= 1;
-    }
-    &text[cursor..start]
-}
-
-/// True when the token prefix immediately before `start` looks like a query
-/// string of another (schemeless) URL, e.g. `evil.test/?next=`.
-fn looks_like_outer_query_prefix(text: &str, start: usize) -> bool {
-    let prefix = token_prefix(text, start);
-    let Some(query_start) = prefix.rfind('?') else {
-        return false;
-    };
-    let before_query = &prefix[..query_start];
-    before_query.contains('.') || before_query.contains('/') || before_query.contains(':')
-}
-
-/// A non-ASCII prefix before a URL can be Korean prose. Reject it only when the
-/// same token contains a query of a schemeless foreign URL (e.g.
-/// `evil.test/?next=한글https://...`); an on-site Listing followed by Korean
-/// prose and then another URL still yields that URL.
-fn looks_like_foreign_schemeless_query_prefix(
-    text: &str,
-    start: usize,
-    site_base_url: &Url,
-) -> bool {
-    let prefix = token_prefix(text, start);
-    let Some(query_start) = prefix.rfind('?') else {
-        return false;
-    };
-    let before_query = &prefix[..query_start];
-    if !(before_query.contains('.') || before_query.contains('/') || before_query.contains(':')) {
-        return false;
-    }
-    !Url::parse(&format!("{before_query}/"))
-        .map(|url| url.origin() == site_base_url.origin())
-        .unwrap_or(false)
+    !token.is_inside_outer_query()
 }
 
 /// Returns the contiguous emphasis run (`_`, `*`, `~`) directly before the

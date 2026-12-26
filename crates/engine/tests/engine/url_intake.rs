@@ -1550,6 +1550,306 @@ async fn extracts_an_article_after_korean_text_following_a_listing() {
     wait_for_all_added(&harness, &result).await;
 }
 
+async fn wait_for_production_article(harness: &ProductionHarness, job_id: &str) {
+    let job = wait_for_terminal(&harness.engine, job_id).await;
+    assert_eq!(
+        job.status,
+        JobStatus::Failed,
+        "the loopback-only transport must refuse production Articles"
+    );
+}
+
+#[tokio::test]
+async fn multibyte_runs_around_the_lookback_limit_do_not_panic() {
+    let harness = production_harness();
+    let url = "https://hentaipaw.com/articles/42";
+    let mut cases = Vec::new();
+
+    for (character, width, lengths) in [
+        ("é", 2usize, [254usize, 255, 256]),
+        ("한", 3, [169, 170, 171]),
+        ("😀", 4, [126, 127, 128]),
+    ] {
+        assert_eq!(character.len(), width);
+        for n in lengths {
+            let run = character.repeat(n);
+            // Former `looks_like_outer_query_prefix` caller: an ASCII delimiter
+            // from the check_outer set sits immediately before the scheme.
+            cases.push((
+                format!("outer caller {character:?} n={n}"),
+                format!("a{run}={url}"),
+            ));
+            // Former `looks_like_foreign_schemeless_query_prefix` caller:
+            // non-ASCII text sits immediately before the scheme.
+            cases.push((
+                format!("foreign caller {character:?} n={n}"),
+                format!("{run}a{character}{url}"),
+            ));
+            // The reported shape: one long unbroken run directly before the URL.
+            cases.push((format!("direct {character:?} n={n}"), format!("{run}{url}")));
+        }
+    }
+    for n in [170usize, 171, 172, 200] {
+        cases.push((
+            format!("reported Korean repro n={n}"),
+            format!("{}{url}", "한".repeat(n)),
+        ));
+    }
+
+    for (label, input) in cases {
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert_eq!(
+            result
+                .added
+                .iter()
+                .map(|added| added.article_id)
+                .collect::<Vec<_>>(),
+            vec![42],
+            "{label}: input of {} bytes was not extracted",
+            input.len()
+        );
+        assert!(result.duplicates.is_empty(), "{label}");
+        assert!(result.listings.is_empty(), "{label}");
+        for added in &result.added {
+            wait_for_production_article(&harness, &added.job_id).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_schemeless_foreign_queries_suppress_embedded_site_urls() {
+    let harness = production_harness();
+    let url = "https://hentaipaw.com/articles/42";
+    let cases = [
+        (
+            "short foreign query control",
+            format!("evil.test/?next={}{url}", "가".repeat(10)),
+        ),
+        (
+            "600-byte ASCII query ending in a delimiter",
+            format!("evil.test/?next={}={url}", "a".repeat(599)),
+        ),
+        (
+            "600-byte ASCII query ending in an alphanumeric",
+            format!("evil.test/?next={}{url}", "a".repeat(600)),
+        ),
+        (
+            "600-byte Korean query",
+            format!("evil.test/?next={}{url}", "가".repeat(200)),
+        ),
+        (
+            "600-byte two-byte query",
+            format!("evil.test/?next={}{url}", "é".repeat(300)),
+        ),
+        (
+            "600-byte four-byte query",
+            format!("evil.test/?next={}{url}", "😀".repeat(150)),
+        ),
+        (
+            "4096-byte ASCII query ending in a delimiter",
+            format!("evil.test/?next={}={url}", "a".repeat(4095)),
+        ),
+    ];
+
+    for (label, input) in cases {
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert!(
+            result.added.is_empty(),
+            "{label}: embedded Article was extracted from a foreign query of {} bytes",
+            input.len()
+        );
+        assert!(result.duplicates.is_empty(), "{label}");
+        assert!(result.listings.is_empty(), "{label}");
+        assert!(result.snapshot.jobs.is_empty(), "{label}");
+    }
+    assert!(harness.engine.snapshot().jobs.is_empty());
+}
+
+#[tokio::test]
+async fn unicode_whitespace_ends_the_outer_query_token() {
+    let harness = production_harness();
+    let url = "https://hentaipaw.com/articles/42";
+    let cases = [
+        (
+            "ASCII space ends the token",
+            format!("evil.test/?next=한글 {url}"),
+        ),
+        (
+            "ideographic space ends the token",
+            format!("evil.test/?next=한글\u{3000}{url}"),
+        ),
+        (
+            "ideographic space ends the token before a Korean prefix (foreign caller)",
+            format!("evil.test/?next=\u{3000}한글{url}"),
+        ),
+        (
+            "ideographic space ends the token before a delimiter (outer caller)",
+            format!("evil.test/?next=\u{3000}한글={url}"),
+        ),
+        (
+            "ideographic space ends a short query before prose",
+            format!("evil.test/?next={}\u{3000}바로{url}", "a".repeat(20)),
+        ),
+        (
+            "ideographic space after a long query",
+            format!("evil.test/?next={}\u{3000}{url}", "a".repeat(600)),
+        ),
+        (
+            "ideographic space after a Korean run",
+            format!("{}\u{3000}{url}", "한".repeat(171)),
+        ),
+    ];
+
+    for (label, input) in cases {
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert_eq!(
+            result
+                .added
+                .iter()
+                .map(|added| added.article_id)
+                .collect::<Vec<_>>(),
+            vec![42],
+            "{label}: whitespace must end the outer query token"
+        );
+        assert!(result.duplicates.is_empty(), "{label}");
+        assert!(result.listings.is_empty(), "{label}");
+        for added in &result.added {
+            wait_for_production_article(&harness, &added.job_id).await;
+        }
+    }
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+#[tokio::test]
+async fn randomized_submissions_always_return_with_a_fixed_seed() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut fragments = [
+        "https://hentaipaw.com",
+        "http://hentaipaw.com",
+        "https://hentaipaw.com.evil.test",
+        "https://evil.test/?next=",
+        "https://hentaipaw.com/articles/",
+        "/articles/0",
+        "/viewer?articleId=0",
+        "/viewer?articleId=",
+        "/tags/",
+        "/tags/0",
+        "/articles/search?keyword=",
+        "/articles/rank",
+        "/?page=2",
+        "&type=popular",
+        "&amp;",
+        "&#038;",
+        "&lt;",
+        "&gt;",
+        "&quot;",
+        "https://user:pass@hentaipaw.com/tags/0",
+        " ",
+        "\n",
+        "\r\n",
+        "\u{3000}",
+        "\t",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "<",
+        ">",
+        "\"",
+        "'",
+        "`",
+        ",",
+        ";",
+        "=",
+        "?",
+        "#",
+        "&",
+        "@",
+        "%",
+        ":",
+        "/",
+        "_",
+        "__",
+        "*",
+        "**",
+        "~",
+        "~~",
+        "가",
+        "한글",
+        "입니다",
+        "추천",
+        "를",
+        "키워드",
+        "😀",
+        "🎉",
+        "👍",
+        "0",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    fragments.push("a".repeat(600));
+    fragments.push("가".repeat(180));
+    fragments.push("😀".repeat(140));
+    fragments.push("https://[ ".repeat(30));
+    fragments.push("https://a.b/(".repeat(30));
+    fragments.push("_".repeat(200));
+
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let started = std::time::Instant::now();
+    for iteration in 0..3000 {
+        let mut input = String::new();
+        let piece_count = (next_random(&mut state) % 12 + 1) as usize;
+        for _ in 0..piece_count {
+            let index = (next_random(&mut state) as usize) % fragments.len();
+            input.push_str(&fragments[index]);
+        }
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "iteration {iteration}: submit_text failed: {error:?}; input bytes {}",
+                    input.len()
+                )
+            });
+        assert!(
+            result.added.is_empty(),
+            "iteration {iteration}: generator accidentally produced a valid Article id: {input:?}"
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "3000 randomized submissions took {elapsed:?}"
+    );
+    assert!(harness.engine.snapshot().jobs.is_empty());
+    assert!(harness.site.request_paths().is_empty());
+}
+
 #[tokio::test]
 async fn accepts_an_article_on_the_exact_production_origin_without_live_access() {
     let harness = production_harness();
