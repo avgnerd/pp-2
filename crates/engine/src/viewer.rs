@@ -194,6 +194,7 @@ fn flight_push_arguments(source: &str) -> Result<Vec<&str>, SiteLayoutError> {
     let bytes = source.as_bytes();
     let mut arguments = Vec::new();
     let mut position = 0usize;
+    let mut previous_significant: Option<u8> = None;
     while position < bytes.len() {
         let mut trivia = JsCursor::new(bytes, position);
         trivia.skip_trivia()?;
@@ -204,10 +205,17 @@ fn flight_push_arguments(source: &str) -> Result<Vec<&str>, SiteLayoutError> {
         match bytes[position] {
             b'"' | b'\'' => {
                 position = skip_js_string(bytes, position)?;
+                previous_significant = Some(b')');
                 continue;
             }
             b'`' => {
                 position = skip_js_template(bytes, position)?;
+                previous_significant = Some(b')');
+                continue;
+            }
+            b'/' if regex_can_start(bytes, position, previous_significant) => {
+                position = skip_js_regex(bytes, position)?;
+                previous_significant = Some(b')');
                 continue;
             }
             b's' => {
@@ -215,6 +223,7 @@ fn flight_push_arguments(source: &str) -> Result<Vec<&str>, SiteLayoutError> {
                     let close_paren = find_matching_paren(bytes, open_paren)?;
                     arguments.push(&source[open_paren + 1..close_paren]);
                     position = close_paren + 1;
+                    previous_significant = Some(b')');
                     continue;
                 }
             }
@@ -223,14 +232,74 @@ fn flight_push_arguments(source: &str) -> Result<Vec<&str>, SiteLayoutError> {
                     let close_paren = find_matching_paren(bytes, open_paren)?;
                     arguments.push(&source[open_paren + 1..close_paren]);
                     position = close_paren + 1;
+                    previous_significant = Some(b')');
                     continue;
                 }
             }
             _ => {}
         }
+        previous_significant = Some(bytes[position]);
         position += utf8_char_width(bytes[position]);
     }
     Ok(arguments)
+}
+
+fn regex_can_start(bytes: &[u8], position: usize, previous: Option<u8>) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    if matches!(
+        previous,
+        b'(' | b'['
+            | b'{'
+            | b'}'
+            | b','
+            | b';'
+            | b':'
+            | b'='
+            | b'!'
+            | b'?'
+            | b'&'
+            | b'|'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'<'
+            | b'>'
+    ) {
+        return true;
+    }
+    if !is_ident_continue(previous) {
+        return false;
+    }
+    let mut start = position;
+    while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+        start -= 1;
+    }
+    let end = start;
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    matches!(
+        &bytes[start..end],
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"delete"
+            | b"void"
+            | b"typeof"
+            | b"instanceof"
+            | b"in"
+            | b"of"
+            | b"new"
+            | b"yield"
+            | b"await"
+            | b"else"
+            | b"do"
+    )
 }
 
 fn is_ident_continue(byte: u8) -> bool {
@@ -329,7 +398,7 @@ fn match_direct_push(bytes: &[u8], start: usize) -> Result<Option<usize>, SiteLa
     if start > 0
         && bytes
             .get(start - 1)
-            .is_some_and(|byte| is_ident_continue(*byte))
+            .is_some_and(|byte| is_ident_continue(*byte) || *byte == b'.')
     {
         return Ok(None);
     }
@@ -352,10 +421,12 @@ fn match_direct_push(bytes: &[u8], start: usize) -> Result<Option<usize>, SiteLa
     cursor.skip_trivia()?;
     if bytes.get(cursor.position) == Some(&b'(') {
         Ok(Some(cursor.position))
-    } else {
+    } else if cursor.position >= bytes.len() {
         Err(layout_error(
-            "a `self.__next_f.push` mention was not followed by a call",
+            "a `self.__next_f.push` mention was truncated before its call",
         ))
+    } else {
+        Ok(None)
     }
 }
 
@@ -405,10 +476,12 @@ fn match_bootstrap_push(bytes: &[u8], start: usize) -> Result<Option<usize>, Sit
     cursor.skip_trivia()?;
     if bytes.get(cursor.position) == Some(&b'(') {
         Ok(Some(cursor.position))
-    } else {
+    } else if cursor.position >= bytes.len() {
         Err(layout_error(
-            "a Next.js Flight bootstrap push was not followed by a call",
+            "a Next.js Flight bootstrap push was truncated before its call",
         ))
+    } else {
+        Ok(None)
     }
 }
 
@@ -436,6 +509,47 @@ fn skip_js_string(bytes: &[u8], start: usize) -> Result<usize, SiteLayoutError> 
     }
     Err(layout_error(
         "an unterminated JavaScript string appeared in a Flight script",
+    ))
+}
+
+fn skip_js_regex(bytes: &[u8], start: usize) -> Result<usize, SiteLayoutError> {
+    let mut position = start + 1;
+    let mut in_class = false;
+    while position < bytes.len() {
+        let byte = bytes[position];
+        if byte == b'\\' {
+            position += 1;
+            if position < bytes.len() {
+                position += utf8_char_width(bytes[position]);
+            }
+            continue;
+        }
+        match byte {
+            b'[' => {
+                in_class = true;
+                position += 1;
+            }
+            b']' => {
+                in_class = false;
+                position += 1;
+            }
+            b'/' if !in_class => {
+                position += 1;
+                while position < bytes.len() && bytes[position].is_ascii_alphabetic() {
+                    position += 1;
+                }
+                return Ok(position);
+            }
+            b'\n' | b'\r' => {
+                return Err(layout_error(
+                    "an unterminated JavaScript regular expression appeared in a Flight script",
+                ));
+            }
+            _ => position += utf8_char_width(byte),
+        }
+    }
+    Err(layout_error(
+        "an unterminated JavaScript regular expression appeared in a Flight script",
     ))
 }
 
@@ -611,6 +725,19 @@ self.__next_f.push([3, "YWJj"]);
                 .expect("scan non-Flight pushes"),
             Vec::<&str>::new()
         );
+
+        let regex_and_other_decoys = r#"
+const quote = /"/;
+const decoy = /self\.__next_f\.push\(\[1,"decoy"\]\)/;
+const ratio = 6 / 2;
+if (self.__next_f.push) { }
+foo.self.__next_f.push([1,"dotted decoy"]);
+self.__next_f.push([1,"real"]);
+"#;
+        assert_eq!(
+            flight_push_arguments(regex_and_other_decoys).expect("scan regex decoys"),
+            vec![r#"[1,"real"]"#]
+        );
     }
 
     #[test]
@@ -622,6 +749,8 @@ self.__next_f.push([3, "YWJj"]);
             "const value = \"unterminated",
             "const value = `unterminated",
             r#"self.__next_f.push([1, "ok"]"#,
+            "self.__next_f.push",
+            "(self.__next_f=self.__next_f||[]).push",
         ] {
             assert!(
                 flight_push_arguments(source).is_err(),

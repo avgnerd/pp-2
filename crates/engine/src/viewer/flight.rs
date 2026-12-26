@@ -33,6 +33,11 @@ const SKIPPED_NEWLINE_TAGS: &[u8] = b"IHENDJWRrXxC";
 /// 명시적 dispatch case 가 없는 대문자 태그와 `#` 이다.
 const TAGGED_JSON_NEWLINE_TAGS: &[u8] = b"#BFKPQYZ";
 
+/// React 19.3.1 `parseModelString` 가 별도 case 로 처리하는 대문자 접두사.
+/// 이 가운데 `B`(Blob)·`D`(Date)·`E`(DEV eval) 는 16진 숫자와 겹치므로
+/// 일반 `$<id>` 참조보다 먼저 특수 값으로 분류해야 한다.
+const SPECIAL_UPPERCASE_PREFIXES: &[u8] = b"STQWBKZINDPEYH";
+
 /// 동시에 활성인 참조 해석 단계의 한도.
 ///
 /// 실제 fixture 의 참조 사슬은 두세 단계뿐이라 넉넉하고, 악의적인 사슬은
@@ -131,6 +136,10 @@ struct RowSet {
     /// 실제 React `T` 행에서 온 순수 텍스트 행. 이 행의 문자열은 참조로
     /// 재해석하지 않는다.
     text_rows: HashSet<u64>,
+    /// 기존 합성 fixture 처럼 `T` 행 내용 전체가 JSON 객체·배열이어서
+    /// 모델로도 읽은 행. 후보 찾기는 일반 모델 행을 먼저 보고, 이것들은
+    /// 일반 후보가 없을 때만 fallback 으로 본다.
+    legacy_text_rows: HashSet<u64>,
 }
 
 impl RowSet {
@@ -163,6 +172,7 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
         values: HashMap::new(),
         order: Vec::new(),
         text_rows: HashSet::new(),
+        legacy_text_rows: HashSet::new(),
     };
     let mut cursor = 0usize;
     while cursor < buffer.len() {
@@ -201,7 +211,6 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
 
         if LENGTH_PREFIXED_TAGS.contains(&tag) {
             let mut length = 0usize;
-            let mut has_length_digit = false;
             loop {
                 let Some(&byte) = buffer.get(cursor) else {
                     return Err(layout_error(format!(
@@ -217,7 +226,6 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
                         "Flight row {row_id:x} has a non-hex length byte 0x{byte:02x}"
                     )));
                 };
-                has_length_digit = true;
                 length = length
                     .checked_mul(16)
                     .and_then(|value| value.checked_add(usize::from(nibble)))
@@ -225,11 +233,6 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
                         layout_error(format!("Flight row {row_id:x} has a length overflow"))
                     })?;
                 cursor += 1;
-            }
-            if !has_length_digit {
-                return Err(layout_error(format!(
-                    "Flight row {row_id:x} has an empty length prefix"
-                )));
             }
             let payload_end = cursor.checked_add(length).ok_or_else(|| {
                 layout_error(format!("Flight row {row_id:x} has a length overflow"))
@@ -317,7 +320,11 @@ fn insert_model_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), Site
 /// 객체나 배열일 때만 기존 합성 fixture와 호환되도록 모델 행으로 읽는다.
 fn insert_text_row(rows: &mut RowSet, id: u64, text: &str) -> Result<(), SiteLayoutError> {
     match serde_json::from_str::<Value>(text) {
-        Ok(value @ (Value::Object(_) | Value::Array(_))) => insert_model_row(rows, id, value),
+        Ok(value @ (Value::Object(_) | Value::Array(_))) => {
+            insert_model_row(rows, id, value)?;
+            rows.legacy_text_rows.insert(id);
+            Ok(())
+        }
         _ => {
             insert_model_row(rows, id, Value::String(text.to_owned()))?;
             rows.text_rows.insert(id);
@@ -367,8 +374,36 @@ impl Resolver {
         &mut self,
         article_id: u64,
     ) -> Result<Vec<ValueId>, SiteLayoutError> {
-        let origins = self.article_object_origins();
         let requested = article_id.to_string();
+        let mut deferred_error = None;
+        let normal_origins = self.article_object_origins(false);
+        let candidates =
+            self.probe_article_ids(normal_origins, &requested, article_id, &mut deferred_error);
+        if !candidates.is_empty() {
+            return Ok(candidates);
+        }
+        // 합성 fixture 호환: JSON 처럼 보이는 T 텍스트는 실제 모델 행이
+        // 하나도 요청 Article 을 주지 않을 때만 후보로 본다. 정상 모델
+        // Article 이 있으면 그 옆의 T 텍스트가 모호성을 만들지 않는다.
+        let legacy_origins = self.article_object_origins(true);
+        let candidates =
+            self.probe_article_ids(legacy_origins, &requested, article_id, &mut deferred_error);
+        if !candidates.is_empty() {
+            return Ok(candidates);
+        }
+        if let Some(error) = deferred_error {
+            return Err(error);
+        }
+        Ok(Vec::new())
+    }
+
+    fn probe_article_ids(
+        &mut self,
+        origins: Vec<ValueId>,
+        requested: &str,
+        article_id: u64,
+        deferred_error: &mut Option<SiteLayoutError>,
+    ) -> Vec<ValueId> {
         let mut candidates = Vec::new();
         for origin in origins {
             let article_id_origin = origin.key("articleId");
@@ -376,31 +411,38 @@ impl Resolver {
                 Ok(value) if value == requested => candidates.push(origin),
                 Ok(_) => {}
                 Err(ResolveError::Cycle) => {
-                    return Err(layout_error(format!(
-                        "a reference cycle was found while resolving an articleId for Article {article_id}"
-                    )));
+                    if deferred_error.is_none() {
+                        *deferred_error = Some(layout_error(format!(
+                            "a reference cycle was found while resolving an articleId for Article {article_id}"
+                        )));
+                    }
                 }
                 Err(ResolveError::DepthExceeded) => {
-                    return Err(layout_error(format!(
-                        "the reference depth limit of {MAX_REFERENCE_DEPTH} was exceeded while resolving an articleId for Article {article_id}"
-                    )));
+                    if deferred_error.is_none() {
+                        *deferred_error = Some(layout_error(format!(
+                            "the reference depth limit of {MAX_REFERENCE_DEPTH} was exceeded while resolving an articleId for Article {article_id}"
+                        )));
+                    }
                 }
                 // 관계없는 객체의 articleId 가 풀리지 않거나 지원하지 않는
                 // 특수 값이면 후보가 아닐 뿐 오류가 아니다.
                 Err(_) => {}
             }
         }
-        Ok(candidates)
+        candidates
     }
 
     /// 모든 모델 행에서 `articleId` 키를 가진 객체 위치를 모은다.
     ///
     /// 같은 객체가 여러 참조로 보여도 raw JSON 안에는 한 위치만 있으므로
     /// 후보는 자연스럽게 한 번만 센다. 참조가 새 객체를 합성하지 않는다.
-    fn article_object_origins(&self) -> Vec<ValueId> {
+    fn article_object_origins(&self, legacy_text: bool) -> Vec<ValueId> {
         let mut origins = Vec::new();
         let mut path = Vec::new();
         for row_id in &self.rows.order {
+            if self.rows.legacy_text_rows.contains(row_id) != legacy_text {
+                continue;
+            }
             let Some(value) = self.rows.values.get(row_id) else {
                 continue;
             };
@@ -750,6 +792,12 @@ fn parse_model_string(value: &str) -> ModelString<'_> {
         }
     }
 
+    if let Some(first) = after_dollar.as_bytes().first() {
+        if SPECIAL_UPPERCASE_PREFIXES.contains(first) {
+            return ModelString::UnsupportedSpecial;
+        }
+    }
+
     let (id_part, path) = match after_dollar.split_once(':') {
         Some((id_part, path_part)) => (id_part, Some(path_part)),
         None => (after_dollar, None),
@@ -835,6 +883,17 @@ mod tests {
             parse_model_string("$Sreact.suspense"),
             ModelString::UnsupportedSpecial
         );
+        // B/D/E 는 React 특수 값(Blob/Date/DEV eval)이지 hex row 참조가 아니다.
+        assert_eq!(parse_model_string("$B1"), ModelString::UnsupportedSpecial);
+        assert_eq!(parse_model_string("$D1"), ModelString::UnsupportedSpecial);
+        assert_eq!(parse_model_string("$E1"), ModelString::UnsupportedSpecial);
+        assert_eq!(
+            parse_model_string("$C1"),
+            ModelString::Reference {
+                id: 0xC1,
+                path: Vec::new(),
+            }
+        );
         assert_eq!(parse_model_string("$L"), ModelString::Malformed);
         assert_eq!(parse_model_string("$@"), ModelString::Malformed);
         assert_eq!(
@@ -868,7 +927,6 @@ mod tests {
             b"1:Tff,abc",
             b"1:T1,\xff",
             b"1:T2,\xc3\x28",
-            b"1:T0,",
             b"1:T1,a\n2:null\n",
             b"1:{\"articleId\":",
             b"not-a-row",
@@ -892,6 +950,14 @@ mod tests {
         assert_eq!(
             rows.value_at(&ValueId::root(1)),
             Some(&Value::String("hello".to_string()))
+        );
+        assert!(!rows.legacy_text_rows.contains(&1));
+
+        // React 바이트 파서처럼 빈 길이 prefix 는 0바이트 T 행이다.
+        let rows = parse_rows(b"1:T,").expect("zero-byte T row");
+        assert_eq!(
+            rows.value_at(&ValueId::root(1)),
+            Some(&Value::String(String::new()))
         );
 
         // T 행의 텍스트는 `$` 로 시작해도 참조가 아니라 그대로 문자열이다.
@@ -917,5 +983,6 @@ mod tests {
             rows.value_at(&ValueId::root(1)),
             Some(Value::Object(map)) if map.contains_key("articleId")
         ));
+        assert!(rows.legacy_text_rows.contains(&1));
     }
 }

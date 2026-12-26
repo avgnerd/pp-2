@@ -621,6 +621,37 @@ async fn resolves_t_text_rows_as_strings_through_references() {
 }
 
 #[tokio::test]
+async fn prefers_a_model_article_over_json_looking_t_text() {
+    let article_id = 9_100_020;
+    let paths = ["/cdn/9100020/real.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let model_row = format!(
+            "1:{}\n",
+            serde_json::json!({
+                "articleId": article_id.to_string(),
+                "slides": [{"src": urls[0]}],
+            })
+        );
+        let fake_article = serde_json::json!({
+            "note": {
+                "articleId": article_id.to_string(),
+                "slides": [{"src": "https://cdn.example/from-t-text.webp"}],
+            }
+        })
+        .to_string();
+        let legacy_text_row = t_row(0x15, &fake_article);
+        viewer_document(&[FlightChunk::Text(&format!("{model_row}{legacy_text_row}"))])
+    })
+    .await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.total, Some(1));
+    assert_requested_slides(&harness, article_id, &paths);
+    assert_eq!(read_saved_files(&harness, &job)[0].1, slide_body(0));
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn counts_a_same_object_referenced_many_times_only_once() {
     let article_id = 9_100_004;
     let paths = ["/cdn/9100004/1.webp"];
@@ -1016,6 +1047,9 @@ async fn ignores_unresolved_and_cyclic_references_outside_the_required_fields() 
                 "3:[\"$3\"]\n",
                 "4:{{\"articleId\":\"$dead\",\"slides\":[]}}\n",
                 "5:{{\"articleId\":\"$${article_id}\",\"slides\":[]}}\n",
+                "6:{{\"articleId\":\"$7\",\"slides\":[]}}\n",
+                "7:\"$8\"\n",
+                "8:\"$7\"\n",
             ),
             article_id = article_id,
             url = serde_json::to_string(&urls[0]).expect("JSON Slide URL"),
