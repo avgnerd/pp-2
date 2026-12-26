@@ -1,3 +1,18 @@
+//! 앱 명령 ACL 매니페스트를 생성한다.
+//!
+//! 여기 나열한 명령마다 `allow-<kebab-command>` 권한이 자동 생성된다. 새 앱
+//! 명령을 추가하면 이 목록과 `capabilities/default.json`에 함께 넣어야 하며,
+//! 빠뜨리면 Tauri ACL이 그 명령을 거부한다.
 fn main() {
-    tauri_build::build()
+    let attributes =
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "submit_text",
+            "list_jobs",
+            "get_settings",
+            "update_settings",
+            "pick_download_root",
+            "get_clearance_status",
+            "open_clearance_window",
+        ]));
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

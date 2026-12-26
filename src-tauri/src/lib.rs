@@ -7,7 +7,10 @@
 //! created or validated at startup: a saved setting may point at a drive that
 //! is currently unavailable, and the app must still start.
 
+#[cfg(test)]
+mod acl_tests;
 mod clearance;
+mod clearance_state;
 mod commands;
 mod config;
 mod instance_lock;
@@ -16,17 +19,25 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hentaipaw_engine::{database_path, DownloaderEngine, EngineError, ReqwestSiteTransport};
-use tauri::{Emitter, Manager};
+use hentaipaw_engine::{
+    database_path, ClearanceProvider, DownloaderEngine, EngineError, ReqwestSiteTransport,
+    SiteOrigin, SiteTransport,
+};
+use tauri::{Emitter, EventTarget, Manager};
 
-use clearance::UnavailableClearanceProvider;
+use clearance::ClearanceCoordinator;
 use commands::AppState;
 use config::{AppConfig, ConfigInputs};
 use instance_lock::{InstanceLock, InstanceLockError};
-use window::build_main_window;
+use window::{
+    build_main_window, e2e_browser_args_from_env, E2E_CDP_PORT_CLEARANCE_ENV,
+    E2E_CDP_PORT_MAIN_ENV, MAIN_WINDOW_LABEL,
+};
 
 /// Exit code used when a second instance targets a data root that is already locked.
 pub const EXIT_ALREADY_RUNNING: i32 = 2;
+/// Download Job 스냅샷 이벤트. 메인 창에만 보낸다.
+pub(crate) const JOBS_CHANGED_EVENT: &str = "jobs-changed";
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -142,11 +153,13 @@ fn neutralize_webview2_user_data_folder() {
 
 fn start() -> Result<(), StartupError> {
     let config = AppConfig::resolve(&ConfigInputs::from_process())?;
+    let site_origin = SiteOrigin::from_url(config.engine_config.site_base_url())?;
     let transport = if config.loopback_only {
-        ReqwestSiteTransport::loopback_only()?
+        ReqwestSiteTransport::loopback_only(site_origin.clone())?
     } else {
-        ReqwestSiteTransport::new()?
+        ReqwestSiteTransport::new(site_origin.clone())?
     };
+    let transport = Arc::new(transport);
 
     // One data root, created before the lock file can live in it.
     ensure_dir(&config.data_root)?;
@@ -166,11 +179,29 @@ fn start() -> Result<(), StartupError> {
     // download root is deliberately not touched: a saved root may be on an
     // unavailable drive, and that must not stop the app from starting.
     ensure_dir(&config.webview_data_dir)?;
+
+    // 로컬 창 E2E용 CDP 인자는 loopback smoke 설정에서만 읽는다. 프로덕션에서는
+    // 환경변수가 있어도 무시되어 DevTools 포트가 열리지 않는다.
+    let main_browser_args = e2e_browser_args_from_env(config.loopback_only, E2E_CDP_PORT_MAIN_ENV);
+    let clearance_browser_args =
+        e2e_browser_args_from_env(config.loopback_only, E2E_CDP_PORT_CLEARANCE_ENV);
+
+    // 다운로드용 전송은 엔진과 인증 확인이 같은 인스턴스를 공유한다. 확인을
+    // 통과한 세션만 이 전송의 메모리 세션으로 교체된다.
+    let clearance = Arc::new(ClearanceCoordinator::new(
+        config.engine_config.site_base_url().clone(),
+        site_origin,
+        config.clearance_data_dir.clone(),
+        clearance_browser_args,
+        Arc::clone(&transport),
+    ));
+    let transport_dyn: Arc<dyn SiteTransport> = transport.clone();
+    let clearance_provider: Arc<dyn ClearanceProvider> = clearance.clone();
     let engine = tauri::async_runtime::block_on(DownloaderEngine::open(
         config.engine_config.clone(),
         config.data_root.clone(),
-        Arc::new(transport),
-        Arc::new(UnavailableClearanceProvider),
+        transport_dyn,
+        clearance_provider,
     ))
     .map_err(|error| StartupError::Storage {
         error,
@@ -185,7 +216,10 @@ fn start() -> Result<(), StartupError> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
+        .manage(Arc::clone(&clearance))
         .setup(move |app| {
+            // 이벤트 발행과 창 관리가 실행 중인 앱을 가리키도록 먼저 붙인다.
+            clearance.attach_app(app.handle().clone());
             let app_handle = app.handle().clone();
             // Subscribe synchronously: recovered jobs are already running, and
             // subscribing only when the bridge task is first polled could miss
@@ -194,7 +228,13 @@ fn start() -> Result<(), StartupError> {
             tauri::async_runtime::spawn(async move {
                 loop {
                     let snapshot = receiver.borrow_and_update().clone();
-                    if let Err(error) = app_handle.emit("jobs-changed", &snapshot) {
+                    // jobs-changed와 clearance-changed는 모두 메인 창에만 보낸다.
+                    // 인증 창에는 이벤트를 들을 capability가 없다.
+                    if let Err(error) = app_handle.emit_to(
+                        EventTarget::labeled(MAIN_WINDOW_LABEL),
+                        JOBS_CHANGED_EVENT,
+                        &snapshot,
+                    ) {
                         eprintln!("Failed to emit jobs-changed: {error}");
                     }
                     if receiver.changed().await.is_err() {
@@ -202,7 +242,9 @@ fn start() -> Result<(), StartupError> {
                     }
                 }
             });
-            if let Err(error) = build_main_window(app, &webview_data_dir) {
+            if let Err(error) =
+                build_main_window(app, &webview_data_dir, main_browser_args.as_deref())
+            {
                 return Err(
                     Box::new(StartupError::Window(error.to_string())) as Box<dyn std::error::Error>
                 );
@@ -214,7 +256,9 @@ fn start() -> Result<(), StartupError> {
             commands::list_jobs,
             commands::get_settings,
             commands::update_settings,
-            commands::pick_download_root
+            commands::pick_download_root,
+            commands::get_clearance_status,
+            commands::open_clearance_window
         ])
         .run(tauri::generate_context!())
         .map_err(|error| StartupError::Tauri(error.to_string()))

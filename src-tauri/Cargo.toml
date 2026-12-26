@@ -24,12 +24,16 @@ serde.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 url.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
+tauri = { version = "2.13", features = ["test"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
