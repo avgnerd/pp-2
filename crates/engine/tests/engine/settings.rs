@@ -6,7 +6,8 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    list_dir_sorted, submit_one_article, wait_for_terminal, DurableHarness, TestArticle,
+    TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Settings};
 
@@ -39,11 +40,11 @@ async fn submit_and_wait(
     harness: &DurableHarness,
     article_id: u64,
 ) -> hentaipaw_engine::DownloadJob {
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     wait_for_terminal(harness.engine(), &submitted.id).await
 }
 
@@ -567,11 +568,7 @@ async fn changing_the_download_root_only_affects_new_jobs() {
     publish_one_slide(&harness, first_id, "Started On Old Root");
     let first_path = format!("/articles/{first_id}");
     let gate = harness.site.hold_response(&first_path);
-    let first = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&first_path))
-        .await
-        .expect("submit first Article");
+    let first = submit_one_article(harness.engine(), &harness.site.url(&first_path)).await;
     wait_for_site_request(&harness, &first_path).await;
 
     let saved = harness
@@ -643,11 +640,11 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
     harness.site.publish(&article);
     let gate = harness.site.hold_response(&slide_paths[1]);
 
-    let old_job = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{old_job_id}")))
-        .await
-        .expect("submit the job that will be interrupted");
+    let old_job = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{old_job_id}")),
+    )
+    .await;
     let partial = wait_for_downloading_progress(harness.engine(), &old_job.id, 1, 3).await;
     assert_eq!(
         partial.output_folder.as_deref(),

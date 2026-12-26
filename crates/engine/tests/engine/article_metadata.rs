@@ -1,4 +1,6 @@
-use crate::support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP};
+use crate::support::{
+    submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP,
+};
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
 
 const MAPPED_LANGUAGES: &[(&str, &str)] = &[
@@ -44,11 +46,11 @@ async fn maps_native_and_english_language_names_to_bcp47_codes() {
         article.slide_urls = vec![harness.site.url(&slide_path)];
         harness.site.publish(&article);
 
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(
+            &harness.engine,
+            &harness.site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
         assert_eq!(job.status, JobStatus::Completed, "{label}: {:?}", job.error);
         let metadata = job.metadata.expect("metadata");
@@ -77,11 +79,11 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     article.language = Some("Klingon".to_string());
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     let unrecognized = job.metadata.expect("metadata").language;
@@ -109,11 +111,11 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     article.language = None;
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     assert_eq!(job.metadata.expect("metadata").language, Language::Missing);
@@ -141,11 +143,11 @@ async fn fails_explicitly_when_article_metadata_layout_is_missing() {
         TestArticle::new(article_id).viewer_html(),
     );
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);

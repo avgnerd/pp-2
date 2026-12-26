@@ -12,6 +12,7 @@ mod article;
 mod clearance;
 mod engine;
 mod error;
+mod intake;
 mod language;
 mod model;
 mod settings;
@@ -23,9 +24,11 @@ mod viewer;
 pub use clearance::{ClearanceOutcome, ClearanceProvider};
 pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
+pub use intake::{Listing, ListingKind};
 pub use model::{
-    ArticleMetadata, CompletedHistoryRecord, DownloadJob, EngineSnapshot, JobProgress, JobStatus,
-    Language, Settings, TagRef,
+    AddedJob, ArticleMetadata, CompletedHistoryRecord, DownloadJob, DuplicateArticle,
+    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, Settings, SubmissionResult,
+    TagRef,
 };
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,

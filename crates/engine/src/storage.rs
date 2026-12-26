@@ -598,15 +598,17 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
     })
 }
 
-/// Insert one queued Download Job and assign its restart-safe id from SQLite's
-/// AUTOINCREMENT sequence, which is never reused even if job rows are later
-/// deleted.
-pub(crate) fn insert_job(
-    conn: &mut Connection,
+/// Insert one Download Job row inside the caller's transaction (or directly on
+/// `conn` when no transaction is open) and assign its restart-safe id from
+/// SQLite's AUTOINCREMENT sequence, which is never reused even if job rows are
+/// later deleted.
+fn insert_job_row(
+    conn: &Connection,
     db_path: &Path,
     article_id: u64,
     source_url: &Url,
     download_root: &Path,
+    status: JobStatus,
 ) -> Result<(DownloadJob, PathBuf), EngineError> {
     let article_id_sql = i64::try_from(article_id).map_err(|_| {
         storage_error(format!(
@@ -615,45 +617,132 @@ pub(crate) fn insert_job(
         .with_path(db_path.to_string_lossy())
     })?;
     let download_root_sql = download_root.to_string_lossy().into_owned();
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| path_error(db_path, "begin saving a Download Job in", error))?;
-    transaction
-        .execute(
-            "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
-                               progress_total, metadata_json, output_folder, error_json,
-                               download_root)
-             VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4)",
-            rusqlite::params![
-                article_id_sql,
-                source_url.as_str(),
-                status_as_str(JobStatus::Queued),
-                download_root_sql
-            ],
-        )
-        .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
-    let sequence = transaction.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                           progress_total, metadata_json, output_folder, error_json,
+                           download_root)
+         VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4)",
+        rusqlite::params![
+            article_id_sql,
+            source_url.as_str(),
+            status_as_str(status),
+            download_root_sql
+        ],
+    )
+    .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
+    let sequence = conn.last_insert_rowid();
     let id = format!("job-{sequence}");
-    transaction
-        .execute(
-            "UPDATE jobs SET id = ?1 WHERE seq = ?2",
-            rusqlite::params![id, sequence],
-        )
-        .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
-    transaction
-        .commit()
-        .map_err(|error| path_error(db_path, "commit a Download Job to", error))?;
+    conn.execute(
+        "UPDATE jobs SET id = ?1 WHERE seq = ?2",
+        rusqlite::params![id, sequence],
+    )
+    .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
     let job = DownloadJob {
         id,
         article_id,
         source_url: source_url.clone(),
-        status: JobStatus::Queued,
+        status,
         progress: JobProgress::default(),
         metadata: None,
         output_folder: None,
         error: None,
     };
     Ok((job, download_root.to_path_buf()))
+}
+
+/// Test-only single-job insert wrapper; production submissions insert their
+/// whole batch through [`persist_submission_jobs`].
+#[cfg(test)]
+pub(crate) fn insert_job(
+    conn: &mut Connection,
+    db_path: &Path,
+    article_id: u64,
+    source_url: &Url,
+    download_root: &Path,
+) -> Result<(DownloadJob, PathBuf), EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving a Download Job in", error))?;
+    let created = insert_job_row(
+        &transaction,
+        db_path,
+        article_id,
+        source_url,
+        download_root,
+        JobStatus::Queued,
+    )?;
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit a Download Job to", error))?;
+    Ok(created)
+}
+
+/// One new Download Job to insert as part of a submission batch. Its initial
+/// status is decided in memory before the single batch transaction commits.
+pub(crate) struct NewJobSpec {
+    pub article_id: u64,
+    pub source_url: Url,
+    pub status: JobStatus,
+}
+
+/// Persist one whole `submit_text` batch in a single Immediate transaction:
+/// first move any already-queued jobs that just claimed freed slots to
+/// `resolving`, then insert every new job with its initial status.
+///
+/// If any row fails, the transaction rolls back every write: the caller can
+/// then publish nothing and report `storage_error`.
+pub(crate) fn persist_submission_jobs(
+    conn: &mut Connection,
+    db_path: &Path,
+    download_root: &Path,
+    claimed_existing: &[DownloadJob],
+    new_jobs: &[NewJobSpec],
+) -> Result<Vec<DownloadJob>, EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving a submission in", error))?;
+    for job in claimed_existing {
+        update_job_row(&transaction, db_path, job)?;
+    }
+    let mut created = Vec::with_capacity(new_jobs.len());
+    for spec in new_jobs {
+        let (job, _root) = insert_job_row(
+            &transaction,
+            db_path,
+            spec.article_id,
+            &spec.source_url,
+            download_root,
+            spec.status,
+        )?;
+        created.push(job);
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit a submission to", error))?;
+    Ok(created)
+}
+
+/// Persist jobs that were just claimed from the recovered queue. Recovery
+/// claims at most the free slots; if the write fails the engine falls back to
+/// an in-memory claim so recovery never stalls.
+pub(crate) fn persist_claimed_jobs(
+    conn: &mut Connection,
+    db_path: &Path,
+    claimed: &[DownloadJob],
+) -> Result<(), EngineError> {
+    if claimed.is_empty() {
+        return Ok(());
+    }
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving claimed Download Jobs in", error))?;
+    for job in claimed {
+        update_job_row(&transaction, db_path, job)?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit claimed Download Jobs to", error))?;
+    Ok(())
 }
 
 /// Persist every mutable field of a Download Job. `download_root` is immutable
@@ -751,10 +840,10 @@ pub(crate) fn save_download_root(
     Ok(())
 }
 
-/// Mark `job` completed and upsert its Completed History record in a single
-/// transaction. If either write fails, neither is committed.
-pub(crate) fn complete_job_with_history(
-    conn: &mut Connection,
+/// Mark `job` completed and upsert its Completed History record inside the
+/// caller's transaction. If either write fails, the caller rolls both back.
+fn write_completed_job_and_history(
+    conn: &Connection,
     db_path: &Path,
     job: &DownloadJob,
     completed_at: OffsetDateTime,
@@ -803,13 +892,9 @@ pub(crate) fn complete_job_with_history(
             .with_path(db_path.to_string_lossy())
         })?;
 
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| path_error(db_path, "begin saving the completion of", error))?;
-    update_job_row(&transaction, db_path, job)?;
-    transaction
-        .execute(
-            "INSERT INTO completed_history
+    update_job_row(conn, db_path, job)?;
+    conn.execute(
+        "INSERT INTO completed_history
                  (article_id, title, source_url, output_folder, slide_count, completed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(article_id) DO UPDATE SET
@@ -818,16 +903,59 @@ pub(crate) fn complete_job_with_history(
                  output_folder = excluded.output_folder,
                  slide_count = excluded.slide_count,
                  completed_at = excluded.completed_at",
-            rusqlite::params![
-                article_id_sql,
-                title,
-                job.source_url.as_str(),
-                output_folder_sql,
-                i64::from(slide_count),
-                completed_at_sql
-            ],
-        )
-        .map_err(|error| path_error(db_path, "save Completed History in", error))?;
+        rusqlite::params![
+            article_id_sql,
+            title,
+            job.source_url.as_str(),
+            output_folder_sql,
+            i64::from(slide_count),
+            completed_at_sql
+        ],
+    )
+    .map_err(|error| path_error(db_path, "save Completed History in", error))?;
+    Ok(())
+}
+
+/// Persist a Download Job ending and every waiting job that claimed the freed
+/// slot in one Immediate transaction. A successful ending writes both the job
+/// row and its Completed History record; a failed ending writes only the job.
+/// Any failure rolls back both the terminal row and all claims.
+pub(crate) fn persist_job_ending(
+    conn: &mut Connection,
+    db_path: &Path,
+    ending: &DownloadJob,
+    claimed: &[DownloadJob],
+    completed_at: OffsetDateTime,
+) -> Result<(), EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving the completion of", error))?;
+    if ending.status == JobStatus::Completed {
+        write_completed_job_and_history(&transaction, db_path, ending, completed_at)?;
+    } else {
+        update_job_row(&transaction, db_path, ending)?;
+    }
+    for job in claimed {
+        update_job_row(&transaction, db_path, job)?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit the completion of", error))?;
+    Ok(())
+}
+
+/// Test-only single-transaction completion wrapper.
+#[cfg(test)]
+pub(crate) fn complete_job_with_history(
+    conn: &mut Connection,
+    db_path: &Path,
+    job: &DownloadJob,
+    completed_at: OffsetDateTime,
+) -> Result<(), EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin saving the completion of", error))?;
+    write_completed_job_and_history(&transaction, db_path, job, completed_at)?;
     transaction
         .commit()
         .map_err(|error| path_error(db_path, "commit the completion of", error))?;

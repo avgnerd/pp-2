@@ -1,7 +1,8 @@
 @import "tailwindcss" source(none);
 @source "./**/*.tsx";
 
-/* Design tokens: docs/ux/main-window.md, section 6. */
+/* Design tokens: docs/ux/main-window.md, section 6, with the additions of
+   docs/ux/url-intake.md, section 4. */
 :root {
   color-scheme: light dark;
 
@@ -25,9 +26,12 @@
   --status-active-text: #004b91;
   --status-done-bg: #e6f4ea;
   --status-done-text: #136535;
+  --status-warn-bg: #fef4e2;
+  --status-warn-text: #8a4b00;
   --status-failed-bg: #fdecec;
   --status-failed-text: #b42318;
   --status-failed-border: #d92d20;
+  --drop-scrim: rgba(243, 244, 246, 0.88);
   --disabled-bg: #e5e7eb;
   --disabled-text: #5b6472;
 
@@ -59,9 +63,12 @@
     --status-active-text: #93c5fd;
     --status-done-bg: #163024;
     --status-done-text: #6ee7a8;
+    --status-warn-bg: #382914;
+    --status-warn-text: #fcd34d;
     --status-failed-bg: #3b1b1e;
     --status-failed-text: #fca5a5;
     --status-failed-border: #f87171;
+    --drop-scrim: rgba(24, 26, 31, 0.88);
     --disabled-bg: #2b303a;
     --disabled-text: #949eae;
   }
@@ -94,9 +101,12 @@
   --color-active-text: var(--status-active-text);
   --color-done: var(--status-done-bg);
   --color-done-text: var(--status-done-text);
+  --color-warn: var(--status-warn-bg);
+  --color-warn-text: var(--status-warn-text);
   --color-failed: var(--status-failed-bg);
   --color-failed-text: var(--status-failed-text);
   --color-failed-border: var(--status-failed-border);
+  --color-drop-scrim: var(--drop-scrim);
   --color-disabled: var(--disabled-bg);
   --color-disabled-text: var(--disabled-text);
 
@@ -266,11 +276,29 @@
   :root {
     --focus-ring: Highlight;
   }
-  input,
+  textarea,
   button,
   .pill,
   .progress {
     border: 1px solid ButtonText;
+  }
+  textarea[aria-invalid='true'] {
+    border-width: 2px;
+  }
+  .summary {
+    border: 1px solid CanvasText;
+  }
+  .drop-overlay {
+    background: Canvas;
+  }
+  .drop-frame {
+    border-color: Highlight;
+  }
+  .drop-frame.unsupported {
+    border-color: CanvasText;
+  }
+  .drop-card {
+    border-color: CanvasText;
   }
   .callout {
     padding-left: 10px;

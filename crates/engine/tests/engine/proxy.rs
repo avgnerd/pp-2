@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::support::{
-    wait_for_terminal, ProxyRecorder, TestArticle, TestClearanceProvider, TestResponse, TestSite,
-    VALID_WEBP,
+    submit_one_article, wait_for_terminal, ProxyRecorder, TestArticle, TestClearanceProvider,
+    TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
     ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, Url,
@@ -71,10 +71,7 @@ async fn run_child_download(case: &str) {
     let article_url = site_base
         .join(&format!("articles/{article_id}"))
         .expect("valid child Article URL");
-    let submitted = engine
-        .submit_article_url(article_url.as_str())
-        .await
-        .expect("submit child Article URL");
+    let submitted = submit_one_article(&engine, article_url.as_str()).await;
     let job = tokio::time::timeout(
         Duration::from_secs(15),
         wait_for_terminal(&engine, &submitted.id),

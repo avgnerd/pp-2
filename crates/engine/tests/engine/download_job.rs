@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use crate::support::{
     collect_states_until_terminal, collect_states_until_terminal_with, list_dir_sorted,
-    viewer_html_with_payload, wait_for_terminal, EngineHarness, RawBodyServer, TestArticle,
-    TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    submit_one_article, viewer_html_with_payload, wait_for_terminal, EngineHarness, RawBodyServer,
+    TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef};
 use serde_json::json;
@@ -47,11 +47,7 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     site.publish(&article);
 
     let rx = harness.engine.subscribe();
-    let submitted = harness
-        .engine
-        .submit_article_url(&site.url("/articles/9000001"))
-        .await
-        .expect("submit one Article URL");
+    let submitted = submit_one_article(&harness.engine, &site.url("/articles/9000001")).await;
     assert_eq!(submitted.article_id, 9000001);
     assert_eq!(submitted.source_url.as_str(), site.url("/articles/9000001"));
 
@@ -234,11 +230,11 @@ async fn progress_gate_release_works_before_or_after_the_request_arrives() {
         if release_before_request {
             gate.take().expect("gate handle").release();
         }
-        let submitted = harness
-            .engine
-            .submit_article_url(&site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(
+            &harness.engine,
+            &site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         if !release_before_request {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
@@ -287,11 +283,7 @@ async fn expands_slide_filename_padding_for_a_thousand_slides() {
     }
     site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&site.url("/articles/9001000"))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(&harness.engine, &site.url("/articles/9001000")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -329,11 +321,7 @@ async fn keeps_three_digit_padding_below_one_thousand_slides() {
     }
     site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&site.url("/articles/9000999"))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(&harness.engine, &site.url("/articles/9000999")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -367,11 +355,11 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
         };
         harness.site.challenge_path_next(&challenged_path, 1);
 
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(
+            &harness.engine,
+            &harness.site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(
@@ -429,11 +417,7 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
         let article_path = format!("/articles/{article_id}");
         harness.site.challenge_path_next(&article_path, 1);
 
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&article_path))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(job.status, JobStatus::Failed);
@@ -481,11 +465,11 @@ async fn honors_absolute_slide_urls_on_another_origin() {
     article.slide_urls = vec![slide_url];
     harness.site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -508,11 +492,8 @@ async fn honors_absolute_slide_urls_on_another_origin() {
 #[tokio::test]
 async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearance() {
     let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url("/articles/9999999"))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url("/articles/9999999")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.expect("explicit job failure");
@@ -534,11 +515,8 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
     harness
         .site
         .serve("/articles/9999998", TestResponse::status(403));
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url("/articles/9999998"))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url("/articles/9999998")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.expect("explicit job failure");
@@ -572,11 +550,11 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     harness.site.publish(&article);
 
     let rx = harness.engine.subscribe();
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let (job, seen) = collect_states_until_terminal(rx, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -631,11 +609,11 @@ async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
             &format!("/viewer?articleId={article_id}&page=1"),
             viewer_html,
         );
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(
+            &harness.engine,
+            &harness.site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(job.status, JobStatus::Failed, "{label}");
@@ -671,70 +649,14 @@ async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
 }
 
 #[tokio::test]
-async fn rejects_input_that_is_not_one_article_url() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness.site.base_url().clone();
-    let cases = [
-        String::new(),
-        "   ".to_string(),
-        "not a url".to_string(),
-        format!("{base}viewer?articleId=9000001&page=1"),
-        "https://example.com/articles/9000001".to_string(),
-        format!("{base}articles/9000001\n{base}articles/9000002"),
-        format!("{base}articles/not-a-number"),
-        format!("{base}tags/123"),
-        format!("{base}articles/0"),
-    ];
-
-    for case in &cases {
-        let result = harness.engine.submit_article_url(case).await;
-        assert!(result.is_err(), "should reject input {case:?}");
-        let error = result.expect_err("rejected input");
-        assert_eq!(error.code, ErrorCode::InvalidArticleUrl, "input {case:?}");
-        assert_eq!(error.status, None, "input {case:?}");
-        assert_eq!(error.path, None, "input {case:?}");
-        assert_eq!(error.retry_after_seconds, None, "input {case:?}");
-        assert_eq!(error.slide_index, None, "input {case:?}");
-        let message = error.message;
-        assert!(
-            message.to_lowercase().contains("article"),
-            "rejection of {case:?} should mention the Article URL: {message}"
-        );
-    }
-    assert!(
-        harness.engine.snapshot().jobs.is_empty(),
-        "rejected input must not create a Download Job"
-    );
-    assert!(
-        harness.site.request_paths().is_empty(),
-        "rejected input must not touch the network"
-    );
-
-    let rejected = harness
-        .engine
-        .submit_article_url("not a url")
-        .await
-        .expect_err("rejected input");
-    let json = serde_json::to_value(&rejected).expect("serialize rejection error");
-    assert_eq!(
-        json,
-        json!({"code": "invalid_article_url", "message": rejected.message}),
-        "a rejected submit_article_url must serialize as a structured error with no detail fields"
-    );
-}
-
-#[tokio::test]
 async fn reports_rate_limits_with_status_and_retry_after_fields() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     harness.site.serve(
         "/articles/9999997",
         TestResponse::status(429).with_header("retry-after", "7"),
     );
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url("/articles/9999997"))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url("/articles/9999997")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -780,11 +702,11 @@ async fn reports_io_errors_with_the_failing_path() {
     std::fs::create_dir_all(harness.download_root()).expect("create download root");
     std::fs::write(&folder, b"not a directory").expect("create blocking file");
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -809,11 +731,11 @@ async fn reports_slide_layout_errors_with_the_slide_index() {
     article.slide_urls = vec![good, no_extension];
     harness.site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -843,11 +765,8 @@ async fn reports_unexpected_content_for_non_utf8_documents() {
         "/articles/9999996",
         TestResponse::bytes(vec![0xff, 0xfe, 0xfd]),
     );
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url("/articles/9999996"))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url("/articles/9999996")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -873,11 +792,11 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
     harness.site.publish(&article);
     harness.site.challenge_path_next(&slide_path, 2);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -931,11 +850,11 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
     let mut rx = harness.engine.subscribe();
     for job_index in 0..JOB_COUNT {
         let article_id = 9_900_000 + job_index;
-        let job = harness
-            .engine
-            .submit_article_url(&site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit one Article URL");
+        let job = submit_one_article(
+            &harness.engine,
+            &site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         submitted_jobs.push(job.id);
     }
 
@@ -1018,11 +937,11 @@ async fn accepts_slides_with_webp_jpeg_png_gif_or_avif_signatures() {
     }
     harness.site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -1113,11 +1032,11 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
         }
         harness.site.publish(&article);
 
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(
+            &harness.engine,
+            &harness.site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(job.status, JobStatus::Failed, "{label}");
@@ -1193,11 +1112,11 @@ async fn documents_require_status_200_ok() {
             .site
             .serve(&document_path, TestResponse::status(status));
 
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(
+            &harness.engine,
+            &harness.site.url(&format!("/articles/{article_id}")),
+        )
+        .await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(job.status, JobStatus::Failed, "{label}");
@@ -1239,11 +1158,11 @@ async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
     article.slide_urls = vec![stalled.url(&format!("/cdn/{article_id}/1.webp"))];
     harness.site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_terminal(&harness.engine, &submitted.id),
@@ -1286,11 +1205,11 @@ async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
     harness.site.publish(&article);
 
     let started = std::time::Instant::now();
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_terminal(&harness.engine, &submitted.id),
@@ -1326,11 +1245,7 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
             &path,
             TestResponse::status(403).with_header("cf-mitigated", value),
         );
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&path))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(&harness.engine, &harness.site.url(&path)).await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(job.status, JobStatus::Failed, "{value:?}");
@@ -1365,11 +1280,7 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
         &path,
         TestResponse::status(403).with_header("cf-mitigated", "  ChAlLeNgE  "),
     );
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&path))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(&harness.engine, &harness.site.url(&path)).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -1423,11 +1334,7 @@ async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
             .site
             .serve_html(&target_path, article.article_html());
 
-        let submitted = harness
-            .engine
-            .submit_article_url(&harness.site.url(&article_path))
-            .await
-            .expect("submit Article URL");
+        let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
         let job = tokio::time::timeout(
             Duration::from_secs(5),
             wait_for_terminal(&harness.engine, &submitted.id),
@@ -1469,11 +1376,11 @@ async fn loopback_override_allows_loopback_slides_on_another_port() {
     article.slide_urls = vec![slides_site.url(&slide_path)];
     harness.site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -1497,11 +1404,7 @@ async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
     article.slide_urls = vec![format!("http://outside.invalid/cdn/{article_id}/1.webp")];
     harness.site.publish(&article);
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&article_path))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
     let job = tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_terminal(&harness.engine, &submitted.id),
@@ -1550,11 +1453,7 @@ async fn loopback_override_refuses_a_redirect_hop_to_a_non_loopback_host() {
         TestResponse::status(302).with_header("location", "http://redirect.invalid/landing"),
     );
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&first_hop))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(&harness.engine, &harness.site.url(&first_hop)).await;
     let job = tokio::time::timeout(
         Duration::from_secs(5),
         wait_for_terminal(&harness.engine, &submitted.id),
@@ -1634,11 +1533,8 @@ async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
     let article_id = 9_170_004;
     let setup = mount_redirected_article(&harness, article_id, None).await;
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&setup.article_path))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url(&setup.article_path)).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -1658,11 +1554,8 @@ async fn normal_mode_follows_redirects_to_another_origin() {
     let article_id = 9_170_005;
     let setup = mount_redirected_article(&harness, article_id, None).await;
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&setup.article_path))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url(&setup.article_path)).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -1682,11 +1575,8 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
     let article_id = 9_180_001;
     let setup = mount_redirected_article(&harness, article_id, Some("img/cover.webp")).await;
 
-    let submitted = harness
-        .engine
-        .submit_article_url(&harness.site.url(&setup.article_path))
-        .await
-        .expect("submit Article URL");
+    let submitted =
+        submit_one_article(&harness.engine, &harness.site.url(&setup.article_path)).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
@@ -1700,7 +1590,7 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
 }
 
 #[tokio::test]
-async fn rejects_article_ids_above_the_javascript_safe_integer_boundary() {
+async fn ignores_article_ids_above_the_javascript_safe_integer_boundary() {
     const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let slide_path = format!("/cdn/{MAX_SAFE_INTEGER}/1.webp");
@@ -1713,11 +1603,12 @@ async fn rejects_article_ids_above_the_javascript_safe_integer_boundary() {
 
     let accepted = harness
         .engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{MAX_SAFE_INTEGER}")))
+        .submit_text(&harness.site.url(&format!("/articles/{MAX_SAFE_INTEGER}")))
         .await
         .expect("the largest JavaScript-safe integer Article ID must be accepted");
-    assert_eq!(accepted.article_id, MAX_SAFE_INTEGER);
-    let job = wait_for_terminal(&harness.engine, &accepted.id).await;
+    assert_eq!(accepted.added.len(), 1);
+    assert_eq!(accepted.added[0].article_id, MAX_SAFE_INTEGER);
+    let job = wait_for_terminal(&harness.engine, &accepted.added[0].job_id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     let metadata = job.metadata.as_ref().expect("metadata");
     assert_eq!(metadata.article_id, MAX_SAFE_INTEGER);
@@ -1729,19 +1620,20 @@ async fn rejects_article_ids_above_the_javascript_safe_integer_boundary() {
 
     let rejected_ids = [MAX_SAFE_INTEGER + 1, u64::MAX];
     for rejected in rejected_ids {
-        let error = harness
+        let result = harness
             .engine
-            .submit_article_url(&harness.site.url(&format!("/articles/{rejected}")))
+            .submit_text(&harness.site.url(&format!("/articles/{rejected}")))
             .await
-            .expect_err("Article IDs above the JavaScript-safe range must be rejected");
-        assert_eq!(error.code, ErrorCode::InvalidArticleUrl, "{rejected}");
-        assert_eq!(error.status, None, "{rejected}");
-        assert_eq!(error.slide_index, None, "{rejected}");
+            .expect("out-of-range Article IDs are ignored, not an error");
+        assert!(result.added.is_empty(), "{rejected}");
+        assert!(result.duplicates.is_empty(), "{rejected}");
+        assert!(result.listings.is_empty(), "{rejected}");
+        assert_eq!(result.snapshot.jobs.len(), 1, "{rejected}");
     }
     assert_eq!(
         harness.engine.snapshot().jobs.len(),
         1,
-        "rejected IDs must not create Download Jobs"
+        "out-of-range IDs must not create Download Jobs"
     );
     let expected_article_path = format!("/articles/{MAX_SAFE_INTEGER}");
     assert_eq!(

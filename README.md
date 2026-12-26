@@ -1,11 +1,15 @@
 # HentaiPaw Downloader
 
 Windows desktop downloader for `hentaipaw.com` **Articles** — Rust + Tauri v2,
-with a React/TypeScript/Tailwind UI. One `/articles/{id}` URL becomes one
-**Download Job**, which resolves its **Article** metadata and **Slide Sequence**
-and saves every **Slide** byte-for-byte into a folder. The **Download Job**
-list, user Settings and **Completed History** persist in SQLite under the data
-root across restarts.
+with a React/TypeScript/Tailwind UI. The engine accepts arbitrary text through
+`submit_text`: it extracts every **Article** and **Listing** URL, maps
+`/viewer?articleId={id}` to the same Article as `/articles/{id}`, deduplicates
+Articles within the submission and against the active queue, recognizes Listing
+URLs without fetching them yet, and keeps at most two Download Jobs active at
+once. Each Download Job resolves its **Article** metadata and **Slide
+Sequence** and saves every **Slide** byte-for-byte into a folder. The
+**Download Job** list, user Settings and **Completed History** persist in
+SQLite under the data root across restarts.
 
 Domain terms are defined in [`GLOSSARY.md`](GLOSSARY.md); transport governance is
 in [`docs/adr/0002-evidence-gated-site-transport.md`](docs/adr/0002-evidence-gated-site-transport.md).
@@ -62,7 +66,8 @@ npm run tauri build
 
 `cargo test --workspace` and other Rust builds of `src-tauri` embed
 `build.frontendDist` (`../dist`) at compile time, so `dist/` must exist. The
-frontend build (`npm run build`) creates it in the merged branch.
+frontend build (`npm run build`) creates it; `npm run tauri build` also runs it
+as `beforeBuildCommand`.
 
 ### Local backend-only build (no frontend)
 
@@ -180,7 +185,13 @@ locked data root.
   `update_settings` accepts it.
 - **Window** (constructed in Rust, `src-tauri/src/window.rs`): inner size
   860×620, minimum 560×440, `data_directory` under the resolved data root, and
-  `disable_drag_drop_handler()` so HTML5 drops work later.
+  `disable_drag_drop_handler()`. That builder call is the Rust equivalent of
+  `dragDropEnabled: false` (Tauri's window config maps the flag to the same
+  builder method). On Windows wry otherwise registers an OLE drop target for
+  the HWND and consumes external browser drags, so HTML5 drop events never
+  reach the page. With Tauri's handler disabled, Chrome/Edge link and text
+  drops arrive as HTML5 drop events for the frontend to handle; native Tauri
+  file-drop events are disabled as a consequence.
 - **Single instance**: an exclusive share-mode-0 open of
   `<data root>\.instance.lock`; the OS releases it on process exit. A second
   instance on the same data root exits with code `2` before opening a WebView.
@@ -190,14 +201,39 @@ locked data root.
 The engine is Tauri-independent; `src-tauri/src/commands.rs` exposes only:
 
 - `list_jobs()` → `EngineSnapshot` (infallible)
-- `submit_article_url({ input: string })` → `EngineSnapshot`; rejects with an
-  `EngineError` object
+- `submit_text({ input: string })` → `SubmissionResult`; rejects with an
+  `EngineError` object only when the engine itself fails
 - `get_settings()` → `Settings` (infallible)
 - `update_settings({ settings: Settings })` → the saved `Settings`; rejects with
   an `EngineError` object
 - `pick_download_root()` → selected path string, or `null` when cancelled; opens
-  the native folder picker and never saves anything
+  the native folder picker titled `저장 폴더 선택` and never saves anything
 - event `jobs-changed` → `EngineSnapshot`
+
+`SubmissionResult = { snapshot: EngineSnapshot, added: { jobId, articleId }[],
+duplicates: { articleId, reason: 'repeated_in_submission' | 'already_active' }[],
+listings: { kind, url }[] }`, where `kind` is one of `artist`, `tag`, `parody`,
+`group`, `character`, `category`, `search`, `rank` or `home`.
+
+Text without a usable URL is a normal result with three empty lists, never a
+rejection. New Articles become Download Jobs in order of first appearance and
+are published in one snapshot. A submission that changes the queue is one
+SQLite transaction and one published snapshot: every new Download Job is stored
+or none is, and the call rejects with `storage_error` without publishing
+anything. Its duplicate check, inserts, slot claims and publication use the
+same serialization as job endings, so they cannot interleave with another
+submission or a job ending. An Article that already appeared in the same
+text is `repeated_in_submission`; one with a queued, resolving or downloading
+job is `already_active` (this reason wins, and there is at most one duplicate
+entry per Article id). Completed or failed jobs do not block a new job;
+Completed History checks belong to #12. Listing URLs are only reported, create
+no jobs, are deduplicated by normalized URL in order of appearance, and keep
+their query parameters in their original order. `/viewer?articleId={digits}`
+(with or without `page`, in any parameter order) and `/articles/{digits}` are
+the same Article; both create a job whose `sourceUrl` is the canonical
+`/articles/{id}` URL. At most two Download Jobs are active (`resolving` or
+`downloading`); further new jobs stay `queued` in submission order and start as
+slots free.
 
 `EngineSnapshot = { revision: number, jobs: DownloadJob[] }`; snapshots are
 complete, ordered, append-only views. `revision` is process-lifetime monotonic.
@@ -258,16 +294,58 @@ completion updates it.
   - `completed_history(article_id INTEGER PRIMARY KEY, title TEXT, source_url
     TEXT, output_folder TEXT, slide_count INTEGER, completed_at TEXT)` — no
     foreign key to `jobs`; files are never checked.
-- **Durable state is committed before the snapshot is published**, so the UI
-  never shows a job, setting or completion that a crash could lose. Per-Slide
-  progress updates are the deliberate exception: they are memory-only, so an
-  interrupted job restarts at zero (ticket #6 owns resumable partial
-  downloads); a terminal job keeps the aggregate `progress` committed with its
-  final status.
+- **Write serialization and publication order**: every durable mutation takes
+  the single SQLite connection mutex first and the engine state mutex second,
+  commits its transaction, updates memory and then publishes one snapshot
+  before releasing either lock. No path takes the state mutex before the
+  database mutex. Submission duplicate checks, inserts, slot claims and
+  publication and job endings all use that order, so they cannot interleave
+  with each other. Per-Slide progress is a state-only memory update; it never
+  changes statuses, claim state or active slots.
+- **Submission transaction**: one `submit_text` call that changes the queue
+  opens one Immediate transaction, moves any already-queued jobs that claim a
+  free slot to `resolving`, inserts every new job with its initial `resolving`
+  or `queued` status, commits, then publishes one snapshot and starts the
+  claimed jobs. If any write fails the whole batch rolls back, the call
+  rejects with `storage_error`, and no snapshot or worker is produced.
+- **Job endings and slots**: when a job completes or fails, its terminal state
+  (plus the Completed History record only for a successful ending) and the
+  rows of every waiting job that claims the freed slot are committed in one
+  transaction before one snapshot is published. Active jobs never exceed two.
+  Claiming also skips a queued job while another active job exists for the
+  same Article, so recovering an unpersisted terminal row can never start two
+  jobs for one Article together.
+- **Durable state is committed before the snapshot is published**, so in the
+  normal path the UI never shows a job, setting or completion that a crash
+  could lose. Per-Slide progress updates are the deliberate exception: they are
+  memory-only, so an interrupted job restarts at zero (ticket #6 owns
+  resumable partial downloads); a terminal job keeps the aggregate `progress`
+  committed with its final status.
+- **When a final database write fails**: a rejected Completed + History write
+  becomes a persisted `failed` job (`storage_error`), and its slot is still
+  freed and claimed. If only a claim row is rejected, the terminal state is
+  committed on its own and the claim continues from memory. If even the
+  terminal row cannot be written, the engine publishes the terminal state and
+  the next claims from memory so the queue never stalls; SQLite keeps the last
+  committed nonterminal row, which is recovered on the next start.
 - **Recovery**: jobs that were `queued`, `resolving` or `downloading` on the
-  previous run are reset to `queued` with zero progress (metadata and the
-  captured output folder are kept) and started automatically. Terminal jobs are
-  restored unchanged. Completed and failed jobs never restart.
+  previous run are reset to `queued` with zero progress in one transaction
+  (metadata and the captured output folder are kept); the initial snapshot
+  shows them all queued. An automatic startup pass then claims at most the
+  first two in original order in one transaction, publishes that claim
+  snapshot and starts only those workers; the rest stay queued and start as
+  slots free. Terminal jobs are restored unchanged and never restart. Every
+  unfinished recovered job (queued, resolving or downloading) counts as active
+  for `already_active`; completed or failed jobs do not block adding the same
+  Article again.
+- **Shutdown**: stops accepting submissions and Settings changes. The request
+  is signalled before waiting for in-flight work, so a job ending that is
+  still in flight may commit its terminal state but does not launch waiting
+  jobs (any claim it made before the request is left unfinished for the next
+  start); in-flight submissions finish creating and registering their workers.
+  After those lifecycle readers finish, active workers are aborted and
+  blocking database work drains. Every unfinished job remains nonterminal in
+  SQLite and is recoverable on the next start.
 - **Settings**: saving really uses the folder — a missing folder is created, a
   small probe file is written, synced and removed. A rejected value or a failed
   database write leaves the previous setting untouched.
@@ -277,12 +355,19 @@ completion updates it.
 
 ## Current limits
 
-Not implemented yet: viewer-URL/intake normalization and deduplication, the full
-multi-chunk Flight decoder, retries / connection budgets / automatic clearance
-holds, the interactive verification window (production `ClearanceProvider`
-reports `Unavailable`), staging, CRC and full image-format validation (the
-walking skeleton only checks the leading signature), `.cbz`, Metadata Sidecars,
-naming templates, Listings, pause/cancel/open-folder, and the system tray.
+Implemented: messy-text extraction and look-alike rejection, viewer-URL
+normalization, Article deduplication within a submission and against the active
+queue, Listing classification with query preservation, the fixed two-active-job
+scheduler, SQLite persistence, Settings, Completed History, and atomic
+submission/ending transactions with the recovery and shutdown rules above.
+
+Not implemented yet: Completed History duplicate checks (#12), Listing
+collection, configurable scheduling (#15), the full multi-chunk Flight
+decoder, retries / connection budgets / automatic clearance holds, the
+interactive verification window (production `ClearanceProvider` reports
+`Unavailable`), staging, CRC and full image-format validation (the walking
+skeleton only checks the leading signature), `.cbz`, Metadata Sidecars, naming
+templates, pause/cancel/open-folder, and the system tray.
 
 Downloads write directly to `<captured download root>\<articleId>\NNN.ext`; a
 failed or interrupted job can leave partial files, and re-submitting the same

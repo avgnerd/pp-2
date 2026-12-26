@@ -5,8 +5,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::support::{
-    collect_states_until_terminal, list_dir_sorted, wait_for_terminal, DurableHarness, TestArticle,
-    TestResponse, VALID_WEBP,
+    collect_states_until_terminal, list_dir_sorted, submit_one_article, wait_for_terminal,
+    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus};
 
@@ -27,11 +27,11 @@ async fn submit_and_wait(
     harness: &DurableHarness,
     article_id: u64,
 ) -> hentaipaw_engine::DownloadJob {
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     wait_for_terminal(harness.engine(), &submitted.id).await
 }
 
@@ -288,11 +288,11 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
     }
 
     let receiver = harness.engine().subscribe();
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
 
     assert_eq!(

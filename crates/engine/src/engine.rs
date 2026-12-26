@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,12 +10,16 @@ use url::Url;
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
+use crate::intake::{extract_intake, Listing};
 use crate::model::{
-    CompletedHistoryRecord, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Settings,
+    AddedJob, CompletedHistoryRecord, DownloadJob, DuplicateArticle, DuplicateReason,
+    EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
 };
 use crate::storage::{self, Database, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
+
+const MAX_ACTIVE_JOBS: usize = 2;
 
 /// Configuration injected into [`DownloaderEngine`].
 ///
@@ -113,6 +117,10 @@ struct Inner {
     /// aborted.
     db_ops: Arc<ActiveDbOps>,
     handles: AtomicUsize,
+    /// Set as soon as `shutdown()` is called, before it waits for in-flight
+    /// lifecycle readers, so scheduler-driven claims and spawns stop promptly.
+    /// `shutting_down` is set later under the lifecycle write gate.
+    shutdown_requested: AtomicBool,
     shutting_down: AtomicBool,
 }
 
@@ -216,11 +224,9 @@ impl DownloaderEngine {
             .await
             .map_err(|error| join_error(&database_path, error))??
         };
-        let queued_ids = loaded_jobs
+        let has_queued = loaded_jobs
             .iter()
-            .filter(|job| job.status == JobStatus::Queued)
-            .map(|job| job.id.clone())
-            .collect::<Vec<_>>();
+            .any(|job| job.status == JobStatus::Queued);
         let (snapshot_tx, _initial_receiver) = watch::channel(EngineSnapshot {
             revision: 0,
             jobs: loaded_jobs.clone(),
@@ -241,11 +247,12 @@ impl DownloaderEngine {
             lifecycle: tokio::sync::RwLock::new(()),
             db_ops: ActiveDbOps::new(),
             handles: AtomicUsize::new(1),
+            shutdown_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         });
-        for job_id in queued_ids {
-            let spawned = inner.spawn_job(job_id);
-            debug_assert!(spawned, "a fresh engine must not be shutting down");
+        if has_queued {
+            let scheduled = inner.spawn_recovery_scheduler();
+            debug_assert!(scheduled, "a fresh engine must not be shutting down");
         }
         Ok(Self { inner })
     }
@@ -299,32 +306,49 @@ impl DownloaderEngine {
         self.inner.completed_history().await
     }
 
-    /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
-    /// start resolving and downloading it in the background.
+    /// Extract every Article and Listing URL from arbitrary text, add one
+    /// Download Job per new Article in a single SQLite transaction, and publish
+    /// one snapshot containing all added jobs and the jobs that claimed the
+    /// available active slots.
     ///
-    /// The job row is committed before the job appears in a snapshot or is
-    /// returned. Rejected input is a structured [`EngineError`] with
-    /// [`ErrorCode::InvalidArticleUrl`]. Must be called from within a Tokio runtime.
-    pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
+    /// Text without a usable URL is a normal result with empty lists. A
+    /// database failure rejects the whole submission with `storage_error`
+    /// without changing state or publishing a snapshot. Must be called from
+    /// within a Tokio runtime.
+    pub async fn submit_text(&self, input: &str) -> Result<SubmissionResult, EngineError> {
+        let intake = extract_intake(input, self.inner.config.site_base_url());
+        let mut occurrences = Vec::with_capacity(intake.articles.len());
+        for &article_id in &intake.articles {
+            let source_url = self
+                .inner
+                .article_url(article_id)
+                .map_err(configuration_error)?;
+            occurrences.push((article_id, source_url));
+        }
         let _lifecycle = self.inner.lifecycle.read().await;
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(shutting_down_error());
         }
-        let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
-        let source_url = self
+        let (result, claimed_ids) = self
             .inner
-            .article_url(article_id)
-            .map_err(configuration_error)?;
-        let (job, job_id) = self.inner.create_job(article_id, source_url).await?;
-        let spawned = self.inner.spawn_job(job_id);
-        debug_assert!(spawned, "submission holds the lifecycle read gate");
-        Ok(job)
+            .add_submission(intake.listings, occurrences)
+            .await?;
+        for job_id in claimed_ids {
+            let spawned = self.inner.spawn_job(job_id);
+            debug_assert!(spawned, "submission holds the lifecycle read gate");
+        }
+        Ok(result)
     }
 
     /// Stop background Download Job workers and wait for database work they
     /// already started to finish. Dropping the last engine handle aborts the
     /// workers without waiting.
     pub async fn shutdown(&self) {
+        // Stop scheduler-driven claims and launches as soon as a running
+        // job-ending or recovery pass can observe the request. In-flight
+        // submissions still finish creating and registering their workers
+        // under the lifecycle read gate; shutdown then aborts those workers.
+        self.inner.shutdown_requested.store(true, Ordering::SeqCst);
         // Wait for an in-flight submission to finish creating and registering
         // its worker, and reject later submissions.
         let _lifecycle = self.inner.lifecycle.write().await;
@@ -362,41 +386,227 @@ impl Inner {
         .map_err(|error| join_error(&database_path, error))?
     }
 
-    async fn create_job(
+    async fn add_submission(
         self: &Arc<Self>,
-        article_id: u64,
-        source_url: Url,
-    ) -> Result<(DownloadJob, String), EngineError> {
-        self.run_db_op(move |inner| inner.create_job_blocking(article_id, source_url))
+        listings: Vec<Listing>,
+        occurrences: Vec<(u64, Url)>,
+    ) -> Result<(SubmissionResult, Vec<String>), EngineError> {
+        self.run_db_op(move |inner| inner.add_submission_blocking(listings, occurrences))
             .await
     }
 
-    fn create_job_blocking(
+    /// The single lock order every durable mutation follows is
+    /// **database connection mutex -> engine state mutex**. Holding both while
+    /// the duplicate check, the Immediate transaction, the in-memory state
+    /// change and the one snapshot publication happen makes a submission
+    /// indivisible with respect to other submissions and job endings.
+    fn add_submission_blocking(
         &self,
-        article_id: u64,
-        source_url: Url,
-    ) -> Result<(DownloadJob, String), EngineError> {
+        listings: Vec<Listing>,
+        occurrences: Vec<(u64, Url)>,
+    ) -> Result<(SubmissionResult, Vec<String>), EngineError> {
         let mut connection = self.db.lock();
-        let download_root = self
-            .state
-            .lock()
-            .expect("engine state mutex poisoned")
-            .settings
-            .download_root
-            .clone();
-        let (job, download_root) = storage::insert_job(
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+
+        let active_before: HashSet<u64> = state
+            .jobs
+            .iter()
+            .filter(|job| !job.status.is_terminal())
+            .map(|job| job.article_id)
+            .collect();
+        let mut added_articles: HashSet<u64> = HashSet::new();
+        let mut duplicate_articles: HashSet<u64> = HashSet::new();
+        let mut duplicates: Vec<DuplicateArticle> = Vec::new();
+        let mut new_articles: Vec<(u64, Url)> = Vec::new();
+        for (article_id, source_url) in occurrences {
+            if active_before.contains(&article_id) {
+                if duplicate_articles.insert(article_id) {
+                    duplicates.push(DuplicateArticle {
+                        article_id,
+                        reason: DuplicateReason::AlreadyActive,
+                    });
+                }
+                continue;
+            }
+            if !added_articles.insert(article_id) {
+                if duplicate_articles.insert(article_id) {
+                    duplicates.push(DuplicateArticle {
+                        article_id,
+                        reason: DuplicateReason::RepeatedInSubmission,
+                    });
+                }
+                continue;
+            }
+            new_articles.push((article_id, source_url));
+        }
+
+        // Work out which waiting jobs, including newly added ones, claim the
+        // free active slots. Existing queued jobs keep their earlier position.
+        let mut active_articles: HashSet<u64> = state
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+            .map(|job| job.article_id)
+            .collect();
+        let mut active = state
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+            .count();
+        let mut claimed_existing: Vec<DownloadJob> = Vec::new();
+        for job in &state.jobs {
+            if active >= MAX_ACTIVE_JOBS {
+                break;
+            }
+            if job.status == JobStatus::Queued && !active_articles.contains(&job.article_id) {
+                let mut claimed = job.clone();
+                claimed.status = JobStatus::Resolving;
+                claimed.error = None;
+                claimed_existing.push(claimed);
+                active_articles.insert(job.article_id);
+                active += 1;
+            }
+        }
+        let new_claim_count = MAX_ACTIVE_JOBS
+            .saturating_sub(active)
+            .min(new_articles.len());
+
+        if new_articles.is_empty() && claimed_existing.is_empty() {
+            // All duplicates or listings only: no transaction, no publication.
+            return Ok((
+                SubmissionResult {
+                    snapshot: EngineSnapshot {
+                        revision: state.revision,
+                        jobs: state.jobs.clone(),
+                    },
+                    added: Vec::new(),
+                    duplicates,
+                    listings,
+                },
+                Vec::new(),
+            ));
+        }
+
+        let download_root = state.settings.download_root.clone();
+        let new_specs = new_articles
+            .iter()
+            .enumerate()
+            .map(|(index, (article_id, source_url))| storage::NewJobSpec {
+                article_id: *article_id,
+                source_url: source_url.clone(),
+                status: if index < new_claim_count {
+                    JobStatus::Resolving
+                } else {
+                    JobStatus::Queued
+                },
+            })
+            .collect::<Vec<_>>();
+        let created = storage::persist_submission_jobs(
             &mut connection,
             self.db.path(),
-            article_id,
-            &source_url,
             &download_root,
+            &claimed_existing,
+            &new_specs,
         )?;
-        let job_id = job.id.clone();
+
+        // The transaction is committed. Apply exactly the persisted state and
+        // publish one snapshot while still holding both locks.
+        for claimed in &claimed_existing {
+            if let Some(existing) = state
+                .jobs
+                .iter_mut()
+                .find(|existing| existing.id == claimed.id)
+            {
+                *existing = claimed.clone();
+            }
+        }
+        for job in &created {
+            state
+                .job_roots
+                .insert(job.id.clone(), download_root.clone());
+        }
+        state.jobs.extend(created.iter().cloned());
+        let snapshot = self.publish_locked(&mut state);
+
+        let added = created
+            .iter()
+            .map(|job| AddedJob {
+                job_id: job.id.clone(),
+                article_id: job.article_id,
+            })
+            .collect();
+        let mut claimed_ids = claimed_existing
+            .iter()
+            .map(|job| job.id.clone())
+            .collect::<Vec<_>>();
+        claimed_ids.extend(
+            created
+                .iter()
+                .filter(|job| job.status == JobStatus::Resolving)
+                .map(|job| job.id.clone()),
+        );
+        Ok((
+            SubmissionResult {
+                snapshot,
+                added,
+                duplicates,
+                listings,
+            },
+            claimed_ids,
+        ))
+    }
+
+    /// Claim at most the free active slots for jobs restored as `queued`.
+    /// Called once after `open` from a lifecycle-read task so the initial
+    /// recovery snapshot can show every unfinished job reset to `queued`
+    /// without starting more than two of them.
+    fn claim_recovered_blocking(&self) -> Vec<String> {
+        let mut connection = self.db.lock();
         let mut state = self.state.lock().expect("engine state mutex poisoned");
-        state.job_roots.insert(job_id.clone(), download_root);
-        state.jobs.push(job.clone());
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return Vec::new();
+        }
+        let mut active_articles: HashSet<u64> = state
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+            .map(|job| job.article_id)
+            .collect();
+        let active = state
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+            .count();
+        if active >= MAX_ACTIVE_JOBS {
+            return Vec::new();
+        }
+        let mut claimed = Vec::new();
+        for job in state.jobs.iter_mut() {
+            if active + claimed.len() >= MAX_ACTIVE_JOBS {
+                break;
+            }
+            if job.status == JobStatus::Queued && !active_articles.contains(&job.article_id) {
+                job.status = JobStatus::Resolving;
+                job.error = None;
+                active_articles.insert(job.article_id);
+                claimed.push(job.clone());
+            }
+        }
+        if claimed.is_empty() {
+            return Vec::new();
+        }
+        if let Err(error) = storage::persist_claimed_jobs(&mut connection, self.db.path(), &claimed)
+        {
+            // Recovery still starts the first two jobs from memory; their own
+            // writes will retry persistence, and the queue never stalls.
+            eprintln!(
+                "HentaiPaw Downloader: could not persist recovered Download Job claims; starting them from memory: {error}"
+            );
+        }
         self.publish_locked(&mut state);
-        Ok((job, job_id))
+        claimed.into_iter().map(|job| job.id).collect()
     }
 
     async fn commit_job(self: &Arc<Self>, job: DownloadJob) -> Result<(), EngineError> {
@@ -424,32 +634,199 @@ impl Inner {
         Ok(())
     }
 
-    async fn complete_job(self: &Arc<Self>, job: DownloadJob) -> Result<(), EngineError> {
-        self.run_db_op(move |inner| inner.complete_job_blocking(job))
+    /// Finish one job and claim whatever waiting jobs can use the freed slot.
+    /// The lifecycle read gate makes this whole sequence mutually exclusive
+    /// with shutdown; the database-before-state lock order makes it exclusive
+    /// with submissions and other job endings.
+    async fn finish_job(self: &Arc<Self>, job_id: String, error: Option<EngineError>) {
+        let _lifecycle = self.lifecycle.read().await;
+        let claimed = match self
+            .run_db_op(move |inner| Ok(inner.finish_job_blocking(job_id, error)))
             .await
+        {
+            Ok(claimed) => claimed,
+            Err(join_failure) => {
+                eprintln!(
+                    "HentaiPaw Downloader: could not finish a Download Job after its worker stopped: {join_failure}"
+                );
+                return;
+            }
+        };
+        for job_id in claimed {
+            if self.shutdown_requested.load(Ordering::SeqCst)
+                || self.shutting_down.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            let spawned = self.spawn_job(job_id);
+            debug_assert!(spawned, "finishing holds the lifecycle read gate");
+        }
     }
 
-    /// Commit the completed job row and its Completed History record in one
-    /// transaction before publishing the Completed snapshot.
-    fn complete_job_blocking(&self, job: DownloadJob) -> Result<(), EngineError> {
+    /// Persist a job ending and its freed-slot claims, or fall back in stages
+    /// so an ending can never stall the queue:
+    ///
+    /// 1. terminal row (+ Completed History on success) + claimed jobs in one
+    ///    transaction;
+    /// 2. on a failure, commit just the terminal state (so a rejected claim
+    ///    row does not discard a valid completion), then try the claims in a
+    ///    separate transaction;
+    /// 3. if a successful completion's terminal row or history was the write
+    ///    that failed, persist it as a failed job (`storage_error`) and claim
+    ///    the freed slot;
+    /// 4. if even that terminal write fails, publish the terminal state and
+    ///    claims from memory anyway so the slot is released. The last
+    ///    committed job row is then still unfinished and is recovered on the
+    ///    next start.
+    ///
+    /// A failure to persist the terminal state of an already-failed job keeps
+    /// that job's original error. The returned ids are started after the
+    /// single terminal snapshot has been published, unless shutdown was
+    /// requested meanwhile; then any claimed jobs stay unfinished for the next
+    /// start.
+    fn finish_job_blocking(&self, job_id: String, error: Option<EngineError>) -> Vec<String> {
         let mut connection = self.db.lock();
-        // Timestamp after taking the single writer lock, so the record written
-        // last for an Article also carries the later completion time.
-        let completed_at = time::OffsetDateTime::now_utc();
-        storage::complete_job_with_history(&mut connection, self.db.path(), &job, completed_at)?;
         let mut state = self.state.lock().expect("engine state mutex poisoned");
-        let Some(existing) = state.jobs.iter_mut().find(|existing| existing.id == job.id) else {
-            return Err(EngineError::new(
-                ErrorCode::InternalError,
-                format!(
-                    "Download Job {} disappeared while it was being completed.",
-                    job.id
-                ),
-            ));
+        let allow_claims = !self.shutdown_requested.load(Ordering::SeqCst)
+            && !self.shutting_down.load(Ordering::SeqCst);
+        let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
+            return Vec::new();
         };
-        *existing = job;
+        if state.jobs[index].status.is_terminal() {
+            return Vec::new();
+        }
+        let mut ending = state.jobs[index].clone();
+        match &error {
+            Some(failure) => {
+                ending.status = JobStatus::Failed;
+                ending.error = Some(failure.clone());
+            }
+            None => {
+                let total = ending.progress.total.unwrap_or(ending.progress.completed);
+                ending.status = JobStatus::Completed;
+                ending.progress.completed = total;
+                ending.progress.total = Some(total);
+                ending.error = None;
+            }
+        }
+        let ending_was_success = ending.status == JobStatus::Completed;
+
+        let mut working_jobs = state.jobs.clone();
+        working_jobs[index] = ending.clone();
+        let mut claimed_jobs: Vec<(usize, DownloadJob)> = Vec::new();
+        if allow_claims {
+            let mut active_articles: HashSet<u64> = working_jobs
+                .iter()
+                .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+                .map(|job| job.article_id)
+                .collect();
+            let mut active = working_jobs
+                .iter()
+                .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+                .count();
+            for (candidate_index, job) in working_jobs.iter_mut().enumerate() {
+                if active >= MAX_ACTIVE_JOBS {
+                    break;
+                }
+                if job.status == JobStatus::Queued && !active_articles.contains(&job.article_id) {
+                    job.status = JobStatus::Resolving;
+                    job.error = None;
+                    active_articles.insert(job.article_id);
+                    claimed_jobs.push((candidate_index, job.clone()));
+                    active += 1;
+                }
+            }
+        }
+        let claimed: Vec<DownloadJob> = claimed_jobs.iter().map(|(_, job)| job.clone()).collect();
+        let claimed_ids: Vec<String> = claimed.iter().map(|job| job.id.clone()).collect();
+        let database_path = self.db.path().to_path_buf();
+        // Timestamp after taking the single writer lock.
+        let completed_at = time::OffsetDateTime::now_utc();
+
+        let first_attempt = storage::persist_job_ending(
+            &mut connection,
+            &database_path,
+            &ending,
+            &claimed,
+            completed_at,
+        );
+        if first_attempt.is_err() {
+            // The completion and its history may be writable while only a
+            // claim row is rejected. Try the terminal state on its own first,
+            // so a successful download is not discarded because the next job's
+            // claim row failed.
+            match storage::persist_job_ending(
+                &mut connection,
+                &database_path,
+                &ending,
+                &[],
+                completed_at,
+            ) {
+                Ok(()) => {
+                    if !claimed.is_empty() {
+                        if let Err(claim_error) =
+                            storage::persist_claimed_jobs(&mut connection, &database_path, &claimed)
+                        {
+                            eprintln!(
+                                "HentaiPaw Downloader: saved the terminal state of {job_id} but not its next job claims; continuing from memory: {claim_error}"
+                            );
+                        }
+                    }
+                }
+                Err(terminal_error) => {
+                    if ending_was_success {
+                        // Completed state or history could not be written:
+                        // persist the job as Failed(storage_error) instead.
+                        ending.status = JobStatus::Failed;
+                        ending.error = Some(terminal_error);
+                        match storage::persist_job_ending(
+                            &mut connection,
+                            &database_path,
+                            &ending,
+                            &claimed,
+                            completed_at,
+                        ) {
+                            Ok(()) => {}
+                            Err(second_error) => {
+                                match storage::persist_job_ending(
+                                    &mut connection,
+                                    &database_path,
+                                    &ending,
+                                    &[],
+                                    completed_at,
+                                ) {
+                                    Ok(()) => {
+                                        eprintln!(
+                                            "HentaiPaw Downloader: saved the failed terminal state of {job_id} but not its next job claims; continuing from memory: {second_error}"
+                                        );
+                                    }
+                                    Err(third_error) => {
+                                        eprintln!(
+                                            "HentaiPaw Downloader: could not persist the terminal state of {job_id}; releasing its slot from memory so the queue continues: {third_error}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "HentaiPaw Downloader: could not persist the failed terminal state of {job_id}; releasing its slot from memory so the queue continues: {terminal_error}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Whatever the database accepted, apply the terminal state and the
+        // claimed slots to memory and publish them together exactly once.
+        state.jobs[index] = ending;
+        for (candidate_index, job) in claimed_jobs {
+            if let Some(existing) = state.jobs.get_mut(candidate_index) {
+                *existing = job;
+            }
+        }
         self.publish_locked(&mut state);
-        Ok(())
+        claimed_ids
     }
 
     async fn update_settings(
@@ -493,13 +870,14 @@ impl Inner {
     /// The state mutex must remain held until `send_replace` returns so that
     /// snapshots are published in revision order and the latest publication
     /// always matches the mutated state.
-    fn publish_locked(&self, state: &mut State) {
+    fn publish_locked(&self, state: &mut State) -> EngineSnapshot {
         state.revision += 1;
         let snapshot = EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
         };
-        self.snapshot_tx.send_replace(snapshot);
+        self.snapshot_tx.send_replace(snapshot.clone());
+        snapshot
     }
 
     fn job(&self, job_id: &str) -> Option<DownloadJob> {
@@ -552,8 +930,25 @@ impl Inner {
         true
     }
 
+    /// Start the one recovery scheduling pass that claims the free active
+    /// slots for restored unfinished jobs. The task is registered like a job
+    /// worker so shutdown aborts it if it has not started yet; once it holds
+    /// the lifecycle read gate, shutdown waits for its claim/publication/spawn
+    /// sequence to finish and then aborts the workers it started.
+    fn spawn_recovery_scheduler(self: &Arc<Self>) -> bool {
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let handle = tokio::spawn(start_recovered_jobs(Arc::clone(self)));
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+        true
+    }
+
     fn begin_shutdown(&self) -> Vec<JoinHandle<()>> {
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        self.shutdown_requested.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
         std::mem::take(&mut *tasks)
     }
@@ -604,67 +999,36 @@ fn shutting_down_error() -> EngineError {
     )
 }
 
-fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {
-    const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_article_url(
-            "Paste one Article URL to start a Download Job, for example https://hentaipaw.com/articles/123.",
-        ));
+async fn start_recovered_jobs(inner: Arc<Inner>) {
+    let _lifecycle = inner.lifecycle.read().await;
+    if inner.shutdown_requested.load(Ordering::SeqCst) || inner.shutting_down.load(Ordering::SeqCst)
+    {
+        return;
     }
-    let parsed = Url::parse(trimmed).map_err(|_| {
-        invalid_article_url(
-            "That is not a valid URL. Paste one Article URL such as https://hentaipaw.com/articles/123.",
-        )
-    })?;
-    let example = site_base_url
-        .join("/articles/123")
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| "https://hentaipaw.com/articles/123".to_string());
-    let same_origin = parsed.scheme() == site_base_url.scheme()
-        && parsed.host_str() == site_base_url.host_str()
-        && parsed.port_or_known_default() == site_base_url.port_or_known_default();
-    if !same_origin {
-        return Err(invalid_article_url(format!(
-            "Only Article URLs on {} are supported. Paste one Article URL such as {example}.",
-            site_base_url.host_str().unwrap_or("the configured site")
-        )));
+    match inner
+        .run_db_op(|inner| Ok(inner.claim_recovered_blocking()))
+        .await
+    {
+        Ok(claimed) => {
+            for job_id in claimed {
+                if inner.shutdown_requested.load(Ordering::SeqCst)
+                    || inner.shutting_down.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                let spawned = inner.spawn_job(job_id);
+                debug_assert!(spawned, "recovery holds the lifecycle read gate");
+            }
+        }
+        Err(error) => {
+            eprintln!("HentaiPaw Downloader: could not start recovered Download Jobs: {error}");
+        }
     }
-    let segments = parsed
-        .path_segments()
-        .map(|segments| segments.collect::<Vec<_>>())
-        .unwrap_or_default();
-    let article_id = match segments.as_slice() {
-        ["articles", raw] | ["articles", raw, ""] => raw
-            .parse::<u64>()
-            .ok()
-            .filter(|article_id| *article_id > 0 && *article_id <= MAX_JAVASCRIPT_SAFE_INTEGER),
-        _ => None,
-    };
-    article_id.ok_or_else(|| {
-        invalid_article_url(format!(
-            "Only one Article URL in the form {example} is supported right now. Paste one Article URL such as {example}."
-        ))
-    })
-}
-
-fn invalid_article_url(message: impl Into<String>) -> EngineError {
-    EngineError::new(ErrorCode::InvalidArticleUrl, message)
 }
 
 async fn run_job(inner: Arc<Inner>, job_id: String) {
-    if let Err(error) = execute_job(&inner, &job_id).await {
-        let Some(mut job) = inner.job(&job_id) else {
-            return;
-        };
-        job.status = JobStatus::Failed;
-        job.error = Some(error);
-        if let Err(commit_error) = inner.commit_job(job).await {
-            eprintln!(
-                "HentaiPaw Downloader: could not persist the failed Download Job {job_id}: {commit_error}"
-            );
-        }
-    }
+    let error = execute_job(&inner, &job_id).await.err();
+    inner.finish_job(job_id, error).await;
 }
 
 async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError> {
@@ -684,7 +1048,6 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError
 
     current.status = JobStatus::Resolving;
     current.error = None;
-    inner.commit_job(current.clone()).await?;
 
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
@@ -764,11 +1127,8 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError
         inner.update_progress(job_id, completed);
     }
 
-    current.status = JobStatus::Completed;
-    current.progress.completed = total;
-    current.progress.total = Some(total);
-    current.error = None;
-    inner.complete_job(current).await?;
+    // The terminal Completed state and its Completed History record are
+    // committed together, with the freed-slot claims, by `finish_job`.
     Ok(())
 }
 

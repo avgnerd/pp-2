@@ -138,7 +138,6 @@ describe('a failed Download Job', () => {
     rowOf({ status: 'failed', error, ...fields })
 
   it.each([
-    ['invalid_article_url', '올바른 작품 URL이 아닙니다.'],
     ['not_found', '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.'],
     ['access_denied', '사이트에서 접근을 거부했습니다.'],
     ['rate_limited', '서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.'],

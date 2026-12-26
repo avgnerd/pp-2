@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
-use crate::support::{wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP};
+use crate::support::{
+    submit_one_article, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+};
 use hentaipaw_engine::{
     ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
     CURRENT_SCHEMA_VERSION,
@@ -101,11 +103,11 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
         .collect();
     harness.site.publish(&completed_article);
 
-    let first = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{completed_id}")))
-        .await
-        .expect("submit completed Article");
+    let first = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{completed_id}")),
+    )
+    .await;
     let first_job = wait_for_terminal(harness.engine(), &first.id).await;
     assert_eq!(
         first_job.status,
@@ -133,11 +135,11 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
         .collect();
     harness.site.publish(&failed_article);
 
-    let second = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{failed_id}")))
-        .await
-        .expect("submit failing Article");
+    let second = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{failed_id}")),
+    )
+    .await;
     let second_job = wait_for_terminal(harness.engine(), &second.id).await;
     assert_eq!(second_job.status, JobStatus::Failed);
     assert_eq!(second_job.id, "job-2");
@@ -190,14 +192,41 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
 async fn a_queued_job_survives_restart_and_starts_automatically() {
     let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
     harness.open().await;
-    let article_id = 9_300_010;
-    publish_one_slide(&harness, article_id, "Interrupted While Queued");
-
-    let submitted = harness
+    let article_ids = [9_300_010u64, 9_300_011, 9_300_012];
+    for article_id in article_ids {
+        publish_one_slide(&harness, article_id, "Interrupted While Queued");
+    }
+    let input = article_ids
+        .iter()
+        .map(|article_id| harness.site.url(&format!("/articles/{article_id}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let result = harness
         .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .submit_text(&input)
         .await
-        .expect("submit Article URL");
+        .expect("submit three Article URLs");
+    assert_eq!(result.added.len(), 3);
+    assert_eq!(
+        result
+            .snapshot
+            .jobs
+            .iter()
+            .map(|job| job.status)
+            .collect::<Vec<_>>(),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Queued
+        ]
+    );
+    let submitted = result
+        .snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == result.added[2].job_id)
+        .expect("third job in snapshot")
+        .clone();
     assert_eq!(submitted.status, JobStatus::Queued);
     assert_eq!(
         submitted.progress,
@@ -207,24 +236,24 @@ async fn a_queued_job_survives_restart_and_starts_automatically() {
         }
     );
 
-    // On the current-thread runtime the spawned worker has not been polled yet,
-    // so closing now persists the job in its initial queued state.
+    // Close immediately: the first two claimed jobs are aborted unfinished and
+    // the third is still waiting in the persisted queue.
     harness.close().await;
-    assert!(
-        harness.site.request_paths().is_empty(),
-        "the queued job must not have started before the restart"
-    );
 
     harness.open().await;
     let initial = harness.engine().snapshot();
-    assert_eq!(initial.jobs.len(), 1);
-    let job = &initial.jobs[0];
-    assert_eq!(job.id, submitted.id);
-    assert_eq!(job.status, JobStatus::Queued);
-    assert_eq!(job.progress, JobProgress::default());
-    assert_eq!(job.metadata, None);
-    assert_eq!(job.output_folder, None);
-    assert_eq!(job.error, None);
+    assert_eq!(initial.jobs.len(), 3);
+    for job in &initial.jobs {
+        assert_eq!(
+            job.status,
+            JobStatus::Queued,
+            "every unfinished job returns to queued on startup"
+        );
+        assert_eq!(job.progress, JobProgress::default());
+        assert_eq!(job.metadata, None);
+        assert_eq!(job.output_folder, None);
+        assert_eq!(job.error, None);
+    }
 
     let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
     assert_eq!(
@@ -247,11 +276,15 @@ async fn a_queued_job_survives_restart_and_starts_automatically() {
             .site
             .request_paths()
             .iter()
-            .filter(|path| path.as_str() == format!("/articles/{article_id}"))
+            .filter(|path| path.as_str() == format!("/articles/{}", article_ids[2]))
             .count(),
         1,
-        "the recovered job should start once, automatically, without a new submission"
+        "the recovered queued job should start once, after the first two slots, without a new submission"
     );
+    for added in &result.added[..2] {
+        let job = wait_for_terminal(harness.engine(), &added.job_id).await;
+        assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+    }
 }
 
 #[tokio::test]
@@ -263,11 +296,7 @@ async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_autom
     let article_path = format!("/articles/{article_id}");
     let gate = harness.site.hold_response(&article_path);
 
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&article_path))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(harness.engine(), &harness.site.url(&article_path)).await;
     let resolving = wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Resolving
     })
@@ -333,11 +362,11 @@ async fn a_downloading_job_returns_to_queued_with_zero_progress_and_restarts_aut
     harness.site.publish(&article);
     let gate = harness.site.hold_response(&slide_paths[1]);
 
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let partial = wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
             && job.progress
@@ -428,11 +457,11 @@ async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
 
     let first_id = 9_300_020;
     publish_one_slide(&harness, first_id, "First ID");
-    let first = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{first_id}")))
-        .await
-        .expect("submit first Article");
+    let first = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{first_id}")),
+    )
+    .await;
     assert_eq!(first.id, "job-1");
     assert_eq!(
         wait_for_terminal(harness.engine(), &first.id).await.status,
@@ -444,11 +473,11 @@ async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
 
     let second_id = 9_300_021;
     publish_one_slide(&harness, second_id, "Second ID");
-    let second = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{second_id}")))
-        .await
-        .expect("submit second Article");
+    let second = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{second_id}")),
+    )
+    .await;
     assert_eq!(second.id, "job-2");
     assert_ne!(second.id, first.id);
     assert_eq!(
@@ -470,11 +499,11 @@ async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
 
     let third_id = 9_300_022;
     publish_one_slide(&harness, third_id, "Third ID");
-    let third = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{third_id}")))
-        .await
-        .expect("submit third Article");
+    let third = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{third_id}")),
+    )
+    .await;
     assert_ne!(third.id, first.id);
     assert_ne!(third.id, second.id);
     assert_eq!(third.id, "job-3");
@@ -502,7 +531,7 @@ async fn a_job_is_not_published_when_the_database_insert_fails() {
 
     let error = harness
         .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .submit_text(&harness.site.url(&format!("/articles/{article_id}")))
         .await
         .expect_err("a failed insert must reject the submission");
     assert_eq!(error.code, ErrorCode::StorageError);
@@ -531,11 +560,11 @@ async fn a_job_is_not_published_when_the_database_insert_fails() {
             .execute_batch("DROP TRIGGER refuse_job_insert;")
             .expect("drop failing insert trigger");
     }
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submission works once the database accepts writes again");
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
     assert_eq!(
         completed.status,
@@ -555,11 +584,11 @@ async fn reopening_a_newer_database_is_refused_without_modifying_it() {
     harness.open().await;
     let article_id = 9_300_040;
     publish_one_slide(&harness, article_id, "Existing Before Newer Schema");
-    let submitted = harness
-        .engine()
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
-        .await
-        .expect("submit Article URL");
+    let submitted = submit_one_article(
+        harness.engine(),
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
+    .await;
     assert_eq!(
         wait_for_terminal(harness.engine(), &submitted.id)
             .await
@@ -628,10 +657,7 @@ async fn concurrent_submissions_are_persisted_in_snapshot_order() {
             .site
             .url(&format!("/articles/{}", 9_300_100 + index));
         tasks.push(tokio::spawn(async move {
-            engine
-                .submit_article_url(&url)
-                .await
-                .expect("submit one concurrent Article")
+            submit_one_article(&engine, &url).await
         }));
     }
     let mut submitted = Vec::new();
@@ -704,7 +730,7 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
     engine.shutdown().await;
 
     let error = engine
-        .submit_article_url(&harness.site.url(&format!("/articles/{article_id}")))
+        .submit_text(&harness.site.url(&format!("/articles/{article_id}")))
         .await
         .expect_err("a shut down engine must reject new submissions");
     assert_eq!(error.code, ErrorCode::InternalError);

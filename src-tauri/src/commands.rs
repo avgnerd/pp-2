@@ -1,4 +1,4 @@
-use hentaipaw_engine::{DownloaderEngine, EngineError, EngineSnapshot, Settings};
+use hentaipaw_engine::{DownloaderEngine, EngineError, EngineSnapshot, Settings, SubmissionResult};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -12,13 +12,12 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub async fn submit_article_url(
+pub async fn submit_text(
     state: State<'_, AppState>,
     input: String,
-) -> Result<EngineSnapshot, EngineError> {
+) -> Result<SubmissionResult, EngineError> {
     let engine = state.engine.clone();
-    engine.submit_article_url(&input).await?;
-    Ok(engine.snapshot())
+    engine.submit_text(&input).await
 }
 
 #[tauri::command]
@@ -48,7 +47,7 @@ pub async fn pick_download_root(app: AppHandle) -> Option<String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Choose download folder")
+        .set_title("저장 폴더 선택")
         .pick_folder(move |folder| {
             let selected = folder.and_then(|path| path.into_path().ok());
             let _ = sender.send(selected);
