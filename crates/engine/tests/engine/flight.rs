@@ -185,6 +185,41 @@ fn assert_requested_slides(harness: &EngineHarness, article_id: u64, slide_paths
     assert_eq!(harness.site.request_paths(), expected);
 }
 
+async fn wait_for_request(site: &TestSite, expected: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if site.request_paths().iter().any(|path| path == expected) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "제한 시간 안에 시험 서버가 {expected} 요청을 받지 못했다: {:?}",
+            site.request_paths()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// 지정한 바이트 길이가 되도록 로컬 CDN 경로와 URL을 만든다.
+fn slide_source_of_length(
+    harness: &EngineHarness,
+    article_id: u64,
+    source_len: usize,
+) -> (String, String) {
+    let origin_len = harness.site.base_url().as_str().trim_end_matches('/').len();
+    let prefix = format!("/cdn/{article_id}/");
+    let suffix = ".webp";
+    let padding_len = source_len - origin_len - prefix.len() - suffix.len();
+    assert!(
+        padding_len > 0,
+        "src 길이 {source_len}바이트로는 로컬 경로를 채울 수 없다"
+    );
+    let path = format!("{prefix}{}{suffix}", "s".repeat(padding_len));
+    let url = harness.site.url(&path);
+    assert_eq!(url.len(), source_len, "채운 Slide src 길이");
+    (path, url)
+}
+
 fn read_saved_files(_harness: &EngineHarness, job: &DownloadJob) -> Vec<(String, Vec<u8>)> {
     let folder = job.output_folder.as_ref().expect("output folder");
     list_dir_sorted(folder)
@@ -1032,13 +1067,20 @@ async fn accepts_shared_slide_sources_whose_total_exceeds_the_flight_payload() {
     harness.engine.shutdown().await;
 }
 
+const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+const SHARED_SRC_LEN: usize = 512;
+
 #[tokio::test]
-async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_16_mib_limit() {
-    let article_id = 1_000_038;
+async fn accepts_shared_slide_sources_totaling_exactly_16_mib() {
+    let article_id = 1_000_040;
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let long_path = format!("/cdn/1000038/{}.webp", "x".repeat(64 * 1024));
-    let shared_url = harness.site.url(&long_path);
-    let slide_count = (16 * 1024 * 1024) / shared_url.len() + 1;
+    let (shared_path, shared_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN);
+    let slide_count = SIXTEEN_MIB / shared_url.len();
+    assert_eq!(
+        slide_count * shared_url.len(),
+        SIXTEEN_MIB,
+        "공유 src 합계는 정확히 16 MiB여야 한다"
+    );
     let slides = (0..slide_count)
         .map(|_| serde_json::json!({"src": "$a"}))
         .collect::<Vec<_>>();
@@ -1047,10 +1089,56 @@ async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_16_mib_limi
         "slides": slides,
     });
     let buffer = format!("{}1:{payload}\n", t_row(0xa, &shared_url));
-    assert!(
-        slide_count * shared_url.len() > 16 * 1024 * 1024,
-        "the shared src total must exceed the 16 MiB limit"
+
+    // 모든 Slide를 내려받지 않도록 첫 Slide 응답을 붙잡아 둔다.
+    let first_slide_gate = harness.site.hold_response(&shared_path);
+    harness
+        .site
+        .serve(&shared_path, TestResponse::bytes(slide_body(0)));
+    let article = TestArticle::new(article_id);
+    harness
+        .site
+        .serve_html(&format!("/articles/{article_id}"), article.article_html());
+    harness.site.serve_html(
+        &format!("/viewer?articleId={article_id}&page=1"),
+        viewer_document(&[FlightChunk::Text(&buffer)]),
     );
+
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let _submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
+    wait_for_request(&harness.site, &shared_path).await;
+
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path, viewer_path, shared_path],
+        "src 합계가 정확히 16 MiB면 받아들여 Slide를 내려받기 시작해야 한다"
+    );
+    harness.engine.shutdown().await;
+    drop(first_slide_gate);
+}
+
+#[tokio::test]
+async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_16_mib_limit() {
+    let article_id = 1_000_041;
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let (_, shared_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN);
+    let (_, longer_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN + 1);
+    let repeated_slide_count = SIXTEEN_MIB / shared_url.len() - 1;
+    let mut slides = Vec::with_capacity(repeated_slide_count + 1);
+    slides.extend((0..repeated_slide_count).map(|_| serde_json::json!({"src": "$a"})));
+    slides.push(serde_json::json!({"src": longer_url}));
+    let total_src_len = repeated_slide_count * shared_url.len() + longer_url.len();
+    assert_eq!(
+        total_src_len,
+        SIXTEEN_MIB + 1,
+        "공유 src 합계는 16 MiB 상한을 1바이트 넘어야 한다"
+    );
+    let payload = serde_json::json!({
+        "articleId": article_id.to_string(),
+        "slides": slides,
+    });
+    let buffer = format!("{}1:{payload}\n", t_row(0xa, &shared_url));
 
     let article = TestArticle::new(article_id);
     harness
@@ -1075,7 +1163,9 @@ async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_16_mib_limi
         error.message.len()
     );
     assert!(
-        !error.message.contains(&shared_url) && !error.message.contains(&"x".repeat(64)),
+        !error.message.contains(&shared_url)
+            && !error.message.contains(&longer_url)
+            && !error.message.contains(&"s".repeat(64)),
         "the layout error must not echo the shared src: {}",
         error.message
     );
