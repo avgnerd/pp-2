@@ -9,7 +9,8 @@
 //! `use-flight-response.tsx` 는 이 바이트를 `self.__next_f.push` 봉투로 감싼다.
 //!
 //! 이 모듈은 바이트를 모두 이어 붙인 뒤에만 행을 읽는다. 행 경계는 push 경계와
-//! 무관하고, `T` 행 길이는 UTF-8 바이트 수다. 참조는 요청한 **Article** 을
+//! 무관하고, `T` 행 길이는 UTF-8 바이트 수다. `T` 행은 언제나 글자이며 내용이
+//! JSON 처럼 보여도 모델로 재해석하지 않는다. 참조는 요청한 **Article** 을
 //! 판별하고 **Slide Sequence** 를 꺼내는 데 실제로 필요한 경로에서만 따라간다.
 //! 따라서 관계없는 행의 미해결 참조나 순환은 오류가 아니다. 반면 참조 깊이
 //! 한도를 넘거나 실제로 따라가는 경로에서 순환이 보이면 `SiteLayoutError` 로
@@ -21,17 +22,11 @@ use std::fmt;
 
 use serde_json::Value;
 
+use super::layout_error;
 use crate::error::SiteLayoutError;
 
 /// React 19.3.1 이 `<hex length>,<bytes>` 형태로 읽는 행 태그 15개.
 const LENGTH_PREFIXED_TAGS: &[u8] = b"TAOobUSsLlGgMmV";
-
-/// React 19.3.1 이 newline 태그로 소비하지만 JSON 모델이 아닌 행 태그들.
-const SKIPPED_NEWLINE_TAGS: &[u8] = b"IHENDJWRrXxC";
-
-/// React 19.3.1 이 newline 태그로 소비한 뒤 default JSON 모델로 읽는 문자들.
-/// 명시적 dispatch case 가 없는 대문자 태그와 `#` 이다.
-const TAGGED_JSON_NEWLINE_TAGS: &[u8] = b"#BFKPQYZ";
 
 /// React 19.3.1 `parseModelString` 가 별도 case 로 처리하는 대문자 접두사.
 /// 이 가운데 `B`(Blob)·`D`(Date)·`E`(DEV eval) 는 16진 숫자와 겹치므로
@@ -43,13 +38,6 @@ const SPECIAL_UPPERCASE_PREFIXES: &[u8] = b"STQWBKZINDPEYH";
 /// 실제 fixture 의 참조 사슬은 두세 단계뿐이라 넉넉하고, 악의적인 사슬은
 /// 64 단계에서 멈춘다. 한도를 넘으면 성공으로 끝내지 않고 형식 오류를 낸다.
 const MAX_REFERENCE_DEPTH: usize = 64;
-
-fn layout_error(detail: impl Into<String>) -> SiteLayoutError {
-    SiteLayoutError::new(format!(
-        "The Slide Sequence could not be decoded from the viewer Flight payload: {}",
-        detail.into()
-    ))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ResolveError {
@@ -132,14 +120,10 @@ enum Target {
 #[derive(Debug)]
 struct RowSet {
     values: HashMap<u64, Value>,
+    /// JSON 모델 행 id. 후보 탐색은 이 순서만 훑는다.
     order: Vec<u64>,
-    /// 실제 React `T` 행에서 온 순수 텍스트 행. 이 행의 문자열은 참조로
-    /// 재해석하지 않는다.
+    /// React `T` 행에서 온 텍스트 행. 이 행의 문자열은 참조로 재해석하지 않는다.
     text_rows: HashSet<u64>,
-    /// 기존 합성 fixture 처럼 `T` 행 내용 전체가 JSON 객체·배열이어서
-    /// 모델로도 읽은 행. 후보 찾기는 일반 모델 행을 먼저 보고, 이것들은
-    /// 일반 후보가 없을 때만 fallback 으로 본다.
-    legacy_text_rows: HashSet<u64>,
 }
 
 impl RowSet {
@@ -172,7 +156,6 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
         values: HashMap::new(),
         order: Vec::new(),
         text_rows: HashSet::new(),
-        legacy_text_rows: HashSet::new(),
     };
     let mut cursor = 0usize;
     while cursor < buffer.len() {
@@ -266,18 +249,14 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
         let newline = cursor + relative_newline;
         cursor = newline + 1;
 
-        if SKIPPED_NEWLINE_TAGS.contains(&tag) {
+        if is_newline_tag(tag) {
             continue;
         }
 
-        // React 의 default 경로는 명시적 case 가 없는 태그를 데이터의 첫
-        // 바이트로 취급한다. newline 태그로 소비된 대문자·`#` 만 태그를 뺀
-        // 나머지를 JSON 으로 읽는다.
-        let json_bytes = if TAGGED_JSON_NEWLINE_TAGS.contains(&tag) {
-            &buffer[tag_position + 1..newline]
-        } else {
-            &buffer[tag_position..newline]
-        };
+        // newline 태그가 아니면 이 바이트는 태그가 아니라 JSON 데이터의 첫
+        // 바이트다. JSON 은 대문자·`#`·`r`·`x` 로 시작할 수 없으므로 위의
+        // newline 태그 판정만으로 모델 행과 나머지가 갈린다.
+        let json_bytes = &buffer[tag_position..newline];
         let text = std::str::from_utf8(json_bytes).map_err(|error| {
             layout_error(format!(
                 "Flight row {row_id:x} has a JSON model that is not valid UTF-8: {error}"
@@ -293,6 +272,13 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
     Ok(rows)
 }
 
+/// React 19.3.1 의 byte parser 가 newline 종료 태그로 소비하는 바이트.
+///
+/// 길이 프리픽스 태그는 그 전에 처리하므로 여기서는 해당하지 않는다.
+fn is_newline_tag(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || matches!(byte, b'#' | b'r' | b'x')
+}
+
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -302,35 +288,28 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn insert_model_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), SiteLayoutError> {
+fn insert_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), SiteLayoutError> {
     if rows.values.contains_key(&id) {
         return Err(layout_error(format!(
             "Flight row id {id:x} is defined more than once"
         )));
     }
-    rows.order.push(id);
     rows.values.insert(id, value);
     Ok(())
 }
 
-/// React 19.3.1 에서 `T` 는 JSON 이 아니라 UTF-8 텍스트 행이다. 다만
-/// walking-skeleton 시절 합성 fixture(`viewer_html_for`)는 모델 JSON 객체를
-/// `T` 행에 넣는다. 실제 텍스트 행(예: fixture 의 `<script>` 문자열)은 JSON
-/// 객체·배열로 파싱되지 않으므로 텍스트 `String` 으로 보존하고, 전체가 JSON
-/// 객체나 배열일 때만 기존 합성 fixture와 호환되도록 모델 행으로 읽는다.
+fn insert_model_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), SiteLayoutError> {
+    insert_row(rows, id, value)?;
+    rows.order.push(id);
+    Ok(())
+}
+
+/// React 19.3.1 에서 `T` 는 JSON 이 아니라 UTF-8 텍스트 행이다. 내용이 JSON
+/// 처럼 보여도 JSON 파싱 대상이 아니므로 언제나 글자 그대로 보존한다.
 fn insert_text_row(rows: &mut RowSet, id: u64, text: &str) -> Result<(), SiteLayoutError> {
-    match serde_json::from_str::<Value>(text) {
-        Ok(value @ (Value::Object(_) | Value::Array(_))) => {
-            insert_model_row(rows, id, value)?;
-            rows.legacy_text_rows.insert(id);
-            Ok(())
-        }
-        _ => {
-            insert_model_row(rows, id, Value::String(text.to_owned()))?;
-            rows.text_rows.insert(id);
-            Ok(())
-        }
-    }
+    insert_row(rows, id, Value::String(text.to_owned()))?;
+    rows.text_rows.insert(id);
+    Ok(())
 }
 
 /// 요청한 **Article** 의 **Slide Sequence** 원문 URL 들을 찾는다.
@@ -376,25 +355,15 @@ impl Resolver {
     ) -> Result<Vec<ValueId>, SiteLayoutError> {
         let requested = article_id.to_string();
         let mut deferred_error = None;
-        let normal_origins = self.article_object_origins(false);
+        let origins = self.article_object_origins();
         let candidates =
-            self.probe_article_ids(normal_origins, &requested, article_id, &mut deferred_error);
-        if !candidates.is_empty() {
-            return Ok(candidates);
+            self.probe_article_ids(origins, &requested, article_id, &mut deferred_error);
+        if candidates.is_empty() {
+            if let Some(error) = deferred_error {
+                return Err(error);
+            }
         }
-        // 합성 fixture 호환: JSON 처럼 보이는 T 텍스트는 실제 모델 행이
-        // 하나도 요청 Article 을 주지 않을 때만 후보로 본다. 정상 모델
-        // Article 이 있으면 그 옆의 T 텍스트가 모호성을 만들지 않는다.
-        let legacy_origins = self.article_object_origins(true);
-        let candidates =
-            self.probe_article_ids(legacy_origins, &requested, article_id, &mut deferred_error);
-        if !candidates.is_empty() {
-            return Ok(candidates);
-        }
-        if let Some(error) = deferred_error {
-            return Err(error);
-        }
-        Ok(Vec::new())
+        Ok(candidates)
     }
 
     fn probe_article_ids(
@@ -436,13 +405,10 @@ impl Resolver {
     ///
     /// 같은 객체가 여러 참조로 보여도 raw JSON 안에는 한 위치만 있으므로
     /// 후보는 자연스럽게 한 번만 센다. 참조가 새 객체를 합성하지 않는다.
-    fn article_object_origins(&self, legacy_text: bool) -> Vec<ValueId> {
+    fn article_object_origins(&self) -> Vec<ValueId> {
         let mut origins = Vec::new();
         let mut path = Vec::new();
         for row_id in &self.rows.order {
-            if self.rows.legacy_text_rows.contains(row_id) != legacy_text {
-                continue;
-            }
             let Some(value) = self.rows.values.get(row_id) else {
                 continue;
             };
@@ -462,7 +428,7 @@ impl Resolver {
                 "The Slide Sequence for Article {article_id} has no \"slides\" array"
             )));
         }
-        let slides_target = self.resolve_target_at(&slides_field).map_err(|error| {
+        let slides_target = self.resolve_origin(&slides_field).map_err(|error| {
             SiteLayoutError::new(format!(
                 "The Slide Sequence for Article {article_id} could not be resolved: {error}"
             ))
@@ -501,7 +467,7 @@ impl Resolver {
         for index in 0..slide_count {
             let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let element_field = slides_origin.child(PathSegment::Index(index));
-            let element = self.resolve_target_at(&element_field).map_err(|error| {
+            let element = self.resolve_origin(&element_field).map_err(|error| {
                 SiteLayoutError::for_slide(
                     position,
                     format!(
@@ -546,45 +512,20 @@ impl Resolver {
         Ok(sources)
     }
 
-    fn resolve_target_at(&mut self, origin: &ValueId) -> Result<Target, ResolveError> {
-        if self.rows.is_text_root(origin) {
-            return Ok(Target::Raw(origin.clone()));
-        }
-        let reference = match self.rows.value_at(origin) {
-            Some(Value::String(text)) if text.starts_with('$') => Some(text.clone()),
-            Some(_) => None,
-            None => return Err(ResolveError::InvalidPath),
-        };
-        if let Some(reference) = reference {
-            let mut stack = Vec::new();
-            self.resolve_model_string(&reference, origin, &mut stack)
-        } else {
-            Ok(Target::Raw(origin.clone()))
-        }
+    /// 값 하나를 해석한다. `$` 문자열이면 끝까지 따라가고, 경로가 있으면 그
+    /// 대상을 경로로 내려간다. 참조 해석 규칙은 [`Resolver::resolve_at`] 한
+    /// 곳에만 있다.
+    fn resolve_origin(&mut self, origin: &ValueId) -> Result<Target, ResolveError> {
+        let mut stack = Vec::new();
+        self.resolve_at(Target::Raw(origin.clone()), &[], &mut stack)
     }
 
+    /// 해석된 대상이 문자열일 때만 그 글자를 꺼낸다.
     fn resolve_string_at(&mut self, origin: &ValueId) -> Result<String, ResolveError> {
-        let raw = self
-            .rows
-            .value_at(origin)
-            .ok_or(ResolveError::InvalidPath)?;
-        let Value::String(text) = raw else {
-            return Err(ResolveError::ExpectedString);
-        };
-        let text = text.clone();
-        if self.rows.is_text_root(origin) || !text.starts_with('$') {
-            return Ok(text);
-        }
-        let mut stack = Vec::new();
-        let target = self.resolve_model_string(&text, origin, &mut stack)?;
-        match target {
+        match self.resolve_origin(origin)? {
             Target::EscapedString(value) => Ok(value),
             Target::Raw(origin) => match self.rows.value_at(&origin) {
-                Some(Value::String(value))
-                    if self.rows.is_text_root(&origin) || !value.starts_with('$') =>
-                {
-                    Ok(value.clone())
-                }
+                Some(Value::String(value)) => Ok(value.clone()),
                 Some(_) => Err(ResolveError::ExpectedString),
                 None => Err(ResolveError::InvalidPath),
             },
@@ -943,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_t_text_rows_are_kept_as_strings_and_synthetic_json_t_rows_as_models() {
+    fn t_rows_are_always_text_and_never_model_rows() {
         // 선행 0 이 있는 row id 와 길이도 React 처럼 받는다.
         let raw_text = b"0001:T00000000000000000005,hello";
         let rows = parse_rows(raw_text).expect("T text row");
@@ -951,7 +892,7 @@ mod tests {
             rows.value_at(&ValueId::root(1)),
             Some(&Value::String("hello".to_string()))
         );
-        assert!(!rows.legacy_text_rows.contains(&1));
+        assert!(rows.order.is_empty());
 
         // React 바이트 파서처럼 빈 길이 prefix 는 0바이트 T 행이다.
         let rows = parse_rows(b"1:T,").expect("zero-byte T row");
@@ -971,18 +912,20 @@ mod tests {
         );
         assert_eq!(
             resolver
-                .resolve_target_at(&ValueId::root(2))
+                .resolve_origin(&ValueId::root(2))
                 .expect("literal T text target"),
             Target::Raw(ValueId::root(2))
         );
-        // 기존 합성 fixture 처럼 T 행 내용 전체가 JSON 객체이면 모델로도 읽는다.
-        let payload = "{\"articleId\":\"9000001\",\"slides\":[]}";
+
+        // T 행 내용이 JSON 객체처럼 보여도 글자 그대로 두고 모델로 읽지 않는다.
+        let payload =
+            "{\"articleId\":\"9000001\",\"slides\":[{\"src\":\"https://cdn.example/1.webp\"}]}";
         let row = format!("1:T{:x},{}", payload.len(), payload);
-        let rows = parse_rows(row.as_bytes()).expect("synthetic T model row");
-        assert!(matches!(
+        let rows = parse_rows(row.as_bytes()).expect("JSON-looking T text row");
+        assert_eq!(
             rows.value_at(&ValueId::root(1)),
-            Some(Value::Object(map)) if map.contains_key("articleId")
-        ));
-        assert!(rows.legacy_text_rows.contains(&1));
+            Some(&Value::String(payload.to_string()))
+        );
+        assert!(rows.order.is_empty(), "T text is not a model row");
     }
 }

@@ -119,7 +119,8 @@ function viewerHtml(articleId, baseUrl) {
     .map((slide) => `{"src":${JSON.stringify(slide.src)}}`)
     .join(',')
   const text = `{"articleId":"${articleId}","slides":[${slides}],"startingPage":0}`
-  const payload = `15:T${Buffer.byteLength(text, 'utf8').toString(16)},${text}`
+  // 실제 viewer 처럼 Article JSON 은 LF 로 끝나는 모델 행에 둔다. T 행은 글자다.
+  const payload = `15:${text}\n`
   const scriptPayload = JSON.stringify(payload)
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Viewer - HentaiPaw</title></head><body><div id="viewer"></div><script>(self.__next_f=self.__next_f||[]).push([0]);self.__next_f.push([2,null])</script><script>self.__next_f.push([1,${scriptPayload}])</script></body></html>`
 }

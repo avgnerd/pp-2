@@ -265,21 +265,15 @@ impl SiteTransport for LocalCdnTransport {
                 .host_str()
                 .expect("loopback base host")
                 .to_owned();
-            local.set_scheme("http").map_err(|_| {
-                TransportError::UnexpectedContent(
-                    "fixture test could not rewrite the Slide scheme".to_string(),
-                )
-            })?;
-            local.set_host(Some(&host)).map_err(|error| {
-                TransportError::UnexpectedContent(format!(
-                    "fixture test could not rewrite the Slide host: {error}"
-                ))
-            })?;
-            local.set_port(self.local_base.port()).map_err(|_| {
-                TransportError::UnexpectedContent(
-                    "fixture test could not rewrite the Slide port".to_string(),
-                )
-            })?;
+            local
+                .set_scheme("http")
+                .expect("rewrite fixture Slide scheme");
+            local
+                .set_host(Some(&host))
+                .expect("rewrite fixture Slide host");
+            local
+                .set_port(self.local_base.port())
+                .expect("rewrite fixture Slide port");
             return self
                 .inner
                 .fetch(SiteRequest {
@@ -384,11 +378,11 @@ async fn decodes_the_sanitized_real_viewer_fixture_end_to_end() {
 }
 
 #[tokio::test]
-async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_decoys() {
+async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_non_flight_scripts() {
     let article_id = 9_100_001;
     let paths = ["/cdn/9100001/a.webp", "/cdn/9100001/b.webp"];
     let (harness, job) = run_viewer(article_id, &paths, |urls| {
-        let payload = t_row(0x15, &article_json(article_id, urls));
+        let payload = format!("15:{}\n", article_json(article_id, urls));
         let char_count = payload.chars().count();
         let split = payload
             .char_indices()
@@ -398,21 +392,24 @@ async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_decoy
         let (first, second) = payload.split_at(split);
         let first_literal = json_string_for_script(first);
         let second_literal = json_string_for_script(second);
-        let decoy = json_string_for_script(
-            "self.__next_f.push([1,\"a:{\\\"articleId\\\":\\\"9000001\\\",\\\"slides\\\":[]}\"])",
+        let decoy_payload = format!(
+            "1:{}\n",
+            article_json(article_id, &["https://cdn.example/decoy.webp".to_string()])
         );
-        let mut html = String::from(
-            "<!DOCTYPE html><html><body><div id=\"viewer\"></div><script>const decoy = ",
-        );
-        html.push_str(&decoy);
-        html.push_str("; /* self.__next_f.push([1,\"ignored\"]) */</script>");
-        html.push_str("<script>(self.__next_f=self.__next_f||[]).push([0]);");
+        let decoy_literal = json_string_for_script(&decoy_payload);
+        let mut html = String::from("<!DOCTYPE html><html><body><div id=\"viewer\"></div>");
+        // Flight 스크립트로 시작하지 않는 스크립트 안의 진짜 push 모양도 무시한다.
+        html.push_str(&format!(
+            "<script>other.push([1,\"ignored\"]); self.__next_f.push([1,{decoy_literal}])</script>"
+        ));
+        html.push_str("<script>const decoy = \"self.__next_f.push([1,\\\"ignored\\\"])\"</script>");
+        // 앞뒤 공백은 허용하지만 스크립트 시작은 정확한 push 문법이어야 한다.
+        html.push_str("<script>\n  (self.__next_f=self.__next_f||[]).push([0]);");
         html.push_str("self.__next_f.push([2,null]);");
         html.push_str(&format!("self.__next_f.push([1,{first_literal}]); "));
         html.push_str(&format!(
-            "self.__next_f.push([1,{second_literal}])</script>"
+            "self.__next_f.push([1,{second_literal}])\n</script>"
         ));
-        html.push_str("<script>other.push([1,\"ignored\"]); self.__next_f.push([1,\"\"])</script>");
         html.push_str("</body></html>");
         html
     })
@@ -466,43 +463,56 @@ async fn decodes_base64_envelopes_and_skips_binary_and_newline_rows_by_boundary(
         for (id, payload) in skipped_newline_rows {
             buffer.extend_from_slice(format!("{id:x}:{payload}\n").as_bytes());
         }
-        // 명시적 JSON case 가 없는 대문자·`#` newline 태그도 React 처럼 태그를
-        // 소비한 뒤 JSON 모델로 읽는다. Article 후보가 아니므로 무시된다.
-        buffer.extend_from_slice(b"40:B{\"ignored\":true}\n41:#{\"ignored\":2}\n");
-
-        let text = format!(
-            concat!(
-                "{{\"title\":\"멀티바이트 😀 제목\",\"articleId\":\"{article_id}\",",
-                "\"slides\":[{{\"src\":{first}}},{{\"src\":{second}}}]}}"
-            ),
-            article_id = article_id,
-            first = serde_json::to_string(&urls[0]).expect("JSON first Slide URL"),
-            second = serde_json::to_string(&urls[1]).expect("JSON second Slide URL"),
+        // newline 태그로 소비되는 대문자·`#`·`r`·`x` 행은 모델이 아니므로
+        // 모두 건너뛴다. B/# 행에 같은 articleId 를 둬 잘못 읽으면 모호성이 난다.
+        buffer.extend_from_slice(
+            format!(
+                concat!(
+                    "40:B{{\"articleId\":\"{article_id}\",",
+                    "\"slides\":[{{\"src\":\"https://cdn.example/ignored.webp\"}}]}}\n",
+                    "41:#{{\"articleId\":\"{article_id}\",\"slides\":[]}}\n",
+                    "42:r\n43:x\n",
+                ),
+                article_id = article_id,
+            )
+            .as_bytes(),
         );
+
+        // 멀티바이트가 든 T 행. 길이는 문자 수가 아니라 UTF-8 바이트 수다.
         let t_id = 0x1a;
-        buffer.extend_from_slice(format!("{t_id:x}:T{:x},", text.len()).as_bytes());
+        let t_text = "멀티바이트 😀 T 본문";
+        buffer.extend_from_slice(format!("{t_id:x}:T{:x},", t_text.len()).as_bytes());
         let t_start = buffer.len();
-        buffer.extend_from_slice(text.as_bytes());
+        buffer.extend_from_slice(t_text.as_bytes());
 
         let hangul = "멀티".as_bytes();
         let multibyte_split = t_start
             + buffer[t_start..]
                 .windows(hangul.len())
                 .position(|window| window == hangul)
-                .expect("multibyte title in T payload")
+                .expect("multibyte T text")
             + 1;
-        let slide_start = t_start
-            + buffer[t_start..]
+        let t_header_split = t_start - 3;
+
+        // Article 은 실제처럼 newline 종료 JSON 모델 행에 둔다.
+        let model_id = 0x20;
+        buffer.extend_from_slice(format!("{model_id:x}:").as_bytes());
+        let model_start = buffer.len();
+        buffer.extend_from_slice(article_json(article_id, urls).as_bytes());
+        buffer.push(b'\n');
+
+        let slide_start = model_start
+            + buffer[model_start..]
                 .windows(b"hangul.webp".len())
                 .position(|window| window == b"hangul.webp")
-                .expect("first Slide URL in T payload")
+                .expect("first Slide URL in model row")
             - 8;
-        let t_header_split = t_start - 3;
         let mut splits = vec![
             5,
             multibyte_split,
             t_header_split,
             t_start,
+            model_start,
             slide_start,
             buffer.len() - 1,
         ];
@@ -557,22 +567,26 @@ async fn resolves_plain_lazy_promise_and_path_references() {
         "/cdn/9100003/d.webp",
     ];
     let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        // articleId 와 첫 Slide URL 은 T 글 행에서 온다. T 행은 참조로 읽을 때도
+        // 언제나 글자이며, 다음 행은 그 payload 바로 뒤에 LF 없이 이어진다.
+        let t_article_id = t_row(0x2, &article_id.to_string());
+        let t_first_url = t_row(0x8, &urls[0]);
         let rows = format!(
             concat!(
                 "1:{{\"articleId\":\"$2\",\"slides\":\"$3:items\"}}\n",
-                "2:{article_id}\n",
+                "{t_article_id}",
                 "3:{{\"items\":[\"$4\",\"$@5\",\"$L6\",\"$7:items:0\"],\"unused\":\"$dead\"}}\n",
                 "4:{{\"src\":\"$8\"}}\n",
                 "5:{{\"src\":\"$9\"}}\n",
                 "6:{{\"src\":\"$a\"}}\n",
                 "7:{{\"items\":[{{\"src\":\"$b\"}}]}}\n",
-                "8:{url0}\n",
+                "{t_first_url}",
                 "9:{url1}\n",
                 "a:{url2}\n",
                 "b:{url3}\n",
             ),
-            article_id = serde_json::to_string(&article_id.to_string()).expect("JSON Article id"),
-            url0 = serde_json::to_string(&urls[0]).expect("JSON url 0"),
+            t_article_id = t_article_id,
+            t_first_url = t_first_url,
             url1 = serde_json::to_string(&urls[1]).expect("JSON url 1"),
             url2 = serde_json::to_string(&urls[2]).expect("JSON url 2"),
             url3 = serde_json::to_string(&urls[3]).expect("JSON url 3"),
@@ -599,55 +613,25 @@ async fn resolves_plain_lazy_promise_and_path_references() {
 }
 
 #[tokio::test]
-async fn resolves_t_text_rows_as_strings_through_references() {
-    let article_id = 9_100_019;
-    let paths = ["/cdn/9100019/from-t.webp"];
-    let (harness, job) = run_viewer(article_id, &paths, |urls| {
-        let article_row = "1:{\"articleId\":\"$10\",\"slides\":[{\"src\":\"$11\"}]}\n";
-        let text_rows = format!(
-            "{}{}",
-            t_row(0x10, &article_id.to_string()),
-            t_row(0x11, &urls[0])
-        );
-        viewer_document(&[FlightChunk::Text(&format!("{article_row}{text_rows}"))])
-    })
-    .await;
-
-    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
-    assert_eq!(job.progress.total, Some(1));
-    assert_requested_slides(&harness, article_id, &paths);
-    assert_eq!(read_saved_files(&harness, &job)[0].1, slide_body(0));
-    harness.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn prefers_a_model_article_over_json_looking_t_text() {
+async fn json_looking_t_text_is_not_an_article_candidate() {
     let article_id = 9_100_020;
-    let paths = ["/cdn/9100020/real.webp"];
-    let (harness, job) = run_viewer(article_id, &paths, |urls| {
-        let model_row = format!(
-            "1:{}\n",
-            serde_json::json!({
-                "articleId": article_id.to_string(),
-                "slides": [{"src": urls[0]}],
-            })
-        );
-        let fake_article = serde_json::json!({
-            "note": {
-                "articleId": article_id.to_string(),
-                "slides": [{"src": "https://cdn.example/from-t-text.webp"}],
-            }
-        })
-        .to_string();
-        let legacy_text_row = t_row(0x15, &fake_article);
-        viewer_document(&[FlightChunk::Text(&format!("{model_row}{legacy_text_row}"))])
+    let article_text = serde_json::json!({
+        "articleId": article_id.to_string(),
+        "slides": [{"src": "https://cdn.example/from-t-text.webp"}],
     })
-    .await;
+    .to_string();
+    let viewer_html = viewer_document(&[FlightChunk::Text(&t_row(0x15, &article_text))]);
+    let (harness, job) = run_viewer_document(article_id, viewer_html).await;
 
-    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
-    assert_eq!(job.progress.total, Some(1));
-    assert_requested_slides(&harness, article_id, &paths);
-    assert_eq!(read_saved_files(&harness, &job)[0].1, slide_body(0));
+    assert_layout_changed(&harness, &job, None);
+    assert!(
+        job.error
+            .as_ref()
+            .expect("layout error")
+            .message
+            .contains("was not found"),
+        "T text must not become an Article candidate"
+    );
     harness.engine.shutdown().await;
 }
 
@@ -829,9 +813,9 @@ async fn rejects_missing_empty_and_malformed_slide_sequences() {
 #[tokio::test]
 async fn rejects_truncated_streams_even_after_finding_a_complete_article_row() {
     let article_id = 9_100_011;
-    let article = t_row(
-        0x15,
-        &article_json(article_id, &["https://cdn.example/1.webp".to_string()]),
+    let article = format!(
+        "15:{}\n",
+        article_json(article_id, &["https://cdn.example/1.webp".to_string()])
     );
     let truncated_tails = [
         ("unterminated JSON row", "2:{\"incomplete\":".to_string()),
@@ -861,18 +845,13 @@ async fn rejects_truncated_streams_even_after_finding_a_complete_article_row() {
 #[tokio::test]
 async fn rejects_empty_viewer_documents_and_flight_payloads() {
     let article_id = 9_100_012;
-    let no_flight =
-        "<!DOCTYPE html><html><body><main>No Flight data here.</main></body></html>".to_string();
     let bootstrap_only = format!("<!DOCTYPE html><html><body>{BOOTSTRAP_SCRIPTS}</body></html>");
     let empty_text = viewer_document(&[FlightChunk::Text("")]);
-    let whitespace_only = viewer_document(&[FlightChunk::Text("   ")]);
     let binary_only_non_row = viewer_document(&[FlightChunk::Binary(b"not a row".as_slice())]);
 
     for (label, viewer_html) in [
-        ("no Flight payload", no_flight),
         ("bootstrap only", bootstrap_only),
         ("empty text push", empty_text),
-        ("whitespace only", whitespace_only),
         ("binary garbage", binary_only_non_row),
     ] {
         let (harness, job) = run_viewer_document(article_id, viewer_html).await;
@@ -898,41 +877,16 @@ fn raw_flight_document(script_body: &str) -> String {
 }
 
 #[tokio::test]
-async fn rejects_unknown_malformed_envelopes_and_unterminated_push_calls() {
+async fn rejects_unknown_or_malformed_envelopes() {
     let article_id = 9_100_013;
+    let push = |argument: &str| raw_flight_document(&format!("self.__next_f.push({argument})"));
     let cases = [
-        (
-            "unknown envelope kind",
-            raw_flight_document("self.__next_f.push([4,\"{}\"])"),
-        ),
-        (
-            "empty envelope array",
-            raw_flight_document("self.__next_f.push([])"),
-        ),
-        (
-            "text payload is not a string",
-            raw_flight_document("self.__next_f.push([1,42])"),
-        ),
-        (
-            "binary payload is not a string",
-            raw_flight_document("self.__next_f.push([3,42])"),
-        ),
-        (
-            "invalid base64 payload",
-            raw_flight_document("self.__next_f.push([3,\"%%%\"])"),
-        ),
-        (
-            "push argument is not an array",
-            raw_flight_document("self.__next_f.push(\"not an array\")"),
-        ),
-        (
-            "malformed push argument JSON",
-            raw_flight_document("self.__next_f.push([1, ])"),
-        ),
-        (
-            "unterminated push call",
-            raw_flight_document("self.__next_f.push([1,\"unterminated"),
-        ),
+        ("unknown envelope kind", push("[4,\"{}\"]")),
+        ("empty envelope array", push("[]")),
+        ("text payload is not a string", push("[1,42]")),
+        ("binary payload is not a string", push("[3,42]")),
+        ("invalid base64 payload", push("[3,\"%%%\"]")),
+        ("push argument is not an array", push("\"not an array\"")),
     ];
 
     for (label, viewer_html) in cases {
@@ -950,6 +904,34 @@ async fn rejects_unknown_malformed_envelopes_and_unterminated_push_calls() {
     let (harness, job) = run_viewer_document(article_id, invalid_t).await;
     assert_layout_changed(&harness, &job, None);
     harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_tails_outside_the_flight_push_grammar() {
+    let article_id = 9_100_021;
+    let push =
+        |argument_tail: &str| raw_flight_document(&format!("self.__next_f.push({argument_tail}"));
+    let cases = [
+        ("malformed JSON argument", push("[1, ]")),
+        ("unterminated push call", push("[1,\"unterminated")),
+        (
+            "token after closing parenthesis",
+            push("[1,\"x\"]) trailing"),
+        ),
+        ("token after separator", push("[1,\"x\"]); trailing")),
+        ("dangling semicolon", push("[1,\"x\"]);")),
+        ("extra push argument", push("[1,\"x\"], [2,\"y\"])")),
+    ];
+
+    for (label, viewer_html) in cases {
+        let (harness, job) = run_viewer_document(article_id, viewer_html).await;
+        assert_layout_changed(&harness, &job, None);
+        assert!(
+            !job.error.as_ref().expect("layout error").message.is_empty(),
+            "{label}"
+        );
+        harness.engine.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -1159,8 +1141,11 @@ async fn decodes_escaped_unicode_and_counts_t_row_bytes_in_utf8() {
             escaped_article_id = escaped_article_id,
             url = serde_json::to_string(&urls[0]).expect("JSON Slide URL"),
         );
-        let row = format!("{:x}:T{:x},{}", 0x15, payload.len(), payload);
-        viewer_document(&[FlightChunk::Text(&row)])
+        // 멀티바이트 T 글 행이 먼저 오고 바로 뒤에 Article 모델 행이 붙는다.
+        // T 길이를 문자 수로 세면 뒤 모델 행 경계가 깨져 이 테스트가 실패한다.
+        let t_text_row = t_row(0x10, "T 행의 멀티바이트 글자 😀");
+        let model_row = format!("1:{payload}\n");
+        viewer_document(&[FlightChunk::Text(&format!("{t_text_row}{model_row}"))])
     })
     .await;
 

@@ -3,9 +3,14 @@
 //!
 //! 단계는 네 가지다.
 //!
-//! 1. 문서 순서대로 모든 `<script>` 에서 `self.__next_f.push(...)` 호출의
-//!    인자를 읽는다. 한 스크립트에 여러 번 있어도 된다. 문자열·주석·템플릿
-//!    리터럴 안의 decoy 는 무시한다.
+//! 1. 문서 순서대로 `<script>` 를 보고, 공백을 뺀 시작이 Next.js Flight push
+//!    문법인 스크립트만 읽는다. 그 문법은
+//!    `self.__next_f.push(<JSON>)` 또는
+//!    `(self.__next_f=self.__next_f||[]).push(<JSON>)` 를 `;` 로 이은 것이다.
+//!    다른 스크립트는 `__next_f` 라는 글이 들어 있어도 무시한다. 인자 하나는
+//!    `serde_json` 스트림 역직렬화로 값 하나를 읽고 그 바로 뒤의 `)` 를
+//!    확인한다. Flight 스크립트로 시작했는데 나머지가 이 문법에 맞지 않으면
+//!    조용히 버리지 않고 `SiteLayoutError` 로 끝낸다.
 //! 2. 봉투 `1`(텍스트)은 UTF-8 바이트로, `3`(base64)은 원시 바이트로 **하나의
 //!    버퍼**에 이어 붙인다. `0`(시작)과 `2`(폼 상태)는 본문이 아니다.
 //! 3. 버퍼를 React 행 상태 기계로 나누고 참조를 푼다. 자세한 기준 버전은
@@ -26,6 +31,7 @@
 //! React 행 프레이밍 기준은 `ReactFlightClient.js` v19.3.1 (commit
 //! `61aa00df822d0eb76d0362eb8b6fdd3527693efe`)이다. `T` 행 길이는 문자 수가
 //! 아니라 UTF-8 바이트 수이며, `T`·바이너리 태그 행 뒤에는 줄바꿈이 없다.
+//! `T` 행은 언제나 UTF-8 글자이며 JSON 모델로 재해석하지 않는다.
 
 mod flight;
 
@@ -36,9 +42,8 @@ use url::Url;
 
 use crate::error::SiteLayoutError;
 
-/// JavaScript 템플릿 리터럴 안의 `${...}` 중첩 한도. 스크립트 스캐너가
-/// 악의적으로 깊은 입력에서 스택을 넘지 않게 한다.
-const MAX_JS_TEMPLATE_NESTING: usize = 64;
+const DIRECT_PUSH_PREFIX: &str = "self.__next_f.push(";
+const BOOTSTRAP_PUSH_PREFIX: &str = "(self.__next_f=self.__next_f||[]).push(";
 
 /// 봉투에서 꺼낸 Flight 본문 바이트 조각.
 ///
@@ -70,11 +75,8 @@ fn extract_flight_envelopes(html: &str) -> Result<Vec<FlightEnvelope>, SiteLayou
     let mut envelopes = Vec::new();
     for script in document.select(&script_selector) {
         let source = script.text().collect::<String>();
-        if !source.contains("__next_f") {
-            continue;
-        }
-        for argument in flight_push_arguments(&source)? {
-            if let Some(envelope) = decode_push_argument(argument)? {
+        for value in flight_push_values(&source)? {
+            if let Some(envelope) = decode_push_argument(value)? {
                 envelopes.push(envelope);
             }
         }
@@ -82,15 +84,75 @@ fn extract_flight_envelopes(html: &str) -> Result<Vec<FlightEnvelope>, SiteLayou
     Ok(envelopes)
 }
 
-/// 하나의 `self.__next_f.push(...)` 인자를 해석한다.
+/// Next.js 가 만든 Flight 스크립트 하나에서 push 인자 JSON 값들을 읽는다.
+///
+/// 공백을 뺀 시작이 직접 push 또는 bootstrap push 형태가 아니면 Flight
+/// 스크립트가 아니므로 빈 목록을 돌려준다. Flight 스크립트로 시작했으면 끝까지
+/// 같은 문법이어야 하며, 어긋나면 형식 오류다. 인자는 `serde_json` 스트림
+/// 역직렬화로 값 하나만 읽고 그 위치에서 `)` 를 확인하므로 괄호를 직접 세지
+/// 않는다. 호출 사이는 `;` 로 잇고 마지막 호출 뒤에는 공백만 허용한다.
+fn flight_push_values(source: &str) -> Result<Vec<Value>, SiteLayoutError> {
+    let mut remaining = source.trim();
+    if !remaining.starts_with(DIRECT_PUSH_PREFIX) && !remaining.starts_with(BOOTSTRAP_PUSH_PREFIX) {
+        return Ok(Vec::new());
+    }
+
+    let mut values = Vec::new();
+    loop {
+        let prefix = if remaining.starts_with(BOOTSTRAP_PUSH_PREFIX) {
+            BOOTSTRAP_PUSH_PREFIX
+        } else if remaining.starts_with(DIRECT_PUSH_PREFIX) {
+            DIRECT_PUSH_PREFIX
+        } else {
+            return Err(layout_error(format!(
+                "expected another Next.js Flight push call, found {:?}",
+                remaining.chars().take(40).collect::<String>()
+            )));
+        };
+        let after_open = &remaining[prefix.len()..];
+        let mut stream = serde_json::Deserializer::from_str(after_open).into_iter::<Value>();
+        let Some(result) = stream.next() else {
+            return Err(layout_error(
+                "a Next.js Flight push call did not contain a JSON argument",
+            ));
+        };
+        let value = result.map_err(|error| {
+            layout_error(format!(
+                "a Next.js Flight push argument was not valid JSON: {error}"
+            ))
+        })?;
+        let consumed = stream.byte_offset();
+        let after_value = after_open[consumed..].trim_start();
+        let Some(after_close) = after_value.strip_prefix(')') else {
+            return Err(layout_error(
+                "a Next.js Flight push JSON argument was not followed by ')'",
+            ));
+        };
+        values.push(value);
+
+        let after_call = after_close.trim_start();
+        if after_call.is_empty() {
+            break;
+        }
+        let Some(after_separator) = after_call.strip_prefix(';') else {
+            return Err(layout_error(
+                "a Next.js Flight script had a tail outside the push grammar",
+            ));
+        };
+        remaining = after_separator.trim_start();
+        if remaining.is_empty() {
+            return Err(layout_error(
+                "a Next.js Flight script ended with a dangling ';'",
+            ));
+        }
+    }
+    Ok(values)
+}
+
+/// 하나의 Next.js Flight push 인자 값을 봉투로 해석한다.
 ///
 /// `Ok(None)` 은 Flight 본문이 아닌 봉투 `0`·`2` 이다.
-fn decode_push_argument(argument: &str) -> Result<Option<FlightEnvelope>, SiteLayoutError> {
-    let value = serde_json::from_str::<Value>(argument).map_err(|error| {
-        layout_error(format!(
-            "a Next.js Flight push argument was not valid JSON: {error}"
-        ))
-    })?;
+fn decode_push_argument(value: Value) -> Result<Option<FlightEnvelope>, SiteLayoutError> {
     let Some(items) = value.as_array() else {
         return Err(layout_error(
             "a Next.js Flight push argument was not an array",
@@ -188,476 +250,6 @@ fn slide_urls_from_sources(
     Ok(urls)
 }
 
-/// JavaScript 소스의 문자열·주석·템플릿 리터럴을 건너뛰며
-/// `self.__next_f.push(...)` 인자 슬라이스를 문서 순서대로 뽑는다.
-fn flight_push_arguments(source: &str) -> Result<Vec<&str>, SiteLayoutError> {
-    let bytes = source.as_bytes();
-    let mut arguments = Vec::new();
-    let mut position = 0usize;
-    let mut previous_significant: Option<u8> = None;
-    while position < bytes.len() {
-        let mut trivia = JsCursor::new(bytes, position);
-        trivia.skip_trivia()?;
-        position = trivia.position;
-        if position >= bytes.len() {
-            break;
-        }
-        match bytes[position] {
-            b'"' | b'\'' => {
-                position = skip_js_string(bytes, position)?;
-                previous_significant = Some(b')');
-                continue;
-            }
-            b'`' => {
-                position = skip_js_template(bytes, position)?;
-                previous_significant = Some(b')');
-                continue;
-            }
-            b'/' if regex_can_start(bytes, position, previous_significant) => {
-                position = skip_js_regex(bytes, position)?;
-                previous_significant = Some(b')');
-                continue;
-            }
-            b's' => {
-                if let Some(open_paren) = match_direct_push(bytes, position)? {
-                    let close_paren = find_matching_paren(bytes, open_paren)?;
-                    arguments.push(&source[open_paren + 1..close_paren]);
-                    position = close_paren + 1;
-                    previous_significant = Some(b')');
-                    continue;
-                }
-            }
-            b'(' => {
-                if let Some(open_paren) = match_bootstrap_push(bytes, position)? {
-                    let close_paren = find_matching_paren(bytes, open_paren)?;
-                    arguments.push(&source[open_paren + 1..close_paren]);
-                    position = close_paren + 1;
-                    previous_significant = Some(b')');
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        previous_significant = Some(bytes[position]);
-        position += utf8_char_width(bytes[position]);
-    }
-    Ok(arguments)
-}
-
-fn regex_can_start(bytes: &[u8], position: usize, previous: Option<u8>) -> bool {
-    let Some(previous) = previous else {
-        return true;
-    };
-    if matches!(
-        previous,
-        b'(' | b'['
-            | b'{'
-            | b'}'
-            | b','
-            | b';'
-            | b':'
-            | b'='
-            | b'!'
-            | b'?'
-            | b'&'
-            | b'|'
-            | b'+'
-            | b'-'
-            | b'*'
-            | b'%'
-            | b'^'
-            | b'~'
-            | b'<'
-            | b'>'
-    ) {
-        return true;
-    }
-    if !is_ident_continue(previous) {
-        return false;
-    }
-    let mut start = position;
-    while start > 0 && bytes[start - 1].is_ascii_whitespace() {
-        start -= 1;
-    }
-    let end = start;
-    while start > 0 && is_ident_continue(bytes[start - 1]) {
-        start -= 1;
-    }
-    matches!(
-        &bytes[start..end],
-        b"return"
-            | b"throw"
-            | b"case"
-            | b"delete"
-            | b"void"
-            | b"typeof"
-            | b"instanceof"
-            | b"in"
-            | b"of"
-            | b"new"
-            | b"yield"
-            | b"await"
-            | b"else"
-            | b"do"
-    )
-}
-
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
-}
-
-fn utf8_char_width(byte: u8) -> usize {
-    if byte < 0x80 {
-        1
-    } else if byte >> 5 == 0b110 {
-        2
-    } else if byte >> 4 == 0b1110 {
-        3
-    } else if byte >> 3 == 0b11110 {
-        4
-    } else {
-        1
-    }
-}
-
-struct JsCursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> JsCursor<'a> {
-    fn new(bytes: &'a [u8], position: usize) -> Self {
-        Self { bytes, position }
-    }
-
-    fn skip_trivia(&mut self) -> Result<(), SiteLayoutError> {
-        loop {
-            while self
-                .bytes
-                .get(self.position)
-                .is_some_and(u8::is_ascii_whitespace)
-            {
-                self.position += 1;
-            }
-            if self.bytes[self.position..].starts_with(b"//") {
-                self.position += 2;
-                while let Some(&byte) = self.bytes.get(self.position) {
-                    self.position += 1;
-                    if byte == b'\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if self.bytes[self.position..].starts_with(b"/*") {
-                let Some(end) = self.bytes[self.position + 2..]
-                    .windows(2)
-                    .position(|window| window == b"*/")
-                else {
-                    return Err(layout_error(
-                        "an unterminated block comment appeared in a Flight script",
-                    ));
-                };
-                self.position += 2 + end + 2;
-                continue;
-            }
-            return Ok(());
-        }
-    }
-
-    fn consume_byte(&mut self, expected: u8) -> Result<bool, SiteLayoutError> {
-        self.skip_trivia()?;
-        if self.bytes.get(self.position) == Some(&expected) {
-            self.position += 1;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn consume_ident(&mut self, expected: &str) -> Result<bool, SiteLayoutError> {
-        self.skip_trivia()?;
-        if !self.bytes[self.position..].starts_with(expected.as_bytes()) {
-            return Ok(false);
-        }
-        let next = self.position + expected.len();
-        if self
-            .bytes
-            .get(next)
-            .is_some_and(|byte| is_ident_continue(*byte))
-        {
-            return Ok(false);
-        }
-        self.position = next;
-        Ok(true)
-    }
-}
-
-/// `self.__next_f.push(` 형태를 찾아 인자 목록의 `(` 위치를 돌려준다.
-fn match_direct_push(bytes: &[u8], start: usize) -> Result<Option<usize>, SiteLayoutError> {
-    if start > 0
-        && bytes
-            .get(start - 1)
-            .is_some_and(|byte| is_ident_continue(*byte) || *byte == b'.')
-    {
-        return Ok(None);
-    }
-    let mut cursor = JsCursor::new(bytes, start);
-    if !cursor.consume_ident("self")? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'.')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("__next_f")? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'.')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("push")? {
-        return Ok(None);
-    }
-    cursor.skip_trivia()?;
-    if bytes.get(cursor.position) == Some(&b'(') {
-        Ok(Some(cursor.position))
-    } else if cursor.position >= bytes.len() {
-        Err(layout_error(
-            "a `self.__next_f.push` mention was truncated before its call",
-        ))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Next.js 초기 스크립트의
-/// `(self.__next_f=self.__next_f||[]).push(` 형태를 찾는다.
-fn match_bootstrap_push(bytes: &[u8], start: usize) -> Result<Option<usize>, SiteLayoutError> {
-    if bytes.get(start) != Some(&b'(') {
-        return Ok(None);
-    }
-    let mut cursor = JsCursor::new(bytes, start);
-    if !cursor.consume_byte(b'(')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("self")? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'.')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("__next_f")? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'=')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("self")? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'.')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("__next_f")? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'|')? || !cursor.consume_byte(b'|')? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b'[')? || !cursor.consume_byte(b']')? {
-        return Ok(None);
-    }
-    if !cursor.consume_byte(b')')? || !cursor.consume_byte(b'.')? {
-        return Ok(None);
-    }
-    if !cursor.consume_ident("push")? {
-        return Ok(None);
-    }
-    cursor.skip_trivia()?;
-    if bytes.get(cursor.position) == Some(&b'(') {
-        Ok(Some(cursor.position))
-    } else if cursor.position >= bytes.len() {
-        Err(layout_error(
-            "a Next.js Flight bootstrap push was truncated before its call",
-        ))
-    } else {
-        Ok(None)
-    }
-}
-
-fn skip_js_string(bytes: &[u8], start: usize) -> Result<usize, SiteLayoutError> {
-    let quote = bytes[start];
-    let mut position = start + 1;
-    while position < bytes.len() {
-        let byte = bytes[position];
-        if byte == b'\\' {
-            position += 1;
-            if position < bytes.len() {
-                position += utf8_char_width(bytes[position]);
-            }
-            continue;
-        }
-        if byte == quote {
-            return Ok(position + 1);
-        }
-        if byte == b'\n' || byte == b'\r' {
-            return Err(layout_error(
-                "an unterminated JavaScript string appeared in a Flight script",
-            ));
-        }
-        position += utf8_char_width(byte);
-    }
-    Err(layout_error(
-        "an unterminated JavaScript string appeared in a Flight script",
-    ))
-}
-
-fn skip_js_regex(bytes: &[u8], start: usize) -> Result<usize, SiteLayoutError> {
-    let mut position = start + 1;
-    let mut in_class = false;
-    while position < bytes.len() {
-        let byte = bytes[position];
-        if byte == b'\\' {
-            position += 1;
-            if position < bytes.len() {
-                position += utf8_char_width(bytes[position]);
-            }
-            continue;
-        }
-        match byte {
-            b'[' => {
-                in_class = true;
-                position += 1;
-            }
-            b']' => {
-                in_class = false;
-                position += 1;
-            }
-            b'/' if !in_class => {
-                position += 1;
-                while position < bytes.len() && bytes[position].is_ascii_alphabetic() {
-                    position += 1;
-                }
-                return Ok(position);
-            }
-            b'\n' | b'\r' => {
-                return Err(layout_error(
-                    "an unterminated JavaScript regular expression appeared in a Flight script",
-                ));
-            }
-            _ => position += utf8_char_width(byte),
-        }
-    }
-    Err(layout_error(
-        "an unterminated JavaScript regular expression appeared in a Flight script",
-    ))
-}
-
-fn skip_js_template(bytes: &[u8], start: usize) -> Result<usize, SiteLayoutError> {
-    skip_js_template_at(bytes, start, 0)
-}
-
-fn skip_js_template_at(
-    bytes: &[u8],
-    start: usize,
-    nesting: usize,
-) -> Result<usize, SiteLayoutError> {
-    if nesting >= MAX_JS_TEMPLATE_NESTING {
-        return Err(layout_error(
-            "JavaScript template literals were nested too deeply in a Flight script",
-        ));
-    }
-    let mut position = start + 1;
-    while position < bytes.len() {
-        let byte = bytes[position];
-        if byte == b'\\' {
-            position += 1;
-            if position < bytes.len() {
-                position += utf8_char_width(bytes[position]);
-            }
-            continue;
-        }
-        if byte == b'`' {
-            return Ok(position + 1);
-        }
-        if byte == b'$' && bytes.get(position + 1) == Some(&b'{') {
-            position = skip_template_expression(bytes, position + 2, nesting + 1)?;
-            continue;
-        }
-        position += utf8_char_width(byte);
-    }
-    Err(layout_error(
-        "an unterminated JavaScript template literal appeared in a Flight script",
-    ))
-}
-
-fn skip_template_expression(
-    bytes: &[u8],
-    start: usize,
-    nesting: usize,
-) -> Result<usize, SiteLayoutError> {
-    let mut depth = 1usize;
-    let mut position = start;
-    while position < bytes.len() {
-        match bytes[position] {
-            b'"' | b'\'' => position = skip_js_string(bytes, position)?,
-            b'`' => position = skip_js_template_at(bytes, position, nesting)?,
-            b'/' if matches!(bytes.get(position + 1), Some(b'/') | Some(b'*')) => {
-                let mut cursor = JsCursor::new(bytes, position);
-                cursor.skip_trivia()?;
-                position = cursor.position;
-            }
-            b'{' => {
-                depth += 1;
-                position += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                position += 1;
-                if depth == 0 {
-                    return Ok(position);
-                }
-            }
-            _ => position += utf8_char_width(bytes[position]),
-        }
-    }
-    Err(layout_error(
-        "an unterminated JavaScript template expression appeared in a Flight script",
-    ))
-}
-
-/// 인자 목록을 여는 `(` 에서 시작해 짝이 맞는 `)` 위치를 찾는다.
-fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Result<usize, SiteLayoutError> {
-    let mut depth = 1usize;
-    let mut position = open_paren + 1;
-    while position < bytes.len() {
-        match bytes[position] {
-            b'"' | b'\'' => position = skip_js_string(bytes, position)?,
-            b'`' => position = skip_js_template(bytes, position)?,
-            b'/' if matches!(bytes.get(position + 1), Some(b'/') | Some(b'*')) => {
-                let mut cursor = JsCursor::new(bytes, position);
-                cursor.skip_trivia()?;
-                position = cursor.position;
-            }
-            b'(' => {
-                depth += 1;
-                position += 1;
-            }
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(position);
-                }
-                position += 1;
-            }
-            _ => position += utf8_char_width(bytes[position]),
-        }
-    }
-    Err(layout_error(
-        "a Next.js Flight push call was truncated before its closing parenthesis",
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,112 +292,6 @@ mod tests {
             let actual = decode_envelopes(&chunks, FIXTURE_ARTICLE_ID)
                 .unwrap_or_else(|error| panic!("split at byte {split} failed: {error:?}"));
             assert_eq!(actual, expected, "split at byte {split}");
-        }
-    }
-
-    #[test]
-    fn script_scanner_reads_every_push_in_order_and_ignores_decoys() {
-        let source = r#"
-const decoyString = "self.__next_f.push([1,\"decoy\"])";
-const decoyTemplate = `self.__next_f.push([1,"${"}"}decoy"])`;
-// self.__next_f.push([1,"comment decoy"])
-/* self.__next_f.push([1,"block decoy"]) */
-window.other.push([1,"other"]);
-notself.__next_f.push([1,"not a Flight call"]);
-(self.__next_f = self.__next_f || []).push([0]);
-self.__next_f.push([1, "one"]); /* between */ self.__next_f.push([2, null]);
-self.__next_f.push([3, "YWJj"]);
-"#;
-        assert_eq!(
-            flight_push_arguments(source).expect("scan Flight pushes"),
-            vec!["[0]", "[1, \"one\"]", "[2, null]", "[3, \"YWJj\"]"]
-        );
-        assert_eq!(
-            flight_push_arguments("Array.prototype.push.call([], 1); other.push([1, \"x\"]);")
-                .expect("scan non-Flight pushes"),
-            Vec::<&str>::new()
-        );
-
-        let regex_and_other_decoys = r#"
-const quote = /"/;
-const decoy = /self\.__next_f\.push\(\[1,"decoy"\]\)/;
-const ratio = 6 / 2;
-if (self.__next_f.push) { }
-foo.self.__next_f.push([1,"dotted decoy"]);
-self.__next_f.push([1,"real"]);
-"#;
-        assert_eq!(
-            flight_push_arguments(regex_and_other_decoys).expect("scan regex decoys"),
-            vec![r#"[1,"real"]"#]
-        );
-    }
-
-    #[test]
-    fn script_scanner_rejects_unterminated_flight_calls_and_strings() {
-        for source in [
-            r#"self.__next_f.push([1,"abc"#,
-            r#"self.__next_f.push([1,"abc\")"#,
-            r#"self.__next_f.push([1,"unterminated)"#,
-            "const value = \"unterminated",
-            "const value = `unterminated",
-            r#"self.__next_f.push([1, "ok"]"#,
-            "self.__next_f.push",
-            "(self.__next_f=self.__next_f||[]).push",
-        ] {
-            assert!(
-                flight_push_arguments(source).is_err(),
-                "source must be rejected: {source:?}"
-            );
-        }
-        assert_eq!(
-            flight_push_arguments("self.__next_f.push([1,\"ok\"])").expect("complete call"),
-            vec!["[1,\"ok\"]"]
-        );
-
-        let mut deeply_nested = String::from("const value = ");
-        for _ in 0..100 {
-            deeply_nested.push_str("`${");
-        }
-        deeply_nested.push('1');
-        for _ in 0..100 {
-            deeply_nested.push_str("}`");
-        }
-        assert!(
-            flight_push_arguments(&deeply_nested).is_err(),
-            "deeply nested template literals must fail instead of overflowing the stack"
-        );
-    }
-
-    #[test]
-    fn envelope_decoding_ignores_bootstrap_and_form_state_and_rejects_bad_kinds() {
-        assert_eq!(decode_push_argument("[0]").expect("bootstrap"), None);
-        assert_eq!(decode_push_argument("[2, null]").expect("form state"), None);
-        assert_eq!(
-            decode_push_argument("[1, \"ab\"]").expect("text envelope"),
-            Some(FlightEnvelope {
-                bytes: b"ab".to_vec()
-            })
-        );
-        assert_eq!(
-            decode_push_argument("[3, \"aGk=\"]").expect("binary envelope"),
-            Some(FlightEnvelope {
-                bytes: b"hi".to_vec()
-            })
-        );
-        for invalid in [
-            "[]",
-            "[1, 42]",
-            "[3, 42]",
-            "[3, \"%%%\"]",
-            "[4, \"abc\"]",
-            "[0, \"extra\"] trailing",
-            "not JSON",
-            "\"text\"",
-        ] {
-            assert!(
-                decode_push_argument(invalid).is_err(),
-                "envelope must be rejected: {invalid:?}"
-            );
         }
     }
 }
