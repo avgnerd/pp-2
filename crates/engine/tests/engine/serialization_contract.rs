@@ -79,7 +79,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     assert_eq!(jobs.len(), 2);
 
     let completed = &jobs[0];
-    assert_eq!(completed["id"], "job-1");
+    assert_eq!(completed["id"], completed_job.id);
     assert_eq!(completed["articleId"], completed_id);
     assert_eq!(
         completed["sourceUrl"],
@@ -107,7 +107,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     );
 
     let failed = &jobs[1];
-    assert_eq!(failed["id"], "job-2");
+    assert_eq!(failed["id"], failed_job.id);
     assert_eq!(failed["articleId"], failed_id);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["progress"], json!({"completed": 1, "total": 2}));
@@ -296,6 +296,7 @@ async fn serializes_the_submission_result_contract() {
         .submit_text(&input)
         .await
         .expect("submit text");
+    let job_id = result.added.first().expect("one added job").job_id.clone();
     let json = serde_json::to_value(&result).expect("serialize SubmissionResult");
 
     let mut top_level_keys = json
@@ -311,7 +312,7 @@ async fn serializes_the_submission_result_contract() {
     );
     assert_eq!(
         json["added"],
-        json!([{"jobId": "job-1", "articleId": article_id}])
+        json!([{"jobId": job_id, "articleId": article_id}])
     );
     assert_eq!(
         json["duplicates"],
@@ -327,7 +328,7 @@ async fn serializes_the_submission_result_contract() {
             }
         ])
     );
-    assert_eq!(json["snapshot"]["jobs"][0]["id"], "job-1");
+    assert_eq!(json["snapshot"]["jobs"][0]["id"], job_id);
     assert_eq!(json["snapshot"]["jobs"][0]["articleId"], article_id);
     assert_eq!(
         json["snapshot"]["jobs"][0]["status"], "resolving",
@@ -361,7 +362,7 @@ async fn serializes_the_submission_result_contract() {
     listing_keys.sort_unstable();
     assert_eq!(listing_keys, vec!["kind", "url"]);
 
-    wait_for_terminal(&harness.engine, "job-1").await;
+    wait_for_terminal(&harness.engine, &job_id).await;
 }
 
 #[test]

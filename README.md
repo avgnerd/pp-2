@@ -199,7 +199,8 @@ job is `already_active` (this reason wins, and there is at most one duplicate
 entry per Article id). Completed or failed jobs do not block a new job;
 Completed History checks belong to #12. Listing URLs are only reported, create
 no jobs, are deduplicated by normalized URL in order of appearance, and keep
-their query parameters in their original order. `/viewer?articleId={digits}`
+their query parameters in their original order. A Listing path needs a
+non-empty identifier segment (`/artists`, `/tags`, etc. are ignored). `/viewer?articleId={digits}`
 (with or without `page`, in any parameter order) and `/articles/{digits}` are
 the same Article; both create a job whose `sourceUrl` is the canonical
 `/articles/{id}` URL.
@@ -214,7 +215,7 @@ retryAfterSeconds?, slideIndex? }` with a closed `ErrorCode` enum (snake_case
 strings); absent optional details are omitted. See `crates/engine/src/error.rs`.
 `DownloadJob.error` uses the same shape; `status` is a stable code
 (`queued | resolving | downloading | completed | failed`). Full serialization
-examples are locked by `crates/engine/tests/serialization_contract.rs`.
+examples are locked by `crates/engine/tests/engine/serialization_contract.rs`.
 
 ## Current limits
 
