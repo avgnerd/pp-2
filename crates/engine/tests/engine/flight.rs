@@ -401,11 +401,14 @@ async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_non_f
         );
         let decoy_literal = json_string_for_script(&decoy_payload);
         let mut html = String::from("<!DOCTYPE html><html><body><div id=\"viewer\"></div>");
-        // Flight 스크립트로 시작하지 않는 스크립트 안의 진짜 push 모양도 무시한다.
+        // 실행되지 않는 type 의 스크립트 안에 든 진짜 push 모양은 무시한다.
+        // 실행되는 스크립트에 __next_f 가 있으면 push 문법 전체가 맞아야 하므로
+        // 여기서는 type="text/plain" 으로 실행 대상에서 뺀다.
         html.push_str(&format!(
-            "<script>other.push([1,\"ignored\"]); self.__next_f.push([1,{decoy_literal}])</script>"
+            "<script type=\"text/plain\">self.__next_f.push([1,{decoy_literal}])</script>"
         ));
-        html.push_str("<script>const decoy = \"self.__next_f.push([1,\\\"ignored\\\"])\"</script>");
+        // 실행되는 스크립트라도 __next_f 가 없으면 Flight 스크립트가 아니다.
+        html.push_str("<script>other.push([1,\"ignored\"])</script>");
         // 앞뒤 공백은 허용하지만 스크립트 시작은 정확한 push 문법이어야 한다.
         html.push_str("<script>\n  (self.__next_f=self.__next_f||[]).push([0]);");
         html.push_str("self.__next_f.push([2,null]);");
@@ -447,6 +450,192 @@ async fn accepts_a_trailing_semicolon_after_the_last_flight_push() {
             ),
             payload = json_string_for_script(&payload),
         )
+    })
+    .await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.total, Some(1));
+    assert_requested_slides(&harness, article_id, &paths);
+    assert_eq!(read_saved_files(&harness, &job)[0].1, slide_body(0));
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn does_not_drop_a_middle_text_envelope_when_its_push_has_odd_spacing() {
+    let article_id = 9_100_023;
+    let paths = ["/cdn/9100023/a.webp", "/cdn/9100023/ab.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let payload = format!("15:{}\n", article_json(article_id, &urls[1..]));
+        let b_at = payload.find("ab.webp").expect("second Slide URL") + 1;
+        let (before, rest) = payload.split_at(b_at);
+        let (middle, after) = rest.split_at(1);
+        assert_eq!(middle, "b");
+
+        let mut html = String::from("<!DOCTYPE html><html><body><div id=\"viewer\"></div>");
+        html.push_str(BOOTSTRAP_SCRIPTS);
+        html.push_str(&format!(
+            "<script>self.__next_f.push([1,{}])</script>",
+            json_string_for_script(before)
+        ));
+        html.push_str(&format!(
+            "<script>self.__next_f.push ([1,{}])</script>",
+            json_string_for_script(middle)
+        ));
+        html.push_str(&format!(
+            "<script>self.__next_f.push([1,{}])</script>",
+            json_string_for_script(after)
+        ));
+        html.push_str("</body></html>");
+        html
+    })
+    .await;
+
+    assert_layout_changed(&harness, &job, None);
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_executable_scripts_that_mention_next_f_outside_the_push_grammar() {
+    let article_id = 9_100_024;
+    let paths = ["/cdn/9100024/real.webp"];
+    let malformed_scripts = [
+        (
+            "space before call parenthesis",
+            "self.__next_f.push ([1,\"x\"])",
+        ),
+        (
+            "leading comment",
+            "/* comment */ self.__next_f.push([1,\"x\"])",
+        ),
+        (
+            "push-like text inside a JavaScript string",
+            "const decoy = \"self.__next_f.push([1,\\\"x\\\"])\"",
+        ),
+        (
+            "push after another statement",
+            "other.push([1,\"ignored\"]); self.__next_f.push([1,\"x\"])",
+        ),
+    ];
+    for (label, script) in malformed_scripts {
+        let (harness, job) = run_viewer(article_id, &paths, |urls| {
+            let payload = format!("15:{}\n", article_json(article_id, urls));
+            format!(
+                concat!(
+                    "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
+                    "{bootstrap}",
+                    "<script>self.__next_f.push([1,{payload}])</script>",
+                    "<script>{script}</script></body></html>",
+                ),
+                bootstrap = BOOTSTRAP_SCRIPTS,
+                payload = json_string_for_script(&payload),
+                script = script,
+            )
+        })
+        .await;
+        assert_eq!(
+            job.status,
+            JobStatus::Failed,
+            "{label}: expected SiteLayoutChanged"
+        );
+        assert_layout_changed(&harness, &job, None);
+        harness.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn treats_javascript_and_module_script_types_as_executable() {
+    let article_id = 9_100_025;
+    let paths = ["/cdn/9100025/typed.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let payload = format!("15:{}\n", article_json(article_id, urls));
+        let (first, second) = payload.split_at(payload.len() / 2);
+        format!(
+            concat!(
+                "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
+                "<script type=\"module\">(self.__next_f=self.__next_f||[]).push([0]);",
+                "self.__next_f.push([2,null])</script>",
+                "<script type=\"text/javascript\">self.__next_f.push([1,{first}])</script>",
+                "<script type=\"application/javascript; charset=utf-8\">",
+                "self.__next_f.push([1,{second}])</script>",
+                "<script type=\"application/json\">self.__next_f.push ([1,\"ignored\"])</script>",
+                "<script type=\"text/plain\">self.__next_f.push ([1,\"ignored\"])</script>",
+                "</body></html>",
+            ),
+            first = json_string_for_script(first),
+            second = json_string_for_script(second),
+        )
+    })
+    .await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.total, Some(1));
+    assert_requested_slides(&harness, article_id, &paths);
+    assert_eq!(read_saved_files(&harness, &job)[0].1, slide_body(0));
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_malformed_next_f_in_executable_script_types() {
+    let article_id = 9_100_026;
+    let paths = ["/cdn/9100026/typed-real.webp"];
+    let script_types = [
+        ("no type attribute", ""),
+        ("empty type", " type=\"\""),
+        ("text/javascript", " type=\"text/javascript\""),
+        ("application/javascript", " type=\"application/javascript\""),
+        (
+            "JavaScript MIME with parameters",
+            " type=\"application/javascript; charset=utf-8\"",
+        ),
+        ("module", " type=\"module\""),
+        ("uppercase JavaScript MIME", " type=\"TEXT/JAVASCRIPT\""),
+    ];
+    for (label, type_attribute) in script_types {
+        let (harness, job) = run_viewer(article_id, &paths, |urls| {
+            let payload = format!("15:{}\n", article_json(article_id, urls));
+            format!(
+                concat!(
+                    "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
+                    "{bootstrap}",
+                    "<script>self.__next_f.push([1,{payload}])</script>",
+                    "<script{type_attribute}>self.__next_f.push ([1,\"x\"])</script>",
+                    "</body></html>",
+                ),
+                bootstrap = BOOTSTRAP_SCRIPTS,
+                payload = json_string_for_script(&payload),
+                type_attribute = type_attribute,
+            )
+        })
+        .await;
+        assert_eq!(
+            job.status,
+            JobStatus::Failed,
+            "{label}: expected SiteLayoutChanged"
+        );
+        assert_layout_changed(&harness, &job, None);
+        harness.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn decodes_mixed_text_and_binary_envelopes_in_document_order() {
+    let article_id = 9_100_028;
+    let paths = ["/cdn/9100028/mixed.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let text_row = t_row(0xa, &urls[0]);
+        let article = serde_json::json!({
+            "articleId": article_id.to_string(),
+            "slides": [{"src": "$a"}],
+        });
+        let buffer = format!("{text_row}1:{article}\n");
+        assert_eq!(&buffer[..1], "a");
+        let tail_start = buffer.len() - 2;
+        let chunks = [
+            FlightChunk::Text(&buffer[..1]),
+            FlightChunk::Binary(&buffer.as_bytes()[1..tail_start]),
+            FlightChunk::Text(&buffer[tail_start..]),
+        ];
+        viewer_document(&chunks)
     })
     .await;
 
@@ -661,6 +850,29 @@ async fn json_looking_t_text_is_not_an_article_candidate() {
             .contains("was not found"),
         "T text must not become an Article candidate"
     );
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_text_that_looks_like_a_reference_is_not_dereferenced() {
+    let article_id = 9_100_032;
+    let paths = ["/cdn/9100032/t-text-dollar.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let rows = format!(
+            concat!(
+                "1:{{\"articleId\":\"{article_id}\",\"slides\":[{{\"src\":\"$2\"}}]}}\n",
+                "2:T2,$3",
+                "3:T{url_len:x},{url}",
+            ),
+            article_id = article_id,
+            url_len = urls[0].len(),
+            url = urls[0],
+        );
+        viewer_document(&[FlightChunk::Text(&rows)])
+    })
+    .await;
+
+    assert_layout_changed(&harness, &job, Some(1));
     harness.engine.shutdown().await;
 }
 
@@ -1043,6 +1255,54 @@ async fn rejects_cycles_and_excessive_reference_depth() {
         "the error should name the reference-depth limit"
     );
     harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn reference_depth_limit_does_not_depend_on_slide_order() {
+    let article_id = 9_100_027;
+    let paths = ["/cdn/9100027/deep.webp"];
+    for order in [["$2", "$35"], ["$35", "$2"]] {
+        let (harness, job) = run_viewer(article_id, &paths, |urls| {
+            let mut payload = format!(
+                concat!(
+                    "1:{{\"articleId\":\"{article_id}\",",
+                    "\"slides\":[{{\"src\":\"{first}\"}},{{\"src\":\"{second}\"}}]}}\n",
+                ),
+                article_id = article_id,
+                first = order[0],
+                second = order[1],
+            );
+            let chain_length = 80u64;
+            for row in 2..=chain_length {
+                let next = format!("${:x}", row + 1);
+                payload.push_str(&format!(
+                    "{:x}:{}\n",
+                    row,
+                    serde_json::to_string(&next).expect("JSON reference string")
+                ));
+            }
+            payload.push_str(&format!(
+                "{:x}:{}\n",
+                chain_length + 1,
+                serde_json::to_string(&urls[0]).expect("JSON leaf URL")
+            ));
+            viewer_document(&[FlightChunk::Text(&payload)])
+        })
+        .await;
+        // `$2` 는 첫 번째 자리면 slide 1, `$35` 뒤면 slide 2 에서 깊이 한도에 걸린다.
+        let expected_slide_index = if order[0] == "$2" { Some(1) } else { Some(2) };
+        assert_layout_changed(&harness, &job, expected_slide_index);
+        assert!(
+            job.error
+                .as_ref()
+                .expect("layout error")
+                .message
+                .to_lowercase()
+                .contains("depth"),
+            "order {order:?}: the error should name the reference-depth limit"
+        );
+        harness.engine.shutdown().await;
+    }
 }
 
 #[tokio::test]

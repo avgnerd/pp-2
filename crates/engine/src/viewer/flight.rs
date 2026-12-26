@@ -76,44 +76,9 @@ impl fmt::Display for ResolveError {
     }
 }
 
-/// JSON 값 하나의 위치. 같은 위치는 같은 객체 정체성이다.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PathSegment {
-    Key(String),
-    Index(usize),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ValueId {
-    row: u64,
-    path: Vec<PathSegment>,
-}
-
-impl ValueId {
-    fn root(row: u64) -> Self {
-        Self {
-            row,
-            path: Vec::new(),
-        }
-    }
-
-    fn child(&self, segment: PathSegment) -> Self {
-        let mut path = self.path.clone();
-        path.push(segment);
-        Self {
-            row: self.row,
-            path,
-        }
-    }
-
-    fn key(&self, key: &str) -> Self {
-        self.child(PathSegment::Key(key.to_owned()))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Target {
-    Raw(ValueId),
+#[derive(Clone, Debug)]
+enum Target<'a> {
+    Raw(&'a Value),
     EscapedString(String),
 }
 
@@ -122,25 +87,13 @@ struct RowSet {
     values: HashMap<u64, Value>,
     /// JSON 모델 행 id. 후보 탐색은 이 순서만 훑는다.
     order: Vec<u64>,
-    /// React `T` 행에서 온 텍스트 행. 이 행의 문자열은 참조로 재해석하지 않는다.
-    text_rows: HashSet<u64>,
+    /// React `T` 행 루트 `Value` 의 주소. 이 문자열은 참조로 재해석하지 않는다.
+    text_roots: HashSet<*const Value>,
 }
 
 impl RowSet {
-    fn value_at(&self, origin: &ValueId) -> Option<&Value> {
-        let mut value = self.values.get(&origin.row)?;
-        for segment in &origin.path {
-            value = match (value, segment) {
-                (Value::Object(map), PathSegment::Key(key)) => map.get(key)?,
-                (Value::Array(items), PathSegment::Index(index)) => items.get(*index)?,
-                _ => return None,
-            };
-        }
-        Some(value)
-    }
-
-    fn is_text_root(&self, origin: &ValueId) -> bool {
-        origin.path.is_empty() && self.text_rows.contains(&origin.row)
+    fn is_text_root(&self, value: &Value) -> bool {
+        self.text_roots.contains(&std::ptr::from_ref(value))
     }
 }
 
@@ -155,8 +108,9 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
     let mut rows = RowSet {
         values: HashMap::new(),
         order: Vec::new(),
-        text_rows: HashSet::new(),
+        text_roots: HashSet::new(),
     };
+    let mut text_row_ids = Vec::new();
     let mut cursor = 0usize;
     while cursor < buffer.len() {
         let row_start = cursor;
@@ -233,7 +187,8 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
                         "Flight row {row_id:x} is a T row whose {length}-byte payload is not valid UTF-8: {error}"
                     ))
                 })?;
-                insert_text_row(&mut rows, row_id, text)?;
+                insert_row(&mut rows, row_id, Value::String(text.to_owned()))?;
+                text_row_ids.push(row_id);
             }
             // T 가 아닌 길이 프리픽스 행(바이너리/스트림 조각)은 경계만 정확히
             // 소비하고 모델 값으로 쓰지 않는다.
@@ -269,6 +224,10 @@ fn parse_rows(buffer: &[u8]) -> Result<RowSet, SiteLayoutError> {
         })?;
         insert_model_row(&mut rows, row_id, value)?;
     }
+    rows.text_roots = text_row_ids
+        .into_iter()
+        .filter_map(|id| rows.values.get(&id).map(std::ptr::from_ref))
+        .collect();
     Ok(rows)
 }
 
@@ -304,14 +263,6 @@ fn insert_model_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), Site
     Ok(())
 }
 
-/// React 19.3.1 에서 `T` 는 JSON 이 아니라 UTF-8 텍스트 행이다. 내용이 JSON
-/// 처럼 보여도 JSON 파싱 대상이 아니므로 언제나 글자 그대로 보존한다.
-fn insert_text_row(rows: &mut RowSet, id: u64, text: &str) -> Result<(), SiteLayoutError> {
-    insert_row(rows, id, Value::String(text.to_owned()))?;
-    rows.text_rows.insert(id);
-    Ok(())
-}
-
 /// 요청한 **Article** 의 **Slide Sequence** 원문 URL 들을 찾는다.
 ///
 /// 반환값은 URL 검증 전의 문자열이다. URL 파싱과 스킴 검사는 `viewer.rs` 가
@@ -321,7 +272,7 @@ pub(super) fn decode_slide_sources(
     article_id: u64,
 ) -> Result<Vec<String>, SiteLayoutError> {
     let rows = parse_rows(buffer)?;
-    let mut resolver = Resolver::new(rows);
+    let mut resolver = Resolver::new(&rows);
     let candidates = resolver.find_article_candidates(article_id)?;
     match candidates.as_slice() {
         [] => Err(SiteLayoutError::new(format!(
@@ -335,14 +286,29 @@ pub(super) fn decode_slide_sources(
     }
 }
 
-struct Resolver {
-    rows: RowSet,
-    /// 참조 문자열 위치별 해석 결과. 공유 참조가 많아도 한 번만 따라간다.
-    cache: HashMap<ValueId, Target>,
+struct Resolver<'a> {
+    rows: &'a RowSet,
+    /// 참조 문자열 `Value` 의 주소별 해석 결과. 공유 참조가 많아도 한 번만 따라간다.
+    cache: HashMap<*const Value, CachedTarget<'a>>,
 }
 
-impl Resolver {
-    fn new(rows: RowSet) -> Self {
+#[derive(Clone, Debug)]
+struct CachedTarget<'a> {
+    target: Target<'a>,
+    /// 이 참조 `Value` 에서 해석을 시작했을 때 동시에 활성인 참조 수의 최댓값.
+    depth: usize,
+}
+
+#[derive(Default)]
+struct Resolution {
+    stack: Vec<*const Value>,
+    /// 현재 해석에서 도달한 가장 깊은 활성 참조 수. 캐시가 대신한 하위 사슬의
+    /// 깊이도 함께 더해 계산한다.
+    peak_depth: usize,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(rows: &'a RowSet) -> Self {
         Self {
             rows,
             cache: HashMap::new(),
@@ -352,12 +318,23 @@ impl Resolver {
     fn find_article_candidates(
         &mut self,
         article_id: u64,
-    ) -> Result<Vec<ValueId>, SiteLayoutError> {
+    ) -> Result<Vec<&'a Value>, SiteLayoutError> {
         let requested = article_id.to_string();
-        let mut deferred_error = None;
-        let origins = self.article_object_origins();
-        let candidates =
-            self.probe_article_ids(origins, &requested, article_id, &mut deferred_error);
+        let mut candidates = Vec::new();
+        let mut deferred_error: Option<SiteLayoutError> = None;
+        let rows = self.rows;
+        for row_id in &rows.order {
+            let Some(root) = rows.values.get(row_id) else {
+                continue;
+            };
+            self.visit_article_candidates(
+                root,
+                &requested,
+                article_id,
+                &mut candidates,
+                &mut deferred_error,
+            );
+        }
         if candidates.is_empty() {
             if let Some(error) = deferred_error {
                 return Err(error);
@@ -366,108 +343,107 @@ impl Resolver {
         Ok(candidates)
     }
 
-    fn probe_article_ids(
+    fn visit_article_candidates(
         &mut self,
-        origins: Vec<ValueId>,
+        value: &'a Value,
         requested: &str,
         article_id: u64,
+        candidates: &mut Vec<&'a Value>,
         deferred_error: &mut Option<SiteLayoutError>,
-    ) -> Vec<ValueId> {
-        let mut candidates = Vec::new();
-        for origin in origins {
-            let article_id_origin = origin.key("articleId");
-            match self.resolve_string_at(&article_id_origin) {
-                Ok(value) if value == requested => candidates.push(origin),
-                Ok(_) => {}
-                Err(ResolveError::Cycle) => {
-                    if deferred_error.is_none() {
-                        *deferred_error = Some(layout_error(format!(
-                            "a reference cycle was found while resolving an articleId for Article {article_id}"
-                        )));
+    ) {
+        match value {
+            Value::Object(map) => {
+                if let Some(article_id_value) = map.get("articleId") {
+                    if let Some(text) = article_id_value.as_str() {
+                        if text == requested {
+                            candidates.push(value);
+                        } else if text.starts_with('$') {
+                            match self.resolve_string(article_id_value) {
+                                Ok(resolved) if resolved == requested => candidates.push(value),
+                                Ok(_) => {}
+                                Err(ResolveError::Cycle) => {
+                                    if deferred_error.is_none() {
+                                        *deferred_error = Some(layout_error(format!(
+                                            "a reference cycle was found while resolving an articleId for Article {article_id}"
+                                        )));
+                                    }
+                                }
+                                Err(ResolveError::DepthExceeded) => {
+                                    if deferred_error.is_none() {
+                                        *deferred_error = Some(layout_error(format!(
+                                            "the reference depth limit of {MAX_REFERENCE_DEPTH} was exceeded while resolving an articleId for Article {article_id}"
+                                        )));
+                                    }
+                                }
+                                // 관계없는 객체의 articleId 가 풀리지 않거나 지원하지
+                                // 않는 특수 값이면 후보가 아닐 뿐 오류가 아니다.
+                                Err(_) => {}
+                            }
+                        }
                     }
                 }
-                Err(ResolveError::DepthExceeded) => {
-                    if deferred_error.is_none() {
-                        *deferred_error = Some(layout_error(format!(
-                            "the reference depth limit of {MAX_REFERENCE_DEPTH} was exceeded while resolving an articleId for Article {article_id}"
-                        )));
+                for child in map.values() {
+                    if matches!(child, Value::Object(_) | Value::Array(_)) {
+                        self.visit_article_candidates(
+                            child,
+                            requested,
+                            article_id,
+                            candidates,
+                            deferred_error,
+                        );
                     }
                 }
-                // 관계없는 객체의 articleId 가 풀리지 않거나 지원하지 않는
-                // 특수 값이면 후보가 아닐 뿐 오류가 아니다.
-                Err(_) => {}
             }
+            Value::Array(items) => {
+                for child in items {
+                    if matches!(child, Value::Object(_) | Value::Array(_)) {
+                        self.visit_article_candidates(
+                            child,
+                            requested,
+                            article_id,
+                            candidates,
+                            deferred_error,
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
-        candidates
-    }
-
-    /// 모든 모델 행에서 `articleId` 키를 가진 객체 위치를 모은다.
-    ///
-    /// 같은 객체가 여러 참조로 보여도 raw JSON 안에는 한 위치만 있으므로
-    /// 후보는 자연스럽게 한 번만 센다. 참조가 새 객체를 합성하지 않는다.
-    fn article_object_origins(&self) -> Vec<ValueId> {
-        let mut origins = Vec::new();
-        let mut path = Vec::new();
-        for row_id in &self.rows.order {
-            let Some(value) = self.rows.values.get(row_id) else {
-                continue;
-            };
-            collect_article_objects(*row_id, value, &mut path, &mut origins);
-        }
-        origins
     }
 
     fn extract_slide_sources(
         &mut self,
-        article: &ValueId,
+        article: &'a Value,
         article_id: u64,
     ) -> Result<Vec<String>, SiteLayoutError> {
-        let slides_field = article.key("slides");
-        if self.rows.value_at(&slides_field).is_none() {
+        let Some(slides_value) = article.get("slides") else {
             return Err(SiteLayoutError::new(format!(
                 "The Slide Sequence for Article {article_id} has no \"slides\" array"
             )));
-        }
-        let slides_target = self.resolve_origin(&slides_field).map_err(|error| {
+        };
+        let slides_target = self.resolve_value(slides_value).map_err(|error| {
             SiteLayoutError::new(format!(
                 "The Slide Sequence for Article {article_id} could not be resolved: {error}"
             ))
         })?;
-        let slides_origin = match slides_target {
-            Target::Raw(origin) => match self.rows.value_at(&origin) {
-                Some(Value::Array(_)) => origin,
-                Some(_) => {
-                    return Err(SiteLayoutError::new(format!(
-                        "The Slide Sequence for Article {article_id} has a non-array \"slides\" value"
-                    )));
-                }
-                None => {
-                    return Err(layout_error(format!(
-                        "the Slide Sequence for Article {article_id} points at missing value"
-                    )));
-                }
-            },
-            Target::EscapedString(_) => {
+        let slides = match slides_target {
+            Target::Raw(Value::Array(items)) => items.as_slice(),
+            Target::Raw(_) | Target::EscapedString(_) => {
                 return Err(SiteLayoutError::new(format!(
                     "The Slide Sequence for Article {article_id} has a non-array \"slides\" value"
                 )));
             }
         };
-        let slide_count = match self.rows.value_at(&slides_origin) {
-            Some(Value::Array(items)) => items.len(),
-            _ => 0,
-        };
-        if slide_count == 0 {
+        if slides.is_empty() {
             return Err(SiteLayoutError::new(format!(
                 "The Slide Sequence for Article {article_id} is empty"
             )));
         }
 
-        let mut sources = Vec::with_capacity(slide_count);
-        for index in 0..slide_count {
+        let mut sources = Vec::with_capacity(slides.len());
+        for (index, slide_value) in slides.iter().enumerate() {
             let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let element_field = slides_origin.child(PathSegment::Index(index));
-            let element = self.resolve_origin(&element_field).map_err(|error| {
+            let element = self.resolve_value(slide_value).map_err(|error| {
                 SiteLayoutError::for_slide(
                     position,
                     format!(
@@ -475,12 +451,8 @@ impl Resolver {
                     ),
                 )
             })?;
-            let element_origin = match element {
-                Target::Raw(origin)
-                    if matches!(self.rows.value_at(&origin), Some(Value::Object(_))) =>
-                {
-                    origin
-                }
+            let element_object = match element {
+                Target::Raw(Value::Object(map)) => map,
                 _ => {
                     return Err(SiteLayoutError::for_slide(
                         position,
@@ -490,16 +462,15 @@ impl Resolver {
                     ));
                 }
             };
-            let src_field = element_origin.key("src");
-            if self.rows.value_at(&src_field).is_none() {
+            let Some(src_value) = element_object.get("src") else {
                 return Err(SiteLayoutError::for_slide(
                     position,
                     format!(
                         "Slide Sequence entry {position} for Article {article_id} has no string \"src\""
                     ),
                 ));
-            }
-            let src = self.resolve_string_at(&src_field).map_err(|error| {
+            };
+            let src = self.resolve_string(src_value).map_err(|error| {
                 SiteLayoutError::for_slide(
                     position,
                     format!(
@@ -515,32 +486,38 @@ impl Resolver {
     /// 값 하나를 해석한다. `$` 문자열이면 끝까지 따라가고, 경로가 있으면 그
     /// 대상을 경로로 내려간다. 참조 해석 규칙은 [`Resolver::resolve_at`] 한
     /// 곳에만 있다.
-    fn resolve_origin(&mut self, origin: &ValueId) -> Result<Target, ResolveError> {
-        let mut stack = Vec::new();
-        self.resolve_at(Target::Raw(origin.clone()), &[], &mut stack)
+    fn resolve_value(&mut self, value: &'a Value) -> Result<Target<'a>, ResolveError> {
+        let mut resolution = Resolution::default();
+        let target = self.resolve_at(Target::Raw(value), &[], &mut resolution)?;
+        debug_assert!(resolution.stack.is_empty());
+        Ok(target)
+    }
+
+    fn target_to_string(&self, target: Target<'a>) -> Result<String, ResolveError> {
+        match target {
+            Target::EscapedString(value) => Ok(value),
+            Target::Raw(Value::String(value)) => Ok(value.clone()),
+            Target::Raw(_) => Err(ResolveError::ExpectedString),
+        }
     }
 
     /// 해석된 대상이 문자열일 때만 그 글자를 꺼낸다.
-    fn resolve_string_at(&mut self, origin: &ValueId) -> Result<String, ResolveError> {
-        match self.resolve_origin(origin)? {
-            Target::EscapedString(value) => Ok(value),
-            Target::Raw(origin) => match self.rows.value_at(&origin) {
-                Some(Value::String(value)) => Ok(value.clone()),
-                Some(_) => Err(ResolveError::ExpectedString),
-                None => Err(ResolveError::InvalidPath),
-            },
-        }
+    fn resolve_string(&mut self, value: &'a Value) -> Result<String, ResolveError> {
+        let target = self.resolve_value(value)?;
+        self.target_to_string(target)
     }
 
     fn resolve_model_string(
         &mut self,
         value: &str,
-        origin: &ValueId,
-        stack: &mut Vec<ValueId>,
-    ) -> Result<Target, ResolveError> {
+        origin: &'a Value,
+        resolution: &mut Resolution,
+    ) -> Result<Target<'a>, ResolveError> {
         match parse_model_string(value) {
             ModelString::Escaped(escaped) => Ok(Target::EscapedString(escaped.to_owned())),
-            ModelString::Reference { id, path } => self.resolve_reference(id, &path, origin, stack),
+            ModelString::Reference { id, path } => {
+                self.resolve_reference(id, &path, origin, resolution)
+            }
             ModelString::UnsupportedSpecial => {
                 Err(ResolveError::UnsupportedSpecial(value.to_owned()))
             }
@@ -552,36 +529,57 @@ impl Resolver {
         &mut self,
         target_id: u64,
         path: &[&str],
-        reference_origin: &ValueId,
-        stack: &mut Vec<ValueId>,
-    ) -> Result<Target, ResolveError> {
-        if stack.iter().any(|entry| entry == reference_origin) {
+        reference_origin: &'a Value,
+        resolution: &mut Resolution,
+    ) -> Result<Target<'a>, ResolveError> {
+        let origin_key = std::ptr::from_ref(reference_origin);
+        if resolution.stack.contains(&origin_key) {
             return Err(ResolveError::Cycle);
         }
-        if stack.len() >= MAX_REFERENCE_DEPTH {
+        let base = resolution.stack.len();
+        if let Some(cached) = self.cache.get(&origin_key) {
+            let effective_depth = base + cached.depth;
+            if effective_depth > MAX_REFERENCE_DEPTH {
+                return Err(ResolveError::DepthExceeded);
+            }
+            resolution.peak_depth = resolution.peak_depth.max(effective_depth);
+            return Ok(cached.target.clone());
+        }
+        if base >= MAX_REFERENCE_DEPTH {
             return Err(ResolveError::DepthExceeded);
         }
-        if let Some(cached) = self.cache.get(reference_origin) {
-            return Ok(cached.clone());
-        }
-        if !self.rows.values.contains_key(&target_id) {
+        let rows = self.rows;
+        let Some(root) = rows.values.get(&target_id) else {
             return Err(ResolveError::MissingRow(target_id));
-        }
-        stack.push(reference_origin.clone());
-        let result = self.resolve_at(Target::Raw(ValueId::root(target_id)), path, stack);
-        stack.pop();
-        if let Ok(target) = &result {
-            self.cache.insert(reference_origin.clone(), target.clone());
-        }
-        result
+        };
+
+        let outer_peak = resolution.peak_depth;
+        resolution.stack.push(origin_key);
+        resolution.peak_depth = resolution.stack.len();
+        let result = self.resolve_at(Target::Raw(root), path, resolution);
+        resolution.stack.pop();
+        let local_peak = resolution.peak_depth;
+        resolution.peak_depth = outer_peak.max(local_peak);
+        let target = result?;
+        let depth = local_peak - base;
+        debug_assert!(depth >= 1);
+        debug_assert!(base + depth <= MAX_REFERENCE_DEPTH);
+        self.cache.insert(
+            origin_key,
+            CachedTarget {
+                target: target.clone(),
+                depth,
+            },
+        );
+        Ok(target)
     }
 
     fn resolve_at(
         &mut self,
-        mut target: Target,
+        mut target: Target<'a>,
         mut segments: &[&str],
-        stack: &mut Vec<ValueId>,
-    ) -> Result<Target, ResolveError> {
+        resolution: &mut Resolution,
+    ) -> Result<Target<'a>, ResolveError> {
         loop {
             match target {
                 Target::EscapedString(text) => {
@@ -590,41 +588,31 @@ impl Resolver {
                     }
                     return Err(ResolveError::InvalidPath);
                 }
-                Target::Raw(origin) => {
-                    if self.rows.is_text_root(&origin) {
+                Target::Raw(value) => {
+                    if self.rows.is_text_root(value) {
                         if segments.is_empty() {
-                            return Ok(Target::Raw(origin));
+                            return Ok(Target::Raw(value));
                         }
                         return Err(ResolveError::InvalidPath);
                     }
-                    let reference = match self.rows.value_at(&origin) {
-                        Some(Value::String(text)) if text.starts_with('$') => Some(text.clone()),
-                        Some(_) => None,
-                        None => return Err(ResolveError::InvalidPath),
+                    let reference = match value {
+                        Value::String(text) if text.starts_with('$') => Some(text.as_str()),
+                        _ => None,
                     };
                     if let Some(reference) = reference {
-                        target = self.resolve_model_string(&reference, &origin, stack)?;
+                        target = self.resolve_model_string(reference, value, resolution)?;
                         continue;
                     }
                     if segments.is_empty() {
-                        return Ok(Target::Raw(origin));
+                        return Ok(Target::Raw(value));
                     }
                     let segment = segments[0];
-                    let next = {
-                        let raw = self
-                            .rows
-                            .value_at(&origin)
-                            .ok_or(ResolveError::InvalidPath)?;
-                        match raw {
-                            Value::Object(map) => map
-                                .get(segment)
-                                .map(|_| origin.child(PathSegment::Key(segment.to_owned()))),
-                            Value::Array(items) => parse_array_index(segment).and_then(|index| {
-                                (index < items.len())
-                                    .then(|| origin.child(PathSegment::Index(index)))
-                            }),
-                            _ => None,
+                    let next = match value {
+                        Value::Object(map) => map.get(segment),
+                        Value::Array(items) => {
+                            parse_array_index(segment).and_then(|index| items.get(index))
                         }
+                        _ => None,
                     }
                     .ok_or(ResolveError::InvalidPath)?;
                     target = Target::Raw(next);
@@ -632,37 +620,6 @@ impl Resolver {
                 }
             }
         }
-    }
-}
-
-fn collect_article_objects(
-    row_id: u64,
-    value: &Value,
-    path: &mut Vec<PathSegment>,
-    origins: &mut Vec<ValueId>,
-) {
-    match value {
-        Value::Object(map) => {
-            if map.contains_key("articleId") {
-                origins.push(ValueId {
-                    row: row_id,
-                    path: path.clone(),
-                });
-            }
-            for (key, child) in map {
-                path.push(PathSegment::Key(key.clone()));
-                collect_article_objects(row_id, child, path, origins);
-                path.pop();
-            }
-        }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                path.push(PathSegment::Index(index));
-                collect_article_objects(row_id, child, path, origins);
-                path.pop();
-            }
-        }
-        _ => {}
     }
 }
 
@@ -883,49 +840,101 @@ mod tests {
         }
     }
 
+    const LONG_KEY_BYTES: usize = 8 * 1024 * 1024;
+    const LONG_KEY_CANDIDATES: usize = 4_000;
+
+    fn long_key_article_buffer(
+        article_id: u64,
+        candidate_count: usize,
+        matching_candidates: usize,
+        leaf: &str,
+    ) -> String {
+        let mut candidates = Vec::with_capacity(candidate_count);
+        for index in 0..candidate_count {
+            let article_id_value = if index >= candidate_count - matching_candidates {
+                article_id.to_string()
+            } else {
+                format!("other-{index}")
+            };
+            candidates.push(serde_json::json!({
+                "articleId": article_id_value,
+                "slides": [{"src": leaf}],
+            }));
+        }
+        let mut map = serde_json::Map::new();
+        map.insert("k".repeat(LONG_KEY_BYTES), Value::Array(candidates));
+        format!("1:{}\n", Value::Object(map))
+    }
+
     #[test]
-    fn t_rows_are_always_text_and_never_model_rows() {
-        // 선행 0 이 있는 row id 와 길이도 React 처럼 받는다.
-        let raw_text = b"0001:T00000000000000000005,hello";
-        let rows = parse_rows(raw_text).expect("T text row");
-        assert_eq!(
-            rows.value_at(&ValueId::root(1)),
-            Some(&Value::String("hello".to_string()))
-        );
-        assert!(rows.order.is_empty());
+    fn many_candidates_under_a_long_key_resolve_to_the_unique_article() {
+        let article_id = 9_100_029;
+        let leaf = "https://cdn.example/long-key-unique.webp";
+        let buffer = long_key_article_buffer(article_id, LONG_KEY_CANDIDATES, 1, leaf);
 
-        // React 바이트 파서처럼 빈 길이 prefix 는 0바이트 T 행이다.
-        let rows = parse_rows(b"1:T,").expect("zero-byte T row");
-        assert_eq!(
-            rows.value_at(&ValueId::root(1)),
-            Some(&Value::String(String::new()))
-        );
+        let sources = decode_slide_sources(buffer.as_bytes(), article_id)
+            .expect("the unique matching Article under the long key");
 
-        // T 행의 텍스트는 `$` 로 시작해도 참조가 아니라 그대로 문자열이다.
-        let rows = parse_rows(b"2:T5,$$foo").expect("T text starting with dollars");
-        let mut resolver = Resolver::new(rows);
-        assert_eq!(
-            resolver
-                .resolve_string_at(&ValueId::root(2))
-                .expect("literal T text"),
-            "$$foo"
-        );
-        assert_eq!(
-            resolver
-                .resolve_origin(&ValueId::root(2))
-                .expect("literal T text target"),
-            Target::Raw(ValueId::root(2))
-        );
+        assert_eq!(sources, vec![leaf.to_string()]);
+    }
 
-        // T 행 내용이 JSON 객체처럼 보여도 글자 그대로 두고 모델로 읽지 않는다.
-        let payload =
-            "{\"articleId\":\"9000001\",\"slides\":[{\"src\":\"https://cdn.example/1.webp\"}]}";
-        let row = format!("1:T{:x},{}", payload.len(), payload);
-        let rows = parse_rows(row.as_bytes()).expect("JSON-looking T text row");
-        assert_eq!(
-            rows.value_at(&ValueId::root(1)),
-            Some(&Value::String(payload.to_string()))
+    #[test]
+    fn many_matching_candidates_under_a_long_key_are_all_counted() {
+        let article_id = 9_100_030;
+        let leaf = "https://cdn.example/long-key-many.webp";
+        let buffer =
+            long_key_article_buffer(article_id, LONG_KEY_CANDIDATES, LONG_KEY_CANDIDATES, leaf);
+
+        let error = decode_slide_sources(buffer.as_bytes(), article_id)
+            .expect_err("every candidate matches, so the Article is ambiguous");
+
+        assert!(
+            error
+                .message
+                .contains(&format!("{LONG_KEY_CANDIDATES} different matching objects")),
+            "{}",
+            error.message
         );
-        assert!(rows.order.is_empty(), "T text is not a model row");
+    }
+
+    #[test]
+    fn cached_reference_depths_within_limit_resolve_in_either_order() {
+        let article_id = 9_100_031;
+        let leaf = "https://cdn.example/cached-depth.webp";
+        // 정확히 한도(64)와 같은 사슬이 두 순서 모두에서 통과해야 한다.
+        let chain_length = 64u64;
+        for order in [["$2", "$35"], ["$35", "$2"]] {
+            let mut buffer = format!(
+                concat!(
+                    "1:{{\"articleId\":\"{article_id}\",",
+                    "\"slides\":[{{\"src\":\"{first}\"}},{{\"src\":\"{second}\"}}]}}\n",
+                ),
+                article_id = article_id,
+                first = order[0],
+                second = order[1],
+            );
+            for row in 2..=chain_length {
+                let next = format!("${:x}", row + 1);
+                buffer.push_str(&format!(
+                    "{:x}:{}\n",
+                    row,
+                    serde_json::to_string(&next).expect("JSON reference string")
+                ));
+            }
+            buffer.push_str(&format!(
+                "{:x}:{}\n",
+                chain_length + 1,
+                serde_json::to_string(leaf).expect("JSON leaf URL")
+            ));
+
+            let sources = decode_slide_sources(buffer.as_bytes(), article_id)
+                .unwrap_or_else(|error| panic!("order {order:?} failed: {error:?}"));
+
+            assert_eq!(
+                sources,
+                vec![leaf.to_string(), leaf.to_string()],
+                "order {order:?}"
+            );
+        }
     }
 }
