@@ -89,7 +89,7 @@ export interface Clearance extends State {
   openWindow(): void
   /**
    * 대화상자가 열린 동안 팝오버를 닫아 두고 소식을 미룬다. `resumeNews`가
-   * 그중 마지막 하나를 알린다.
+   * 그중 마지막 하나를, 아직 유효하면 알린다.
    */
   pauseNews(): void
   resumeNews(): void
@@ -112,8 +112,11 @@ export function useClearance(
   /** 받은 것 중 가장 새로운 상태. 한 렌더 안에 여러 번 바뀔 수 있다. */
   const latest = useRef<ClearanceStatus | null>(null)
   const paused = useRef(false)
-  /** 미뤄 둔 소식. `lasting`이면 그 뒤에 상태가 바뀌어도 유효하다. */
-  const postponed = useRef<{ message: string; lasting: boolean } | null>(null)
+  /**
+   * 미뤄 둔 소식. `about`은 소식을 만든 상태이고, 그 상태가 지나면 소식도
+   * 지난 것이 된다. `null`이면 상태와 관계없이 유효하다.
+   */
+  const postponed = useRef<{ message: string; about: ClearanceState | null } | null>(null)
 
   const receive = useEffectEvent((status: ClearanceStatus, isNews: boolean) => {
     if (latest.current && status.revision <= latest.current.revision) return
@@ -123,7 +126,7 @@ export function useClearance(
     dispatch({ type: 'changed', status, reveal: isNews && finished && !paused.current })
     const message = isNews && newsOf(before, status)
     if (!message) return
-    if (paused.current) postponed.current = { message, lasting: false }
+    if (paused.current) postponed.current = { message, about: status.state }
     else tell(message)
   })
 
@@ -170,7 +173,7 @@ export function useClearance(
         const failure = explain(reason, clearanceOpenErrorText)
         if (paused.current) {
           const message = text['sr.clearanceOpenFailed'](failure.message)
-          postponed.current = { message, lasting: true }
+          postponed.current = { message, about: null }
         }
         dispatch({ type: 'window_refused', failure: paused.current ? null : failure })
       }
@@ -183,8 +186,7 @@ export function useClearance(
       paused.current = false
       const news = postponed.current
       postponed.current = null
-      const now = latest.current?.state ?? 'idle'
-      if (news && (news.lasting || (now !== 'idle' && now !== 'verifying'))) tell(news.message)
+      if (news && (news.about === null || news.about === latest.current?.state)) tell(news.message)
     },
   }
 }

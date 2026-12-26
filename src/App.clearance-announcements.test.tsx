@@ -190,13 +190,29 @@ describe('설정이 열린 동안의 보안 인증', () => {
     expect(heard).toEqual([`${settingsSaved} ${completed} ${jobDone}`])
   })
 
-  it.each(['idle', 'verifying'] as const)('닫을 때 %s이면 지난 소식을 버린다', async (state) => {
+  it.each([
+    ['ready', 'required'],
+    ['ready', 'checking'],
+    ['ready', 'idle'],
+    ['failed', 'verifying'],
+    ['failed', 'checking'],
+    ['failed', 'required'],
+    ['required', 'verifying'],
+  ] as const)('%s 소식은 닫을 때 %s이면 버린다', async (news, state) => {
     const { heard, become } = await listenFrom('checking')
     const user = await openSettings()
-    await become('failed')
+    await become(news)
     await become(state)
     await user.keyboard('{Escape}')
     expect(heard).toEqual([])
+  })
+
+  it('인증을 마치지 않았다는 소식은 닫을 때도 required이면 읽는다', async () => {
+    const { heard, become } = await listenFrom('verifying')
+    const user = await openSettings()
+    await become('required')
+    await user.keyboard('{Escape}')
+    expect(heard).toEqual([incomplete])
   })
 
   it('설정을 닫은 뒤의 변화는 다시 바로 읽고 팝오버를 연다', async () => {
