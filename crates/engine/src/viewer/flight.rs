@@ -79,7 +79,7 @@ impl fmt::Display for ResolveError {
 #[derive(Clone, Debug)]
 enum Target<'a> {
     Raw(&'a Value),
-    EscapedString(String),
+    EscapedString(&'a str),
 }
 
 #[derive(Debug)]
@@ -478,7 +478,7 @@ impl<'a> Resolver<'a> {
                     ),
                 )
             })?;
-            sources.push(src);
+            sources.push(src.to_owned());
         }
         Ok(sources)
     }
@@ -493,28 +493,23 @@ impl<'a> Resolver<'a> {
         Ok(target)
     }
 
-    fn target_to_string(&self, target: Target<'a>) -> Result<String, ResolveError> {
-        match target {
-            Target::EscapedString(value) => Ok(value),
-            Target::Raw(Value::String(value)) => Ok(value.clone()),
+    /// 해석된 대상이 문자열일 때만 그 글자를 꺼낸다.
+    fn resolve_string(&mut self, value: &'a Value) -> Result<&'a str, ResolveError> {
+        match self.resolve_value(value)? {
+            Target::EscapedString(text) => Ok(text),
+            Target::Raw(Value::String(text)) => Ok(text.as_str()),
             Target::Raw(_) => Err(ResolveError::ExpectedString),
         }
     }
 
-    /// 해석된 대상이 문자열일 때만 그 글자를 꺼낸다.
-    fn resolve_string(&mut self, value: &'a Value) -> Result<String, ResolveError> {
-        let target = self.resolve_value(value)?;
-        self.target_to_string(target)
-    }
-
     fn resolve_model_string(
         &mut self,
-        value: &str,
+        value: &'a str,
         origin: &'a Value,
         resolution: &mut Resolution,
     ) -> Result<Target<'a>, ResolveError> {
         match parse_model_string(value) {
-            ModelString::Escaped(escaped) => Ok(Target::EscapedString(escaped.to_owned())),
+            ModelString::Escaped(escaped) => Ok(Target::EscapedString(escaped)),
             ModelString::Reference { id, path } => {
                 self.resolve_reference(id, &path, origin, resolution)
             }
@@ -895,6 +890,33 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    const ESCAPED_STRING_BYTES: usize = 4 * 1024 * 1024;
+    const ESCAPED_CANDIDATES: usize = 4_000;
+
+    #[test]
+    fn many_candidates_sharing_a_long_escaped_string_do_not_clone_it() {
+        let article_id = 9_100_034;
+        let leaf = "https://cdn.example/escaped-string.webp";
+        let escaped = format!("$${}", "x".repeat(ESCAPED_STRING_BYTES));
+        let mut buffer = format!(
+            "a:{}\n",
+            serde_json::to_string(&escaped).expect("JSON escaped string row")
+        );
+        let mut candidates: Vec<Value> = (0..ESCAPED_CANDIDATES)
+            .map(|_| serde_json::json!({"articleId": "$a", "slides": []}))
+            .collect();
+        candidates.push(serde_json::json!({
+            "articleId": article_id.to_string(),
+            "slides": [{"src": leaf}],
+        }));
+        buffer.push_str(&format!("1:{}\n", Value::Array(candidates)));
+
+        let sources = decode_slide_sources(buffer.as_bytes(), article_id)
+            .expect("the unique literal Article after shared escaped-string candidates");
+
+        assert_eq!(sources, vec![leaf.to_string()]);
     }
 
     #[test]

@@ -395,20 +395,11 @@ async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_non_f
         let (first, second) = payload.split_at(split);
         let first_literal = json_string_for_script(first);
         let second_literal = json_string_for_script(second);
-        let decoy_payload = format!(
-            "1:{}\n",
-            article_json(article_id, &["https://cdn.example/decoy.webp".to_string()])
-        );
-        let decoy_literal = json_string_for_script(&decoy_payload);
         let mut html = String::from("<!DOCTYPE html><html><body><div id=\"viewer\"></div>");
-        // 실행되지 않는 type 의 스크립트 안에 든 진짜 push 모양은 무시한다.
-        // 실행되는 스크립트에 __next_f 가 있으면 push 문법 전체가 맞아야 하므로
-        // 여기서는 type="text/plain" 으로 실행 대상에서 뺀다.
-        html.push_str(&format!(
-            "<script type=\"text/plain\">self.__next_f.push([1,{decoy_literal}])</script>"
-        ));
-        // 실행되는 스크립트라도 __next_f 가 없으면 Flight 스크립트가 아니다.
-        html.push_str("<script>other.push([1,\"ignored\"])</script>");
+        // __next_f 가 없는 스크립트는 특성이 있어도 Flight 스크립트가 아니다.
+        html.push_str("<script type=\"text/plain\">not Flight</script>");
+        html.push_str("<script src=\"/decoy.js\">other.push([1,\"ignored\"])</script>");
+        html.push_str("<script nomodule>console.log(\"ignored\")</script>");
         // 앞뒤 공백은 허용하지만 스크립트 시작은 정확한 push 문법이어야 한다.
         html.push_str("<script>\n  (self.__next_f=self.__next_f||[]).push([0]);");
         html.push_str("self.__next_f.push([2,null]);");
@@ -495,7 +486,7 @@ async fn does_not_drop_a_middle_text_envelope_when_its_push_has_odd_spacing() {
 }
 
 #[tokio::test]
-async fn rejects_executable_scripts_that_mention_next_f_outside_the_push_grammar() {
+async fn rejects_attribute_free_scripts_that_mention_next_f_outside_the_push_grammar() {
     let article_id = 9_100_024;
     let paths = ["/cdn/9100024/real.webp"];
     let malformed_scripts = [
@@ -543,22 +534,23 @@ async fn rejects_executable_scripts_that_mention_next_f_outside_the_push_grammar
 }
 
 #[tokio::test]
-async fn treats_javascript_and_module_script_types_as_executable() {
+async fn accepts_attribute_free_and_nonce_only_flight_scripts() {
     let article_id = 9_100_025;
-    let paths = ["/cdn/9100025/typed.webp"];
+    let paths = ["/cdn/9100025/allowed-attributes.webp"];
     let (harness, job) = run_viewer(article_id, &paths, |urls| {
         let payload = format!("15:{}\n", article_json(article_id, urls));
         let (first, second) = payload.split_at(payload.len() / 2);
         format!(
             concat!(
                 "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
-                "<script type=\"module\">(self.__next_f=self.__next_f||[]).push([0]);",
+                "<script nonce=\"bootstrap-nonce\">",
+                "(self.__next_f=self.__next_f||[]).push([0]);",
                 "self.__next_f.push([2,null])</script>",
-                "<script type=\"text/javascript\">self.__next_f.push([1,{first}])</script>",
-                "<script type=\"application/javascript; charset=utf-8\">",
-                "self.__next_f.push([1,{second}])</script>",
-                "<script type=\"application/json\">self.__next_f.push ([1,\"ignored\"])</script>",
-                "<script type=\"text/plain\">self.__next_f.push ([1,\"ignored\"])</script>",
+                "<script>self.__next_f.push([1,{first}])</script>",
+                "<script nonce=\"\">self.__next_f.push([1,{second}])</script>",
+                "<script type=\"text/plain\">not Flight</script>",
+                "<script src=\"/decoy.js\">plain browser script</script>",
+                "<script nomodule>plain legacy script</script>",
                 "</body></html>",
             ),
             first = json_string_for_script(first),
@@ -575,22 +567,26 @@ async fn treats_javascript_and_module_script_types_as_executable() {
 }
 
 #[tokio::test]
-async fn rejects_malformed_next_f_in_executable_script_types() {
+async fn rejects_scripts_with_attributes_that_contain_next_f() {
     let article_id = 9_100_026;
-    let paths = ["/cdn/9100026/typed-real.webp"];
-    let script_types = [
-        ("no type attribute", ""),
-        ("empty type", " type=\"\""),
-        ("text/javascript", " type=\"text/javascript\""),
-        ("application/javascript", " type=\"application/javascript\""),
+    let paths = ["/cdn/9100026/attributed-real.webp"];
+    let disallowed_attributes = [
+        ("type without parameters", " type=\"text/javascript\""),
         (
-            "JavaScript MIME with parameters",
-            " type=\"application/javascript; charset=utf-8\"",
+            "type with parameters",
+            " type=\"text/javascript; charset=utf-8\"",
         ),
-        ("module", " type=\"module\""),
-        ("uppercase JavaScript MIME", " type=\"TEXT/JAVASCRIPT\""),
+        (
+            "application/javascript type",
+            " type=\"application/javascript\"",
+        ),
+        ("module type", " type=\"module\""),
+        ("text/plain type", " type=\"text/plain\""),
+        ("src attribute", " src=\"/decoy.js\""),
+        ("nomodule attribute", " nomodule"),
+        ("nonce plus type", " nonce=\"abc\" type=\"text/javascript\""),
     ];
-    for (label, type_attribute) in script_types {
+    for (label, attributes) in disallowed_attributes {
         let (harness, job) = run_viewer(article_id, &paths, |urls| {
             let payload = format!("15:{}\n", article_json(article_id, urls));
             format!(
@@ -598,12 +594,12 @@ async fn rejects_malformed_next_f_in_executable_script_types() {
                     "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
                     "{bootstrap}",
                     "<script>self.__next_f.push([1,{payload}])</script>",
-                    "<script{type_attribute}>self.__next_f.push ([1,\"x\"])</script>",
+                    "<script{attributes}>self.__next_f.push([1,\"\"])</script>",
                     "</body></html>",
                 ),
                 bootstrap = BOOTSTRAP_SCRIPTS,
                 payload = json_string_for_script(&payload),
-                type_attribute = type_attribute,
+                attributes = attributes,
             )
         })
         .await;
@@ -613,8 +609,47 @@ async fn rejects_malformed_next_f_in_executable_script_types() {
             "{label}: expected SiteLayoutChanged"
         );
         assert_layout_changed(&harness, &job, None);
+        assert_eq!(
+            harness.site.request_paths().len(),
+            2,
+            "{label}: rejecting the script must request no Slide"
+        );
         harness.engine.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn rejects_type_parameters_before_a_typed_script_can_supply_a_slide() {
+    let article_id = 9_100_033;
+    let paths = ["/cdn/9100033/fake-from-typed-script.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let payload = format!("15:{}\n", article_json(article_id, urls));
+        format!(
+            concat!(
+                "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
+                "<script type=\"text/javascript; charset=utf-8\">",
+                "(self.__next_f=self.__next_f||[]).push([0]);",
+                "self.__next_f.push([2,null]);",
+                "self.__next_f.push([1,{payload}])</script>",
+                "</body></html>",
+            ),
+            payload = json_string_for_script(&payload),
+        )
+    })
+    .await;
+
+    assert_eq!(
+        job.status,
+        JobStatus::Failed,
+        "a script with type parameters must not supply a Slide"
+    );
+    assert_layout_changed(&harness, &job, None);
+    assert_eq!(
+        harness.site.request_paths().len(),
+        2,
+        "the typed script's fake Slide must not be requested"
+    );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]

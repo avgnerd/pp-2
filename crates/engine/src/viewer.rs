@@ -3,15 +3,14 @@
 //!
 //! 단계는 네 가지다.
 //!
-//! 1. 문서 순서대로 `<script>` 를 본다. 실행되는 스크립트(`type` 이 없거나
-//!    비었거나 JavaScript MIME 또는 `module`) 안에 `__next_f` 가 있으면 전체가
-//!    정해진 push 문법과 맞아야 한다. 그 문법은
+//! 1. 문서 순서대로 `<script>` 를 본다. 글에 `__next_f` 가 있으면 특성이 없거나
+//!    `nonce` 하나만 있어야 하고, 전체가 정해진 push 문법과 맞아야 한다. 그 문법은
 //!    `self.__next_f.push(<JSON>)` 또는
 //!    `(self.__next_f=self.__next_f||[]).push(<JSON>)` 를 `;` 로 이은 것이고,
 //!    마지막 호출 뒤에는 공백과 선택적 `;` 하나가 붙을 수 있다. 맞지 않으면
-//!    조용히 버리지 않고 `SiteLayoutError` 로 끝낸다. 실행되지 않는 `type` 의
-//!    스크립트는 무시한다. 인자 하나는 `serde_json` 스트림 역직렬화로 값 하나를
-//!    읽고 그 바로 뒤의 `)` 를 확인한다.
+//!    조용히 버리지 않고 `SiteLayoutError` 로 끝낸다. `__next_f` 가 없는
+//!    스크립트는 특성과 관계없이 무시한다. 인자 하나는 `serde_json` 스트림
+//!    역직렬화로 값 하나를 읽고 그 바로 뒤의 `)` 를 확인한다.
 //! 2. 봉투 `1`(텍스트)은 UTF-8 바이트로, `3`(base64)은 원시 바이트로 **하나의
 //!    버퍼**에 이어 붙인다. `0`(시작)과 `2`(폼 상태)는 본문이 아니다.
 //! 3. 버퍼를 React 행 상태 기계로 나누고 참조를 푼다. 자세한 기준 버전은
@@ -46,26 +45,6 @@ use crate::error::SiteLayoutError;
 const DIRECT_PUSH_PREFIX: &str = "self.__next_f.push(";
 const BOOTSTRAP_PUSH_PREFIX: &str = "(self.__next_f=self.__next_f||[]).push(";
 
-/// HTML 명세가 JavaScript MIME 타입으로 분류하는 essence 목록.
-const JAVASCRIPT_MIME_TYPES: &[&str] = &[
-    "application/ecmascript",
-    "application/javascript",
-    "application/x-ecmascript",
-    "application/x-javascript",
-    "text/ecmascript",
-    "text/javascript",
-    "text/javascript1.0",
-    "text/javascript1.1",
-    "text/javascript1.2",
-    "text/javascript1.3",
-    "text/javascript1.4",
-    "text/javascript1.5",
-    "text/jscript",
-    "text/livescript",
-    "text/x-ecmascript",
-    "text/x-javascript",
-];
-
 fn layout_error(detail: impl Into<String>) -> SiteLayoutError {
     SiteLayoutError::new(format!(
         "The Slide Sequence could not be decoded from the viewer Flight payload: {}",
@@ -91,16 +70,17 @@ fn extract_flight_payload(html: &str) -> Result<Option<Vec<u8>>, SiteLayoutError
     let script_selector = Selector::parse("script").expect("static script selector");
     let mut payload = None;
     for script in document.select(&script_selector) {
-        if !script
-            .value()
-            .attr("type")
-            .is_none_or(is_executable_script_type)
-        {
-            continue;
-        }
         let source = script.text().collect::<String>();
         if !source.contains("__next_f") {
             continue;
+        }
+        let mut attributes = script.value().attrs();
+        if let Some((name, _)) = attributes.next() {
+            if !name.eq_ignore_ascii_case("nonce") || attributes.next().is_some() {
+                return Err(layout_error(
+                    "a script containing __next_f must have no attributes or only a nonce attribute",
+                ));
+            }
         }
         for value in flight_push_values(&source)? {
             append_push_payload(value, &mut payload)?;
@@ -109,29 +89,12 @@ fn extract_flight_payload(html: &str) -> Result<Option<Vec<u8>>, SiteLayoutError
     Ok(payload)
 }
 
-/// HTML 의 script type 이 실행되는 종류인지 판단한다.
-///
-/// `type` 이 없거나 비어 있거나 `module` 이면 실행된다. JavaScript MIME 은
-/// 파라미터(`; charset=...`)를 뗀 essence 로 대소문자 없이 비교한다.
-fn is_executable_script_type(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("module") {
-        return true;
-    }
-    let essence = trimmed
-        .split_once(';')
-        .map_or(trimmed, |(essence, _)| essence)
-        .trim();
-    JAVASCRIPT_MIME_TYPES
-        .iter()
-        .any(|mime| essence.eq_ignore_ascii_case(mime))
-}
-
 /// Next.js 가 만든 Flight 스크립트 하나에서 push 인자 JSON 값들을 읽는다.
 ///
-/// 호출자는 실행되는 스크립트 가운데 `__next_f` 가 든 것만 넘긴다. 따라서
-/// 공백을 뺀 시작부터 직접 push 또는 bootstrap push 형태여야 하고, 끝까지 같은
-/// 문법이어야 한다. 어긋나면 형식 오류다. 인자는 `serde_json` 스트림
+/// 호출자는 `__next_f` 가 든 스크립트 가운데 특성이 없거나 `nonce` 하나만 있는
+/// 것만 넘긴다. 따라서 공백을 뺀 시작부터 직접 push 또는 bootstrap push
+/// 형태여야 하고, 끝까지 같은 문법이어야 한다. 어긋나면 형식 오류다. 인자는
+/// `serde_json` 스트림
 /// 역직렬화로 값 하나만 읽고 그 위치에서 `)` 를 확인하므로 괄호를 직접 세지
 /// 않는다. 호출 사이는 `;` 로 잇고 마지막 호출 뒤에는 공백과 선택적 `;`
 /// 하나를 허용한다. `;` 뒤에 다른 글이 오면 형식 오류다.
@@ -334,8 +297,8 @@ mod tests {
     /// 버퍼를 지정한 위치에서 글자 봉투(1)와 바이너리 봉투(3)로 나눈 문서.
     ///
     /// 글자 봉투는 UTF-8 문자열이어야 하므로, 자를 위치가 문자 경계가 아니면
-    /// 그 조각은 바이너리 봉투로 보낸다. 둘 다 글자로 표현할 수 없으면 바이너리
-    /// 봉투 하나로 전체를 보낸다.
+    /// 그 조각은 바이너리 봉투로 보낸다. 둘 다 글자로 표현할 수 없어도 앞뒤
+    /// 조각을 각각 바이너리 봉투 둘로 나눈다.
     fn mixed_envelope_document(buffer: &[u8], split: usize) -> String {
         let mut html = String::from(concat!(
             "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
@@ -362,10 +325,12 @@ mod tests {
                 html.push_str(&format!("<script>self.__next_f.push([1,{text}])</script>"));
             }
             (None, None) => {
-                let binary = base64::engine::general_purpose::STANDARD.encode(buffer);
-                html.push_str(&format!(
-                    "<script>self.__next_f.push([3,\"{binary}\"])</script>"
-                ));
+                for chunk in [&buffer[..split], &buffer[split..]] {
+                    let binary = base64::engine::general_purpose::STANDARD.encode(chunk);
+                    html.push_str(&format!(
+                        "<script>self.__next_f.push([3,\"{binary}\"])</script>"
+                    ));
+                }
             }
         }
         html.push_str("</body></html>");
@@ -391,6 +356,13 @@ mod tests {
 
         for split in splits {
             let html = mixed_envelope_document(&buffer, split);
+            if !text.is_char_boundary(split) {
+                assert_eq!(
+                    html.matches("self.__next_f.push([3,").count(),
+                    2,
+                    "split inside a UTF-8 character at byte {split} must use two binary envelopes"
+                );
+            }
             let actual = parse_slide_sequence(&html, FIXTURE_ARTICLE_ID)
                 .unwrap_or_else(|error| panic!("split at byte {split} failed: {error:?}"));
             assert_eq!(actual, expected, "split at byte {split}");
