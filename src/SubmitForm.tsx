@@ -1,4 +1,11 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useLayoutEffect, useRef } from 'react'
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+} from 'react'
 import { primaryButton } from './buttons'
 import { isComposing } from './keyboard'
 import type { Summary } from './submission'
@@ -36,17 +43,16 @@ export function SubmitForm({
     return () => window.removeEventListener('keydown', jumpToInput)
   }, [disabled, covered])
 
-  // A submission disables one button of this form and removes the other. Save
-  // the focus if either had it.
+  // A drop disables the submit button too. Save the focus if it was there, and
+  // leave it alone anywhere else.
   useLayoutEffect(() => {
-    const focused = document.activeElement
-    if (pending && (focused === document.body || focused instanceof HTMLButtonElement)) {
-      input.current?.focus()
-    }
+    if (pending && input.current?.form?.contains(document.activeElement)) input.current.focus()
   }, [pending])
 
   function submit(event: FormEvent) {
     event.preventDefault()
+    // A click on the button leaves the focus where it was: maybe in the queue.
+    input.current?.focus()
     intake.submitDraft()
   }
 
@@ -106,10 +112,8 @@ export function SubmitForm({
       </div>
       <FeedbackSlot
         feedback={feedback}
-        onDismiss={() => {
-          intake.dismissFeedback()
-          input.current?.focus()
-        }}
+        onDismiss={intake.dismissFeedback}
+        onFocusLost={() => input.current?.focus()}
       />
     </form>
   )
@@ -130,9 +134,12 @@ const toneClasses: Record<Summary['tone'], string> = {
 function FeedbackSlot({
   feedback,
   onDismiss,
+  onFocusLost,
 }: {
   feedback: Feedback | null
   onDismiss(): void
+  /** The slot removed a control that had the focus. */
+  onFocusLost(): void
 }) {
   if (!feedback) {
     return (
@@ -145,21 +152,10 @@ function FeedbackSlot({
     // Announced by the shared live region, not from here.
     return (
       <div
-        id="article-url-summary"
         className={`summary mt-1.5 flex items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-meta font-medium ${toneClasses[feedback.tone]}`}
       >
-        <p className="min-w-0">{feedback.text}</p>
-        <button
-          type="button"
-          aria-label={text['intake.dismissAria']}
-          title={text['intake.dismissAria']}
-          onClick={onDismiss}
-          className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-current/10"
-        >
-          <svg aria-hidden="true" width="10" height="10" stroke="currentColor" strokeWidth="1.5">
-            <path d="M1 1l8 8M9 1l-8 8" />
-          </svg>
-        </button>
+        <p id="article-url-summary" className="min-w-0">{feedback.text}</p>
+        <DismissButton onDismiss={onDismiss} onFocusLost={onFocusLost} />
       </div>
     )
   }
@@ -184,5 +180,38 @@ function FeedbackSlot({
         </p>
       )}
     </div>
+  )
+}
+
+function DismissButton({
+  onDismiss,
+  onFocusLost,
+}: {
+  onDismiss(): void
+  onFocusLost(): void
+}) {
+  const button = useRef<HTMLButtonElement>(null)
+  const focusLost = useEffectEvent(onFocusLost)
+  useLayoutEffect(() => {
+    const element = button.current
+    // Runs just before the button is removed, while it can still have the focus.
+    return () => {
+      if (element && element === document.activeElement) focusLost()
+    }
+  }, [])
+
+  return (
+    <button
+      ref={button}
+      type="button"
+      aria-label={text['intake.dismissAria']}
+      title={text['intake.dismissAria']}
+      onClick={onDismiss}
+      className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-current/10"
+    >
+      <svg aria-hidden="true" width="10" height="10" stroke="currentColor" strokeWidth="1.5">
+        <path d="M1 1l8 8M9 1l-8 8" />
+      </svg>
+    </button>
   )
 }

@@ -1,4 +1,4 @@
-use hentaipaw_engine::{DownloaderEngine, EngineError, EngineSnapshot};
+use hentaipaw_engine::{DownloaderEngine, EngineError, EngineSnapshot, SubmissionResult};
 use tauri::State;
 
 use crate::instance_lock::InstanceLock;
@@ -11,13 +11,12 @@ pub struct AppState {
 }
 
 #[tauri::command]
-pub async fn submit_article_url(
+pub async fn submit_text(
     state: State<'_, AppState>,
     input: String,
-) -> Result<EngineSnapshot, EngineError> {
+) -> Result<SubmissionResult, EngineError> {
     let engine = state.engine.clone();
-    engine.submit_article_url(&input).await?;
-    Ok(engine.snapshot())
+    engine.submit_text(&input).await
 }
 
 #[tauri::command]

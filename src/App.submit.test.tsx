@@ -44,12 +44,12 @@ describe('submitting text', () => {
     expect(urlInput()).toHaveAttribute('rows', '1')
 
     await user.keyboard('two for you{Shift>}{Enter}{/Shift}')
-    await user.paste(`${articleUrl}\n${origin}/viewer?articleId=2&page=1`)
+    await user.paste(`${articleUrl}\n${origin}/articles/2`)
     expect(backend.submissions).toEqual([])
 
     await user.keyboard('{Enter}')
     expect(backend.submissions).toEqual([
-      `two for you\n${articleUrl}\n${origin}/viewer?articleId=2&page=1`,
+      `two for you\n${articleUrl}\n${origin}/articles/2`,
     ])
     expect(rows()).toHaveLength(2)
   })
@@ -121,13 +121,13 @@ describe('submitting text', () => {
     await user.paste(articleUrl)
     await user.keyboard('{Enter}')
 
-    await settle(() => backend.updateJob('job-1', { status: 'resolving' }))
-    expect(rows()[0]).toHaveTextContent('확인 중')
+    await settle(() => backend.updateJob('job-1', { status: 'downloading' }))
+    expect(rows()[0]).toHaveTextContent('다운로드 중')
     expect(urlInput()).toHaveValue(articleUrl)
 
     await settle(release)
     expect(rows()).toHaveLength(1)
-    expect(rows()[0]).toHaveTextContent('확인 중')
+    expect(rows()[0]).toHaveTextContent('다운로드 중')
     expect(urlInput()).toHaveValue('')
   })
 
@@ -199,7 +199,7 @@ describe('submitting text', () => {
       says: '작품 1건을 추가했습니다. 중복 1건은 건너뛰었고, 목록 URL 1개는 아직 지원하지 않습니다.',
     },
   ])('sums up a text with $found', async ({ lines, says, keeps }) => {
-    const backend = new MemoryBackend({ origin })
+    const backend = new MemoryBackend({ origin, listings: [{ kind: 'artist', url: listing }] })
     backend.addJob({ articleId: 7 })
     const user = await start(backend)
     const heard = listen()
@@ -214,7 +214,12 @@ describe('submitting text', () => {
     await waitFor(() => expect(heard).toEqual([says]))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(urlInput()).toBeValid()
-    expect(urlInput()).toHaveAccessibleDescription(expect.stringContaining(says))
+    expect(urlInput()).toHaveAccessibleDescription(says)
+    // Browsers read the label of a button inside the description too, which the
+    // matcher above does not notice.
+    expect(document.getElementById(urlInput().getAttribute('aria-describedby')!)).not.toContainElement(
+      screen.getByRole('button', { name: '결과 닫기' }),
+    )
     expect(urlInput()).toHaveValue(keeps ? typed : cleared)
     expect(list.scrollTop).toBe(says.includes('추가했습니다') ? 0 : 300)
   })
@@ -272,15 +277,37 @@ describe('submitting text', () => {
   it('shows a big submission newest first, with two jobs running and the rest waiting', async () => {
     const backend = new MemoryBackend({ origin })
     const user = await start(backend)
+    const statuses = () => rows().map((row) => /대기 중|확인 중|완료/.exec(row.textContent)?.[0])
+    const revisions: number[] = []
+    await backend.onJobsChanged(({ revision }) => revisions.push(revision))
     await user.paste([1, 2, 3, 4].map((id) => `${origin}/articles/${id}`).join('\n'))
     await user.keyboard('{Enter}')
-    await settle(() => backend.startWaitingJobs())
 
     expect(rows().map((row) => /#\d+/.exec(row.textContent)?.[0])).toEqual(['#4', '#3', '#2', '#1'])
-    expect(rows().map((row) => /대기 중|확인 중/.exec(row.textContent)?.[0])).toEqual(
-      ['대기 중', '대기 중', '확인 중', '확인 중'],
-    )
+    expect(statuses()).toEqual(['대기 중', '대기 중', '확인 중', '확인 중'])
     expect(screen.getByText('진행 중 4건')).toBeVisible()
+    expect(revisions).toEqual([1])
+
+    await settle(() => backend.updateJob('job-1', { status: 'completed' }))
+    expect(statuses()).toEqual(['대기 중', '확인 중', '확인 중', '완료'])
+    expect(revisions).toEqual([1, 2])
+  })
+
+  it('puts the focus back in the input when a click submits from elsewhere and fails', async () => {
+    const backend = new MemoryBackend({ origin })
+    backend.addJob()
+    backend.failNext('submitText', 'ipc channel closed')
+    const user = await start(backend)
+    await user.paste(articleUrl)
+    await user.tab()
+    await user.tab()
+    expect(screen.getByLabelText('다운로드 작업 영역')).toHaveFocus()
+
+    await user.click(submitButton())
+
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(urlInput()).toHaveFocus()
+    expect(urlInput()).toHaveValue(articleUrl)
   })
 
   it('drops an error on typing or Escape, keeping the text', async () => {

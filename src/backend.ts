@@ -2,7 +2,7 @@
  * The one seam between the interface and the downloader engine.
  *
  * These types mirror the JSON locked by
- * `crates/engine/tests/serialization_contract.rs`.
+ * `crates/engine/tests/engine/serialization_contract.rs`.
  */
 
 export type JobStatus = 'queued' | 'resolving' | 'downloading' | 'completed' | 'failed'
@@ -114,9 +114,9 @@ export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
   /**
-   * Queues every Article mentioned anywhere in `input`. Rejects with an
-   * `EngineError` when the engine fails, and with anything else when the
-   * backend cannot be reached.
+   * Adds one job for each Article mentioned anywhere in `input`, skipping those
+   * that already have an unfinished job. Rejects with an `EngineError` when the
+   * engine fails, and with anything else when the backend cannot be reached.
    */
   submitText(input: string): Promise<SubmissionResult>
   /**

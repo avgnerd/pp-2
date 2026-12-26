@@ -4,11 +4,11 @@ import type {
   DownloadJob,
   EngineError,
   EngineSnapshot,
-  ListingKind,
   Settings,
   SubmissionResult,
 } from '../backend'
 
+type Listing = SubmissionResult['listings'][number]
 type Command =
   | 'listJobs'
   | 'submitText'
@@ -19,12 +19,14 @@ type Command =
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
  * and the development preview. It keeps the real contract: jobs are appended
- * oldest first, every change raises the revision and publishes a complete
- * snapshot, and snapshots published while nobody listens are lost.
+ * oldest first, every change raises the revision once and publishes a complete
+ * snapshot, waiting jobs start as soon as fewer than two are running, and snapshots published while nobody listens are lost.
  */
 export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
   readonly #origin: string
+  /** What this engine recognises as Listings. */
+  readonly #listings: Listing[]
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
   /** What is saved. Assign it to start from other settings. */
@@ -39,7 +41,11 @@ export class MemoryBackend implements BackendAdapter {
   #holds = new Map<Command, Promise<void>>()
   #heldEvents: EngineSnapshot[] | null = null
 
-  constructor({ origin = 'https://hentaipaw.com' } = {}) {
+  constructor({
+    origin = 'https://hentaipaw.com',
+    listings = [],
+  }: { origin?: string; listings?: Listing[] } = {}) {
+    this.#listings = listings
     this.#origin = new URL(origin).origin
   }
 
@@ -64,11 +70,13 @@ export class MemoryBackend implements BackendAdapter {
           duplicates.push({ articleId, reason: 'already_active' })
           continue
         }
-        added.push({ jobId: this.addJob({ articleId }), articleId })
+        added.push({ jobId: this.#append({ articleId }), articleId })
         if (articleIds.filter((id) => id === articleId).length > 1) {
           duplicates.push({ articleId, reason: 'repeated_in_submission' })
         }
       }
+      const started = this.#startWaitingJobs()
+      if (added.length > 0 || started) this.#publish()
       return { snapshot: this.snapshot(), added, duplicates, listings }
     })
   }
@@ -104,8 +112,17 @@ export class MemoryBackend implements BackendAdapter {
     return this.#answer('pickDownloadRoot', () => this.folderToPick)
   }
 
-  /** Appends a job, `queued` unless `fields` say otherwise, and returns its id. */
+  /**
+   * Puts a job in the list as it is, `queued` unless `fields` say otherwise, and
+   * returns its id. Nothing starts because of it, so any state can be set up.
+   */
   addJob(fields: Partial<DownloadJob> = {}): string {
+    const id = this.#append(fields)
+    this.#publish()
+    return id
+  }
+
+  #append(fields: Partial<DownloadJob>): string {
     const number = this.#jobs.length + 1
     const articleId = fields.articleId ?? 1000 + number
     const job: DownloadJob = {
@@ -120,22 +137,29 @@ export class MemoryBackend implements BackendAdapter {
       ...fields,
     }
     this.#jobs = [...this.#jobs, job]
-    this.#publish()
     return job.id
   }
 
+  /** Changes a job. One that ends makes room for the next in the same revision. */
   updateJob(id: string, fields: Partial<DownloadJob>): void {
-    this.#jobs = this.#jobs.map((job) => (job.id === id ? { ...job, ...fields } : job))
+    const before = this.#jobs.find((job) => job.id === id)
+    if (!before) throw new Error(`There is no ${id}`)
+    const after = { ...before, ...fields }
+    this.#jobs = this.#jobs.map((job) => (job === before ? after : job))
+    if (isActive(before) && !isActive(after)) this.#startWaitingJobs()
     this.#publish()
   }
 
-  /** Lets waiting jobs begin, oldest first, while fewer than two are running. */
-  startWaitingJobs(): void {
+  /** Oldest first, up to two running jobs. Tells whether any was started. */
+  #startWaitingJobs(): boolean {
     const running = this.#jobs.filter((job) => isActive(job) && job.status !== 'queued').length
-    const waiting = this.#jobs.filter((job) => job.status === 'queued')
-    for (const job of waiting.slice(0, Math.max(0, 2 - running))) {
-      this.updateJob(job.id, { status: 'resolving' })
-    }
+    const starting = this.#jobs
+      .filter((job) => job.status === 'queued')
+      .slice(0, Math.max(0, 2 - running))
+    this.#jobs = this.#jobs.map((job) =>
+      starting.includes(job) ? { ...job, status: 'resolving' } : job,
+    )
+    return starting.length > 0
   }
 
   /** Sends any snapshot to the listeners, for example one that arrives late. */
@@ -175,26 +199,21 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   /**
-   * Only what the interface needs to be driven. The real extraction, with its
-   * many ways of writing a URL, lives in the engine and is tested there.
+   * Understands the plainest way to write an Article URL and nothing else. What
+   * counts as a URL, an Article or a Listing is the engine's knowledge, and is
+   * tested there.
    */
   #extract(input: string) {
-    const articleIds: number[] = []
-    const listings = new Map<string, { kind: ListingKind; url: string }>()
-    for (const word of input.match(/https?:\/\/[^\s<>"']+/g) ?? []) {
-      const url = URL.parse(word)
-      if (url?.origin !== this.#origin) continue
-      const path = url.pathname.replace(/\/$/, '')
-      const articleId = Number(
-        path === '/viewer'
-          ? url.searchParams.get('articleId')
-          : /^\/articles\/(\d+)$/.exec(path)?.[1],
-      )
-      const kind = listingKind(path, url)
-      if (Number.isSafeInteger(articleId) && articleId > 0) articleIds.push(articleId)
-      else if (kind) listings.set(url.href, { kind, url: url.href })
+    const words = input.split(/\s+/)
+    const articlePrefix = `${this.#origin}/articles/`
+    return {
+      articleIds: words
+        .filter((word) => word.startsWith(articlePrefix))
+        .map((word) => word.slice(articlePrefix.length))
+        .filter((id) => /^[1-9]\d*$/.test(id))
+        .map(Number),
+      listings: this.#listings.filter(({ url }) => words.includes(url)),
     }
-    return { articleIds, listings: [...listings.values()] }
   }
 
   async #answer<T>(command: Command, work: () => T): Promise<T> {
@@ -216,23 +235,6 @@ export class MemoryBackend implements BackendAdapter {
 }
 
 const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
-
-const listingKinds: Record<string, ListingKind> = {
-  artists: 'artist',
-  tags: 'tag',
-  parodies: 'parody',
-  groups: 'group',
-  characters: 'character',
-  categories: 'category',
-}
-
-function listingKind(path: string, url: URL): ListingKind | undefined {
-  if (path === '/articles/search') return 'search'
-  if (path === '/articles/rank') return 'rank'
-  if (path === '') return url.searchParams.has('page') ? 'home' : undefined
-  const collection = /^\/(\w+)\/[^/]+$/.exec(path)?.[1]
-  return collection && Object.hasOwn(listingKinds, collection) ? listingKinds[collection] : undefined
-}
 
 /** Article metadata with placeholder values. */
 export function metadata(fields: Partial<ArticleMetadata> = {}): ArticleMetadata {

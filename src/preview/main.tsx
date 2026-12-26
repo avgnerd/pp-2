@@ -25,7 +25,7 @@ const longJapanese =
 const longChinese =
   '[示例社团 (示例作者)] 用于确认很长的占位标题在超过两行时能够在字符之间自然换行并以省略号显示其余部分的中文示例句子，为了在较宽的窗口中也能超过两行，这里继续补充一些文字作为示例标题内容，直到长度足够为止'
 
-/** Every row state, oldest first. */
+/** Every row state, oldest first. The engine never runs this many at once. */
 const everyState: Partial<DownloadJob>[] = [
   {
     status: 'failed',
@@ -84,7 +84,7 @@ const everyState: Partial<DownloadJob>[] = [
 ]
 
 function filled(jobs: Partial<DownloadJob>[]): MemoryBackend {
-  const backend = new MemoryBackend()
+  const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
   return backend
 }
@@ -278,9 +278,8 @@ function whenShown<E extends HTMLElement>(selector: string, action: (element: E)
   else requestAnimationFrame(() => whenShown(selector, action))
 }
 
-/** Moves every running job one step on, and starts waiting ones. */
+/** Moves every running job one step on. */
 function advance(backend: MemoryBackend) {
-  backend.startWaitingJobs()
   for (const job of backend.snapshot().jobs) step(backend, job)
 }
 

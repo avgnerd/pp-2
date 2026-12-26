@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::EngineError;
+use crate::intake::Listing;
 
 /// Lifecycle of one **Download Job**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,4 +85,41 @@ pub struct DownloadJob {
 pub struct EngineSnapshot {
     pub revision: u64,
     pub jobs: Vec<DownloadJob>,
+}
+
+/// A newly created **Download Job** reported by `submit_text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedJob {
+    pub job_id: String,
+    pub article_id: u64,
+}
+
+/// Why an **Article** id was reported as a duplicate by `submit_text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateReason {
+    RepeatedInSubmission,
+    AlreadyActive,
+}
+
+/// One duplicate **Article** in a `submit_text` result. There is at most one
+/// entry per Article id, and `already_active` wins when both reasons apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateArticle {
+    pub article_id: u64,
+    pub reason: DuplicateReason,
+}
+
+/// Result of one `submit_text` call: the snapshot that includes the added
+/// **Download Jobs**, what was added, what was duplicate, and which **Listing**
+/// URLs were recognized but are not supported yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionResult {
+    pub snapshot: EngineSnapshot,
+    pub added: Vec<AddedJob>,
+    pub duplicates: Vec<DuplicateArticle>,
+    pub listings: Vec<Listing>,
 }

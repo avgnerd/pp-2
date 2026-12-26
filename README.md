@@ -1,10 +1,13 @@
 # HentaiPaw Downloader
 
 Windows desktop downloader for `hentaipaw.com` **Articles** — Rust + Tauri v2,
-with a React/TypeScript/Tailwind UI. This repository is at the **walking
-skeleton** stage (issue #3): one `/articles/{id}` URL becomes one **Download
-Job**, which resolves its **Article** metadata and **Slide Sequence** and saves
-every **Slide** byte-for-byte into a folder.
+with a React/TypeScript/Tailwind UI. The engine accepts arbitrary text through
+`submit_text`: it extracts every **Article** and **Listing** URL, maps
+`/viewer?articleId={id}` to the same Article as `/articles/{id}`, deduplicates
+Articles within the submission and against the active queue, recognizes Listing
+URLs without fetching them yet, and keeps at most two Download Jobs active at
+once. Each Download Job resolves its **Article** metadata and **Slide
+Sequence** and saves every **Slide** byte-for-byte into a folder.
 
 Domain terms are defined in [`GLOSSARY.md`](GLOSSARY.md); transport governance is
 in [`docs/adr/0002-evidence-gated-site-transport.md`](docs/adr/0002-evidence-gated-site-transport.md).
@@ -18,11 +21,6 @@ in [`docs/adr/0002-evidence-gated-site-transport.md`](docs/adr/0002-evidence-gat
 | `scripts/` | Local fixture server and launch smoke script |
 | `.github/workflows/ci.yml` | Windows CI: frontend tests, Rust tests, NSIS build, launch smoke |
 | `src/`, `index.html`, `package.json`, `vite.config.ts`, `tsconfig.json` | React UI (owned by the UI work) |
-
-At the time this backend work was committed, `src/` was not present in this
-branch; the UI, its Vitest tests and the Vite build are merged separately.
-`npm run typecheck`, `npm test`, `npm run build` and the full
-`npm run tauri build` therefore cannot pass on this branch alone.
 
 ## Prerequisites
 
@@ -49,7 +47,7 @@ cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# After the UI is merged: the complete frontend + installer sequence
+# Complete frontend + installer sequence
 npm ci
 npm run typecheck
 npm test
@@ -62,7 +60,8 @@ npm run tauri build
 
 `cargo test --workspace` and other Rust builds of `src-tauri` embed
 `build.frontendDist` (`../dist`) at compile time, so `dist/` must exist. The
-frontend build (`npm run build`) creates it in the merged branch.
+frontend build (`npm run build`) creates it; `npm run tauri build` also runs it
+as `beforeBuildCommand`.
 
 ### Local backend-only build (no frontend)
 
@@ -80,7 +79,7 @@ npx tauri build --config .tmp/build-local.json --ci
 This produces `target/release/hentaipaw-downloader.exe` and
 `target/release/bundle/nsis/HentaiPaw Downloader_0.1.0_x64-setup.exe`.
 The installer is not run by any local check; install it only when you intend to
-install the app. CI runs the real `npm run tauri build` after the UI is merged.
+install the app. CI runs the real `npm run tauri build`.
 
 ### Manual run against the local fixture server
 
@@ -167,7 +166,13 @@ locked data root.
   window permissions are granted.
 - **Window** (constructed in Rust, `src-tauri/src/window.rs`): inner size
   860×620, minimum 560×440, `data_directory` under the resolved data root, and
-  `disable_drag_drop_handler()` so HTML5 drops work later.
+  `disable_drag_drop_handler()`. That builder call is the Rust equivalent of
+  `dragDropEnabled: false` (Tauri's window config maps the flag to the same
+  builder method). On Windows wry otherwise registers an OLE drop target for
+  the HWND and consumes external browser drags, so HTML5 drop events never
+  reach the page. With Tauri's handler disabled, Chrome/Edge link and text
+  drops arrive as HTML5 drop events for the frontend to handle; native Tauri
+  file-drop events are disabled as a consequence.
 - **Single instance**: an exclusive share-mode-0 open of
   `<data root>\.instance.lock`; the OS releases it on process exit. A second
   instance on the same data root exits with code `2` before opening a WebView.
@@ -177,9 +182,27 @@ locked data root.
 The engine is Tauri-independent; `src-tauri/src/commands.rs` exposes only:
 
 - `list_jobs()` → `EngineSnapshot` (infallible)
-- `submit_article_url({ input: string })` → `EngineSnapshot`; rejects with an
-  `EngineError` object
+- `submit_text({ input: string })` → `SubmissionResult`; rejects with an
+  `EngineError` object only when the engine itself fails
 - event `jobs-changed` → `EngineSnapshot`
+
+`SubmissionResult = { snapshot: EngineSnapshot, added: { jobId, articleId }[],
+duplicates: { articleId, reason: 'repeated_in_submission' | 'already_active' }[],
+listings: { kind, url }[] }`, where `kind` is one of `artist`, `tag`, `parody`,
+`group`, `character`, `category`, `search`, `rank` or `home`.
+
+Text without a usable URL is a normal result with three empty lists, never a
+rejection. New Articles become Download Jobs in order of first appearance and
+are published in one snapshot. An Article that already appeared in the same
+text is `repeated_in_submission`; one with a queued, resolving or downloading
+job is `already_active` (this reason wins, and there is at most one duplicate
+entry per Article id). Completed or failed jobs do not block a new job;
+Completed History checks belong to #12. Listing URLs are only reported, create
+no jobs, are deduplicated by normalized URL in order of appearance, and keep
+their query parameters in their original order. `/viewer?articleId={digits}`
+(with or without `page`, in any parameter order) and `/articles/{digits}` are
+the same Article; both create a job whose `sourceUrl` is the canonical
+`/articles/{id}` URL.
 
 `EngineSnapshot = { revision: number, jobs: DownloadJob[] }`; snapshots are
 complete, ordered, append-only views. `revision` is process-lifetime monotonic.
@@ -193,15 +216,21 @@ strings); absent optional details are omitted. See `crates/engine/src/error.rs`.
 (`queued | resolving | downloading | completed | failed`). Full serialization
 examples are locked by `crates/engine/tests/serialization_contract.rs`.
 
-## Current limits (walking skeleton)
+## Current limits
 
-Not implemented yet: persistence/SQLite/Settings, viewer-URL/intake
-normalization and deduplication, the full multi-chunk Flight decoder, retries /
-connection budgets / automatic clearance holds, the interactive verification
-window (production `ClearanceProvider` reports `Unavailable`), staging, CRC and
-full image-format validation (the walking skeleton only checks the leading
-signature), `.cbz`, Metadata Sidecars, naming templates, Listings,
-pause/cancel/open-folder, and the system tray.
+Implemented: messy-text extraction and look-alike rejection, viewer-URL
+normalization, Article deduplication within a submission and against the active
+queue, Listing classification with query preservation, and the fixed
+two-active-job scheduler (extra jobs stay `queued` and start in submission
+order when a slot frees).
+
+Not implemented yet: persistence/SQLite/Settings, Completed History duplicate
+checks (#12), Listing collection, configurable scheduling (#15), the full
+multi-chunk Flight decoder, retries / connection budgets / automatic clearance
+holds, the interactive verification window (production `ClearanceProvider`
+reports `Unavailable`), staging, CRC and full image-format validation (the
+walking skeleton only checks the leading signature), `.cbz`, Metadata Sidecars,
+naming templates, pause/cancel/open-folder, and the system tray.
 
 Downloads write directly to `<downloadRoot>\<articleId>\NNN.ext`; a failed job
 can leave partial files, and re-submitting the same Article overwrites that

@@ -12,6 +12,7 @@ mod article;
 mod clearance;
 mod engine;
 mod error;
+mod intake;
 mod language;
 mod model;
 mod text;
@@ -21,8 +22,10 @@ mod viewer;
 pub use clearance::{ClearanceOutcome, ClearanceProvider};
 pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
+pub use intake::{Listing, ListingKind};
 pub use model::{
-    ArticleMetadata, DownloadJob, EngineSnapshot, JobProgress, JobStatus, Language, TagRef,
+    AddedJob, ArticleMetadata, DownloadJob, DuplicateArticle, DuplicateReason, EngineSnapshot,
+    JobProgress, JobStatus, Language, SubmissionResult, TagRef,
 };
 pub use transport::{
     is_loopback_host, ReqwestSiteTransport, ResourceKind, SiteRequest, SiteResponse, SiteTransport,

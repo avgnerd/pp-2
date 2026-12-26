@@ -533,6 +533,32 @@ pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> Downl
         .0
 }
 
+/// Submits text through the public intake and returns the one added Download
+/// Job from the resulting snapshot.
+///
+/// Walking-skeleton tests use this to stay focused on the job lifecycle; intake
+/// behavior itself is covered in `url_intake.rs`.
+pub async fn submit_one_article(engine: &DownloaderEngine, input: &str) -> DownloadJob {
+    let result = engine
+        .submit_text(input)
+        .await
+        .unwrap_or_else(|error| panic!("submit_text({input:?}) failed: {error:?}"));
+    assert_eq!(
+        result.added.len(),
+        1,
+        "expected submit_text({input:?}) to add exactly one Article, got {:?}",
+        result.added
+    );
+    let added = &result.added[0];
+    result
+        .snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == added.job_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("added job {} missing from its snapshot", added.job_id))
+}
+
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Collects every snapshot observed for `job_id` until it is terminal, without
