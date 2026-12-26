@@ -8,7 +8,13 @@ import { StrictMode } from 'react'
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { App } from '../App'
-import type { DownloadJob, ErrorCode, Language } from '../backend'
+import type {
+  ClearanceState,
+  DownloadJob,
+  EngineError,
+  ErrorCode,
+  Language,
+} from '../backend'
 import '../styles.css'
 import { MemoryBackend, metadata } from '../test/memoryBackend'
 
@@ -203,10 +209,73 @@ const scenarios: Record<string, () => MemoryBackend> = {
   /** The longest message, about a long path. */
   'settings-refused-long': () => refusing(longFolder, 'download_root_unavailable'),
   'settings-discard': () => inSettings(startToDiscard),
+  // 보안 인증. 팝오버를 연 채로 상태마다 하나씩 둔다.
+  'clearance-idle': () => inClearance('idle'),
+  'clearance-required': () => inClearance('required'),
+  'clearance-verifying': () => inClearance('verifying'),
+  'clearance-checking': () => inClearance('checking'),
+  'clearance-ready': () => inClearance('ready'),
+  'clearance-failed': () =>
+    inClearance('failed', {
+      code: 'challenge_required',
+      message: 'the site answered with a challenge again',
+    }),
+  'clearance-opening'() {
+    const backend = inClearance('required', undefined, '인증 창 열기')
+    backend.hold('openClearanceWindow')
+    return backend
+  },
+  /** 실패 이유와 거부 이유가 함께 있는 가장 긴 팝오버. */
+  'clearance-refused'() {
+    const backend = inClearance(
+      'failed',
+      { code: 'connection_reset_exhausted', message: 'the connection was reset 12 times' },
+      '인증 창 다시 열기',
+    )
+    backend.failNext('openClearanceWindow', {
+      code: 'io_error',
+      message: 'Access is denied. (os error 5)',
+      path: 'C:\\Users\\sample\\AppData\\Local\\hentaipaw-downloader\\clearance',
+    })
+    return backend
+  },
+  /** 인증 창을 열면 몇 초 뒤 통과한다. */
+  'clearance-live'() {
+    const backend = filled(everyState)
+    backend.setClearance('required')
+    let requests = 0
+    setInterval(() => {
+      if (backend.clearanceWindowRequests === requests) return
+      requests = backend.clearanceWindowRequests
+      setTimeout(() => backend.setClearance('checking'), 2_000)
+      setTimeout(() => backend.setClearance('ready'), 4_000)
+    }, 200)
+    return backend
+  },
 }
 
 const longFolder =
   '\\\\NAS-01\\Media\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\a-very-long-folder-name-without-any-spaces-to-break-at\\또 하나의 긴 하위 폴더 이름\\HentaiPaw'
+
+/** 상태를 정하고 팝오버를 연다. `action`이 있으면 그 버튼까지 누른다. */
+function inClearance(
+  state: ClearanceState,
+  error?: EngineError,
+  action?: string,
+): MemoryBackend {
+  const backend = filled(everyState)
+  if (state !== 'idle') backend.setClearance(state, error)
+  // 배지는 첫 상태를 읽기 전에도 누를 수 있으므로, 다음 프레임까지 기다린다.
+  whenReady(() =>
+    requestAnimationFrame(() => {
+      flushSync(() =>
+        document.querySelector<HTMLElement>('[aria-controls="clearance-popover"]')?.click(),
+      )
+      if (action) press(action)
+    }),
+  )
+  return backend
+}
 
 /** A filled queue behind Settings. `then` runs once they have been loaded. */
 function inSettings(then?: (input: HTMLInputElement) => void): MemoryBackend {
