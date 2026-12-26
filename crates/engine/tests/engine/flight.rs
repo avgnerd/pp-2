@@ -974,38 +974,108 @@ async fn keeps_the_same_slide_url_at_both_positions() {
 }
 
 #[tokio::test]
-async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_flight_payload() {
-    let article_id = 9_100_035;
-    let slide_count = 256;
-    let long_path = format!("/cdn/9100035/{}.webp", "x".repeat(512));
-    let paths = vec![long_path.as_str(); slide_count];
-    let (harness, job) = run_viewer(article_id, &paths, |urls| {
-        let slides = (0..slide_count)
-            .map(|_| serde_json::json!({"src": "$a"}))
-            .collect::<Vec<_>>();
-        let article = serde_json::json!({
-            "articleId": article_id.to_string(),
-            "slides": slides,
-        });
-        let buffer = format!("{}1:{article}\n", t_row(0xa, &urls[0]));
-        assert!(
-            slide_count * urls[0].len() > buffer.len(),
-            "the shared src total must exceed the Flight payload"
-        );
-        viewer_document(&[FlightChunk::Text(&buffer)])
-    })
+async fn accepts_shared_slide_sources_whose_total_exceeds_the_flight_payload() {
+    let article_id = 1_000_037;
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let origin_len = harness.site.base_url().as_str().trim_end_matches('/').len();
+    let prefix = "/cdn/1000037/";
+    let suffix = ".webp";
+    let padding_len = 78 - origin_len - prefix.len() - suffix.len();
+    assert!(
+        padding_len > 0,
+        "local origin must leave room for a 78-byte URL"
+    );
+    let path = format!("{prefix}{}{suffix}", "s".repeat(padding_len));
+    let shared_url = harness.site.url(&path);
+    assert_eq!(shared_url.len(), 78, "reproduction URL length");
+
+    harness
+        .site
+        .serve(&path, TestResponse::bytes(slide_body(0)));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![shared_url.clone(), shared_url.clone()];
+    harness
+        .site
+        .serve_html(&format!("/articles/{article_id}"), article.article_html());
+
+    let payload = serde_json::json!({
+        "articleId": article_id.to_string(),
+        "slides": [{"src": "$a"}, {"src": "$a"}],
+    });
+    let buffer = format!("{}1:{payload}\n", t_row(0xa, &shared_url));
+    assert_eq!(buffer.len(), 147, "reproduction Flight payload length");
+    assert_eq!(2 * shared_url.len(), 156, "reproduction shared src total");
+    assert!(2 * shared_url.len() > buffer.len());
+    harness.site.serve_html(
+        &format!("/viewer?articleId={article_id}&page=1"),
+        viewer_document(&[FlightChunk::Text(&buffer)]),
+    );
+
+    let article_url = harness.site.url(&format!("/articles/{article_id}"));
+    let submitted = submit_one_article(&harness.engine, &article_url).await;
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.completed, 2);
+    assert_eq!(job.progress.total, Some(2));
+    assert_requested_slides(&harness, article_id, &[path.as_str(), path.as_str()]);
+    let files = read_saved_files(&harness, &job);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["001.webp", "002.webp"]
+    );
+    assert_eq!(files[0].1, slide_body(0));
+    assert_eq!(files[1].1, slide_body(0));
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_16_mib_limit() {
+    let article_id = 1_000_038;
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let long_path = format!("/cdn/1000038/{}.webp", "x".repeat(64 * 1024));
+    let shared_url = harness.site.url(&long_path);
+    let slide_count = (16 * 1024 * 1024) / shared_url.len() + 1;
+    let slides = (0..slide_count)
+        .map(|_| serde_json::json!({"src": "$a"}))
+        .collect::<Vec<_>>();
+    let payload = serde_json::json!({
+        "articleId": article_id.to_string(),
+        "slides": slides,
+    });
+    let buffer = format!("{}1:{payload}\n", t_row(0xa, &shared_url));
+    assert!(
+        slide_count * shared_url.len() > 16 * 1024 * 1024,
+        "the shared src total must exceed the 16 MiB limit"
+    );
+
+    let article = TestArticle::new(article_id);
+    harness
+        .site
+        .serve_html(&format!("/articles/{article_id}"), article.article_html());
+    harness.site.serve_html(
+        &format!("/viewer?articleId={article_id}&page=1"),
+        viewer_document(&[FlightChunk::Text(&buffer)]),
+    );
+    let submitted = submit_one_article(
+        &harness.engine,
+        &harness.site.url(&format!("/articles/{article_id}")),
+    )
     .await;
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_layout_changed(&harness, &job, None);
     let error = job.error.as_ref().expect("explicit layout failure");
-    let long_url = harness.site.url(long_path.as_str());
     assert!(
         error.message.len() < 256,
         "the layout error must stay short: {} bytes",
         error.message.len()
     );
     assert!(
-        !error.message.contains(&long_url) && !error.message.contains(&"x".repeat(64)),
+        !error.message.contains(&shared_url) && !error.message.contains(&"x".repeat(64)),
         "the layout error must not echo the shared src: {}",
         error.message
     );
@@ -1013,7 +1083,7 @@ async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_flight_payl
 }
 
 #[tokio::test]
-async fn accepts_short_shared_slide_sources_within_the_flight_payload() {
+async fn accepts_a_short_slide_source_shared_by_two_slides() {
     let article_id = 9_100_036;
     let short_path = "/cdn/9100036/shared-short.webp";
     let paths = [short_path, short_path];
@@ -1023,10 +1093,6 @@ async fn accepts_short_shared_slide_sources_within_the_flight_payload() {
             "slides": [{"src": "$a"}, {"src": "$a"}],
         });
         let buffer = format!("{}1:{article}\n", t_row(0xa, &urls[0]));
-        assert!(
-            2 * urls[0].len() <= buffer.len(),
-            "the shared short src total must fit in the Flight payload"
-        );
         viewer_document(&[FlightChunk::Text(&buffer)])
     })
     .await;

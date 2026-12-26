@@ -39,6 +39,13 @@ const SPECIAL_UPPERCASE_PREFIXES: &[u8] = b"STQWBKZINDPEYH";
 /// 64 단계에서 멈춘다. 한도를 넘으면 성공으로 끝내지 않고 형식 오류를 낸다.
 const MAX_REFERENCE_DEPTH: usize = 64;
 
+/// Slide `src` 바이트 길이 합의 고정 상한(16 MiB).
+///
+/// 여러 Slide 가 참조로 같은 주소를 공유하면 정상 문서의 합이 Flight 본문보다
+/// 길어질 수 있으므로 본문 길이를 기준으로 삼을 수 없다. 실제 주소는 90바이트
+/// 안팎이라 16만 장을 넘어야 닿는 값이다.
+const MAX_TOTAL_SLIDE_SRC_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ResolveError {
     Cycle,
@@ -267,7 +274,7 @@ fn insert_model_row(rows: &mut RowSet, id: u64, value: Value) -> Result<(), Site
 ///
 /// 반환값은 URL 검증 전의 문자열이다. URL 파싱과 스킴 검사는 `viewer.rs` 가
 /// 기존 오류 메시지와 `slide_index` 계약을 지키며 수행한다. 원문 `src` 의
-/// 바이트 길이 합이 본문 버퍼를 넘으면 복제하기 전에 실패한다.
+/// 바이트 길이 합이 고정 상한을 넘으면 복제하기 전에 실패한다.
 pub(super) fn decode_slide_sources(
     buffer: &[u8],
     article_id: u64,
@@ -285,10 +292,10 @@ pub(super) fn decode_slide_sources(
             for src in &sources {
                 total_src_len = total_src_len
                     .checked_add(src.len())
-                    .filter(|&total| total <= buffer.len())
+                    .filter(|&total| total <= MAX_TOTAL_SLIDE_SRC_BYTES)
                     .ok_or_else(|| {
                         layout_error(format!(
-                            "the total Slide \"src\" length for Article {article_id} exceeds the Flight payload"
+                            "the total Slide \"src\" length for Article {article_id} exceeds the 16 MiB limit"
                         ))
                     })?;
             }
