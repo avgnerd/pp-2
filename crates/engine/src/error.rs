@@ -117,7 +117,9 @@ pub struct EngineError {
 }
 
 impl EngineError {
-    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    /// 주어진 코드와 메시지로 선택적 세부 필드가 없는 [`EngineError`]를 만든다.
+    /// 셸처럼 엔진 밖에서 사용자에게 보여 줄 구조화 오류를 만들 때 쓴다.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

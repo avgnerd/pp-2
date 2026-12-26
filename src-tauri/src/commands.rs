@@ -1,6 +1,8 @@
-use hentaipaw_engine::{DownloaderEngine, EngineError, EngineSnapshot, Settings, SubmissionResult};
+use hentaipaw_engine::{
+    DownloaderEngine, EngineError, EngineSnapshot, ErrorCode, Settings, SubmissionResult,
+};
 use tauri::{AppHandle, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use crate::instance_lock::InstanceLock;
 
@@ -39,21 +41,136 @@ pub async fn update_settings(
     engine.update_settings(settings).await
 }
 
-/// Opens the native folder picker and returns the chosen path, or `null` when
-/// the user cancels. It never saves Settings. The dialog is opened from Rust,
-/// so the web view is granted no dialog capability.
+fn picker_error(message: impl Into<String>) -> EngineError {
+    EngineError::new(ErrorCode::InternalError, message)
+}
+
+/// 폴더 선택 결과를 UI가 받을 문자열로 바꾼다. 사용자 취소(`None`)만
+/// `Ok(None)`이며, 경로 변환 실패와 유효하지 않은 Unicode 경로는 오류다.
+fn selected_folder(folder: Option<FilePath>) -> Result<Option<String>, EngineError> {
+    let Some(folder) = folder else {
+        return Ok(None);
+    };
+    let path = folder.into_path().map_err(|error| {
+        picker_error(format!(
+            "Could not convert the selected folder path: {error}."
+        ))
+    })?;
+    path.into_os_string().into_string().map(Some).map_err(|_| {
+        picker_error("The selected folder path is not valid Unicode and cannot be saved.")
+    })
+}
+
+/// 대화상자 콜백이 결과를 보내지 않고 사라진 경우를 사용자 취소와 구분한다.
+fn finish_picker(
+    received: Result<Result<Option<String>, EngineError>, tokio::sync::oneshot::error::RecvError>,
+) -> Result<Option<String>, EngineError> {
+    match received {
+        Ok(selection) => selection,
+        Err(_) => Err(picker_error(
+            "The folder picker callback was dropped before returning a result.",
+        )),
+    }
+}
+
+/// 네이티브 폴더 선택 창을 열고 선택된 경로를 돌려준다. 사용자가 취소했을
+/// 때만 `null`이며, 경로 변환 실패·비유니코드 경로·콜백 유실은 `EngineError`로
+/// 거절한다. 선택한 경로를 저장하지는 않는다. 대화상자를 Rust에서 직접 열기
+/// 때문에 web view에는 dialog 권한이 필요 없다.
+///
+/// 참고: rfd 0.18은 네이티브 대화상자 자체의 오류를 `None`으로 바꾸므로
+/// (`run(self).ok()`), 창을 열지 못한 실패는 사용자 취소와 구분할 수 없다.
+/// 승인된 한계이며 별도 COM 대화상자를 구현하지 않는다.
 #[tauri::command]
-pub async fn pick_download_root(app: AppHandle) -> Option<String> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
+pub async fn pick_download_root(app: AppHandle) -> Result<Option<String>, EngineError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<Result<Option<String>, EngineError>>();
     app.dialog()
         .file()
         .set_title("저장 폴더 선택")
         .pick_folder(move |folder| {
-            let selected = folder.and_then(|path| path.into_path().ok());
-            let _ = sender.send(selected);
+            let _ = sender.send(selected_folder(folder));
         });
-    match receiver.await {
-        Ok(Some(path)) => Some(path.to_string_lossy().into_owned()),
-        _ => None,
+    finish_picker(receiver.await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cancel_is_the_only_null_picker_result() {
+        assert_eq!(
+            selected_folder(None).expect("cancel is a normal result"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_selected_unicode_path_is_returned_exactly() {
+        let path = PathBuf::from(r"C:\사용자\Downloads\작품 폴더");
+        assert_eq!(
+            selected_folder(Some(FilePath::Path(path.clone()))).expect("valid Unicode path"),
+            Some(path.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn an_unconvertible_url_is_an_error_not_a_cancel() {
+        let url = url::Url::parse("https://example.com/not-a-folder").expect("valid URL");
+        let error = selected_folder(Some(FilePath::Url(url)))
+            .expect_err("a non-file URL cannot become a folder path");
+        assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
+        assert!(
+            error.message.contains("convert the selected folder path"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_non_unicode_path_is_rejected_without_lossy_conversion() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let non_unicode = PathBuf::from(OsString::from_wide(&[0xD800]));
+        let error = selected_folder(Some(FilePath::Path(non_unicode)))
+            .expect_err("a non-Unicode path cannot be saved faithfully");
+        assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
+        assert!(
+            error.message.contains("not valid Unicode"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_picker_callback_is_an_error_not_a_cancel() {
+        let (sender, receiver) =
+            tokio::sync::oneshot::channel::<Result<Option<String>, EngineError>>();
+        drop(sender);
+        let error = finish_picker(receiver.await)
+            .expect_err("a dropped callback must not look like a user cancel");
+        assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
+        assert!(
+            error.message.contains("callback was dropped"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_callback_selection_is_forwarded_to_the_caller() {
+        let (sender, receiver) =
+            tokio::sync::oneshot::channel::<Result<Option<String>, EngineError>>();
+        let picked = PathBuf::from(r"C:\picked\folder");
+        sender
+            .send(selected_folder(Some(FilePath::Path(picked))))
+            .expect("receiver awaits the callback");
+        assert_eq!(
+            finish_picker(receiver.await).expect("valid selection"),
+            Some(r"C:\picked\folder".to_string())
+        );
     }
 }
