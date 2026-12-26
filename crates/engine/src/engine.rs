@@ -1269,7 +1269,7 @@ async fn fetch_with_clearance(
                 .with_optional_slide_index(slide_index)),
                 ClearanceOutcome::Unavailable => Err(EngineError::new(
                     ErrorCode::ClearanceUnavailable,
-                    "Clearance unavailable: this Article needs a Clearance Session, and verification is not available yet.",
+                    "Clearance unavailable: the site asked for verification and there is no usable Clearance Session.",
                 )
                 .with_optional_slide_index(slide_index)),
             }
