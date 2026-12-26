@@ -114,41 +114,45 @@ describe('closing Settings with unsaved changes', () => {
 })
 
 describe('the keyboard in Settings', () => {
-  /** Presses Tab until the focus has been everywhere, and tells where it was. */
-  async function round(user: Awaited<ReturnType<typeof start>>, shift = false) {
-    const start = document.activeElement
-    const names: (string | null)[] = []
-    do {
+  /**
+   * Presses Tab, or Shift+Tab, once per stop. Going round is complete when the
+   * last stop is the one the focus started from.
+   */
+  async function goesThrough(
+    user: Awaited<ReturnType<typeof start>>,
+    stops: (() => HTMLElement)[],
+    { shift = false } = {},
+  ) {
+    expect(stops.at(-1)!()).toHaveFocus()
+    for (const stop of stops) {
       await user.tab({ shift })
-      const focused = document.activeElement!
-      names.push(focused.getAttribute('aria-label') ?? (focused.textContent || focused.id))
-    } while (document.activeElement !== start && names.length < 20)
-    return names
+      expect(stop()).toHaveFocus()
+    }
   }
-  const input = 'settings-download-root-input'
+  const close = () => button('닫기')
+  const browse = () => button('찾아보기...')
+  const cancel = () => button('취소')
+  const save = () => button('저장')
+  const retry = () => button('다시 불러오기')
+  const keepEditing = () => button('계속 편집')
+  const discard = () => button('저장하지 않고 닫기')
 
   it('stays inside, whichever controls there are', async () => {
     const backend = new MemoryBackend()
     backend.addJob()
     backend.failNext('getSettings', 'no answer')
     const user = await startInSettings(backend)
-    expect(await round(user)).toEqual(['취소', '닫기', '다시 불러오기'])
+    await goesThrough(user, [cancel, close, retry])
 
-    await user.click(button('다시 불러오기'))
-    expect(await round(user)).toEqual(['찾아보기...', '취소', '닫기', input])
+    await user.click(retry())
+    await goesThrough(user, [browse, cancel, close, rootInput])
 
     await user.keyboard('2')
-    expect(await round(user)).toEqual(['찾아보기...', '취소', '저장', '닫기', input])
-    expect(await round(user, true)).toEqual(['닫기', '저장', '취소', '찾아보기...', input])
+    await goesThrough(user, [browse, cancel, save, close, rootInput])
+    await goesThrough(user, [close, save, cancel, browse, rootInput], { shift: true })
 
     await user.keyboard('{Escape}')
-    expect(await round(user)).toEqual([
-      '저장하지 않고 닫기',
-      '닫기',
-      input,
-      '찾아보기...',
-      '계속 편집',
-    ])
+    await goesThrough(user, [discard, close, rootInput, browse, keepEditing])
   })
 
   it('starts from either end while the dialog itself has the focus', async () => {
