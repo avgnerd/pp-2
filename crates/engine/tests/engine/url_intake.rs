@@ -48,9 +48,11 @@ async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
     let job = wait_for_terminal(&harness.engine, &added.job_id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
 }
+
 #[tokio::test]
 async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+
     let base = site_base(&harness.site);
     let before = harness.engine.snapshot();
     let cases = [
@@ -61,6 +63,7 @@ async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
         format!("{base}articles/not-a-number"),
         format!("{base}articles/0"),
     ];
+
     for case in &cases {
         let result = submit_text_or_panic(&harness.engine, "unusable input", case).await;
         assert!(
@@ -72,12 +75,14 @@ async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
             "no snapshot is published for input {case:?}"
         );
     }
+
     assert!(harness.engine.snapshot().jobs.is_empty());
     assert!(
         harness.site.request_paths().is_empty(),
         "text without usable URLs must not touch the network"
     );
 }
+
 fn render_case(template: &str, site: &TestSite, first_id: u64) -> String {
     let base_url = site.base_url();
     let base = base_url.as_str().trim_end_matches('/');
@@ -94,11 +99,13 @@ fn render_case(template: &str, site: &TestSite, first_id: u64) -> String {
         .replace("{b}", &(first_id + 1).to_string())
         .replace("{c}", &(first_id + 2).to_string())
 }
+
 async fn wait_for_all_added(harness: &EngineHarness, result: &SubmissionResult) {
     for added in &result.added {
         wait_for_terminal(&harness.engine, &added.job_id).await;
     }
 }
+
 async fn wait_for_request(site: &TestSite, path: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -116,6 +123,7 @@ async fn wait_for_request(site: &TestSite, path: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
+
 async fn submit_text_or_panic(
     engine: &DownloaderEngine,
     name: &str,
@@ -126,6 +134,7 @@ async fn submit_text_or_panic(
         .await
         .unwrap_or_else(|error| panic!("{name}: submit_text failed: {error:?}"))
 }
+
 #[tokio::test]
 async fn treats_article_and_viewer_url_forms_as_the_same_article() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
@@ -324,6 +333,7 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
 #[tokio::test]
 async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+
     let base = site_base(&harness.site);
     let input = format!(
         "first {base}/tags/100003?page=2&type=popular\n\
@@ -409,6 +419,7 @@ async fn reports_listings_together_with_added_articles() {
 #[tokio::test]
 async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+
     let base = site_base(&harness.site);
     let first_id = 9_300_010u64;
     let second_id = first_id + 1;
@@ -489,6 +500,7 @@ async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() 
 #[tokio::test]
 async fn reports_already_active_once_and_still_adds_a_new_article() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+
     let base = site_base(&harness.site);
     let active_id = 9_300_020u64;
     let new_id = active_id + 1;
@@ -561,6 +573,7 @@ async fn reports_already_active_once_and_still_adds_a_new_article() {
     for added in first.added.iter().chain(with_new.added.iter()) {
         wait_for_terminal(&harness.engine, &added.job_id).await;
     }
+
     assert_eq!(
         harness
             .engine
@@ -783,6 +796,7 @@ async fn ignores_look_alike_origins_and_unroutable_site_paths() {
             "{label}: an ignored URL must not publish a snapshot (input {input:?})"
         );
     }
+
     assert!(
         harness.site.request_paths().is_empty(),
         "ignored URLs must never touch the network: {:?}",
@@ -852,9 +866,11 @@ enum Expected {
         &'static [(&'static str, &'static str)],
     ),
 }
+
 const fn articles(ids: &'static [u64]) -> Expected {
     Expected::Articles(ids)
 }
+
 const fn listing(
     kind: ListingKind,
     path: &'static str,
@@ -862,12 +878,15 @@ const fn listing(
 ) -> Expected {
     Expected::Listing(kind, path, query)
 }
+
 const NOTHING: Expected = Expected::Nothing;
+
 const SEARCH_CAT: Expected = listing(
     ListingKind::Search,
     "/articles/search",
     &[("keyword", "cat")],
 );
+
 const TAG_CAT: Expected = listing(ListingKind::Tag, "/tags/100003", &[("keyword", "cat")]);
 
 fn case(
@@ -1064,6 +1083,9 @@ async fn applies_the_url_extraction_contract() {
         case("rule 7: viewer with an empty articleId is rejected", "https://hentaipaw.com/viewer?articleId=", NOTHING),
         case("rule 7: repeated equal articleId values are accepted", "https://hentaipaw.com/viewer?articleId=42&articleId=42", articles(&[42])),
         case("rule 7: viewer articleId follows rule 3 after its digits", "https://hentaipaw.com/viewer?articleId=42를", articles(&[42])),
+        case("rule 7: viewer articleId percent-decodes to an invalid id", "https://hentaipaw.com/viewer?articleId=42%61", NOTHING),
+        case("rule 7: viewer articleId is percent-decoded", "https://hentaipaw.com/viewer?articleId=%34%32", articles(&[42])),
+        case("rule 7: decoded viewer articleIds conflict", "https://hentaipaw.com/viewer?articleId=42&articleId=4%33", NOTHING),
         // Rule 8: path run, empty path, and the query equals condition.
         case("rule 8: query without an equals sign is dropped", "https://hentaipaw.com/tags/100003?foo", listing(Tag, "/tags/100003", &[])),
         case("rule 8: path run accepts letters, digits and -._~%+/", "https://hentaipaw.com/tags/a-b_c.d~e%20f+g?page=1", listing(Tag, "/tags/a-b_c.d~e%20f+g", &[("page", "1")])),
@@ -1100,6 +1122,7 @@ async fn applies_the_url_extraction_contract() {
         case("rule 1/4: adjacent parenthesized Articles", "(https://hentaipaw.com/articles/42)(https://hentaipaw.com/articles/43)", articles(&[42, 43])),
         case("rule 2: a long Korean prefix does not hide the Article", format!("{}https://hentaipaw.com/articles/42", "한".repeat(600)), articles(&[42])),
     ];
+
     for (label, mark) in [
         ("rule 6: `<` ends the query", '<'),
         ("rule 6: `>` ends the query", '>'),
@@ -1116,6 +1139,7 @@ async fn applies_the_url_extraction_contract() {
     ] {
         cases.push(case(label, format!("https://hentaipaw.com/tags/100003?keyword=cat{mark}dog"), TAG_CAT));
     }
+
     for (label, input, expected) in &cases {
         assert_boundary_case(label, input, *expected).await;
     }
@@ -1124,6 +1148,7 @@ async fn applies_the_url_extraction_contract() {
 #[tokio::test]
 async fn listing_paths_need_a_non_empty_identifier_segment() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+
     let base = site_base(&harness.site);
     let before = harness.engine.snapshot();
     for name in [
@@ -1150,6 +1175,7 @@ async fn listing_paths_need_a_non_empty_identifier_segment() {
             assert_eq!(result.snapshot, before, "{path}: no snapshot is published");
         }
     }
+
     let with_identifier = submit_text_or_panic(
         &harness.engine,
         "identifier",
@@ -1164,6 +1190,7 @@ async fn listing_paths_need_a_non_empty_identifier_segment() {
         }]
     );
 }
+
 fn next_random(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x >> 12;
@@ -1219,6 +1246,7 @@ fn article_42_is_lost_after(suffix: &str) -> bool {
     if starts_with_scheme(suffix) {
         return false;
     }
+
     let rest = suffix.strip_prefix('/').unwrap_or(suffix);
     if suffix.starts_with('/') && starts_with_scheme(rest) {
         return false;
@@ -1312,6 +1340,7 @@ async fn nothing_lost_property_with_fixed_seed() {
             assert_eq!(job.status, JobStatus::Failed, "iteration {iteration}");
         }
     }
+
     assert!(kept > 0 && lost > 0, "kept {kept}, lost {lost}");
     assert_eq!(harness.engine.snapshot().jobs.len(), kept);
     assert_generated_coverage(&corpus);
@@ -1360,6 +1389,7 @@ async fn nothing_invented_property_with_fixed_seed() {
             "iteration {iteration}: job from {input:?}"
         );
     }
+
     assert_generated_coverage(&corpus);
     assert!(harness.engine.snapshot().jobs.is_empty());
 }
@@ -1429,6 +1459,7 @@ async fn normalizes_production_listing_urls_without_touching_the_network() {
 #[tokio::test]
 async fn hostile_inputs_stay_linear_time() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+
     let base = site_base(&harness.site);
     let questions = format!("{base}/?{}", "?".repeat(100_000));
     let ampersands = format!("{base}/?page=1{}", "&".repeat(100_000));
@@ -1446,13 +1477,16 @@ async fn hostile_inputs_stay_linear_time() {
         "_~*".repeat(100_000)
     );
     let started = std::time::Instant::now();
+
     let result = submit_text_or_panic(&harness.engine, "questions", &questions).await;
     assert!(result.added.is_empty() && result.listings.is_empty());
+
     let result = submit_text_or_panic(&harness.engine, "ampersands", &ampersands).await;
     assert!(result.added.is_empty());
     assert_eq!(result.listings.len(), 1);
     assert_eq!(result.listings[0].kind, ListingKind::Home);
     assert_eq!(result.listings[0].url, harness.site.url("/?page=1"));
+
     let result = submit_text_or_panic(&harness.engine, "parentheses", &parentheses).await;
     assert!(result.added.is_empty());
     assert_eq!(result.listings.len(), 1);
