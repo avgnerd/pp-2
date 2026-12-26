@@ -116,16 +116,20 @@ impl EngineConfig {
 ///
 /// ## Tokio 런타임 계약
 ///
-/// worker는 그 작업을 시작한 호출의 Tokio 런타임에서 실행된다. 복구된 작업은
-/// [`DownloaderEngine::open`]을 호출한 런타임에서, 새로 제출된 작업은
-/// [`DownloaderEngine::submit_text`]를 호출한 런타임에서 시작된다. 작업 하나가
-/// 끝나며 다음 대기 작업을 시작할 때도 그 worker가 실행 중인 런타임을 그대로
-/// 쓴다.
+/// worker는 그 작업에 슬롯을 준 호출의 Tokio 런타임에서 실행된다. 슬롯은
+/// 다음 세 곳에서 주며, 모두 가장 먼저 추가된 대기 작업부터 고른다.
 ///
-/// 작업을 시작한 런타임은 [`DownloaderEngine::shutdown`]이 반환되거나 마지막
-/// engine handle이 떨어질 때까지 살아 있어야 한다. 그 런타임이 먼저 끝나면 그
-/// 런타임의 작업은 메모리에서 active로 남아 큐를 막으며, 다음 `open` 때
-/// 복구된다. 엔진은 자체 런타임을 소유하지 않는다.
+/// - [`DownloaderEngine::open`]이 예약하는 복구 패스
+/// - [`DownloaderEngine::submit_text`]. 새 작업뿐 아니라 복구된 작업을 포함한
+///   기존 대기 작업도 시작할 수 있으며, 추가할 URL이 없는 호출도 마찬가지다.
+/// - 작업의 종료. 다음 대기 작업은 끝난 worker의 런타임에서 이어진다.
+///
+/// 따라서 `open`이나 `submit_text`를 호출한 런타임은 모두
+/// [`DownloaderEngine::shutdown`]이 반환되거나 마지막 engine handle이 떨어질
+/// 때까지 살아 있고 계속 구동되어야 한다. 런타임이 먼저 끝나면 그 런타임의
+/// 작업은 메모리에서 active로 남아 큐를 막으며, 다음 `open` 때 복구된다.
+/// 살아 있어도 구동을 멈추면 그 런타임의 작업과 이를 기다리는 `shutdown`이
+/// 다시 구동할 때까지 멈춘다. 엔진은 자체 런타임을 소유하지 않는다.
 pub struct DownloaderEngine {
     inner: Arc<Inner>,
 }
@@ -259,9 +263,9 @@ impl DownloaderEngine {
     /// 클레임된 더 뒤의 스냅샷을 볼 수 있다. 어느 경우에도 활성 작업은 두 개를
     /// 넘지 않는다.
     ///
-    /// Tokio 런타임 안에서 호출해야 한다. 이 호출로 복구된 작업의 worker는 이
-    /// 런타임에서 실행되므로 런타임 수명 계약은 [`DownloaderEngine`] 문서를
-    /// 따르라. 블로킹 데이터베이스와 검증 작업은 Tokio worker가 아니라 blocking
+    /// Tokio 런타임 안에서 호출해야 한다. 이 호출이 예약하는 복구 패스와 그
+    /// 패스가 시작하는 worker는 이 런타임에서 실행되므로 런타임 계약은
+    /// [`DownloaderEngine`] 문서를 따르라. 블로킹 데이터베이스와 검증 작업은 Tokio worker가 아니라 blocking
     /// thread에서 실행된다.
     pub async fn open(
         config: EngineConfig,
@@ -390,9 +394,9 @@ impl DownloaderEngine {
     /// database failure rejects the whole submission with `storage_error`
     /// without changing state or publishing a snapshot.
     ///
-    /// Tokio 런타임 안에서 호출해야 한다. 이 호출이 시작하는 worker는 그
-    /// 런타임에서 실행되므로 런타임 수명 계약은 [`DownloaderEngine`] 문서를
-    /// 따르라.
+    /// Tokio 런타임 안에서 호출해야 한다. 이 호출이 시작하는 worker(기존 대기
+    /// 작업 포함)는 그 런타임에서 실행되므로 런타임 계약은
+    /// [`DownloaderEngine`] 문서를 따르라.
     pub async fn submit_text(&self, input: &str) -> Result<SubmissionResult, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
