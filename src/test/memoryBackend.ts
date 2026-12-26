@@ -206,9 +206,14 @@ export class MemoryBackend implements BackendAdapter {
 
 const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
 
-/** Applies `fields`, and whatever else the engine has set once a job is that far. */
+/**
+ * Applies `fields`, and whatever else the engine has set once a job is that far.
+ * The metadata always describes the job's own Article.
+ */
 function change(job: DownloadJob, fields: Partial<DownloadJob>): DownloadJob {
-  return { ...job, ...(fields.status && setBy(fields.status, job)), ...fields }
+  const next = { ...job, ...(fields.status && setBy(fields.status, job)), ...fields }
+  if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
+  return next
 }
 
 function setBy(status: JobStatus, job: DownloadJob): Partial<DownloadJob> {
@@ -220,7 +225,7 @@ function setBy(status: JobStatus, job: DownloadJob): Partial<DownloadJob> {
   const { metadata: known, outputFolder, progress } = job.outputFolder
     ? job
     : {
-        metadata: job.metadata ?? metadata({ articleId: job.articleId }),
+        metadata: job.metadata ?? metadata(),
         outputFolder: `C:\\Downloads\\${job.articleId}`,
         progress: { completed: 0, total: 3 },
       }
