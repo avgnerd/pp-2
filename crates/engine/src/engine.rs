@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -7,9 +8,16 @@ use url::Url;
 use crate::article::parse_article_metadata;
 use crate::clearance::{ClearanceOutcome, ClearanceProvider};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
-use crate::model::{DownloadJob, EngineSnapshot, JobProgress, JobStatus};
+use crate::intake::{extract_intake, Listing};
+use crate::model::{
+    AddedJob, DownloadJob, DuplicateArticle, DuplicateReason, EngineSnapshot, JobProgress,
+    JobStatus, SubmissionResult,
+};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
+
+/// Fixed scheduler limit until configurable scheduling lands (#15).
+const MAX_ACTIVE_JOBS: usize = 2;
 
 /// Configuration injected into [`DownloaderEngine`].
 ///
@@ -121,42 +129,164 @@ impl DownloaderEngine {
         self.inner.snapshot_tx.subscribe()
     }
 
-    /// Validate one `/articles/{id}` URL, create a queued **Download Job**, and
-    /// start resolving and downloading it in the background.
+    /// Extract every supported URL from arbitrary text and create **Download
+    /// Jobs** for each new **Article** in order of appearance.
     ///
-    /// Rejected input is a structured [`EngineError`] with
-    /// [`ErrorCode::InvalidArticleUrl`]. Must be called from within a Tokio runtime.
-    pub async fn submit_article_url(&self, input: &str) -> Result<DownloadJob, EngineError> {
-        let article_id = parse_article_input(input, &self.inner.config.site_base_url)?;
-        let source_url = self
-            .inner
-            .article_url(article_id)
-            .map_err(configuration_error)?;
-        let (job, job_id) = self.inner.create_job(article_id, source_url);
-        tokio::spawn(run_job(Arc::clone(&self.inner), job_id));
-        Ok(job)
+    /// Text without any usable URL is a normal result with three empty lists.
+    /// Must be called from within a Tokio runtime when the text adds jobs.
+    pub async fn submit_text(&self, input: &str) -> Result<SubmissionResult, EngineError> {
+        let intake = extract_intake(input, self.inner.config.site_base_url());
+        let mut occurrences = Vec::with_capacity(intake.articles.len());
+        for &article_id in &intake.articles {
+            let source_url = self
+                .inner
+                .article_url(article_id)
+                .map_err(configuration_error)?;
+            occurrences.push((article_id, source_url));
+        }
+
+        let (result, job_ids) = self.inner.add_submission(intake.listings, occurrences);
+        for job_id in job_ids {
+            spawn_job(Arc::clone(&self.inner), job_id);
+        }
+        Ok(result)
     }
 }
 
 impl Inner {
-    fn create_job(&self, article_id: u64, source_url: Url) -> (DownloadJob, String) {
+    /// Adds every new Article occurrence as one **Download Job** and reports
+    /// duplicates. The active-job check and the job creation share one state
+    /// lock, so two simultaneous submissions cannot both add the same Article.
+    fn add_submission(
+        &self,
+        listings: Vec<Listing>,
+        occurrences: Vec<(u64, Url)>,
+    ) -> (SubmissionResult, Vec<String>) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
-        state.next_job_number += 1;
-        let job_id = format!("job-{}", state.next_job_number);
-        let job = DownloadJob {
-            id: job_id.clone(),
-            article_id,
-            source_url,
-            status: JobStatus::Queued,
-            progress: JobProgress::default(),
-            metadata: None,
-            output_folder: None,
-            error: None,
+        let active_before = state
+            .jobs
+            .iter()
+            .filter(|job| !job.status.is_terminal())
+            .map(|job| job.article_id)
+            .collect::<HashSet<_>>();
+        let mut added_ids = HashSet::new();
+        let mut duplicate_ids = HashSet::new();
+        let mut added = Vec::new();
+        let mut duplicates = Vec::new();
+
+        for (article_id, source_url) in occurrences {
+            if active_before.contains(&article_id) {
+                if duplicate_ids.insert(article_id) {
+                    duplicates.push(DuplicateArticle {
+                        article_id,
+                        reason: DuplicateReason::AlreadyActive,
+                    });
+                }
+                continue;
+            }
+            if !added_ids.insert(article_id) {
+                if duplicate_ids.insert(article_id) {
+                    duplicates.push(DuplicateArticle {
+                        article_id,
+                        reason: DuplicateReason::RepeatedInSubmission,
+                    });
+                }
+                continue;
+            }
+            state.next_job_number += 1;
+            let job_id = format!("job-{}", state.next_job_number);
+            state.jobs.push(DownloadJob {
+                id: job_id.clone(),
+                article_id,
+                source_url,
+                status: JobStatus::Queued,
+                progress: JobProgress::default(),
+                metadata: None,
+                output_folder: None,
+                error: None,
+            });
+            added.push(AddedJob {
+                job_id: job_id.clone(),
+                article_id,
+            });
+        }
+
+        let claimed = self.claim_queued_jobs_locked(&mut state);
+        let snapshot = if added.is_empty() && claimed.is_empty() {
+            EngineSnapshot {
+                revision: state.revision,
+                jobs: state.jobs.clone(),
+            }
+        } else {
+            self.publish_snapshot_locked(&mut state)
         };
-        state.jobs.push(job.clone());
-        self.publish_locked(&mut state);
         drop(state);
-        (job, job_id)
+        (
+            SubmissionResult {
+                snapshot,
+                added,
+                duplicates,
+                listings,
+            },
+            claimed,
+        )
+    }
+
+    /// Claims queued jobs in submission order while fewer than
+    /// [`MAX_ACTIVE_JOBS`] jobs are resolving or downloading. The caller holds
+    /// the state lock, so a slot cannot be claimed twice.
+    fn claim_queued_jobs_locked(&self, state: &mut State) -> Vec<String> {
+        let mut active = state
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
+            .count();
+        let mut claimed = Vec::new();
+        if active >= MAX_ACTIVE_JOBS {
+            return claimed;
+        }
+        for job in state.jobs.iter_mut() {
+            if active >= MAX_ACTIVE_JOBS {
+                break;
+            }
+            if job.status == JobStatus::Queued {
+                job.status = JobStatus::Resolving;
+                job.error = None;
+                active += 1;
+                claimed.push(job.id.clone());
+            }
+        }
+        claimed
+    }
+
+    /// Marks a claimed job terminal and atomically claims the next queued
+    /// job(s), so the active count can never exceed the limit in a published
+    /// snapshot and freeing a slot starts the next job in order.
+    fn finish_job(&self, job_id: &str, error: Option<EngineError>) -> Vec<String> {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
+            return Vec::new();
+        };
+        if state.jobs[index].status.is_terminal() {
+            return Vec::new();
+        }
+        match error {
+            Some(error) => {
+                state.jobs[index].status = JobStatus::Failed;
+                state.jobs[index].error = Some(error);
+            }
+            None => {
+                let job = &mut state.jobs[index];
+                job.status = JobStatus::Completed;
+                let total = job.progress.total.unwrap_or(job.progress.completed);
+                job.progress.completed = total;
+                job.progress.total = Some(total);
+                job.error = None;
+            }
+        }
+        let claimed = self.claim_queued_jobs_locked(&mut state);
+        self.publish_locked(&mut state);
+        claimed
     }
 
     fn update_job<F: FnOnce(&mut DownloadJob)>(&self, job_id: &str, mutate: F) {
@@ -168,16 +298,28 @@ impl Inner {
         self.publish_locked(&mut state);
     }
 
-    /// The state mutex must remain held until `send_replace` returns so that
-    /// snapshots are published in revision order and the latest publication
-    /// always matches the mutated state.
-    fn publish_locked(&self, state: &mut State) {
+    fn next_snapshot(state: &mut State) -> EngineSnapshot {
         state.revision += 1;
-        let snapshot = EngineSnapshot {
+        EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
-        };
-        self.snapshot_tx.send_replace(snapshot);
+        }
+    }
+
+    /// The state mutex must remain held until `send_replace` returns so that
+    /// snapshots are published in revision order and the latest publication
+    /// always matches the mutated state. The queue is cloned once; callers
+    /// that need the snapshot use [`Self::publish_snapshot_locked`].
+    fn publish_locked(&self, state: &mut State) {
+        self.snapshot_tx.send_replace(Self::next_snapshot(state));
+    }
+
+    /// Publishes like [`Self::publish_locked`] and returns the snapshot to a
+    /// caller that needs it, cloning the queue once more for that caller.
+    fn publish_snapshot_locked(&self, state: &mut State) -> EngineSnapshot {
+        let snapshot = Self::next_snapshot(state);
+        self.snapshot_tx.send_replace(snapshot.clone());
+        snapshot
     }
 
     fn job(&self, job_id: &str) -> Option<DownloadJob> {
@@ -211,61 +353,14 @@ impl Inner {
     }
 }
 
-fn parse_article_input(input: &str, site_base_url: &Url) -> Result<u64, EngineError> {
-    const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_article_url(
-            "Paste one Article URL to start a Download Job, for example https://hentaipaw.com/articles/123.",
-        ));
-    }
-    let parsed = Url::parse(trimmed).map_err(|_| {
-        invalid_article_url(
-            "That is not a valid URL. Paste one Article URL such as https://hentaipaw.com/articles/123.",
-        )
-    })?;
-    let example = site_base_url
-        .join("/articles/123")
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| "https://hentaipaw.com/articles/123".to_string());
-    let same_origin = parsed.scheme() == site_base_url.scheme()
-        && parsed.host_str() == site_base_url.host_str()
-        && parsed.port_or_known_default() == site_base_url.port_or_known_default();
-    if !same_origin {
-        return Err(invalid_article_url(format!(
-            "Only Article URLs on {} are supported. Paste one Article URL such as {example}.",
-            site_base_url.host_str().unwrap_or("the configured site")
-        )));
-    }
-    let segments = parsed
-        .path_segments()
-        .map(|segments| segments.collect::<Vec<_>>())
-        .unwrap_or_default();
-    let article_id = match segments.as_slice() {
-        ["articles", raw] | ["articles", raw, ""] => raw
-            .parse::<u64>()
-            .ok()
-            .filter(|article_id| *article_id > 0 && *article_id <= MAX_JAVASCRIPT_SAFE_INTEGER),
-        _ => None,
-    };
-    article_id.ok_or_else(|| {
-        invalid_article_url(format!(
-            "Only one Article URL in the form {example} is supported right now. Paste one Article URL such as {example}."
-        ))
-    })
-}
-
-fn invalid_article_url(message: impl Into<String>) -> EngineError {
-    EngineError::new(ErrorCode::InvalidArticleUrl, message)
-}
-
-async fn run_job(inner: Arc<Inner>, job_id: String) {
-    if let Err(error) = execute_job(&inner, &job_id).await {
-        inner.update_job(&job_id, |job| {
-            job.status = JobStatus::Failed;
-            job.error = Some(error);
-        });
-    }
+fn spawn_job(inner: Arc<Inner>, job_id: String) {
+    tokio::spawn(async move {
+        let error = execute_job(&inner, &job_id).await.err();
+        let next_jobs = inner.finish_job(&job_id, error);
+        for next_job_id in next_jobs {
+            spawn_job(Arc::clone(&inner), next_job_id);
+        }
+    });
 }
 
 async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
@@ -276,11 +371,6 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         ));
     };
     let article_id = initial.article_id;
-
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Resolving;
-        job.error = None;
-    });
 
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
@@ -363,12 +453,6 @@ async fn execute_job(inner: &Inner, job_id: &str) -> Result<(), EngineError> {
         });
     }
 
-    inner.update_job(job_id, |job| {
-        job.status = JobStatus::Completed;
-        job.progress.completed = total;
-        job.progress.total = Some(total);
-        job.error = None;
-    });
     Ok(())
 }
 

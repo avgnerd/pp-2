@@ -49,8 +49,6 @@ pub struct TransportInitError(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// `submit_article_url` rejected its input before a Download Job existed.
-    InvalidArticleUrl,
     /// HTTP 404 while fetching the Article page, viewer document, or a Slide.
     NotFound,
     /// HTTP 403 without `cf-mitigated: challenge`.
@@ -82,8 +80,8 @@ pub enum ErrorCode {
     InternalError,
 }
 
-/// Structured error returned by `submit_article_url` and stored on a failed
-/// Download Job as `DownloadJob.error`.
+/// Structured error stored on a failed Download Job, or returned when an engine
+/// operation itself fails.
 ///
 /// `code` and English `message` are always present. Optional detail fields are
 /// omitted from JSON when they do not apply:

@@ -14,8 +14,13 @@ pub fn build_main_window(app: &App, webview_data_dir: &Path) -> tauri::Result<()
         .min_inner_size(560.0, 440.0)
         .center()
         .data_directory(webview_data_dir.to_path_buf())
-        // HTML5 drop events (browser link drag-and-drop) need Tauri's native
-        // drag-drop handler disabled; the URL intake ticket builds on this.
+        // The Rust equivalent of `dragDropEnabled: false`: Tauri's window
+        // config maps that flag to this same builder method. On Windows wry
+        // otherwise registers an OLE drop target for the HWND and consumes
+        // external browser drags, so HTML5 drop events never reach the page.
+        // With Tauri's handler disabled, Chrome/Edge link and text drops arrive
+        // as normal HTML5 drop events for the frontend to handle. (The separate
+        // `WindowBuilder::drag_and_drop` setting is not this flag.)
         .disable_drag_drop_handler()
         .build()?;
     Ok(())

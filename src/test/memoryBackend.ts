@@ -2,21 +2,26 @@ import type {
   ArticleMetadata,
   BackendAdapter,
   DownloadJob,
-  EngineError,
   EngineSnapshot,
+  JobStatus,
+  SubmissionResult,
 } from '../backend'
 
-type Command = 'listJobs' | 'submitArticleUrl'
+type Listing = SubmissionResult['listings'][number]
+type Command = 'listJobs' | 'submitText'
 
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
  * and the development preview. It keeps the real contract: jobs are appended
- * oldest first, every change raises the revision and publishes a complete
- * snapshot, and snapshots published while nobody listens are lost.
+ * oldest first, every change raises the revision once and publishes a complete
+ * snapshot, a waiting job starts as soon as fewer than two are running, and
+ * snapshots published while nobody listens are lost.
  */
 export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
   readonly #origin: string
+  /** What this engine recognises as Listings. */
+  readonly #listings: Listing[]
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
 
@@ -27,7 +32,11 @@ export class MemoryBackend implements BackendAdapter {
   #holds = new Map<Command, Promise<void>>()
   #heldEvents: EngineSnapshot[] | null = null
 
-  constructor({ origin = 'https://hentaipaw.com' } = {}) {
+  constructor({
+    origin = 'https://hentaipaw.com',
+    listings = [],
+  }: { origin?: string; listings?: Listing[] } = {}) {
+    this.#listings = listings
     this.#origin = new URL(origin).origin
   }
 
@@ -39,12 +48,27 @@ export class MemoryBackend implements BackendAdapter {
     return this.#answer('listJobs', () => this.snapshot())
   }
 
-  async submitArticleUrl(input: string): Promise<EngineSnapshot> {
+  async submitText(input: string): Promise<SubmissionResult> {
     this.submissions.push(input)
-    return this.#answer('submitArticleUrl', () => {
-      const articleId = this.#parseArticleInput(input)
-      this.addJob({ articleId })
-      return this.snapshot()
+    return this.#answer('submitText', () => {
+      const { articleIds, listings } = this.#extract(input)
+      const active = new Set(this.#jobs.filter(isActive).map((job) => job.articleId))
+      const mentions = new Map<number, number>()
+      for (const id of articleIds) mentions.set(id, (mentions.get(id) ?? 0) + 1)
+      const jobs: DownloadJob[] = []
+      const duplicates: SubmissionResult['duplicates'] = []
+
+      for (const [articleId, count] of mentions) {
+        if (active.has(articleId)) {
+          duplicates.push({ articleId, reason: 'already_active' })
+          continue
+        }
+        jobs.push(this.#newJob(this.#jobs.length + jobs.length + 1, { articleId }))
+        if (count > 1) duplicates.push({ articleId, reason: 'repeated_in_submission' })
+      }
+      if (jobs.length > 0) this.#append(jobs)
+      const added = jobs.map(({ id, articleId }) => ({ jobId: id, articleId }))
+      return { snapshot: this.snapshot(), added, duplicates, listings }
     })
   }
 
@@ -53,9 +77,17 @@ export class MemoryBackend implements BackendAdapter {
     return () => this.#listeners.delete(listener)
   }
 
-  /** Appends a job, `queued` unless `fields` say otherwise, and returns its id. */
+  /**
+   * Appends a job and returns its id. It waits, or starts if there is room, unless
+   * `fields` put it in a later state. What they leave out fits that state.
+   */
   addJob(fields: Partial<DownloadJob> = {}): string {
-    const number = this.#jobs.length + 1
+    const job = this.#newJob(this.#jobs.length + 1, fields)
+    this.#append([job])
+    return job.id
+  }
+
+  #newJob(number: number, fields: Partial<DownloadJob>): DownloadJob {
     const articleId = fields.articleId ?? 1000 + number
     const job: DownloadJob = {
       id: `job-${number}`,
@@ -66,16 +98,37 @@ export class MemoryBackend implements BackendAdapter {
       metadata: null,
       outputFolder: null,
       error: null,
-      ...fields,
     }
-    this.#jobs = [...this.#jobs, job]
-    this.#publish()
-    return job.id
+    return change(job, fields)
   }
 
-  updateJob(id: string, fields: Partial<DownloadJob>): void {
-    this.#jobs = this.#jobs.map((job) => (job.id === id ? { ...job, ...fields } : job))
+  #append(jobs: DownloadJob[]): void {
+    this.#jobs = [...this.#jobs, ...jobs]
+    this.#startWaitingJobs()
     this.#publish()
+  }
+
+  /**
+   * Changes a job. What `fields` leave out fits its new status. A job that ends
+   * makes room for the next in the same revision.
+   */
+  updateJob(id: string, fields: Partial<DownloadJob>): void {
+    const before = this.#jobs.find((job) => job.id === id)
+    if (!before) throw new Error(`There is no ${id}`)
+    this.#jobs = this.#jobs.map((job) => (job === before ? change(job, fields) : job))
+    this.#startWaitingJobs()
+    this.#publish()
+  }
+
+  /** Oldest first, up to two running jobs. */
+  #startWaitingJobs(): void {
+    const running = this.#jobs.filter((job) => isActive(job) && job.status !== 'queued').length
+    const starting = this.#jobs
+      .filter((job) => job.status === 'queued')
+      .slice(0, Math.max(0, 2 - running))
+    this.#jobs = this.#jobs.map((job) =>
+      starting.includes(job) ? { ...job, status: 'resolving' } : job,
+    )
   }
 
   /** Sends any snapshot to the listeners, for example one that arrives late. */
@@ -114,22 +167,23 @@ export class MemoryBackend implements BackendAdapter {
     }
   }
 
-  /** The rule of `parse_article_input` in `crates/engine/src/engine.rs`. */
-  #parseArticleInput(input: string): number {
-    const refuse = (message: string) =>
-      ({ code: 'invalid_article_url', message }) satisfies EngineError
-    const example = `${this.#origin}/articles/123`
-
-    const url = URL.parse(input.trim())
-    if (!url) throw refuse(`That is not a valid URL. Paste one Article URL such as ${example}.`)
-    if (url.origin !== this.#origin) {
-      throw refuse(`Only Article URLs on ${new URL(this.#origin).hostname} are supported.`)
+  /**
+   * Understands the plainest way to write an Article URL and nothing else. What
+   * counts as a URL, an Article or a Listing is the engine's knowledge, and is
+   * tested there.
+   */
+  #extract(input: string) {
+    const words = input.split(/\s+/)
+    const articlePrefix = `${this.#origin}/articles/`
+    return {
+      articleIds: words
+        .filter((word) => word.startsWith(articlePrefix))
+        .map((word) => word.slice(articlePrefix.length))
+        .filter((id) => /^\d+$/.test(id))
+        .map(Number)
+        .filter((id) => id > 0 && Number.isSafeInteger(id)),
+      listings: this.#listings.filter(({ url }) => words.includes(url)),
     }
-    const articleId = Number(/^\/articles\/\+?(\d+)\/?$/.exec(url.pathname)?.[1])
-    if (!Number.isSafeInteger(articleId) || articleId < 1) {
-      throw refuse(`Only one Article URL in the form ${example} is supported right now.`)
-    }
-    return articleId
   }
 
   async #answer<T>(command: Command, work: () => T): Promise<T> {
@@ -148,6 +202,36 @@ export class MemoryBackend implements BackendAdapter {
     if (this.#heldEvents) this.#heldEvents.push(this.snapshot())
     else this.deliver(this.snapshot())
   }
+}
+
+const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
+
+/**
+ * Applies `fields`, and whatever else the engine has set once a job is that far.
+ * The metadata always describes the job's own Article.
+ */
+function change(job: DownloadJob, fields: Partial<DownloadJob>): DownloadJob {
+  const next = { ...job, ...(fields.status && setBy(fields.status, job)), ...fields }
+  if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
+  return next
+}
+
+function setBy(status: JobStatus, job: DownloadJob): Partial<DownloadJob> {
+  if (status === 'failed') {
+    return { error: { code: 'network_error', message: 'the connection was closed' } }
+  }
+  if (status !== 'downloading' && status !== 'completed') return {}
+
+  const { metadata: known, outputFolder, progress } = job.outputFolder
+    ? job
+    : {
+        metadata: job.metadata ?? metadata(),
+        outputFolder: `C:\\Downloads\\${job.articleId}`,
+        progress: { completed: 0, total: 3 },
+      }
+  if (status === 'downloading') return { metadata: known, outputFolder, progress }
+  const total = progress.total ?? progress.completed
+  return { metadata: known, outputFolder, progress: { completed: total, total } }
 }
 
 /** Article metadata with placeholder values. */

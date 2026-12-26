@@ -131,7 +131,7 @@ fn start() -> Result<(), StartupError> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::submit_article_url,
+            commands::submit_text,
             commands::list_jobs
         ])
         .run(tauri::generate_context!())

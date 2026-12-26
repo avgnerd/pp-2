@@ -1,12 +1,11 @@
 import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { ArticleMetadata, DownloadJob } from './backend'
-import { rows, settle, start, urlInput } from './test/app'
+import { keepBusy, rows, settle, start, urlInput } from './test/app'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
-/** Starts with one job and returns its row. */
-async function rowOf(fields: Partial<DownloadJob>) {
-  const backend = new MemoryBackend()
+/** Starts with one job, or with one more than `backend` has, and returns its row. */
+async function rowOf(fields: Partial<DownloadJob>, backend = new MemoryBackend()) {
   const id = backend.addJob(fields)
   await start(backend)
   return {
@@ -17,10 +16,9 @@ async function rowOf(fields: Partial<DownloadJob>) {
 
 describe('a Download Job', () => {
   it('follows its job from queued to completed', async () => {
-    const { row, update } = await rowOf({
-      articleId: 984210,
-      sourceUrl: 'https://hentaipaw.com/articles/984210',
-    })
+    const backend = new MemoryBackend()
+    const makeRoom = keepBusy(backend)
+    const { row, update } = await rowOf({ articleId: 984210 }, backend)
     const bar = () => within(row).getByRole('progressbar')
 
     expect(within(row).getByTitle('https://hentaipaw.com/articles/984210')).toHaveTextContent(
@@ -31,7 +29,7 @@ describe('a Download Job', () => {
     expect(bar()).toHaveAttribute('aria-valuenow', '0')
     expect(bar()).toHaveAttribute('aria-valuetext', '대기 중')
 
-    await update({ status: 'resolving' })
+    await settle(makeRoom)
     expect(row).toHaveTextContent('확인 중')
     expect(row).toHaveTextContent('작품 정보와 이미지 구성을 확인하는 중...')
     expect(row).toHaveTextContent('작품 확인 중...')
@@ -41,7 +39,7 @@ describe('a Download Job', () => {
     await update({
       status: 'downloading',
       metadata: metadata({ title: 'Quiet Harbor' }),
-      outputFolder: 'C:\\Downloads\\984210',
+      progress: { completed: 0, total: null },
     })
     expect(row).toHaveTextContent('다운로드 중')
     expect(row).toHaveTextContent('Quiet Harbor')
@@ -87,7 +85,7 @@ describe('a Download Job', () => {
   it('omits the saved location when a completed job has none', async () => {
     const { row } = await rowOf({
       status: 'completed',
-      progress: { completed: 3, total: 3 },
+      outputFolder: null,
     })
     expect(row).toHaveTextContent('이미지 3장')
     expect(row).not.toHaveTextContent('저장 위치:')
@@ -95,17 +93,19 @@ describe('a Download Job', () => {
 
   it('sums up the queue by outcome and leaves out empty groups', async () => {
     const backend = new MemoryBackend()
+    const first = backend.addJob({ status: 'downloading' })
+    const second = backend.addJob()
     backend.addJob()
-    backend.addJob({ status: 'resolving' })
-    backend.addJob({ status: 'downloading' })
-    const last = backend.addJob({ status: 'completed' })
     await start(backend)
 
     expect(screen.getByRole('heading', { name: '다운로드 작업' })).toBeVisible()
-    expect(screen.getByText('진행 중 3건, 완료 1건')).toBeVisible()
+    expect(screen.getByText('진행 중 3건')).toBeVisible()
 
-    await settle(() => backend.updateJob(last, { status: 'failed' }))
-    expect(screen.getByText('진행 중 3건, 실패 1건')).toBeVisible()
+    await settle(() => backend.updateJob(first, { status: 'failed' }))
+    expect(screen.getByText('진행 중 2건, 실패 1건')).toBeVisible()
+
+    await settle(() => backend.updateJob(second, { status: 'completed' }))
+    expect(screen.getByText('진행 중 1건, 완료 1건, 실패 1건')).toBeVisible()
   })
 })
 
@@ -138,7 +138,6 @@ describe('a failed Download Job', () => {
     rowOf({ status: 'failed', error, ...fields })
 
   it.each([
-    ['invalid_article_url', '올바른 작품 URL이 아닙니다.'],
     ['not_found', '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.'],
     ['access_denied', '사이트에서 접근을 거부했습니다.'],
     ['rate_limited', '서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.'],

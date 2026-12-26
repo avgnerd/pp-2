@@ -24,7 +24,7 @@ const longJapanese =
 const longChinese =
   '[示例社团 (示例作者)] 用于确认很长的占位标题在超过两行时能够在字符之间自然换行并以省略号显示其余部分的中文示例句子，为了在较宽的窗口中也能超过两行，这里继续补充一些文字作为示例标题内容，直到长度足够为止'
 
-/** Every row state, oldest first. */
+/** Every row state, oldest first. The engine never runs this many at once. */
 const everyState: Partial<DownloadJob>[] = [
   {
     status: 'failed',
@@ -83,7 +83,7 @@ const everyState: Partial<DownloadJob>[] = [
 ]
 
 function filled(jobs: Partial<DownloadJob>[]): MemoryBackend {
-  const backend = new MemoryBackend()
+  const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
   return backend
 }
@@ -115,27 +115,79 @@ const scenarios: Record<string, () => MemoryBackend> = {
     setInterval(() => advance(backend), 200)
     return backend
   },
+  // One state per summary sentence, reached by dropping a text on the window.
+  'summary-none': () => dropping('nothing to see here'),
+  'summary-added': () => dropping(article(1), article(2)),
+  'summary-duplicates': () => dropping(running),
+  'summary-listings': () => dropping(listing),
+  'summary-added-duplicates': () => dropping(article(1), article(1), running),
+  'summary-added-listings': () => dropping(article(1), listing),
+  'summary-duplicates-listings': () => dropping(running, listing),
+  'summary-all': () => dropping(...Array.from({ length: 120 }, (_, id) => article(id + 1)), running, listing),
+  'summary-empty-drop': () => dropping(' '),
+  'submit-error'() {
+    const backend = dropping(article(1))
+    backend.failNext('submitText', 'IPC error: backend service unreachable')
+    return backend
+  },
+  // The overlay, held open as if a drag had stopped over the window.
+  'overlay-link'() {
+    whenReady(() => dispatchDrag('dragenter', article(1)))
+    return filled(everyState)
+  },
+  'overlay-files'() {
+    whenReady(() => dispatchDrag('dragenter', new File([], 'picture.png')))
+    return filled(everyState)
+  },
   /** Submits stay pending. */
   pending() {
     const backend = filled(everyState)
-    backend.hold('submitArticleUrl')
+    backend.hold('submitText')
     return backend
   },
 }
 
-/** Moves the oldest unfinished job one step on. */
+const article = (id: number) => `https://hentaipaw.com/articles/${id}`
+const listing = 'https://hentaipaw.com/artists/example?page=2'
+/** Already waiting in every filled queue: the newest job of `everyState`. */
+const running = article(984077 + everyState.length - 1)
+
+/** A filled queue on which `lines` are dropped as soon as it is shown. */
+function dropping(...lines: string[]): MemoryBackend {
+  whenReady(() => dispatchDrag('drop', lines.join('\n')))
+  return filled(everyState)
+}
+
+/** Imitates a drag event. It says nothing about what a real drag would do. */
+function dispatchDrag(type: 'dragenter' | 'drop', content: string | File) {
+  const dataTransfer = new DataTransfer()
+  if (typeof content === 'string') dataTransfer.setData('text/plain', content)
+  else dataTransfer.items.add(content)
+  document.body.dispatchEvent(
+    new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }),
+  )
+}
+
+function whenReady(action: () => void) {
+  const input = document.querySelector<HTMLTextAreaElement>('#article-url-input')
+  if (input && !input.disabled) action()
+  else requestAnimationFrame(() => whenReady(action))
+}
+
+/** Moves every running job one step on. */
 function advance(backend: MemoryBackend) {
-  const job = backend.snapshot().jobs.find(({ status }) => status !== 'completed' && status !== 'failed')
-  if (!job) return
+  for (const job of backend.snapshot().jobs) step(backend, job)
+}
+
+function step(backend: MemoryBackend, job: DownloadJob) {
+  if (job.status !== 'resolving' && job.status !== 'downloading') return
   const total = job.progress.total ?? 40
   const completed = job.progress.completed + 1
-  if (job.status === 'queued') {
-    backend.updateJob(job.id, { status: 'resolving' })
-  } else if (job.status === 'resolving') {
+  if (job.status === 'resolving') {
     backend.updateJob(job.id, {
       status: 'downloading',
       metadata: metadata({ title: `Placeholder Title ${job.articleId}` }),
-      outputFolder: `C:\\Downloads\\${job.articleId}`,
+      progress: { completed: 0, total },
     })
   } else {
     backend.updateJob(job.id, {

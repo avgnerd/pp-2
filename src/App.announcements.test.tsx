@@ -1,7 +1,9 @@
 import { screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadJob } from './backend'
-import { listen, settle, start, urlInput } from './test/app'
+import { keepBusy, listen, settle, start, urlInput } from './test/app'
+import { dragOf, dragOnto, send } from './test/drag'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
 beforeEach(() => {
@@ -54,8 +56,8 @@ describe('screen reader announcements', () => {
 
     await waitFor(() =>
       expect(heard).toEqual([
-        '다운로드 작업이 추가되었습니다.',
-        '다운로드 작업이 추가되었습니다.',
+        '작품 1건을 추가했습니다.',
+        '작품 1건을 추가했습니다.',
       ]),
     )
   })
@@ -96,12 +98,14 @@ describe('screen reader announcements', () => {
 
   it('stays silent between queued, resolving and the first Slide', async () => {
     const backend = new MemoryBackend()
+    const makeRoom = keepBusy(backend)
     const id = backend.addJob()
     await start(backend)
     const heard = listen()
-    await settle(() => backend.updateJob(id, { status: 'resolving' }))
+    await settle(makeRoom)
     await settle(() => backend.updateJob(id, { status: 'downloading' }))
-    expect(heard).toEqual([])
+    // Only the job that made room is mentioned.
+    expect(heard).toEqual(['다운로드 완료: Placeholder Title, 이미지 3장 저장됨.'])
   })
 
   it('reports completion at once', async () => {
@@ -127,13 +131,89 @@ describe('screen reader announcements', () => {
     await settle(() => {
       backend.updateJob(id, { status: 'completed' })
       backend.addJob({
-        articleId: 9,
+        metadata: metadata({ title: 'Evening Tide' }),
         status: 'completed',
         progress: { completed: 2, total: 2 },
       })
     })
     expect(heard).toEqual([
-      '다운로드 완료: Quiet Harbor. 다운로드 완료: 작품 #9, 이미지 2장 저장됨.',
+      '다운로드 완료: Quiet Harbor. 다운로드 완료: Evening Tide, 이미지 2장 저장됨.',
     ])
+  })
+
+  describe('after a submission summary', () => {
+    const none = '추가할 수 있는 작품 URL을 찾지 못했습니다.'
+    const added = '작품 1건을 추가했습니다.'
+    async function submit(text: string) {
+      const user = userEvent.setup()
+      await user.click(urlInput())
+      await user.paste(text)
+      await user.keyboard('{Enter}')
+      await settle(() => {})
+    }
+
+    it('holds progress back for three seconds', async () => {
+      const { heard, save } = await listenTo({ completed: 0, total: 100 })
+      await submit('nothing here')
+
+      vi.advanceTimersByTime(2999)
+      await save(25)
+      expect(heard).toEqual([none])
+
+      vi.advanceTimersByTime(1)
+      await save(50)
+      expect(heard.slice(1)).toEqual([
+        '진행 상황: Quiet Harbor, 이미지 100장 중 50장 완료, 50%.',
+      ])
+    })
+
+    it('holds progress back after an empty drop too', async () => {
+      const { heard, save } = await listenTo({ completed: 0, total: 100 })
+      const drag = dragOf({ 'text/plain': ' ' })
+      await dragOnto(document.body, drag)
+      await send('drop', document.body, drag)
+      const notice = '끌어다 놓은 항목에 텍스트나 URL이 없습니다.'
+      expect(heard).toEqual([notice])
+
+      vi.advanceTimersByTime(2999)
+      await save(25)
+      expect(heard).toEqual([notice])
+
+      vi.advanceTimersByTime(1)
+      await save(50)
+      expect(heard).toHaveLength(2)
+    })
+
+    it('holds progress of an unknown total back as well', async () => {
+      const { heard, save } = await listenTo({ completed: 0, total: null })
+      await submit('nothing here')
+      await save(1)
+      expect(heard).toEqual([none])
+
+      seconds(3)
+      await save(2)
+      expect(heard.slice(1)).toEqual(['진행 상황: Quiet Harbor, 이미지 2장 다운로드됨.'])
+    })
+
+    it('still reports an ending at once', async () => {
+      const { heard, update } = await listenTo({ completed: 0, total: null })
+      await submit('nothing here')
+      await update({ status: 'completed' })
+      expect(heard).toEqual([none, '다운로드 완료: Quiet Harbor.'])
+    })
+
+    it('adds an ending from the same snapshot, but not its progress', async () => {
+      const { backend, heard, id } = await listenTo({ completed: 0, total: null })
+      const running = backend.addJob({ status: 'downloading', progress: { completed: 0, total: 4 } })
+      const releaseEvents = backend.holdEvents()
+      backend.updateJob(id, { status: 'completed' })
+      backend.updateJob(running, { progress: { completed: 2, total: 4 } })
+
+      await submit('https://hentaipaw.com/articles/5')
+
+      expect(heard).toEqual([`${added} 다운로드 완료: Quiet Harbor.`])
+      await settle(releaseEvents)
+      expect(heard).toHaveLength(1)
+    })
   })
 })
