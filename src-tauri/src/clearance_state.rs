@@ -7,21 +7,26 @@
 //!
 //! 규칙 요약:
 //!
-//! - 챌린지를 받으면 챌린지 URL을 기록하고, 창이 닫혀 있으면 `required`, 창이
-//!   열려 있으면 `verifying`으로 간다. `verifying`·`checking`에서는 무시한다.
-//! - 창을 열면 `verifying`이 되고 이전 확인은 취소된다.
+//! - 사이트 출처의 챌린지를 받으면 챌린지 URL을 기록하고 마지막 통과 세션
+//!   기록을 지운다. 창이 닫혀 있으면 `required`, 창이 열려 있으면 `verifying`으로
+//!   가며, `verifying`·`checking`에서는 URL만 기록하고 상태와 revision은 그대로
+//!   둔다. 다른 출처의 챌린지는 URL을 기록하지 않는다.
+//! - 창을 열면 `verifying`이 되고 이전 확인은 취소된다. 창이 열린 뒤 받은
+//!   챌린지는 다음 확인 URL이 되며, 쿠키 없이 닫으면 `required`로 간다.
 //! - 창이 열려 있는 동안에는 `cf_clearance`가 새로 생기거나 바뀐 경우에만
 //!   확인한다(인증 전 쿠키만으로는 확인하지 않는다). 통과하면 창을 연 이유와
 //!   관계없이 `ready`이며, 챌린지 때문에 연 창만 저절로 닫는다.
 //! - 닫기를 요청하면 창을 즉시 숨기고 쿠키·User-Agent를 읽은 뒤 창을 없앤다.
 //!   확인은 창이 없는 상태에서 돌고, 결과는 계약 표(통과 → `ready`, 챌린지와
 //!   `cf_clearance` → `failed`, 챌린지와 `cf_clearance` 없음 → `required`,
-//!   그 밖의 오류 → `failed`, 쿠키 없음 → 창을 열기 전 상태)를 따른다.
+//!   그 밖의 오류 → `failed`, 쿠키 없음 → 창을 열기 전 상태)를 따른다. 확인
+//!   도중 다른 출처가 보낸 챌린지는 URL을 기록하지 않고
+//!   `failed`(`challenge_required`)로 끝낸다.
 //! - 새 확인은 이전 확인을 대체한다. 늦게 도착한 결과는 확인 번호로 버린다.
 
 use std::fmt;
 
-use hentaipaw_engine::{ClearanceSession, EngineError, TransportError, Url};
+use hentaipaw_engine::{ClearanceSession, EngineError, SiteOrigin, TransportError, Url};
 use serde::{Deserialize, Serialize};
 
 /// 확인 실패를 화면용 오류로 바꿀 때 메시지에 넣는 대상.
@@ -76,7 +81,7 @@ pub enum CloseRequest {
 /// 새로 만들 인증 창의 계획.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewWindow {
-    /// 창을 열 주소이자, 이 창에서 확인할 때 쓰는 주소.
+    /// 창을 열 주소. 창을 연 뒤 챌린지를 기록하지 않았을 때 확인 주소로도 쓴다.
     pub url: Url,
     /// 챌린지를 받아서 연 창인지. 통과하면 저절로 닫는다.
     auto_close: bool,
@@ -87,8 +92,9 @@ pub struct NewWindow {
 pub enum OpenPlan {
     /// 창이 이미 열려 있다. 앞으로 가져오기만 한다.
     FocusExisting,
-    /// 셸이 이 창을 만든 뒤 성공했을 때만 [`ClearanceMachine::window_opened`]를
-    /// 부른다. 만들지 못하면 아무것도 부르지 않는다(상태는 그대로다).
+    /// 셸이 이 창을 만들고 표시한 뒤 성공했을 때만
+    /// [`ClearanceMachine::window_opened`]를 부른다. 만들거나 표시하지 못하면
+    /// 아무것도 부르지 않는다(상태는 그대로다).
     Create(NewWindow),
 }
 
@@ -111,6 +117,10 @@ pub enum Instruction {
 pub struct Outcome {
     pub status: ClearanceStatus,
     pub instruction: Option<Instruction>,
+    /// [`ClearanceMachine::check_finished`]가 이 확인을 아직 유효한 확인으로
+    /// 받아들였는지. 취소되었거나 다른 확인으로 대체된 늦은 결과면 `false`다.
+    /// 셸은 이 값이 `true`이고 결과가 통과일 때만 세션을 설치한다.
+    pub accepted: bool,
 }
 
 /// PageLoad Finished 또는 닫기 직전에 WebView2에서 읽은 쿠키+User-Agent 관찰값.
@@ -182,6 +192,9 @@ struct OpenWindow {
     before_open: BeforeOpen,
     /// 이 창에서 마지막으로 본 `cf_clearance` 값. 없으면 `None`.
     last_seen_cf_clearance: Option<String>,
+    /// 이 창이 열린 뒤 사이트 출처의 챌린지를 받았는지. 쿠키 없이 창을 닫을
+    /// 때 챌린지 기록을 열기 전 스냅샷으로 되돌리지 않기 위해 기억한다.
+    challenge_recorded: bool,
 }
 
 /// 닫기를 시작한 창. 쿠키를 읽고 창을 없앤 뒤 [`ClearanceMachine::finalize_close`]가
@@ -189,6 +202,7 @@ struct OpenWindow {
 struct ClosingWindow {
     verify_url: Url,
     before_open: BeforeOpen,
+    challenge_recorded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +227,8 @@ struct ActiveCheck {
 pub struct ClearanceMachine {
     status: ClearanceStatus,
     site_home: Url,
+    /// 챌린지 URL이 확인 가능한 사이트 출처인지 판단하는 기준.
+    site_origin: SiteOrigin,
     /// 마지막으로 챌린지를 받은 URL. 통과하면 지운다.
     challenge_url: Option<Url>,
     window: Option<OpenWindow>,
@@ -226,9 +242,12 @@ impl ClearanceMachine {
     /// `site_home`은 챌린지 없이 창을 열 때 쓸 사이트 첫 화면 URL이다.
     /// 초기 상태는 revision 0, `idle`, 오류 없음이다.
     pub fn new(site_home: Url) -> Self {
+        let site_origin =
+            SiteOrigin::from_url(&site_home).expect("site_home은 http(s) URL이어야 한다");
         Self {
             status: ClearanceStatus::initial(),
             site_home,
+            site_origin,
             challenge_url: None,
             window: None,
             closing: None,
@@ -244,23 +263,35 @@ impl ClearanceMachine {
     }
 
     /// 열려 있는 창의 확인 URL. 쿠키를 읽을 주소로 쓴다.
+    ///
+    /// 창을 연 뒤 사이트 출처의 챌린지를 받았으면 그 기록한 URL을 먼저 쓴다.
     pub fn verification_url(&self) -> Option<&Url> {
-        self.window.as_ref().map(|window| &window.verify_url)
+        self.challenge_url
+            .as_ref()
+            .or_else(|| self.window.as_ref().map(|window| &window.verify_url))
     }
 
-    /// `ClearanceProvider`가 받은 챌린지 URL을 기록한다.
+    /// `ClearanceProvider`가 받은 사이트 출처의 챌린지 URL을 기록한다.
     ///
-    /// `verifying`·`checking`에서는 상태를 바꾸지 않는다. 창이 열려 있으면
-    /// `verifying`, 닫혀 있으면 `required`로 가며, 오류는 지운다. 이미 `required`이고
-    /// 오류가 없으면 URL만 구체적으로 바꾸고 revision은 올리지 않는다.
+    /// 사이트 출처가 아닌 챌린지는 인증 창으로 풀 수 없으므로 무시한다.
+    /// 마지막 통과 세션 기록을 지워 같은 쿠키로 닫아도 다시 확인하게 한다.
+    /// `verifying`·`checking`에서는 상태와 revision을 바꾸지 않고, 아직 챌린지
+    /// URL이 없을 때만 기록한다(먼저 챌린지를 받은 문서로 계속 확인한다).
+    /// 그 밖에는 받은 URL로 기록을 바꾸고 창이 열려 있으면 `verifying`, 닫혀 있으면
+    /// `required`로 가며 오류는 지운다. 이미 `required`이고 오류가 없으면 URL만
+    /// 구체적으로 바꾸고 revision은 올리지 않는다.
     pub fn challenge_received(&mut self, challenged_url: Url) -> ClearanceStatus {
-        if matches!(
-            self.status.state,
-            ClearanceState::Verifying | ClearanceState::Checking
-        ) {
+        if !self.site_origin.matches(&challenged_url) {
             return self.status.clone();
         }
-        self.challenge_url = Some(challenged_url);
+        let unsettled = matches!(
+            self.status.state,
+            ClearanceState::Verifying | ClearanceState::Checking
+        );
+        self.record_challenge(challenged_url, !unsettled);
+        if unsettled {
+            return self.status.clone();
+        }
         let state = if self.window.is_some() {
             ClearanceState::Verifying
         } else {
@@ -274,7 +305,7 @@ impl ClearanceMachine {
     ///
     /// 이미 창이 열려 있으면 앞으로 가져오기만 한다. 아니면 기록해 둔 챌린지
     /// URL(없으면 사이트 첫 화면)로 새 창을 계획하고, 챌린지 때문에 여는지
-    /// (`auto_close`)를 정한다. 셸은 창 생성에 성공한 뒤에만
+    /// (`auto_close`)를 정한다. 셸은 창 생성과 표시에 성공한 뒤에만
     /// [`ClearanceMachine::window_opened`]를 부른다.
     pub fn begin_open(&mut self) -> OpenPlan {
         if self.window.is_some() {
@@ -288,7 +319,7 @@ impl ClearanceMachine {
         OpenPlan::Create(NewWindow { url, auto_close })
     }
 
-    /// 창 생성이 성공한 뒤에만 호출한다.
+    /// 창 생성과 표시가 성공한 뒤에만 호출한다.
     ///
     /// 창을 열기 전 상태를 기억하고 `verifying`(오류 없음)으로 간다. 진행 중이던
     /// 확인은 취소된다(늦은 결과는 확인 번호로 버린다).
@@ -299,6 +330,7 @@ impl ClearanceMachine {
             auto_close: window.auto_close,
             before_open,
             last_seen_cf_clearance: None,
+            challenge_recorded: false,
         });
         self.closing = None;
         self.check = None;
@@ -313,7 +345,8 @@ impl ClearanceMachine {
     /// 상태도 바꾸지 않는다. 이미 통과한 세션과 같으면 확인하지 않는다.
     ///
     /// 확인이 이미 진행 중이어도 기다리지 않는다. 새 확인을 곧바로 시작하고 이전
-    /// 확인은 대체된다.
+    /// 확인은 대체된다. 확인할 주소는 기록한 챌린지 URL이 있으면 그것, 없으면
+    /// 창을 열 때 정한 URL이다.
     pub fn page_load_observed(&mut self, observation: ObservedSession) -> Outcome {
         if self.window.is_none() {
             return self.outcome(None);
@@ -337,30 +370,22 @@ impl ClearanceMachine {
             return self.outcome(None);
         }
         let verify_url = self
-            .window
-            .as_ref()
+            .verification_url()
             .expect("window was checked above")
-            .verify_url
             .clone();
-        let check_id = self.next_check_id + 1;
-        self.next_check_id = check_id;
-        self.check = Some(ActiveCheck {
-            id: check_id,
-            session: observation.session.clone(),
-            cf_clearance_present: true,
-            purpose: CheckPurpose::PageLoad,
-        });
-        self.set_status(ClearanceState::Checking, None);
-        self.outcome(Some(Instruction::StartCheck {
-            check_id,
-            session: observation.session,
+        self.start_check(
+            observation.session,
+            true,
+            CheckPurpose::PageLoad,
             verify_url,
-        }))
+        )
     }
 
     /// 진행 중이던 확인이 끝났을 때 호출한다.
     ///
     /// 지금 진행 중인 확인의 `check_id`가 아니면 늦게 도착한 결과이므로 버린다.
+    /// 실제로 받아들인 결과면 [`Outcome::accepted`]가 `true`다. 셸은 이 값과
+    /// `Ok` 여부를 함께 보고 통과한 세션을 설치한다.
     pub fn check_finished(&mut self, check_id: u64, result: Result<(), TransportError>) -> Outcome {
         let matches_active = self
             .check
@@ -370,45 +395,61 @@ impl ClearanceMachine {
             return self.outcome(None);
         }
         let active = self.check.take().expect("active check was matched above");
-        match active.purpose {
+        let mut outcome = match active.purpose {
             CheckPurpose::PageLoad => self.finish_page_load_check(active, result),
             CheckPurpose::Final => self.finish_final_check(active, result),
-        }
+        };
+        outcome.accepted = true;
+        outcome
     }
 
     /// CloseRequested 때 호출한다.
     ///
     /// 창이 있으면 이 창을 닫기 시작한다: 진행 중인 페이지 로드 확인을 버리고 창
     /// 정보를 `closing`으로 옮긴다. 셸은 돌려받은 `verify_url`로 쿠키·User-Agent를
-    /// 읽고 창을 없앤 뒤 [`ClearanceMachine::finalize_close`]를 부른다. 이 호출
-    /// 자체는 상태와 revision을 바꾸지 않는다.
+    /// 읽고 창을 없앤 뒤 [`ClearanceMachine::finalize_close`]를 부른다. 돌려주는
+    /// `verify_url`은 기록한 챌린지 URL이 있으면 그것, 없으면 창을 연 URL이다.
+    /// 이 호출 자체는 상태와 revision을 바꾸지 않는다.
     pub fn close_requested(&mut self) -> CloseRequest {
         let Some(window) = self.window.take() else {
             return CloseRequest::Allow;
         };
+        let verify_url = self
+            .challenge_url
+            .clone()
+            .unwrap_or_else(|| window.verify_url.clone());
         self.check = None;
         self.closing = Some(ClosingWindow {
-            verify_url: window.verify_url.clone(),
+            verify_url: verify_url.clone(),
             before_open: window.before_open,
+            challenge_recorded: window.challenge_recorded,
         });
-        CloseRequest::HideAndObserve {
-            verify_url: window.verify_url,
-        }
+        CloseRequest::HideAndObserve { verify_url }
     }
 
     /// 닫기 직후 셸이 읽은 최종 관찰값으로 닫기 결과를 정한다.
     ///
-    /// 쿠키가 없으면 창을 열기 전 상태로 돌아간다. 이미 통과한 세션과 같으면
-    /// 확인 없이 `ready`다. 다르면 최종 확인을 한 번 시작한다. 최종 확인은
-    /// 통과하든 실패하든 창을 다시 열지 않는다.
+    /// 쿠키가 없으면 창을 열기 전 상태로 돌아간다. 다만 창이 열린 뒤 사이트
+    /// 출처의 챌린지를 받았으면 그 기록을 유지하고 `required`로 간다. 이미
+    /// 통과한 세션과 같으면 확인 없이 `ready`다. 다르면 기록한 챌린지 URL(없으면
+    /// 창을 연 URL)로 최종 확인을 한 번 시작한다. 최종 확인은 통과하든 실패하든
+    /// 창을 다시 열지 않는다.
     pub fn finalize_close(&mut self, observation: Option<ObservedSession>) -> Outcome {
         let closing = self.closing.take();
         self.window = None;
         self.check = None;
-        let verify_url = closing
-            .as_ref()
-            .map(|closing| closing.verify_url.clone())
-            .or_else(|| self.challenge_url.clone())
+        let (closing_verify_url, closing_before_open, challenge_recorded) = match closing {
+            Some(closing) => (
+                Some(closing.verify_url),
+                Some(closing.before_open),
+                closing.challenge_recorded,
+            ),
+            None => (None, None, false),
+        };
+        let verify_url = self
+            .challenge_url
+            .clone()
+            .or(closing_verify_url)
             .unwrap_or_else(|| self.site_home.clone());
         let observation = observation.filter(|observed| observed.session.has_cookies());
         let Some(ObservedSession {
@@ -416,7 +457,7 @@ impl ClearanceMachine {
             cf_clearance,
         }) = observation
         else {
-            self.restore_before_open(closing.map(|closing| closing.before_open));
+            self.restore_before_open(closing_before_open, challenge_recorded);
             return self.outcome(None);
         };
         if self.last_verified.as_ref() == Some(&session) {
@@ -424,20 +465,12 @@ impl ClearanceMachine {
             self.set_status(ClearanceState::Ready, None);
             return self.outcome(None);
         }
-        let check_id = self.next_check_id + 1;
-        self.next_check_id = check_id;
-        self.check = Some(ActiveCheck {
-            id: check_id,
-            session: session.clone(),
-            cf_clearance_present: cf_clearance.is_some(),
-            purpose: CheckPurpose::Final,
-        });
-        self.set_status(ClearanceState::Checking, None);
-        self.outcome(Some(Instruction::StartCheck {
-            check_id,
+        self.start_check(
             session,
+            cf_clearance.is_some(),
+            CheckPurpose::Final,
             verify_url,
-        }))
+        )
     }
 
     /// 창이 예상 밖으로 파괴되었을 때(OS/프로세스 종료 등) 호출한다.
@@ -454,11 +487,7 @@ impl ClearanceMachine {
             self.status.state,
             ClearanceState::Verifying | ClearanceState::Checking
         ) {
-            let state = if self.challenge_url.is_some() {
-                ClearanceState::Required
-            } else {
-                ClearanceState::Idle
-            };
+            let state = self.stable_state();
             self.set_status(state, None);
         }
         Some(self.outcome(None))
@@ -489,6 +518,16 @@ impl ClearanceMachine {
         Outcome {
             status: self.status.clone(),
             instruction,
+            accepted: false,
+        }
+    }
+
+    /// 창과 확인이 없는 안정 상태. 챌린지 기록이 있으면 `required`, 없으면 `idle`.
+    fn stable_state(&self) -> ClearanceState {
+        if self.challenge_url.is_some() {
+            ClearanceState::Required
+        } else {
+            ClearanceState::Idle
         }
     }
 
@@ -496,52 +535,38 @@ impl ClearanceMachine {
     /// 일시 상태이므로 챌린지 유무로 `required`/`idle`에 해당하는 안정 상태로
     /// 바꿔 기억한다.
     fn before_open_snapshot(&self) -> BeforeOpen {
-        if matches!(
+        let (state, error) = if matches!(
             self.status.state,
             ClearanceState::Verifying | ClearanceState::Checking
         ) {
-            BeforeOpen {
-                state: if self.challenge_url.is_some() {
-                    ClearanceState::Required
-                } else {
-                    ClearanceState::Idle
-                },
-                error: None,
-                challenge_url: self.challenge_url.clone(),
-            }
+            (self.stable_state(), None)
         } else {
-            BeforeOpen {
-                state: self.status.state,
-                error: self.status.error.clone(),
-                challenge_url: self.challenge_url.clone(),
-            }
+            (self.status.state, self.status.error.clone())
+        };
+        BeforeOpen {
+            state,
+            error,
+            challenge_url: self.challenge_url.clone(),
         }
     }
 
     /// 쿠키 없이 닫을 때 창을 열기 전 상태로 돌아간다.
-    fn restore_before_open(&mut self, before_open: Option<BeforeOpen>) {
+    ///
+    /// 창이 열린 뒤 사이트 출처의 챌린지를 받았으면 그 기록을 잃지 않도록
+    /// `required`로 간다. 스냅샷은 [`Self::before_open_snapshot`]에서 이미
+    /// `verifying`·`checking`을 걸러 안정 상태만 담으므로 여기서 다시 거르지 않는다.
+    fn restore_before_open(&mut self, before_open: Option<BeforeOpen>, challenge_recorded: bool) {
+        if challenge_recorded {
+            let state = self.stable_state();
+            self.set_status(state, None);
+            return;
+        }
         let Some(before) = before_open else {
-            let state = if self.challenge_url.is_some() {
-                ClearanceState::Required
-            } else {
-                ClearanceState::Idle
-            };
+            let state = self.stable_state();
             self.set_status(state, None);
             return;
         };
         self.challenge_url = before.challenge_url;
-        if matches!(
-            before.state,
-            ClearanceState::Verifying | ClearanceState::Checking
-        ) {
-            let state = if self.challenge_url.is_some() {
-                ClearanceState::Required
-            } else {
-                ClearanceState::Idle
-            };
-            self.set_status(state, None);
-            return;
-        }
         let error = if before.state == ClearanceState::Failed {
             before.error
         } else {
@@ -550,12 +575,49 @@ impl ClearanceMachine {
         self.set_status(before.state, error);
     }
 
-    /// 확인이 또 챌린지를 받았을 때 다음 열기 대상이 될 URL을 기록한다.
-    /// 이미 기록한 챌린지 URL이 있으면 그대로 둔다.
-    fn record_challenge_if_none(&mut self, challenged_url: Url) {
-        if self.challenge_url.is_none() {
+    /// 사이트 출처의 챌린지를 기록한다.
+    ///
+    /// 마지막 통과 세션 기록을 지워 같은 쿠키로 닫아도 다시 확인하게 한다.
+    /// `replace`가 참이면 받은 URL로 기록을 바꾸고, 거짓이면 아직 기록이 없을
+    /// 때만 기록한다. 창이 열려 있거나 닫는 중이면 그 창의 챌린지 기록 표시를
+    /// 남긴다. 상태와 revision은 바꾸지 않는다.
+    fn record_challenge(&mut self, challenged_url: Url, replace: bool) {
+        if replace || self.challenge_url.is_none() {
             self.challenge_url = Some(challenged_url);
         }
+        self.last_verified = None;
+        if let Some(window) = self.window.as_mut() {
+            window.challenge_recorded = true;
+        }
+        if let Some(closing) = self.closing.as_mut() {
+            closing.challenge_recorded = true;
+        }
+    }
+
+    /// 새 확인을 시작할 준비를 한 곳에서 한다: 확인 번호 발급, 활성 확인 저장,
+    /// `checking` 전환, 셸에 시작 지시. 상태가 이미 `checking`이면 revision은
+    /// 늘지 않는다.
+    fn start_check(
+        &mut self,
+        session: ClearanceSession,
+        cf_clearance_present: bool,
+        purpose: CheckPurpose,
+        verify_url: Url,
+    ) -> Outcome {
+        let check_id = self.next_check_id + 1;
+        self.next_check_id = check_id;
+        self.check = Some(ActiveCheck {
+            id: check_id,
+            session: session.clone(),
+            cf_clearance_present,
+            purpose,
+        });
+        self.set_status(ClearanceState::Checking, None);
+        self.outcome(Some(Instruction::StartCheck {
+            check_id,
+            session,
+            verify_url,
+        }))
     }
 
     /// 창이 열려 있는 동안(page-load)의 확인 결과를 반영한다.
@@ -568,7 +630,13 @@ impl ClearanceMachine {
             Ok(()) => {
                 self.last_verified = Some(active.session);
                 self.challenge_url = None;
-                let auto_close = self.window.as_ref().is_some_and(|window| window.auto_close);
+                let auto_close = match self.window.as_mut() {
+                    Some(window) => {
+                        window.challenge_recorded = false;
+                        window.auto_close
+                    }
+                    None => false,
+                };
                 self.set_status(ClearanceState::Ready, None);
                 if auto_close {
                     // 챌린지 때문에 연 창은 통과하면 저절로 닫는다. 창을 먼저
@@ -581,10 +649,11 @@ impl ClearanceMachine {
                     self.outcome(None)
                 }
             }
-            Err(TransportError::ChallengeRequired(url)) => {
+            Err(TransportError::ChallengeRequired(url)) if self.site_origin.matches(&url) => {
                 // 창이 열려 있는 동안의 확인이 또 챌린지를 받으면 failed가 아니라
-                // verifying으로 돌아가 사용자가 계속할 수 있게 한다.
-                self.record_challenge_if_none(url);
+                // verifying으로 돌아가 사용자가 계속할 수 있게 한다. 챌린지 URL은
+                // 기록하고, 다른 출처의 챌린지는 아래 일반 실패 경로로 보낸다.
+                self.record_challenge(url, false);
                 self.set_status(ClearanceState::Verifying, None);
                 self.outcome(None)
             }
@@ -610,10 +679,10 @@ impl ClearanceMachine {
                 self.challenge_url = None;
                 self.set_status(ClearanceState::Ready, None);
             }
-            Err(TransportError::ChallengeRequired(url)) => {
+            Err(TransportError::ChallengeRequired(url)) if self.site_origin.matches(&url) => {
                 let error = TransportError::ChallengeRequired(url.clone())
                     .into_engine_error(VERIFICATION_SUBJECT);
-                self.record_challenge_if_none(url);
+                self.record_challenge(url, false);
                 if active.cf_clearance_present {
                     self.set_status(ClearanceState::Failed, Some(error));
                 } else {
@@ -1212,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn page_load_challenge_records_a_challenge_url_when_there_was_none() {
+    fn a_page_load_challenge_is_recorded_and_survives_closing_without_cookies() {
         let mut machine = new_machine();
         open_window(&mut machine);
         let outcome = machine.page_load_observed(with_cf("v1"));
@@ -1221,15 +1290,25 @@ mod tests {
             check_id,
             Err(TransportError::ChallengeRequired(challenged())),
         );
+        assert_eq!(machine.status().state, ClearanceState::Verifying);
 
-        // 쿠키 없이 닫으면 열기 전 상태(idle)로 돌아가며 기록도 함께 복원된다.
-        let _ = machine.close_requested();
+        // 챌린지 기록은 창을 열기 전 스냅샷으로 되돌리지 않는다. 쿠키 없이
+        // 닫아도 required로 가고, 다음 창은 기록한 챌린지 URL로 연다.
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve {
+                verify_url: challenged()
+            }
+        );
         let outcome = machine.finalize_close(None);
-        assert_eq!(outcome.status.state, ClearanceState::Idle);
+        assert_eq!(outcome.status.state, ClearanceState::Required);
+        assert_eq!(outcome.status.error, None);
+        assert_eq!(outcome.status.revision, 4);
+        assert_no_instruction(&outcome);
         assert_eq!(machine.begin_open(), {
             OpenPlan::Create(NewWindow {
-                url: home(),
-                auto_close: false,
+                url: challenged(),
+                auto_close: true,
             })
         });
     }
@@ -1752,5 +1831,253 @@ mod tests {
         assert!(!debug.contains("cf_clearance"), "{debug}");
         assert!(!debug.contains("token"), "{debug}");
         assert!(!debug.contains("__cf_bm"), "{debug}");
+    }
+
+    // -----------------------------------------------------------------
+    // 보충 3 챌린지 기록: 통과 기록 지우기, verifying/checking 기록,
+    // 직접 연 창의 확인 URL, 다른 출처 챌린지
+    // -----------------------------------------------------------------
+
+    fn other_origin_challenge() -> Url {
+        url("http://127.0.0.1:48778/articles/42")
+    }
+
+    #[test]
+    fn a_new_site_challenge_clears_the_verified_session_and_rechecks_same_cookies() {
+        // (가) 세션 A 통과 → 새 챌린지 → 창 열기 → 같은 쿠키로 닫기 → 새 확인.
+        let mut machine = new_machine();
+        machine.challenge_received(challenged());
+        let (check_id, observation) = auto_window_checking(&mut machine);
+        let passed = machine.check_finished(check_id, Ok(()));
+        assert_eq!(passed.status.state, ClearanceState::Ready);
+        assert_eq!(passed.instruction, Some(Instruction::CloseWindow));
+        assert_eq!(machine.close_requested(), CloseRequest::Allow);
+
+        let new_challenge = url("http://127.0.0.1:48777/articles/77");
+        let status = machine.challenge_received(new_challenge.clone());
+        assert_eq!(status.state, ClearanceState::Required);
+
+        let window = open_window(&mut machine);
+        assert_eq!(window.url, new_challenge);
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve {
+                verify_url: new_challenge.clone()
+            }
+        );
+        // 이전 통과 세션과 같은 쿠키여도 새 확인을 시작한다.
+        let outcome = machine.finalize_close(Some(observation));
+        let (next_id, _, verify_url) = started_check(&outcome);
+        assert!(next_id > check_id);
+        assert_eq!(verify_url, new_challenge);
+        assert_eq!(outcome.status.state, ClearanceState::Checking);
+    }
+
+    #[test]
+    fn a_new_site_challenge_while_a_manual_window_is_ready_clears_the_verified_session() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let observation = with_cf("v1");
+        let outcome = machine.page_load_observed(observation.clone());
+        let (check_id, ..) = started_check(&outcome);
+        let ready = machine.check_finished(check_id, Ok(()));
+        assert_eq!(ready.status.state, ClearanceState::Ready);
+        assert_no_instruction(&ready);
+
+        let before = ready.status.revision;
+        let status = machine.challenge_received(challenged());
+        assert_eq!(status.state, ClearanceState::Verifying);
+        assert_eq!(status.revision, before + 1);
+
+        let _ = machine.close_requested();
+        let outcome = machine.finalize_close(Some(observation));
+        let (final_id, _, verify_url) = started_check(&outcome);
+        assert!(final_id > check_id);
+        assert_eq!(verify_url, challenged());
+        assert_eq!(outcome.status.state, ClearanceState::Checking);
+    }
+
+    #[test]
+    fn a_challenge_while_verifying_is_recorded_and_closing_without_cookies_requires_it() {
+        // (나) 직접 연 창이 verifying일 때 챌린지 → 상태·revision 그대로 →
+        // 쿠키 없이 닫기 → required, 다음 창은 챌린지 URL.
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let before = machine.status();
+        assert_eq!(before.state, ClearanceState::Verifying);
+
+        let observed = machine.challenge_received(challenged());
+        assert_eq!(observed, before, "상태와 revision은 바뀌지 않는다");
+
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve {
+                verify_url: challenged()
+            }
+        );
+        let outcome = machine.finalize_close(None);
+        assert_eq!(outcome.status.state, ClearanceState::Required);
+        assert_eq!(outcome.status.error, None);
+        assert_eq!(outcome.status.revision, before.revision + 1);
+        assert_no_instruction(&outcome);
+
+        assert_eq!(machine.begin_open(), {
+            OpenPlan::Create(NewWindow {
+                url: challenged(),
+                auto_close: true,
+            })
+        });
+    }
+
+    #[test]
+    fn a_manual_window_checks_the_recorded_challenge_url_once_cookies_appear() {
+        // (다) 직접 연 창이 챌린지를 기록한 뒤 쿠키가 생기면 그 URL로 확인한다.
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let before = machine.status();
+        assert_eq!(machine.challenge_received(challenged()), before);
+
+        let outcome = machine.page_load_observed(with_cf("v1"));
+        let (_, _, verify_url) = started_check(&outcome);
+        assert_eq!(verify_url, challenged());
+        assert_eq!(outcome.status.state, ClearanceState::Checking);
+    }
+
+    #[test]
+    fn a_challenge_while_checking_is_recorded_and_changes_nothing_else() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let outcome = machine.page_load_observed(with_cf("v1"));
+        let (check_id, ..) = started_check(&outcome);
+        let before = machine.status();
+        assert_eq!(before.state, ClearanceState::Checking);
+
+        let same = machine.challenge_received(challenged());
+        assert_eq!(same, before, "checking의 상태와 revision은 그대로다");
+
+        // 다음 확인은 기록한 챌린지 URL로 하고, revision은 checking 그대로다.
+        let outcome = machine.page_load_observed(with_cf("v2"));
+        let (next_id, _, verify_url) = started_check(&outcome);
+        assert!(next_id > check_id);
+        assert_eq!(verify_url, challenged());
+        assert_eq!(outcome.status.state, ClearanceState::Checking);
+        assert_eq!(outcome.status.revision, before.revision);
+
+        // 쿠키 없이 닫으면 required로 가고 챌린지 URL은 남는다.
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve {
+                verify_url: challenged()
+            }
+        );
+        let outcome = machine.finalize_close(None);
+        assert_eq!(outcome.status.state, ClearanceState::Required);
+        assert_eq!(outcome.status.revision, before.revision + 1);
+        assert_eq!(machine.begin_open(), {
+            OpenPlan::Create(NewWindow {
+                url: challenged(),
+                auto_close: true,
+            })
+        });
+    }
+
+    #[test]
+    fn a_cross_origin_challenge_during_a_page_load_check_fails_without_recording_the_url() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let outcome = machine.page_load_observed(with_cf("v1"));
+        let (check_id, ..) = started_check(&outcome);
+
+        let result = machine.check_finished(
+            check_id,
+            Err(TransportError::ChallengeRequired(other_origin_challenge())),
+        );
+        assert_failed(&result.status, ErrorCode::ChallengeRequired);
+        assert_no_instruction(&result);
+        assert_eq!(result.status.state, ClearanceState::Failed);
+
+        // URL을 기록하지 않았으므로 다음 확인도 다음 창도 사이트 첫 화면이다.
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve { verify_url: home() }
+        );
+        let outcome = machine.finalize_close(Some(with_cf("v2")));
+        let (_, _, verify_url) = started_check(&outcome);
+        assert_eq!(verify_url, home());
+    }
+
+    #[test]
+    fn a_cross_origin_challenge_during_a_final_check_fails_without_recording_the_url() {
+        // cf_clearance가 있는 최종 확인.
+        let mut with_clearance = new_machine();
+        open_window(&mut with_clearance);
+        let _ = with_clearance.close_requested();
+        let outcome = with_clearance.finalize_close(Some(with_cf("v1")));
+        let (check_id, ..) = started_check(&outcome);
+        let result = with_clearance.check_finished(
+            check_id,
+            Err(TransportError::ChallengeRequired(other_origin_challenge())),
+        );
+        assert_failed(&result.status, ErrorCode::ChallengeRequired);
+        assert_no_instruction(&result);
+        assert_eq!(
+            with_clearance.begin_open(),
+            OpenPlan::Create(NewWindow {
+                url: home(),
+                auto_close: false,
+            }),
+            "다른 출처 챌린지 URL은 기록하지 않는다"
+        );
+
+        // cf_clearance가 없는 최종 확인도 required가 아니라 failed다.
+        let mut without_clearance = new_machine();
+        open_window(&mut without_clearance);
+        let _ = without_clearance.close_requested();
+        let outcome = without_clearance.finalize_close(Some(preauth_cookies()));
+        let (check_id, ..) = started_check(&outcome);
+        let result = without_clearance.check_finished(
+            check_id,
+            Err(TransportError::ChallengeRequired(other_origin_challenge())),
+        );
+        assert_failed(&result.status, ErrorCode::ChallengeRequired);
+        assert_no_instruction(&result);
+        assert_eq!(
+            without_clearance.begin_open(),
+            OpenPlan::Create(NewWindow {
+                url: home(),
+                auto_close: false,
+            }),
+            "다른 출처 챌린지 URL은 기록하지 않는다"
+        );
+    }
+
+    #[test]
+    fn check_finished_reports_only_the_check_that_is_still_active_as_accepted() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let outcome = machine.page_load_observed(with_cf("v1"));
+        let (check_id, ..) = started_check(&outcome);
+        let accepted = machine.check_finished(check_id, Ok(()));
+        assert!(accepted.accepted);
+        let duplicate = machine.check_finished(check_id, Ok(()));
+        assert!(!duplicate.accepted, "이미 끝난 확인은 받아들이지 않는다");
+
+        // 닫기로 취소된 확인은 받아들이지 않는다.
+        let mut cancelled = new_machine();
+        open_window(&mut cancelled);
+        let outcome = cancelled.page_load_observed(with_cf("v1"));
+        let (check_id, ..) = started_check(&outcome);
+        let _ = cancelled.close_requested();
+        let late = cancelled.check_finished(check_id, Ok(()));
+        assert!(!late.accepted, "취소된 확인은 받아들이지 않는다");
+
+        // 새 확인으로 대체된 이전 확인도 받아들이지 않는다.
+        let mut replaced = new_machine();
+        open_window(&mut replaced);
+        let outcome = replaced.page_load_observed(with_cf("v1"));
+        let (first_id, ..) = started_check(&outcome);
+        let _ = replaced.page_load_observed(with_cf("v2"));
+        let stale = replaced.check_finished(first_id, Ok(()));
+        assert!(!stale.accepted, "대체된 확인은 받아들이지 않는다");
     }
 }
