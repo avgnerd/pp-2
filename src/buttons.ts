@@ -1,10 +1,17 @@
+/** `aria-disabled`는 초점을 지켜야 하는 버튼이 `disabled` 대신 쓴다. */
 const button =
-  'inline-flex shrink-0 items-center justify-center gap-2 rounded-md font-medium whitespace-nowrap transition-colors duration-(--duration-fast) disabled:pointer-events-none disabled:bg-disabled disabled:text-disabled-text'
+  'inline-flex shrink-0 items-center justify-center gap-2 rounded-md font-medium whitespace-nowrap transition-colors duration-(--duration-fast) disabled:pointer-events-none disabled:bg-disabled disabled:text-disabled-text aria-disabled:cursor-default aria-disabled:bg-disabled aria-disabled:text-disabled-text aria-disabled:hover:bg-disabled'
 const fullSize = 'h-9 px-4 text-body'
+const compactSize = 'h-8 px-3 text-meta'
 const secondary = `${button} border border-control bg-card text-primary hover:bg-hover disabled:border-divider`
 
-export const primaryButton = `${button} ${fullSize} bg-accent text-accent-text hover:bg-accent-hover`
+const primary = `${button} bg-accent text-accent-text hover:bg-accent-hover`
+
+export const primaryButton = `${primary} ${fullSize}`
 export const secondaryButton = `${secondary} ${fullSize}`
+/** 팝오버처럼 좁은 곳에 쓴다. */
+export const compactPrimaryButton = `${primary} ${compactSize}`
+export const compactSecondaryButton = `${secondary} ${compactSize}`
 /** For an answer that loses something. */
 export const dangerButton = `${button} ${fullSize} border border-failed-border bg-failed text-failed-text hover:bg-danger-hover`
 /** Leaves room for the focus ring inside the header bar. */

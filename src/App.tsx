@@ -1,11 +1,13 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { BackendAdapter, DownloadJob, JobStatus } from './backend'
 import { headerButton, primaryButton } from './buttons'
+import { ClearanceBadge } from './ClearanceBadge'
 import { DropOverlay } from './DropOverlay'
 import { JobRow } from './JobRow'
 import { SettingsDialog } from './SettingsDialog'
 import { SubmitForm } from './SubmitForm'
 import { text } from './text'
+import { useClearance } from './useClearance'
 import { type Downloader, useDownloader } from './useDownloader'
 import { useIntake } from './useIntake'
 import { useWindowDrop } from './useWindowDrop'
@@ -15,11 +17,20 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const ready = downloader.phase === 'ready'
   const [inSettings, setInSettings] = useState(false)
   const intake = useIntake(downloader, inSettings)
+  const clearance = useClearance(backend, { connected: ready, tell: downloader.tell })
   const dragged = useWindowDrop({
     accepting: ready && !intake.pending && !inSettings,
     ownField: '#article-url-input',
-    onDrop: intake.submitDropped,
+    onDrop: (dropped) => {
+      clearance.close()
+      intake.submitDropped(dropped)
+    },
   })
+  const dragging = dragged !== null
+  const { close: closeClearance } = clearance
+  useLayoutEffect(() => {
+    if (dragging) closeClearance()
+  }, [dragging, closeClearance])
   const populated = ready && downloader.jobs.length > 0
 
   // Bring added jobs into view. Nothing else moves the scroll position.
@@ -38,21 +49,26 @@ export function App({ backend }: { backend: BackendAdapter }) {
 
   function openSettings() {
     setInSettings(true)
+    clearance.pauseNews()
     downloader.pauseJobNews()
   }
 
   function closeSettings() {
     setInSettings(false)
+    // 이 순서대로 이어서 읽힌다.
+    clearance.resumeNews()
     downloader.resumeJobNews()
   }
 
   return (
     <div className="h-full font-sans text-body">
       <div inert={inSettings} aria-hidden={inSettings || undefined} className="flex h-full flex-col">
-        <header className={`${bar} h-11 bg-card`}>
-          <div className={`${column} flex h-full items-center px-4`}>
-            <h1 className="text-title">{text['app.title']}</h1>
-            <div className="ml-auto flex items-center gap-2">
+        {/* `bar`와 달리 넘치는 것을 자르지 않는다. 팝오버가 아래로 나온다. */}
+        <header className="flex h-11 shrink-0 border-b border-divider bg-card">
+          <div className={`${column} relative flex h-full min-w-0 items-center gap-4 px-4`}>
+            <h1 className="shrink-0 text-title whitespace-nowrap">{text['app.title']}</h1>
+            <div className="ml-auto flex min-w-0 items-center gap-2">
+              <ClearanceBadge clearance={clearance} disabled={!ready} />
               <button
                 ref={settingsButton}
                 type="button"
@@ -65,6 +81,8 @@ export function App({ backend }: { backend: BackendAdapter }) {
               </button>
             </div>
           </div>
+          {/* 스크롤 영역만 스크롤바 자리를 남길 수 있으므로, 자리만 차지하게 둔다. */}
+          <div aria-hidden="true" className="shrink-0 overflow-hidden [scrollbar-gutter:stable]" />
         </header>
         <main className="flex min-h-0 flex-1 flex-col">
           <section

@@ -1,7 +1,7 @@
 /**
  * Every Korean string a user can see or hear, keyed as in section 7 of
- * `docs/ux/main-window.md`, section 5 of `docs/ux/url-intake.md` and section 6 of
- * `docs/ux/settings.md`.
+ * `docs/ux/main-window.md`, section 5 of `docs/ux/url-intake.md`, section 6 of
+ * `docs/ux/settings.md` and section 6 of `docs/ux/clearance.md`.
  *
  * Interpolated values are never followed by a particle that depends on the
  * preceding letter (such as 은/는 or 을/를); keep it that way when editing.
@@ -12,6 +12,41 @@ export const text = {
   'app.title': 'HentaiPaw Downloader',
 
   'header.settings': '설정',
+
+  'clearance.badge.idle': '보안 인증',
+  'clearance.badge.required': '보안 인증 필요',
+  'clearance.badge.verifying': '인증 창 열림',
+  'clearance.badge.verifyingAria': '보안 인증: 인증 창 열림',
+  'clearance.badge.checking': '보안 인증 확인 중',
+  'clearance.badge.ready': '보안 인증 완료',
+  'clearance.badge.failed': '보안 인증 실패',
+  /** 셸이 만드는 인증 창의 제목. 화면에서는 쓰지 않는다. */
+  'clearance.windowTitle': '보안 인증 · HentaiPaw Downloader',
+  'clearance.closeAria': '닫기',
+  'clearance.title.idle': '보안 인증',
+  'clearance.title.required': '보안 인증 필요',
+  'clearance.title.verifying': '인증 창 열림',
+  'clearance.title.checking': '보안 인증 확인 중',
+  'clearance.title.ready': '보안 인증 완료',
+  'clearance.title.failed': '보안 인증 실패',
+  'clearance.body.idle':
+    '아직 사이트에서 보안 인증을 요청하지 않았습니다. 필요하면 인증 창을 미리 열어 사이트 접속을 확인할 수 있습니다.',
+  'clearance.body.required':
+    '사이트가 보안 인증을 요청해 다운로드 작업이 중단되었습니다. 인증 창에서 보안 인증을 마친 뒤, 실패한 작품의 URL을 다시 추가할 수 있습니다.',
+  'clearance.body.verifying': '열린 인증 창에서 보안 인증을 직접 마친 뒤 결과를 확인합니다.',
+  'clearance.body.verifyingHint':
+    '인증 요청으로 열린 창은 통과하면 자동으로 닫힙니다. 직접 연 창은 인증을 마친 뒤 닫을 수 있습니다.',
+  'clearance.body.checking':
+    '다운로드용 연결이 사이트를 통과하는지 확인하는 중입니다. 네트워크 상태에 따라 잠시 시간이 걸릴 수 있습니다.',
+  'clearance.body.ready':
+    '다운로드용 연결이 사이트에 접속할 수 있습니다. 실패한 작품이 있으면 URL을 다시 추가할 수 있습니다.',
+  'clearance.body.failedNext':
+    '인증 창을 다시 열어 보안 인증을 마친 뒤, 실패한 작품의 URL을 다시 추가할 수 있습니다.',
+  'clearance.action.open': '인증 창 열기',
+  'clearance.action.focus': '인증 창 앞으로 가져오기',
+  'clearance.action.reopen': '인증 창 다시 열기',
+  'clearance.action.opening': '창 여는 중...',
+  'clearance.action.checking': '확인 중...',
 
   'settings.title': '설정',
   'settings.closeAria': '닫기',
@@ -127,6 +162,12 @@ export const text = {
   'sr.failed': (title: string, message: string) => `다운로드 실패: ${title}. ${message}`,
   'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
+  'sr.clearanceReady':
+    '보안 인증이 완료되었습니다. 실패한 작품이 있으면 URL을 다시 추가할 수 있습니다.',
+  'sr.clearanceFailed': (message: string) => `보안 인증 확인 실패: ${message}`,
+  'sr.clearanceIncomplete':
+    '보안 인증이 완료되지 않았습니다. 보안 인증 필요 버튼에서 인증 창을 다시 열 수 있습니다.',
+  'sr.clearanceOpenFailed': (message: string) => `인증 창 열기 실패: ${message}`,
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
@@ -134,6 +175,8 @@ export const text = {
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
   'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
+  'error.clearance.checkUnknown': '알 수 없는 오류로 보안 인증을 확인하지 못했습니다.',
+  'error.clearance.openUnknown': '인증 창을 열지 못했습니다.',
   'error.ipc.unavailable': '다운로더 서비스가 응답하지 않습니다.',
 } as const
 
@@ -173,8 +216,10 @@ export function languageText(code: string, siteName: string): string {
   }
 }
 
+type ErrorTexts = Partial<Record<ErrorCode, string | ((error: EngineError) => string)>>
+
 /** Leaving out a known code is a type error. */
-const errorTexts: Record<ErrorCode, string | ((error: EngineError) => string)> = {
+const errorTexts: Required<ErrorTexts> = {
   not_found: '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.',
   access_denied: '사이트에서 접근을 거부했습니다.',
   rate_limited: ({ retryAfterSeconds }) =>
@@ -213,8 +258,12 @@ const errorTexts: Record<ErrorCode, string | ((error: EngineError) => string)> =
 
 /** Korean message for an engine error, or `fallback` for a code unknown here. */
 export function errorText(error: EngineError | null, fallback: string): string {
-  if (!error || !Object.hasOwn(errorTexts, error.code)) return fallback
-  const entry = errorTexts[error.code as ErrorCode]
+  return lookUp(errorTexts, error, fallback)
+}
+
+function lookUp(texts: ErrorTexts, error: EngineError | null, fallback: string): string {
+  const entry = error && Object.hasOwn(texts, error.code) && texts[error.code as ErrorCode]
+  if (!entry) return fallback
   return typeof entry === 'string' ? entry : entry(error)
 }
 
@@ -233,4 +282,47 @@ const settingsErrors: ReadonlySet<string> = new Set<ErrorCode>([
 export function settingsErrorText(error: EngineError, fallback: string): string {
   if (error.code === 'storage_error') return text['error.settings.storage']
   return settingsErrors.has(error.code) ? errorText(error, fallback) : fallback
+}
+
+const clearanceCheckErrors: ErrorTexts = {
+  challenge_required:
+    '보안 인증을 마쳤지만 다운로드용 연결에서 인증 요청이 다시 발생했습니다.',
+  access_denied:
+    '사이트에서 접근을 거부했습니다. 보안 인증 문제가 아닌 접근 차단일 수 있습니다.',
+  connection_reset_exhausted:
+    '보안 인증을 확인하는 동안 서버 연결이 반복적으로 끊어졌습니다. 네트워크 상태를 확인한 뒤 다시 진행할 수 있습니다.',
+  network_error: '네트워크 연결 또는 시간 초과로 보안 인증을 확인하지 못했습니다.',
+  rate_limited: ({ retryAfterSeconds }) =>
+    retryAfterSeconds
+      ? `서버 요청 제한에 도달해 보안 인증을 확인하지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 진행할 수 있습니다.`
+      : '서버 요청 제한에 도달해 보안 인증을 확인하지 못했습니다. 잠시 후 다시 진행할 수 있습니다.',
+  http_error: ({ status }) =>
+    status
+      ? `보안 인증을 확인하는 중 서버가 오류 응답을 반환했습니다. (HTTP ${status})`
+      : '보안 인증을 확인하는 중 서버가 오류 응답을 반환했습니다.',
+  not_found: '보안 인증을 확인하는 주소가 사이트에서 찾을 수 없는 상태로 응답했습니다.',
+  unexpected_content: '보안 인증을 확인하는 중 서버에서 예상과 다른 형식의 응답을 받았습니다.',
+  configuration_error:
+    '앱의 사이트 주소 설정이 올바르지 않아 보안 인증을 확인할 수 없습니다.',
+  internal_error: '앱 내부 오류로 보안 인증을 확인하지 못했습니다.',
+}
+
+/** 인증 결과를 확인하지 못한 이유. */
+export function clearanceCheckErrorText(error: EngineError | undefined): string {
+  return lookUp(clearanceCheckErrors, error ?? null, text['error.clearance.checkUnknown'])
+}
+
+const clearanceOpenErrors: ErrorTexts = {
+  configuration_error: '앱의 사이트 주소 설정이 올바르지 않아 인증 창을 열 수 없습니다.',
+  io_error:
+    '인증 창용 데이터 폴더에 접근하지 못해 인증 창을 열 수 없습니다. 폴더 권한이나 디스크 공간을 확인할 수 있습니다.',
+  storage_error:
+    '앱 데이터에 접근하지 못해 인증 창을 열 수 없습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+  clearance_unavailable: '이 환경에서는 보안 인증 창을 열 수 없습니다.',
+  internal_error: '앱 내부 오류로 인증 창을 열지 못했습니다.',
+}
+
+/** 인증 창을 열지 못한 이유. */
+export function clearanceOpenErrorText(error: EngineError): string {
+  return lookUp(clearanceOpenErrors, error, text['error.clearance.openUnknown'])
 }
