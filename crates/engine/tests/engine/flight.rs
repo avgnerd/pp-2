@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use hentaipaw_engine::{
     ClearanceOutcome, DownloadJob, DownloaderEngine, EngineConfig, ErrorCode, JobStatus,
-    ReqwestSiteTransport, ResourceKind, SiteRequest, SiteResponse, SiteTransport, TransportError,
-    Url,
+    ReqwestSiteTransport, ResourceKind, SiteOrigin, SiteRequest, SiteResponse, SiteTransport,
+    TransportError, Url,
 };
 
 use crate::support::{
@@ -305,7 +305,10 @@ impl LocalFixtureEngine {
         );
         let temp = tempfile::tempdir().expect("create fixture temp root");
         let transport = Arc::new(LocalCdnTransport {
-            inner: ReqwestSiteTransport::loopback_only().expect("build loopback transport"),
+            inner: ReqwestSiteTransport::loopback_only(
+                SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
+            )
+            .expect("build loopback transport"),
             local_base: site.base_url().clone(),
         });
         let config = EngineConfig::new(site.base_url().clone(), temp.path().join("downloads"))
