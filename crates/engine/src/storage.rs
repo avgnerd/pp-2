@@ -472,6 +472,15 @@ fn corrupt_job_error(db_path: &Path, job_id: &str, detail: impl std::fmt::Displa
     .with_path(db_path.to_string_lossy())
 }
 
+fn parse_persisted_download_root(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    if raw.is_empty() || !path.is_absolute() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 /// 모든 Download Job을 제출 순서대로 불러오고, Article마다 가장 최신 행만
 /// `queued`로 되돌려 재시작한다.
 ///
@@ -603,6 +612,13 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
                 format!("the error detail is invalid: {error}"),
             )
         })?;
+    let download_root = parse_persisted_download_root(&raw.download_root).ok_or_else(|| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            "the download root is empty or not an absolute path",
+        )
+    })?;
     Ok(LoadedJob {
         job: DownloadJob {
             id: raw.id,
@@ -617,7 +633,7 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             output_folder: raw.output_folder.map(PathBuf::from),
             error,
         },
-        download_root: PathBuf::from(raw.download_root),
+        download_root,
     })
 }
 
@@ -845,7 +861,17 @@ pub(crate) fn load_download_root(
         )
         .optional()
         .map_err(|error| path_error(db_path, "read Settings from", error))?;
-    Ok(saved.map(PathBuf::from))
+    match saved {
+        None => Ok(None),
+        Some(raw) => match parse_persisted_download_root(&raw) {
+            Some(path) => Ok(Some(path)),
+            None => Err(storage_error(format!(
+                "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
+                db_path.display()
+            ))
+            .with_path(db_path.to_string_lossy())),
+        },
+    }
 }
 
 pub(crate) fn save_download_root(

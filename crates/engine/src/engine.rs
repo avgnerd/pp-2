@@ -967,8 +967,8 @@ fn load_startup_state(
     fallback_download_root: PathBuf,
 ) -> Result<StartupState, EngineError> {
     let mut connection = database.lock();
-    let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
     let saved_download_root = storage::load_download_root(&connection, database_path)?;
+    let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
     let settings = Settings {
         download_root: saved_download_root.unwrap_or(fallback_download_root),
     };
