@@ -118,15 +118,15 @@ async fn rejects_over_limit_shared_src_before_cloning_them() {
     assert_eq!(
         harness.site.request_paths(),
         vec![article_path, viewer_path],
-        "an over-limit src total must not request any Slide"
+        "상한을 넘은 src 합계로는 Slide를 하나도 요청하면 안 된다"
     );
     // 실측 정상 경로는 1.5 MB 안팎이고, 검사 앞 Vec<String> 복제 변이는 src
     // 합계(16 MiB 초과분)를 통째로 더해 18 MB 안팎이다. 그 사이를 경계로 둔다.
     let allocation_ceiling = 8 * 1024 * 1024;
     assert!(
         allocated < allocation_ceiling,
-        "rejecting over-limit shared srcs allocated {allocated} bytes, exceeding the \
-         {allocation_ceiling}-byte ceiling; srcs must be checked before they are cloned"
+        "상한을 넘은 공유 src를 거절하는 데 {allocated}바이트를 할당해 \
+         {allocation_ceiling}바이트 상한을 넘었다; src는 복제하기 전에 검사해야 한다"
     );
     harness.engine.shutdown().await;
 }
