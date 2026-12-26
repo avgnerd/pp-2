@@ -263,11 +263,12 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
 
     // 2. 챌린지를 받은 URL로 확인한 세션을 다운로드용 연결에 넣는다.
     let session = ClearanceSession::new([(cookie_name, cookie_value)], webview_user_agent);
-    harness
+    let verified = harness
         .transport
-        .replace_session_if_verified(session, &article_url)
+        .verify_session(session, &article_url)
         .await
         .expect("the challenged URL accepts the verified session");
+    harness.transport.install_session(verified);
     let after_verification = harness.site.requests();
     let verification_requests = &after_verification[after_failure.len()..];
     assert!(
@@ -420,18 +421,19 @@ async fn a_failed_verification_keeps_the_previous_session() {
     let good_user_agent = "WebView2 Good UA";
     let stale_user_agent = "WebView2 Stale UA";
     let good = ClearanceSession::new([("cf_clearance", "good-value")], good_user_agent);
-    harness
+    let verified = harness
         .transport
-        .replace_session_if_verified(good, &article_url)
+        .verify_session(good, &article_url)
         .await
-        .expect("a session the site accepts must be inserted");
+        .expect("a session the site accepts must pass verification");
+    harness.transport.install_session(verified);
 
     // 아직 챌린지를 받는 세션은 거부되고, 거부된 세션의 쿠키와 User-Agent로
     // 확인 요청이 실제로 나갔는지 서버 기록으로 확인한다.
     let stale = ClearanceSession::new([("cf_clearance", "stale-value")], stale_user_agent);
     let failure = harness
         .transport
-        .replace_session_if_verified(stale, &article_url)
+        .verify_session(stale, &article_url)
         .await
         .expect_err("a session that is still challenged must be rejected");
     assert_eq!(
@@ -508,7 +510,7 @@ async fn a_failed_verification_without_a_previous_session_does_not_insert_the_ca
     let stale = ClearanceSession::new([("cf_clearance", "stale-value")], stale_user_agent);
     let failure = harness
         .transport
-        .replace_session_if_verified(stale, &article_url)
+        .verify_session(stale, &article_url)
         .await
         .expect_err("a session that is still challenged must be rejected");
     assert_eq!(

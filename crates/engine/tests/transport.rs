@@ -501,10 +501,11 @@ async fn cookies_follow_only_the_exact_site_origin_across_redirects() {
         &[("cf_clearance", "good"), ("__cf_bm", "preauth-value")],
         WEBVIEW_UA,
     );
-    transport
-        .replace_session_if_verified(candidate, &site.url("/verify"))
+    let verified = transport
+        .verify_session(candidate, &site.url("/verify"))
         .await
         .expect("candidate verifies");
+    transport.install_session(verified);
 
     let site_document = transport
         .fetch(SiteRequest::document(site.url("/doc")))
@@ -596,15 +597,16 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
     let verify_url = server.url("/verify");
 
     let old_session = session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA);
-    transport
-        .replace_session_if_verified(old_session.clone(), &verify_url)
+    let verified = transport
+        .verify_session(old_session.clone(), &verify_url)
         .await
         .expect("old session verifies");
+    transport.install_session(verified);
 
     // 후보가 챌린지를 받으면 실패하고 이전 세션이 남는다.
     let challenged_candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
     let error = transport
-        .replace_session_if_verified(challenged_candidate, &verify_url)
+        .verify_session(challenged_candidate, &verify_url)
         .await
         .expect_err("challenged candidate must fail");
     assert_eq!(error, TransportError::ChallengeRequired(verify_url.clone()));
@@ -612,7 +614,7 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
     // 후보가 챌린지가 아닌 403을 받아도 실패하고 이전 세션이 남는다.
     let denied_candidate = session(&[("cf_clearance", BAD_SECRET)], WEBVIEW_UA);
     let error = transport
-        .replace_session_if_verified(denied_candidate, &verify_url)
+        .verify_session(denied_candidate, &verify_url)
         .await
         .expect_err("denied candidate must fail");
     assert_eq!(error, TransportError::AccessDenied);
@@ -649,24 +651,18 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
     let requests_before = server.requests().len();
     let empty = ClearanceSession::new(Vec::<(String, String)>::new(), WEBVIEW_UA);
     assert!(matches!(
-        transport
-            .replace_session_if_verified(empty, &verify_url)
-            .await,
+        transport.verify_session(empty, &verify_url).await,
         Err(TransportError::UnexpectedContent(_))
     ));
     let no_ua = session(&[("cf_clearance", NEW_SECRET)], "   ");
     assert!(matches!(
-        transport
-            .replace_session_if_verified(no_ua, &verify_url)
-            .await,
+        transport.verify_session(no_ua, &verify_url).await,
         Err(TransportError::UnexpectedContent(_))
     ));
     let foreign_url = Url::parse("https://example.invalid/verify").expect("valid URL");
     let valid_material = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
     assert!(matches!(
-        transport
-            .replace_session_if_verified(valid_material, &foreign_url)
-            .await,
+        transport.verify_session(valid_material, &foreign_url).await,
         Err(TransportError::UnexpectedContent(_))
     ));
     assert_eq!(
@@ -680,6 +676,425 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
         .expect("previous session survives every rejected candidate");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successful_redirect_off_the_site_origin_does_not_verify_a_session() {
+    let other = TestServer::start(|request| match request.path.as_str() {
+        "/landing" => HttpReply::html("other landing"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let other_landing = other.url("/landing").to_string();
+    let site = {
+        let other_landing = other_landing.clone();
+        TestServer::start(move |request| match request.path.as_str() {
+            "/verify" => match request.cookie() {
+                Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                    HttpReply::html("old session verified")
+                }
+                Some(cookie) if cookie.contains(&format!("cf_clearance={NEW_SECRET}")) => {
+                    HttpReply::redirect(&other_landing)
+                }
+                _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+            },
+            "/doc" => HttpReply::html("document for old"),
+            _ => HttpReply::text(404, "missing"),
+        })
+        .await
+    };
+
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let verify_url = site.url("/verify");
+    let old_session = session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA);
+    let verified = transport
+        .verify_session(old_session, &verify_url)
+        .await
+        .expect("the old session verifies");
+    transport.install_session(verified);
+
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let error = transport
+        .verify_session(candidate, &verify_url)
+        .await
+        .expect_err("a successful response from another origin must not verify a session");
+    assert!(
+        matches!(error, TransportError::UnexpectedContent(_)),
+        "a verification that ends on another origin must be UnexpectedContent, got {error:?}"
+    );
+    let rendered = format!("{error} {error:?}");
+    for secret in [OLD_SECRET, NEW_SECRET, "cf_clearance"] {
+        assert!(
+            !rendered.contains(secret),
+            "verification error leaked cookie material {secret:?}: {rendered}"
+        );
+    }
+
+    // 후보는 설치되지 않았으므로 다운로드용 연결은 이전 세션을 그대로 쓴다.
+    let document = transport
+        .fetch(SiteRequest::document(site.url("/doc")))
+        .await
+        .expect("the previous session still works");
+    assert_eq!(document.bytes, b"document for old");
+    let document_request = site
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        document_request.cookie(),
+        Some(format!("cf_clearance={OLD_SECRET}").as_str())
+    );
+    assert_eq!(document_request.user_agent(), Some(WEBVIEW_UA));
+
+    // 리다이렉트가 다른 출처의 성공 응답까지 실제로 따라갔음을 확인한다.
+    assert_eq!(
+        other.requests_for("/landing").len(),
+        1,
+        "the redirect target really returned the successful response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                HttpReply::html("old session verified")
+            }
+            Some(cookie) if cookie.contains(&format!("cf_clearance={NEW_SECRET}")) => {
+                HttpReply::html("new session verified")
+            }
+            _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        },
+        "/doc" => HttpReply::html("document"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let verify_url = server.url("/verify");
+
+    let old = session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA);
+    let verified_old = transport
+        .verify_session(old, &verify_url)
+        .await
+        .expect("old session verifies");
+    // 확인만으로는 설치되지 않는다.
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("document fetch succeeds without a session");
+    let before_install = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        before_install.cookie(),
+        None,
+        "verify_session must not install the session"
+    );
+    assert_eq!(
+        before_install.user_agent(),
+        Some(app_user_agent().as_str()),
+        "without an installed session the app User-Agent is used"
+    );
+
+    transport.install_session(verified_old);
+    let new = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let verified_new = transport
+        .verify_session(new, &verify_url)
+        .await
+        .expect("new session verifies");
+    // 새 세션도 설치하기 전에는 이전 세션이 그대로 다운로드에 쓰인다.
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("document fetch uses the old session");
+    let before_reinstall = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        before_reinstall.cookie(),
+        Some(format!("cf_clearance={OLD_SECRET}").as_str()),
+        "a verified candidate must not replace the installed session until install_session"
+    );
+    assert_eq!(before_reinstall.user_agent(), Some(WEBVIEW_UA));
+
+    let verified_debug = format!("{verified_new:?}");
+    for secret in [OLD_SECRET, NEW_SECRET, "cf_clearance"] {
+        assert!(
+            !verified_debug.contains(secret),
+            "VerifiedSession Debug leaked cookie material {secret:?}: {verified_debug}"
+        );
+    }
+
+    transport.install_session(verified_new);
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("document fetch uses the installed session");
+    let after_install = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        after_install.cookie(),
+        Some(format!("cf_clearance={NEW_SECRET}").as_str()),
+        "install_session installs the verified candidate"
+    );
+    assert_eq!(after_install.user_agent(), Some(WEBVIEW_UA));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_timeout_fails_fast_and_leaves_no_candidate_installed() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                HttpReply::html("old session verified")
+            }
+            _ => HttpReply::html("late candidate verification").delay(Duration::from_millis(600)),
+        },
+        "/doc" => HttpReply::html("document"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(2),
+        RetryPolicy {
+            verification_timeout: Duration::from_millis(150),
+            ..RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+        },
+    )
+    .expect("build transport");
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let started = Instant::now();
+    let error = transport
+        .verify_session(candidate, &server.url("/verify"))
+        .await
+        .expect_err("a response slower than verification_timeout must not verify");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, TransportError::RequestFailed(_)),
+        "a verification deadline must be RequestFailed, got {error:?}"
+    );
+    let rendered = format!("{error} {error:?}").to_ascii_lowercase();
+    assert!(
+        rendered.contains("timed out") || rendered.contains("timeout"),
+        "the error must say the verification timed out: {rendered}"
+    );
+    for secret in [OLD_SECRET, NEW_SECRET, "cf_clearance"] {
+        assert!(
+            !rendered.contains(secret),
+            "verification timeout error leaked cookie material {secret:?}: {rendered}"
+        );
+    }
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "verification timeout must stop waiting long before the 600ms response; took {elapsed:?}"
+    );
+
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("a download still works without a session");
+    let document_request = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        document_request.cookie(),
+        None,
+        "a timed-out candidate must not be installed"
+    );
+    assert_eq!(
+        document_request.user_agent(),
+        Some(app_user_agent().as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_timeout_keeps_the_previous_session_while_downloads_keep_the_read_timeout() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                HttpReply::html("old session verified")
+            }
+            _ => HttpReply::html("late candidate verification").delay(Duration::from_millis(600)),
+        },
+        "/doc" => HttpReply::html("document"),
+        "/slow" => HttpReply::html("slow document").delay(Duration::from_millis(250)),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(2),
+        RetryPolicy {
+            verification_timeout: Duration::from_millis(150),
+            ..RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+        },
+    )
+    .expect("build transport");
+    let verify_url = server.url("/verify");
+
+    let old = session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA);
+    let verified = transport
+        .verify_session(old, &verify_url)
+        .await
+        .expect("the fast old session verifies");
+    transport.install_session(verified);
+
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let started = Instant::now();
+    let error = transport
+        .verify_session(candidate, &verify_url)
+        .await
+        .expect_err("a response slower than verification_timeout must not verify");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, TransportError::RequestFailed(_)),
+        "a verification deadline must be RequestFailed, got {error:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "verification timeout must not wait for the delayed response; took {elapsed:?}"
+    );
+
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("the previous session still works");
+    let document_request = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        document_request.cookie(),
+        Some(format!("cf_clearance={OLD_SECRET}").as_str()),
+        "a timed-out verification must leave the previous session installed"
+    );
+    assert_eq!(document_request.user_agent(), Some(WEBVIEW_UA));
+
+    // 같은 전송의 다운로드 읽기 제한은 read_timeout(2초) 그대로다. 지연 응답이
+    // verification_timeout(150ms)보다 오래 걸려도 다운로드는 성공한다.
+    let started = Instant::now();
+    let slow = transport
+        .fetch(SiteRequest::document(server.url("/slow")))
+        .await
+        .expect("download read timeout must not be replaced by verification_timeout");
+    assert_eq!(slow.bytes, b"slow document");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "the slow download response really was delayed past verification_timeout"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_timeout_also_bounds_retried_connection_attempts() {
+    let server = stalling_tcp_server().await;
+    let origin = SiteOrigin::from_url(&transport_url(server.port)).expect("valid origin");
+    let transport = ReqwestSiteTransport::with_policy(
+        origin,
+        Duration::from_secs(2),
+        RetryPolicy {
+            verification_timeout: Duration::from_millis(280),
+            ..RetryPolicy::new(
+                Duration::from_secs(5),
+                Duration::from_millis(15),
+                Duration::from_millis(100),
+            )
+        },
+    )
+    .expect("build transport");
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let started = Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_millis(1500),
+        transport.verify_session(candidate, &transport_url(server.port)),
+    )
+    .await
+    .expect("the verification deadline must fire before the retry budget")
+    .expect_err("stalled connection attempts cannot verify");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, TransportError::RequestFailed(_)),
+        "the verification deadline must be RequestFailed, got {error:?}"
+    );
+    assert!(
+        format!("{error}")
+            .to_ascii_lowercase()
+            .contains("timed out"),
+        "deadline error must mention the timeout: {error}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1400),
+        "verification_timeout must end the retry loop; took {elapsed:?}"
+    );
+    let accepts = server.accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts >= 2,
+        "the retry loop should have started more than one attempt before the deadline; accepts={accepts}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_timeout_covers_reading_the_response_body() {
+    // 헤더와 본문 일부만 보내고 연결을 유지해 본문 읽기가 끝나지 않게 한다.
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => HttpReply::text(200, "partial").with_declared_length(1000),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(2),
+        RetryPolicy {
+            verification_timeout: Duration::from_millis(150),
+            ..RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+        },
+    )
+    .expect("build transport");
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let started = Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_millis(1200),
+        transport.verify_session(candidate, &server.url("/verify")),
+    )
+    .await
+    .expect("reading a stalled body must be bounded by verification_timeout")
+    .expect_err("a stalled response body cannot verify");
+    assert!(
+        matches!(error, TransportError::RequestFailed(_)),
+        "a body-read deadline must be RequestFailed, got {error:?}"
+    );
+    assert!(
+        format!("{error}")
+            .to_ascii_lowercase()
+            .contains("timed out"),
+        "deadline error must mention the timeout: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "verification_timeout must interrupt a stalled body read"
+    );
+    assert_eq!(
+        server.requests_for("/verify").len(),
+        1,
+        "a response that already started must not be retried"
+    );
 }
 
 // ---------------------------------------------------------------------------

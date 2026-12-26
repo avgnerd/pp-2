@@ -5,6 +5,7 @@
 //! 행을 만들지 않고 직접 `Cookie` 헤더로 만들며, 리다이렉트를 따라갈 때마다
 //! 목적지 출처를 다시 비교한다.
 
+use std::fmt;
 use std::io::ErrorKind;
 use std::sync::{Once, RwLock};
 use std::time::{Duration, Instant};
@@ -32,37 +33,50 @@ const ACCEPT_LANGUAGE_VALUE: &str = "ko,en;q=0.8";
 /// 성공한 응답을 기다리는 동안 한 번의 읽기 사이에 허용하는 시간.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 연결 수립 실패를 다시 시도하는 정책.
+/// 세션 확인 전체에 허용하는 기본 마감 시간.
+const DEFAULT_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// 연결 수립 실패를 다시 시도하는 정책과 세션 확인 마감.
 ///
-/// `budget`은 한 요청의 연결 수립에 쓰는 전체 예산이고, `attempt_timeout`은 한
-/// 번의 연결 시도에 허용하는 시간이다. 실제 사이트 측정값(ADR-0003: 콜드 TLS
-/// 핸드셰이크 성공률이 낮고 한 요청이 28초·28회 재시도가 필요했음)을 반영해
-/// 기본 예산을 60초로 두고, 한 번의 시도는 예산보다 충분히 짧은 10초로 둔다.
-/// 테스트는 이 값을 줄여서 빠르게 검증한다.
+/// `budget`은 한 요청에서 새 연결 시도를 시작할 수 있는 시간이다. 실제 사이트
+/// 측정값(ADR-0003: 콜드 TLS 핸드셰이크 성공률이 낮고 한 요청이 28초·28회
+/// 재시도가 필요했음)을 반영해 기본값을 60초로 두고, 한 번의 연결 시도에
+/// 허용하는 `attempt_timeout`은 10초로 둔다. 테스트는 이 값을 줄여서 빠르게
+/// 검증한다.
 ///
 /// 재시도 규칙은 "마감 전이면 새 시도를 시작한다"이다. 첫 시도는 즉시 시작하고,
 /// 재시도 가능한 연결 수립 실패 뒤에는 `budget`이 아직 지나지 않았으면
 /// `interval`만큼 쉰 뒤에도 마감 전일 때 다음 시도를 시작한다. 그래서 마지막
 /// 시도는 마감을 넘겨 끝날 수 있고, 실제 종료 시각은 예산을 최대 한 번의
-/// `attempt_timeout`까지 넘길 수 있다. 반대로 `interval`을 기다리는 동안 마감이
-/// 지나면 새 시도를 시작하지 않는다.
+/// `attempt_timeout`까지 넘길 수 있다. 즉 60초는 전체 소요 시간의 상한이 아니라
+/// **새 시도를 시작할 수 있는 시간**이며, 마지막 시도는 시도 제한(10초)만큼 더
+/// 걸릴 수 있다. 반대로 `interval`을 기다리는 동안 마감이 지나면 새 시도를
+/// 시작하지 않는다.
+///
+/// `verification_timeout`은 세션 확인 전체에 거는 별도의 마감이다(기본 90초).
+/// 확인 요청의 연결 재시도·리다이렉트·본문 읽기를 모두 포함하며, 다운로드의
+/// 읽기 제한(`read_timeout`)과는 별개다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
-    /// 한 요청의 연결 수립에 쓰는 전체 예산.
+    /// 새 연결 시도를 시작할 수 있는 시간. 마지막 시도는 이 시간을 넘겨 끝날 수 있다.
     pub budget: Duration,
-    /// 실패한 시도와 다음 시도 사이의 간격.
+    /// 실패한 시도와 다음 시도 사이의 간격. 0이면 쉬지 않고 바로 다시 시도한다.
     pub interval: Duration,
     /// 한 번의 연결 시도(연결 타임아웃)에 허용하는 시간.
     pub attempt_timeout: Duration,
+    /// 세션 확인 전체(연결 재시도·리다이렉트·본문 읽기 포함)에 허용하는 마감. 기본값은 90초.
+    pub verification_timeout: Duration,
 }
 
 impl RetryPolicy {
-    /// 새 정책을 만든다. 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
+    /// 새 정책을 만든다. `verification_timeout`은 기본값인 90초로 채운다.
+    /// 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
     pub fn new(budget: Duration, interval: Duration, attempt_timeout: Duration) -> Self {
         Self {
             budget,
             interval,
             attempt_timeout,
+            verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
         }
     }
 }
@@ -73,6 +87,7 @@ impl Default for RetryPolicy {
             budget: Duration::from_secs(60),
             interval: Duration::from_millis(400),
             attempt_timeout: Duration::from_secs(10),
+            verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
         }
     }
 }
@@ -137,12 +152,31 @@ fn ensure_rustls_provider() {
     });
 }
 
-/// Production [`SiteTransport`] backed by `reqwest` and `rustls` (`ring`).
+/// 확인을 통과한 **Clearance Session**.
 ///
-/// The transport keeps the latest verified [`ClearanceSession`] in memory only;
-/// there is no cookie jar. Every request decides afresh, from its own URL and
-/// every redirect hop's URL, whether the configured site origin matches before
-/// attaching `Cookie`.
+/// [`ReqwestSiteTransport::verify_session`]이 확인을 통과시킨 값만 이 타입으로
+/// 만들어지며, 밖에서 만들 수 있는 공개 생성자나 필드는 없다.
+/// [`ReqwestSiteTransport::install_session`]에 넘겨야 다운로드용 세션으로
+/// 설치된다. 쿠키 이름과 값은 [`fmt::Debug`]에 나오지 않는다.
+pub struct VerifiedSession {
+    session: ClearanceSession,
+}
+
+impl fmt::Debug for VerifiedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("VerifiedSession")
+            .field(&self.session)
+            .finish()
+    }
+}
+
+/// `reqwest`와 `rustls`(`ring`)를 쓰는 운영용 [`SiteTransport`].
+///
+/// 확인을 통과한 [`ClearanceSession`]을 메모리에만 두고 쿠키 항아리는 쓰지
+/// 않는다. 요청마다 자기 URL과 모든 리다이렉트 홉의 URL이 설정된 사이트
+/// 출처와 같은지 새로 판단한 뒤에만 `Cookie`를 붙인다. 세션은
+/// [`Self::verify_session`]으로 확인을 통과한 값만 [`Self::install_session`]으로
+/// 설치할 수 있다.
 pub struct ReqwestSiteTransport {
     client: reqwest::Client,
     site_origin: SiteOrigin,
@@ -220,6 +254,24 @@ impl ReqwestSiteTransport {
                 "the connection attempt timeout must be greater than zero".to_string(),
             ));
         }
+        if retry.verification_timeout.is_zero() {
+            return Err(TransportInitError(
+                "the verification timeout must be greater than zero".to_string(),
+            ));
+        }
+        let deadline_now = Instant::now();
+        for (field, value) in [
+            ("budget", retry.budget),
+            ("interval", retry.interval),
+            ("attempt_timeout", retry.attempt_timeout),
+            ("verification_timeout", retry.verification_timeout),
+        ] {
+            if deadline_now.checked_add(value).is_none() {
+                return Err(TransportInitError(format!(
+                    "the retry policy {field} is too large to represent as a deadline"
+                )));
+            }
+        }
         let mut builder = reqwest::Client::builder()
             .user_agent(APP_USER_AGENT)
             .connect_timeout(retry.attempt_timeout)
@@ -253,16 +305,23 @@ impl ReqwestSiteTransport {
             .clone()
     }
 
-    /// 후보 세션으로 `verify_url`을 실제 다운로드용 연결로 한 번 요청한다.
+    /// 후보 세션으로 `verify_url`에 실제 다운로드용 연결로 요청해 확인한다.
     ///
-    /// 통과(정상 응답, 챌린지 아님)하면 그 세션을 메모리에 넣고 `Ok(())`를
-    /// 돌려준다. 실패하면 오류를 그대로 돌려주고 **이전 세션은 바꾸지 않는다**.
-    /// 쿠키가 없거나 User-Agent가 비어 있는 후보는 세션으로 받지 않는다.
-    pub async fn replace_session_if_verified(
+    /// 쿠키가 없거나 User-Agent가 비어 있거나 `verify_url`이 설정된 사이트
+    /// 출처 밖이면 요청을 보내지 않고 거부한다. 확인은 연결 재시도·리다이렉트·
+    /// 본문 읽기를 포함해 [`RetryPolicy::verification_timeout`] 안에 끝나야 하며,
+    /// 넘으면 `RequestFailed`로 실패한다. 본문까지 읽은 뒤 최종 응답의
+    /// `final_url`이 설정된 사이트 출처와 정확히 같을 때만 [`VerifiedSession`]을
+    /// 돌려주고, 다른 출처에서 끝나면 `UnexpectedContent`로 실패한다.
+    ///
+    /// 통과해도 세션을 설치하지 않는다. 호출자가 상태를 확인한 뒤
+    /// [`Self::install_session`]으로 설치한다. 실패하면 오류만 돌려주며 메모리의
+    /// **이전 세션은 바꾸지 않는다**. 오류 문자열에 쿠키 이름·값은 넣지 않는다.
+    pub async fn verify_session(
         &self,
         session: ClearanceSession,
         verify_url: &Url,
-    ) -> Result<(), TransportError> {
+    ) -> Result<VerifiedSession, TransportError> {
         if !session.has_cookies() {
             return Err(TransportError::UnexpectedContent(
                 "the clearance session has no cookies to verify".to_string(),
@@ -279,11 +338,46 @@ impl ReqwestSiteTransport {
             )));
         }
         let request = SiteRequest::document(verify_url.clone());
-        self.fetch_with_session(&request, Some(&session)).await?;
+        let verification = async {
+            let response = self.fetch_with_session(&request, Some(&session)).await?;
+            if !self.site_origin.matches(&response.final_url) {
+                return Err(TransportError::UnexpectedContent(format!(
+                    "the clearance verification for {verify_url} ended at {} outside the configured site origin",
+                    response.final_url
+                )));
+            }
+            Ok(VerifiedSession { session })
+        };
+        match tokio::time::timeout(self.retry.verification_timeout, verification).await {
+            Ok(result) => result,
+            Err(_) => Err(TransportError::RequestFailed(format!(
+                "timed out while verifying the clearance session after {:?}",
+                self.retry.verification_timeout
+            ))),
+        }
+    }
+
+    /// 확인을 통과한 세션을 다운로드용 메모리 세션으로 설치한다.
+    ///
+    /// [`VerifiedSession`]은 [`Self::verify_session`]이 통과시킨 값만 만들 수
+    /// 있으므로 확인되지 않은 세션은 설치할 수 없다. 이전 세션이 있으면
+    /// 교체한다.
+    pub fn install_session(&self, verified: VerifiedSession) {
         *self
             .session
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verified.session);
+    }
+
+    /// 셸 호출부를 [`Self::verify_session`]·[`Self::install_session`]으로 옮기기
+    /// 전까지 두는 임시 호환 래퍼다. 다음 커밋에서 셸과 함께 없앤다.
+    pub async fn replace_session_if_verified(
+        &self,
+        session: ClearanceSession,
+        verify_url: &Url,
+    ) -> Result<(), TransportError> {
+        let verified = self.verify_session(session, verify_url).await?;
+        self.install_session(verified);
         Ok(())
     }
 
@@ -363,8 +457,8 @@ impl ReqwestSiteTransport {
             let response = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
             let headers = response.headers().clone();
-            // A challenge can arrive with a redirect; it must be handled before
-            // the Location is followed. The challenged URL is this hop's URL.
+            // 챌린지가 리다이렉트와 함께 올 수 있으므로 Location을 따르기 전에
+            // 처리한다. 챌린지 URL은 이 홉의 URL이다.
             if is_challenge(&headers) {
                 return Err(TransportError::ChallengeRequired(url));
             }
@@ -646,6 +740,16 @@ mod tests {
         assert_eq!(policy.budget, Duration::from_secs(60));
         assert_eq!(policy.attempt_timeout, Duration::from_secs(10));
         assert_eq!(policy.interval, Duration::from_millis(400));
+        assert_eq!(policy.verification_timeout, Duration::from_secs(90));
+        assert_eq!(
+            RetryPolicy::new(
+                Duration::from_secs(60),
+                Duration::from_millis(400),
+                Duration::from_secs(10)
+            ),
+            policy,
+            "the three-argument constructor keeps the 90-second verification timeout"
+        );
         assert!(
             policy.attempt_timeout * 2 <= policy.budget,
             "한 번의 연결 시도 제한은 예산보다 충분히 짧아야 한다"
@@ -663,9 +767,91 @@ mod tests {
         )
         .is_err());
         let zero_attempt = RetryPolicy::new(Duration::from_secs(1), Duration::ZERO, Duration::ZERO);
+        assert!(ReqwestSiteTransport::with_policy(
+            origin.clone(),
+            Duration::from_secs(1),
+            zero_attempt
+        )
+        .is_err());
+        let zero_verification = RetryPolicy {
+            verification_timeout: Duration::ZERO,
+            ..RetryPolicy::new(
+                Duration::from_secs(1),
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+        };
         assert!(
-            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_attempt)
-                .is_err()
+            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_verification)
+                .is_err(),
+            "a zero verification timeout must be rejected"
+        );
+    }
+
+    #[test]
+    fn oversized_retry_policy_durations_are_rejected_without_panicking() {
+        let origin = SiteOrigin::from_url(&Url::parse("https://hentaipaw.com/").unwrap()).unwrap();
+        let base = RetryPolicy::new(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+        );
+        let cases = [
+            (
+                "budget",
+                RetryPolicy {
+                    budget: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "interval",
+                RetryPolicy {
+                    interval: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "attempt_timeout",
+                RetryPolicy {
+                    attempt_timeout: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "verification_timeout",
+                RetryPolicy {
+                    verification_timeout: Duration::MAX,
+                    ..base
+                },
+            ),
+        ];
+        for (field, policy) in cases {
+            let error =
+                ReqwestSiteTransport::with_policy(origin.clone(), Duration::from_secs(1), policy)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{field} of Duration::MAX must be rejected as TransportInitError")
+                    });
+            assert!(
+                error.0.contains(field),
+                "the init error should name the rejected field {field}: {}",
+                error.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_retry_interval_is_still_allowed() {
+        let origin = SiteOrigin::from_url(&Url::parse("https://hentaipaw.com/").unwrap()).unwrap();
+        let policy = RetryPolicy::new(
+            Duration::from_secs(1),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        assert!(
+            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), policy).is_ok(),
+            "a zero interval means retry immediately and stays valid"
         );
     }
 

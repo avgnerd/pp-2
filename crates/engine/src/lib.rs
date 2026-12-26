@@ -37,6 +37,6 @@ pub use storage::{
 };
 pub use transport::{
     is_loopback_host, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest, SiteResponse,
-    SiteTransport,
+    SiteTransport, VerifiedSession,
 };
 pub use url::Url;
