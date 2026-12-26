@@ -22,6 +22,12 @@ const NEW_SECRET: &str = "SECRET_NEW_COOKIE_VALUE_8Z";
 const BAD_SECRET: &str = "SECRET_BAD_COOKIE_VALUE_9X";
 const SLIDE_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 fake-slide-bytes";
 
+fn non_text_location_with_cookies() -> Vec<u8> {
+    let mut value = vec![0xFF, b' '];
+    value.extend_from_slice(format!("cf_clearance={OLD_SECRET}&__cf_bm={BAD_SECRET}").as_bytes());
+    value
+}
+
 fn app_user_agent() -> String {
     format!("HentaiPawDownloader/{}", env!("CARGO_PKG_VERSION"))
 }
@@ -65,6 +71,7 @@ impl RecordedRequest {
 struct HttpReply {
     status: u16,
     headers: Vec<(String, String)>,
+    raw_headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     close: bool,
     delay: Duration,
@@ -79,6 +86,7 @@ impl HttpReply {
                 "content-type".to_string(),
                 "text/plain; charset=utf-8".to_string(),
             )],
+            raw_headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             close: false,
             delay: Duration::ZERO,
@@ -93,6 +101,7 @@ impl HttpReply {
                 "content-type".to_string(),
                 "text/html; charset=utf-8".to_string(),
             )],
+            raw_headers: Vec::new(),
             body: body.as_bytes().to_vec(),
             close: false,
             delay: Duration::ZERO,
@@ -107,6 +116,7 @@ impl HttpReply {
                 "content-type".to_string(),
                 "application/octet-stream".to_string(),
             )],
+            raw_headers: Vec::new(),
             body: body.to_vec(),
             close: false,
             delay: Duration::ZERO,
@@ -122,6 +132,11 @@ impl HttpReply {
 
     fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    fn with_raw_header(mut self, name: &str, value: &[u8]) -> Self {
+        self.raw_headers.push((name.to_string(), value.to_vec()));
         self
     }
 
@@ -253,8 +268,15 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>, handle
         } else {
             "Connection: keep-alive\r\n"
         });
-        head.push_str("\r\n");
-        if stream.write_all(head.as_bytes()).await.is_err() {
+        let mut head = head.into_bytes();
+        for (name, value) in &reply.raw_headers {
+            head.extend_from_slice(name.as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value);
+            head.extend_from_slice(b"\r\n");
+        }
+        head.extend_from_slice(b"\r\n");
+        if stream.write_all(&head).await.is_err() {
             return;
         }
         if !reply.body.is_empty() && stream.write_all(&reply.body).await.is_err() {
@@ -437,6 +459,7 @@ async fn gzip_and_brotli_responses_are_decoded_for_the_caller() {
                 ("content-type".to_string(), "text/plain".to_string()),
                 ("content-encoding".to_string(), "gzip".to_string()),
             ],
+            raw_headers: Vec::new(),
             body: GZIP_BYTES.to_vec(),
             close: false,
             delay: Duration::ZERO,
@@ -448,6 +471,7 @@ async fn gzip_and_brotli_responses_are_decoded_for_the_caller() {
                 ("content-type".to_string(), "text/plain".to_string()),
                 ("content-encoding".to_string(), "br".to_string()),
             ],
+            raw_headers: Vec::new(),
             body: BROTLI_BYTES.to_vec(),
             close: false,
             delay: Duration::ZERO,
@@ -846,8 +870,10 @@ async fn session_verification_errors_hide_cookie_bearing_redirect_targets() {
     })
     .await;
     let other_ok = other.url("/leak-offsite-ok").to_string();
+    let non_text = non_text_location_with_cookies();
     let site = {
         let other_ok = other_ok.clone();
+        let non_text = non_text.clone();
         TestServer::start(move |request| {
             let path = request.path.split('?').next().unwrap_or_default();
             match path {
@@ -856,6 +882,10 @@ async fn session_verification_errors_hide_cookie_bearing_redirect_targets() {
                 "/verify-http" => redirect_with_received_cookie(request, "/leak-http-target"),
                 "/verify-body" => redirect_with_received_cookie(request, "/leak-body-target"),
                 "/verify-loop" => redirect_with_received_cookie(request, "/verify-loop"),
+                "/verify-bad-location" => redirect_with_received_cookie(request, "http://[bad"),
+                "/verify-non-text" => {
+                    HttpReply::text(302, "").with_raw_header("location", &non_text)
+                }
                 "/verify-challenge" => {
                     redirect_with_received_cookie(request, "/leak-challenge-target")
                 }
@@ -947,6 +977,35 @@ async fn session_verification_errors_hide_cookie_bearing_redirect_targets() {
         "the initial request plus ten followed redirects"
     );
 
+    // (b) 서버가 돌려준 잘못된 Location(파싱 실패·비텍스트)에도 주소와 쿠키가
+    // 오류 문자열에 나오지 않는다. Location 값에는 쿠키가 들어 있다.
+    for (path, label, expected_detail) in [
+        (
+            "/verify-bad-location",
+            "verify invalid Location URL",
+            "invalid Location URL",
+        ),
+        (
+            "/verify-non-text",
+            "verify non-text Location header",
+            "non-text Location header",
+        ),
+    ] {
+        let error = transport
+            .verify_session(candidate.clone(), &site.url(path))
+            .await
+            .expect_err("an unusable redirect Location must fail verification");
+        assert!(
+            matches!(&error, TransportError::UnexpectedContent(_)),
+            "{label} must be UnexpectedContent, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains(expected_detail),
+            "{label} must reject that Location: {error}"
+        );
+        assert_errors_do_not_echo_server_addresses_or_cookies(&error, label);
+    }
+
     // (c) 같은 출처 리다이렉트 뒤 챌린지: 오류는 챌린지 URL을 들고 있지만
     // 표시·디버그 문자열에는 그 주소도 쿠키도 나오지 않는다.
     let challenge_target = site.url("/leak-challenge-target").to_string();
@@ -984,9 +1043,11 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let other_broken = other.url("/leak-offsite-broken").to_string();
     let reset_peer = failling_tcp_server(false).await;
     let reset_target = format!("http://127.0.0.1:{}/leak-offsite-reset", reset_peer.port);
+    let non_text = non_text_location_with_cookies();
     let site = {
         let other_broken = other_broken.clone();
         let reset_target = reset_target.clone();
+        let non_text = non_text.clone();
         TestServer::start(move |request| {
             let path = request.path.split('?').next().unwrap_or_default();
             match path {
@@ -1000,6 +1061,8 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
                 "/go-http" => redirect_with_received_cookie(request, "/leak-http-target"),
                 "/go-body" => redirect_with_received_cookie(request, "/leak-body-target"),
                 "/go-loop" => redirect_with_received_cookie(request, "/go-loop"),
+                "/go-bad-location" => redirect_with_received_cookie(request, "http://[bad"),
+                "/go-non-text" => HttpReply::text(302, "").with_raw_header("location", &non_text),
                 "/go-challenge" => redirect_with_received_cookie(request, "/leak-challenge-target"),
                 "/leak-http-target" => HttpReply::text(503, "unavailable"),
                 "/leak-body-target" => HttpReply::text(200, "short")
@@ -1138,6 +1201,35 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
         11,
         "the initial request plus ten followed redirects"
     );
+
+    // (b) 서버가 돌려준 잘못된 Location(파싱 실패·비텍스트)에도 주소와 쿠키가
+    // 오류 문자열에 나오지 않는다. Location 값에는 쿠키가 들어 있다.
+    for (path, label, expected_detail) in [
+        (
+            "/go-bad-location",
+            "download invalid Location URL",
+            "invalid Location URL",
+        ),
+        (
+            "/go-non-text",
+            "download non-text Location header",
+            "non-text Location header",
+        ),
+    ] {
+        let error = transport
+            .fetch(SiteRequest::document(site.url(path)))
+            .await
+            .expect_err("an unusable redirect Location must fail the download");
+        assert!(
+            matches!(&error, TransportError::UnexpectedContent(_)),
+            "{label} must be UnexpectedContent, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains(expected_detail),
+            "{label} must reject that Location: {error}"
+        );
+        assert_errors_do_not_echo_server_addresses_or_cookies(&error, label);
+    }
 
     // (c) 같은 출처 리다이렉트 뒤 챌린지.
     let challenge_target = site.url("/leak-challenge-target").to_string();
