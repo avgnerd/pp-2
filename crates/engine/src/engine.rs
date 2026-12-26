@@ -139,8 +139,12 @@ struct Inner {
     state: Mutex<State>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Serializes accepting new submissions with starting shutdown.
-    lifecycle: tokio::sync::RwLock<()>,
+    /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
+    /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
+    lifecycle: Arc<tokio::sync::RwLock<()>>,
+    /// 호출자 future가 취소되어도 블로킹 closure 안에서 worker를 스폰할 수 있게
+    /// 엔진을 연 Tokio 런타임 핸들을 보관한다.
+    runtime: tokio::runtime::Handle,
     /// Tracks blocking database closures so shutdown can wait for work that
     /// was queued on the blocking pool but not yet started when a task was
     /// aborted.
@@ -281,7 +285,8 @@ impl DownloaderEngine {
             }),
             snapshot_tx,
             tasks: Mutex::new(Vec::new()),
-            lifecycle: tokio::sync::RwLock::new(()),
+            lifecycle: Arc::new(tokio::sync::RwLock::new(())),
+            runtime: tokio::runtime::Handle::current(),
             db_ops: ActiveDbOps::new(),
             handles: AtomicUsize::new(1),
             shutdown_requested: AtomicBool::new(false),
@@ -362,19 +367,23 @@ impl DownloaderEngine {
                 .map_err(configuration_error)?;
             occurrences.push((article_id, source_url));
         }
-        let _lifecycle = self.inner.lifecycle.read().await;
+        let lifecycle = Arc::clone(&self.inner.lifecycle).read_owned().await;
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(shutting_down_error());
         }
-        let (result, claimed_ids) = self
-            .inner
-            .add_submission(intake.listings, occurrences)
-            .await?;
-        for job_id in claimed_ids {
-            let spawned = self.inner.spawn_job(job_id);
-            debug_assert!(spawned, "submission holds the lifecycle read gate");
-        }
-        Ok(result)
+        let inner = Arc::clone(&self.inner);
+        inner
+            .run_db_op(move |inner| {
+                let _lifecycle = lifecycle;
+                let (result, claimed_ids) =
+                    inner.add_submission_blocking(intake.listings, occurrences)?;
+                for job_id in claimed_ids {
+                    let spawned = inner.spawn_job(job_id);
+                    debug_assert!(spawned, "submission holds the lifecycle read gate");
+                }
+                Ok(result)
+            })
+            .await
     }
 
     /// Stop background Download Job workers and wait for database work they
@@ -421,15 +430,6 @@ impl Inner {
         })
         .await
         .map_err(|error| join_error(&database_path, error))?
-    }
-
-    async fn add_submission(
-        self: &Arc<Self>,
-        listings: Vec<Listing>,
-        occurrences: Vec<(u64, Url)>,
-    ) -> Result<(SubmissionResult, Vec<String>), EngineError> {
-        self.run_db_op(move |inner| inner.add_submission_blocking(listings, occurrences))
-            .await
     }
 
     /// 내구성 변경은 **데이터베이스 연결 뮤텍스 -> 엔진 상태 뮤텍스** 순서를
@@ -683,27 +683,30 @@ impl Inner {
     /// with shutdown; the database-before-state lock order makes it exclusive
     /// with submissions and other job endings.
     async fn finish_job(self: &Arc<Self>, job_id: String, error: Option<EngineError>) {
-        let _lifecycle = self.lifecycle.read().await;
-        let claimed = match self
-            .run_db_op(move |inner| Ok(inner.finish_job_blocking(job_id, error)))
+        let lifecycle = Arc::clone(&self.lifecycle).read_owned().await;
+        match self
+            .run_db_op(move |inner| {
+                let _lifecycle = lifecycle;
+                let claimed = inner.finish_job_blocking(job_id, error);
+                for job_id in claimed {
+                    if inner.shutdown_requested.load(Ordering::SeqCst)
+                        || inner.shutting_down.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    let spawned = inner.spawn_job(job_id);
+                    debug_assert!(spawned, "finishing holds the lifecycle read gate");
+                }
+                Ok(())
+            })
             .await
         {
-            Ok(claimed) => claimed,
+            Ok(()) => {}
             Err(join_failure) => {
                 eprintln!(
                     "HentaiPaw Downloader: could not finish a Download Job after its worker stopped: {join_failure}"
                 );
-                return;
             }
-        };
-        for job_id in claimed {
-            if self.shutdown_requested.load(Ordering::SeqCst)
-                || self.shutting_down.load(Ordering::SeqCst)
-            {
-                break;
-            }
-            let spawned = self.spawn_job(job_id);
-            debug_assert!(spawned, "finishing holds the lifecycle read gate");
         }
     }
 
@@ -922,7 +925,7 @@ impl Inner {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let handle = tokio::spawn(run_job(Arc::clone(self), job_id));
+        let handle = self.runtime.spawn(run_job(Arc::clone(self), job_id));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
         true
@@ -938,7 +941,7 @@ impl Inner {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let handle = tokio::spawn(start_recovered_jobs(Arc::clone(self)));
+        let handle = self.runtime.spawn(start_recovered_jobs(Arc::clone(self)));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
         true
@@ -998,16 +1001,16 @@ fn shutting_down_error() -> EngineError {
 }
 
 async fn start_recovered_jobs(inner: Arc<Inner>) {
-    let _lifecycle = inner.lifecycle.read().await;
+    let lifecycle = Arc::clone(&inner.lifecycle).read_owned().await;
     if inner.shutdown_requested.load(Ordering::SeqCst) || inner.shutting_down.load(Ordering::SeqCst)
     {
         return;
     }
-    match inner
-        .run_db_op(|inner| Ok(inner.claim_recovered_blocking()))
-        .await
-    {
-        Ok(claimed) => {
+    let task_inner = Arc::clone(&inner);
+    match task_inner
+        .run_db_op(move |inner| {
+            let _lifecycle = lifecycle;
+            let claimed = inner.claim_recovered_blocking();
             for job_id in claimed {
                 if inner.shutdown_requested.load(Ordering::SeqCst)
                     || inner.shutting_down.load(Ordering::SeqCst)
@@ -1017,7 +1020,11 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
                 let spawned = inner.spawn_job(job_id);
                 debug_assert!(spawned, "recovery holds the lifecycle read gate");
             }
-        }
+            Ok(())
+        })
+        .await
+    {
+        Ok(()) => {}
         Err(error) => {
             eprintln!("HentaiPaw Downloader: could not start recovered Download Jobs: {error}");
         }

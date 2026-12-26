@@ -484,3 +484,66 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
         "a busy ending must stop after one 5 s busy timeout, not multiply it; elapsed {elapsed:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_blocked_submission_still_starts_its_committed_jobs() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let first = 9_710_030u64;
+    let second = 9_710_031u64;
+    let third = 9_710_032u64;
+    for article_id in [first, second, third] {
+        publish_article(&harness, article_id, 1);
+    }
+    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold SQLite writer lock");
+    let engine = harness.engine().clone();
+    let cancelled_input = format!(
+        "{} {}",
+        article_url(&harness, first),
+        article_url(&harness, second)
+    );
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(150),
+        engine.submit_text(&cancelled_input),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the two-Article submission must still be waiting on the external writer lock when its future is dropped"
+    );
+
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release SQLite writer lock");
+    drop(blocker);
+    let third_submission = submit(&harness, &article_url(&harness, third)).await;
+    assert_eq!(third_submission.added.len(), 1);
+    assert_eq!(third_submission.added[0].article_id, third);
+
+    let final_snapshot = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_until_all_terminal(&engine, 3, "all three jobs after the cancelled submission"),
+    )
+    .await
+    .expect("a cancelled submission stranded its committed jobs; all jobs did not finish");
+    assert!(
+        final_snapshot
+            .jobs
+            .iter()
+            .all(|job| job.status == JobStatus::Completed),
+        "{:?}",
+        final_snapshot.jobs
+    );
+    assert_eq!(
+        final_snapshot
+            .jobs
+            .iter()
+            .map(|job| job.article_id)
+            .collect::<Vec<_>>(),
+        vec![first, second, third]
+    );
+    harness.close().await;
+}
