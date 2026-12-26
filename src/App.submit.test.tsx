@@ -152,7 +152,7 @@ describe('submitting text', () => {
     const list = screen.getByLabelText('다운로드 작업 영역')
 
     list.scrollTop = 300
-    await settle(() => backend.updateJob('job-2', { status: 'resolving' }))
+    await settle(() => backend.updateJob('job-2', { status: 'downloading' }))
     expect(list.scrollTop).toBe(300)
 
     await user.paste(`${origin}/articles/12`)
@@ -206,6 +206,7 @@ describe('submitting text', () => {
     const list = screen.getByLabelText('다운로드 작업 영역')
     list.scrollTop = 300
     const typed = lines.join('\n')
+    const { revision } = backend.snapshot()
 
     await user.paste(typed)
     await user.keyboard('{Enter}')
@@ -221,7 +222,9 @@ describe('submitting text', () => {
       screen.getByRole('button', { name: '결과 닫기' }),
     )
     expect(urlInput()).toHaveValue(keeps ? typed : cleared)
-    expect(list.scrollTop).toBe(says.includes('추가했습니다') ? 0 : 300)
+    const adds = says.includes('추가했습니다')
+    expect(list.scrollTop).toBe(adds ? 0 : 300)
+    expect(backend.snapshot().revision).toBe(adds ? revision + 1 : revision)
   })
 
   describe('a visible summary', () => {

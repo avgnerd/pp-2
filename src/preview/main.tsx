@@ -187,7 +187,7 @@ function step(backend: MemoryBackend, job: DownloadJob) {
     backend.updateJob(job.id, {
       status: 'downloading',
       metadata: metadata({ title: `Placeholder Title ${job.articleId}` }),
-      outputFolder: `C:\\Downloads\\${job.articleId}`,
+      progress: { completed: 0, total },
     })
   } else {
     backend.updateJob(job.id, {
