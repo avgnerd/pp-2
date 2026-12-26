@@ -1,15 +1,30 @@
+//! URL intake.
+//!
+//! Entities are decoded once (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and
+//! numeric 34/38/39/60/62, leading zeros allowed). Chunks split at Unicode
+//! whitespace/control characters, `<`, `>`, a backtick, `|`, `^` and `\`;
+//! nothing reaches across a chunk.
+//!
+//! A URL has an **extent** and, on-site only, a **content**:
+//!
+//! * **Extent** — how far the URL reaches; everything inside is consumed and no other URL starts there.
+//!   * Before a query: runs through Korean and balanced brackets; ends at an unmatched closing bracket, a quote, or before a new scheme directly after a path-illegal character (non-ASCII, bracket, quote, `,`, `;`).
+//!   * `?` opens at once when the URL so far is all legal URL characters; after prose only when `=` follows before the next scheme. A `?` that does not open ends the extent.
+//!   * Without a scheme: text opens a query at once when all legal URL characters with `/`; otherwise only when `=` follows before the next scheme and it has `/` or a `.` between two ASCII letters/digits. Colon or ellipsis alone is not enough.
+//!   * While a query is open, schemes do not start URLs. It ends only at the chunk end, `,`/`;` directly before a scheme, an unmatched closing bracket, or a quote: a quote directly after `=` is a quoted value up to its matching quote; any other `"` ends the URL; any other `'` belongs unless the URL was opened by `'`. On-site, non-ASCII ends inside the value of a whole key exactly `articleId`, `page` or `type`.
+//!   * Fragments (`#`) share query boundary handling but carry no keys.
+//! * **Content** — the on-site URL parsed: read the path from the authority end to the first path-illegal character; if that happens before the query, drop the query. Trim trailing punctuation and the matched emphasis run; keep the credentials rule and Listing identifier requirement.
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// Largest integer that is exactly representable as a JavaScript number.
+/// JavaScript's largest safe integer (`Number.MAX_SAFE_INTEGER`): every integer
+/// in `[-(2^53 - 1), 2^53 - 1]` is exactly and uniquely represented as a JS
+/// number. Larger integers can still be represented exactly, but are not safe.
 pub(crate) const MAX_ARTICLE_ID: u64 = 9_007_199_254_740_991;
-
-/// A control byte used to mark an HTML `&quot;` entity: unlike a raw `"`, an
-/// entity always ends a URL (even directly after `=` in a foreign query).
-const QUOTE_ENTITY_BOUNDARY: char = '\u{1f}';
 
 /// A supported **Listing** view on the configured site origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,202 +58,41 @@ pub(crate) struct Intake {
 
 pub(crate) fn extract_intake(input: &str, site_base_url: &Url) -> Intake {
     let decoded = decode_html_entities(input);
-    let text: &str = &decoded;
-    let bytes = text.as_bytes();
-    let mut articles = Vec::new();
-    let mut listings = Vec::new();
+    let mut intake = Intake {
+        articles: Vec::new(),
+        listings: Vec::new(),
+    };
     let mut seen_listings = HashSet::new();
-    let mut cursor = 0;
-    let mut fed = 0;
-    let mut token = TokenContext::default();
-
-    while cursor < bytes.len() {
-        let Some(start) = find_next_scheme(bytes, cursor) else {
-            break;
-        };
-        token.advance(text, bytes, fed, start);
-        fed = start;
-        if !is_plausible_start(bytes, start, &token) {
-            cursor = start + 1;
-            continue;
-        }
-        let opener = emphasis_run_before(bytes, start);
-        let scan = scan_candidate(text, bytes, start, site_base_url);
-        let trimmed_end = trim_candidate_end(bytes, start, scan.end, opener);
-        if scan.on_site && !scan.has_credentials && trimmed_end > start {
-            if let Ok(url) = Url::parse(&text[start..trimmed_end]) {
-                if url.origin() == site_base_url.origin()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                {
-                    match classify_url(&url) {
-                        Some(ClassifiedUrl::Article(article_id)) => articles.push(article_id),
-                        Some(ClassifiedUrl::Listing(listing)) => {
-                            if seen_listings.insert(listing.url.clone()) {
-                                listings.push(listing);
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            }
-        }
-        cursor = scan.end.max(start + 1);
-        // The candidate was consumed to its end (or rejected as an unusable
-        // URL), so text from before it must not make a later scheme look like
-        // part of the same schemeless outer query.
-        token.reset();
-        fed = cursor;
+    for chunk in decoded
+        .split(is_chunk_boundary)
+        .filter(|chunk| !chunk.is_empty())
+    {
+        scan_chunk(chunk, site_base_url, &mut intake, &mut seen_listings);
     }
-
-    Intake { articles, listings }
+    intake
 }
 
-/// Finds the next `http://` or `https://` occurrence, case-insensitively.
-fn find_next_scheme(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut index = from;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if (byte == b'h' || byte == b'H') && starts_with_scheme(&bytes[index..]) {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
+fn is_chunk_boundary(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_control()
+        || matches!(character, '<' | '>' | '`' | '|' | '^' | '\\')
 }
 
-fn scheme_length(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
-        Some(8)
-    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
-        Some(7)
-    } else {
-        None
-    }
+/// Characters that may appear unescaped in a URL.
+fn is_legal_url_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(character)
 }
 
-fn starts_with_scheme(bytes: &[u8]) -> bool {
-    scheme_length(bytes).is_some()
+/// Characters that may stand unescaped in a path. Non-ASCII text, quotes,
+/// brackets, `,`, `;` and the query/fragment delimiters stop the content path.
+fn is_path_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || "-._~:/@!$&*+=%".contains(character)
 }
 
-/// Forward-only token state recorded as the scan passes over the text.
-///
-/// The previous implementation looked back up to 512 bytes for a token
-/// boundary, which could split a multi-byte character and could forget an
-/// outer query longer than that window. Recording the boundary and query
-/// state while scanning forward handles any length in linear time and never
-/// slices back into a character.
-#[derive(Default)]
-struct TokenContext {
-    /// Whether the current token has seen a URL-like character (`.`, `/`, `:`).
-    saw_url_char: bool,
-    /// Whether the most recent `?` in the current token had a URL-like prefix.
-    inside_outer_query: bool,
-}
-
-impl TokenContext {
-    fn reset(&mut self) {
-        self.saw_url_char = false;
-        self.inside_outer_query = false;
-    }
-
-    /// Advances token state over `text[from..to]`; both indices must be UTF-8
-    /// character boundaries and only move forward.
-    fn advance(&mut self, text: &str, bytes: &[u8], from: usize, to: usize) {
-        let mut index = from;
-        while index < to {
-            let byte = bytes[index];
-            if byte >= 0x80 {
-                let character = text[index..]
-                    .chars()
-                    .next()
-                    .expect("forward scan indices are UTF-8 boundaries");
-                index += character.len_utf8();
-                if character.is_whitespace() {
-                    self.reset();
-                }
-                continue;
-            }
-            if is_token_boundary_byte(byte) {
-                self.reset();
-                index += 1;
-                continue;
-            }
-            if matches!(byte, b',' | b';') && starts_with_scheme(&bytes[index + 1..]) {
-                self.reset();
-                index += 1;
-                continue;
-            }
-            match byte {
-                b'?' => self.inside_outer_query = self.saw_url_char,
-                b'.' | b'/' | b':' => self.saw_url_char = true,
-                _ => {}
-            }
-            index += 1;
-        }
-    }
-
-    fn is_inside_outer_query(&self) -> bool {
-        self.inside_outer_query
-    }
-}
-
-fn is_token_boundary_byte(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || byte < 0x20
-        || byte == 0x7f
-        || matches!(
-            byte,
-            b'<' | b'>'
-                | b'"'
-                | b'\''
-                | b'`'
-                | b'('
-                | b'['
-                | b'{'
-                | b')'
-                | b']'
-                | b'}'
-                | b'|'
-                | b'\\'
-                | b'^'
-        )
-}
-
-/// Rejects a scheme that is only part of a longer word, or a site URL embedded
-/// in a schemeless outer query such as `evil.test/?next=https://...`.
-fn is_plausible_start(bytes: &[u8], start: usize, token: &TokenContext) -> bool {
-    if start == 0 {
-        return true;
-    }
-    let previous = bytes[start - 1];
-    if previous.is_ascii_alphanumeric() || matches!(previous, b'+' | b'-') {
-        return false;
-    }
-    !token.is_inside_outer_query()
-}
-
-/// Returns the contiguous emphasis run (`_`, `*`, `~`) directly before the
-/// scheme. A matching run at the candidate's end is trimmed later.
-fn emphasis_run_before(bytes: &[u8], start: usize) -> &[u8] {
-    let mut run_start = start;
-    while run_start > 0 && matches!(bytes[run_start - 1], b'_' | b'*' | b'~') {
-        run_start -= 1;
-    }
-    &bytes[run_start..start]
-}
-
-struct CandidateScan {
-    end: usize,
-    on_site: bool,
-    has_credentials: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Region {
-    Path,
-    Query,
-    Fragment,
+fn has_dot_between_alnum(text: &str) -> bool {
+    text.as_bytes().windows(3).any(|window| {
+        window[1] == b'.' && window[0].is_ascii_alphanumeric() && window[2].is_ascii_alphanumeric()
+    })
 }
 
 #[derive(Default)]
@@ -249,389 +103,457 @@ struct BracketDepths {
 }
 
 impl BracketDepths {
-    fn open(&mut self, byte: u8) {
-        match byte {
-            b'(' => self.parens += 1,
-            b'[' => self.brackets += 1,
-            b'{' => self.braces += 1,
+    fn open(&mut self, bracket: char) {
+        match bracket {
+            '(' => self.parens += 1,
+            '[' => self.brackets += 1,
+            '{' => self.braces += 1,
             _ => {}
         }
     }
 
-    fn close(&mut self, byte: u8) -> bool {
-        match byte {
-            b')' if self.parens > 0 => {
-                self.parens -= 1;
-                true
-            }
-            b']' if self.brackets > 0 => {
-                self.brackets -= 1;
-                true
-            }
-            b'}' if self.braces > 0 => {
-                self.braces -= 1;
-                true
-            }
-            _ => false,
+    fn close(&mut self, bracket: char) -> bool {
+        let depth = match bracket {
+            ')' => &mut self.parens,
+            ']' => &mut self.brackets,
+            '}' => &mut self.braces,
+            _ => return false,
+        };
+        if *depth == 0 {
+            return false;
         }
+        *depth -= 1;
+        true
     }
 }
 
-/// Tracks whether the current query value belongs to `articleId`, `page` or
-/// `type` for an on-site URL. Only those values end at non-ASCII text.
-struct QueryTracker {
+fn bracket_step(depths: &mut BracketDepths, character: char) -> Option<bool> {
+    match character {
+        '(' | '[' | '{' => {
+            depths.open(character);
+            Some(true)
+        }
+        ')' | ']' | '}' => Some(depths.close(character)),
+        _ => None,
+    }
+}
+
+fn separator_before_scheme(bytes: &[u8], index: usize) -> bool {
+    matches!(bytes[index], b',' | b';') && starts_with_scheme(&bytes[index + 1..])
+}
+
+/// Positions needed for the "before the next scheme" lookaheads in rules 4/5.
+struct ChunkHints {
+    schemes: Vec<usize>,
+    equals: Vec<usize>,
+}
+
+impl ChunkHints {
+    fn new(chunk: &str) -> Self {
+        let bytes = chunk.as_bytes();
+        let schemes = (0..bytes.len())
+            .filter(|&index| {
+                matches!(bytes[index], b'h' | b'H') && starts_with_scheme(&bytes[index..])
+            })
+            .collect();
+        let equals = (0..bytes.len())
+            .filter(|&index| bytes[index] == b'=')
+            .collect();
+        Self { schemes, equals }
+    }
+
+    fn has_equals_before_next_scheme(&self, question: usize, chunk_len: usize) -> bool {
+        let next = self.schemes.partition_point(|&scheme| scheme <= question);
+        let next_scheme = self.schemes.get(next).copied().unwrap_or(chunk_len);
+        let equals = self.equals.partition_point(|&equals| equals <= question);
+        self.equals
+            .get(equals)
+            .is_some_and(|&equals| equals < next_scheme)
+    }
+}
+
+/// Rule 4: `?` opens at once when the URL so far is all legal URL characters;
+/// after prose it opens only when `=` follows before the next scheme.
+fn url_query_opens(chunk: &str, hints: &ChunkHints, url_start: usize, question: usize) -> bool {
+    if chunk[url_start..question].chars().all(is_legal_url_char) {
+        return true;
+    }
+    hints.has_equals_before_next_scheme(question, chunk.len())
+}
+
+/// Rule 5: text without a scheme opens a query at once when it is all legal URL
+/// characters containing `/`, otherwise only with a following `=` plus a
+/// qualifying dot or `/`.
+fn schemeless_query_opens(
+    chunk: &str,
+    hints: &ChunkHints,
+    prefix_start: usize,
+    question: usize,
+) -> bool {
+    let before = &chunk[prefix_start..question];
+    if before.chars().all(is_legal_url_char) && before.contains('/') {
+        return true;
+    }
+    if !before.contains('/') && !has_dot_between_alnum(before) {
+        return false;
+    }
+    hints.has_equals_before_next_scheme(question, chunk.len())
+}
+
+struct Extent {
+    end: usize,
+    path_start: usize,
     on_site: bool,
-    key: [u8; 9],
-    key_len: usize,
+    has_credentials: bool,
+    query_start: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailKind {
+    Query,
+    Fragment,
+    Schemeless,
+}
+
+/// Shared scanner for query, fragment and scheme-less query tails: separators
+/// before a scheme, brackets and quotes follow one implementation.
+struct Tail<'a> {
+    text: &'a str,
+    opened_by_single_quote: bool,
+    kind: TailKind,
+    on_site: bool,
+    key_start: usize,
     in_value: bool,
     special_value: bool,
 }
 
-impl QueryTracker {
-    fn new(on_site: bool) -> Self {
+impl<'a> Tail<'a> {
+    fn query(text: &'a str, opened_by_single_quote: bool, on_site: bool, key_start: usize) -> Self {
         Self {
+            text,
+            opened_by_single_quote,
+            kind: TailKind::Query,
             on_site,
-            key: [0; 9],
-            key_len: 0,
+            key_start,
             in_value: false,
             special_value: false,
         }
     }
 
-    fn note_ampersand(&mut self) {
-        self.key_len = 0;
-        self.in_value = false;
-        self.special_value = false;
-    }
-
-    fn note_equals(&mut self) {
-        if !self.in_value {
-            self.in_value = true;
-            let key = &self.key[..self.key_len.min(self.key.len())];
-            self.special_value =
-                self.on_site && (key == b"articleId" || key == b"page" || key == b"type");
+    fn fragment(text: &'a str, opened_by_single_quote: bool) -> Self {
+        Self {
+            kind: TailKind::Fragment,
+            ..Self::query(text, opened_by_single_quote, false, 0)
         }
     }
 
-    fn note_key_byte(&mut self, byte: u8) {
-        if self.in_value {
-            return;
-        }
-        if self.key_len < self.key.len() {
-            self.key[self.key_len] = byte;
-            self.key_len += 1;
-        } else {
-            self.key_len = self.key.len() + 1;
+    fn schemeless(text: &'a str) -> Self {
+        Self {
+            kind: TailKind::Schemeless,
+            ..Self::query(text, false, false, 0)
         }
     }
 
-    fn non_ascii_ends(&self) -> bool {
-        self.on_site && self.in_value && self.special_value
+    fn scan(mut self, depths: &mut BracketDepths, mut index: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        while index < bytes.len() {
+            let character = self.text[index..]
+                .chars()
+                .next()
+                .expect("tail cursor is a character boundary");
+
+            if separator_before_scheme(bytes, index) {
+                return index;
+            }
+            if let Some(matched) = bracket_step(depths, character) {
+                if !matched {
+                    return index;
+                }
+                index += 1;
+                continue;
+            }
+            if matches!(character, '"' | '\'') {
+                if index > 0 && bytes[index - 1] == b'=' {
+                    let stop = self.kind == TailKind::Query
+                        && self.on_site
+                        && self.in_value
+                        && self.special_value;
+                    let (end, ended) = quoted_end(self.text, character, index + 1, stop);
+                    if ended {
+                        return end;
+                    }
+                    index = end;
+                    continue;
+                }
+                if character == '"' || self.opened_by_single_quote {
+                    return index;
+                }
+                index += 1;
+                continue;
+            }
+            if character == '#' && self.kind != TailKind::Schemeless {
+                self.kind = TailKind::Fragment;
+                index += 1;
+                continue;
+            }
+            if self.kind == TailKind::Query {
+                if character == '&' {
+                    self.key_start = index + 1;
+                    self.in_value = false;
+                    self.special_value = false;
+                } else if character == '=' && !self.in_value {
+                    self.in_value = true;
+                    self.special_value = self.on_site
+                        && matches!(
+                            &self.text[self.key_start..index],
+                            "articleId" | "page" | "type"
+                        );
+                } else if !character.is_ascii() && self.in_value && self.special_value {
+                    return index;
+                }
+            }
+            index += character.len_utf8();
+        }
+        bytes.len()
     }
 }
 
-/// Scans the authority first, stopping at the same boundary characters as the
-/// candidate scan. This keeps hostile inputs such as repeated `https://[ `
-/// linear instead of scanning to the end of the input for every candidate.
-fn scan_authority_end(text: &str, bytes: &[u8], start: usize) -> usize {
-    let mut index = start;
-    let mut depths = BracketDepths::default();
+/// Returns the index after a matching quote (or the chunk end when unclosed)
+/// and whether the on-site special-value exception stopped earlier at a
+/// non-ASCII character.
+fn quoted_end(
+    text: &str,
+    quote: char,
+    after_open: usize,
+    stop_at_non_ascii: bool,
+) -> (usize, bool) {
+    let mut index = after_open;
+    while index < text.len() {
+        let character = text[index..]
+            .chars()
+            .next()
+            .expect("quoted value cursor is a character boundary");
+        if character == quote {
+            return (index + 1, false);
+        }
+        if stop_at_non_ascii && !character.is_ascii() {
+            return (index, true);
+        }
+        index += character.len_utf8();
+    }
+    (text.len(), false)
+}
+
+fn can_start_url(chunk: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let previous = chunk[..start]
+        .chars()
+        .next_back()
+        .expect("a scheme start is a non-empty prefix boundary");
+    !(previous.is_ascii_alphanumeric() || matches!(previous, '+' | '-'))
+}
+
+fn scan_chunk(
+    chunk: &str,
+    site_base_url: &Url,
+    intake: &mut Intake,
+    seen_listings: &mut HashSet<String>,
+) {
+    let bytes = chunk.as_bytes();
+    let hints = ChunkHints::new(chunk);
+    let mut index = 0;
+    let mut prefix_start = 0;
+
     while index < bytes.len() {
-        let byte = bytes[index];
-        if byte >= 0x80 {
-            let character = text[index..].chars().next().expect("valid UTF-8");
-            if character.is_whitespace() {
-                break;
+        let character = chunk[index..]
+            .chars()
+            .next()
+            .expect("chunk cursor is a character boundary");
+
+        if character == '?' {
+            if schemeless_query_opens(chunk, &hints, prefix_start, index) {
+                index = Tail::schemeless(chunk).scan(&mut BracketDepths::default(), index + 1);
+                prefix_start = index;
+                continue;
             }
-            index += character.len_utf8();
+            index += 1;
             continue;
         }
-        if matches!(byte, b'/' | b'?' | b'#')
-            || byte.is_ascii_whitespace()
-            || byte < 0x20
-            || byte == 0x7f
-        {
-            break;
-        }
-        if matches!(byte, b'<' | b'>' | b'"' | b'`' | b'|' | b'^' | b'\\') {
-            break;
-        }
-        if matches!(byte, b',' | b';') && starts_with_scheme(&bytes[index + 1..]) {
-            break;
-        }
-        match byte {
-            b'(' | b'[' | b'{' => {
-                depths.open(byte);
-                index += 1;
+
+        if starts_with_scheme(&bytes[index..]) && can_start_url(chunk, index) {
+            let extent = scan_extent(chunk, &hints, index, site_base_url);
+            if extent.on_site && !extent.has_credentials {
+                let opener = emphasis_run_before(bytes, index);
+                let classified = content_end(chunk, index, &extent, opener)
+                    .and_then(|end| Url::parse(&chunk[index..end]).ok())
+                    .filter(|url| {
+                        url.origin() == site_base_url.origin()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
+                    .and_then(|url| classify_url(&url));
+                match classified {
+                    Some(ClassifiedUrl::Article(article_id)) => intake.articles.push(article_id),
+                    Some(ClassifiedUrl::Listing(listing)) => {
+                        if seen_listings.insert(listing.url.clone()) {
+                            intake.listings.push(listing);
+                        }
+                    }
+                    None => {}
+                }
             }
-            b')' | b']' | b'}' => {
-                if depths.close(byte) {
-                    index += 1;
-                } else {
+            index = extent.end.max(index + 1);
+            prefix_start = index;
+            continue;
+        }
+
+        index += character.len_utf8();
+    }
+}
+
+fn scan_extent(chunk: &str, hints: &ChunkHints, start: usize, site_base_url: &Url) -> Extent {
+    let bytes = chunk.as_bytes();
+    let scheme_len = scheme_length(&bytes[start..]).expect("candidate starts with a scheme");
+    let mut path_start = start + scheme_len;
+    while path_start < bytes.len() && !matches!(bytes[path_start], b'/' | b'?' | b'#') {
+        path_start += 1;
+    }
+    let authority = &chunk[start..path_start];
+    let has_credentials = authority.contains('@');
+    let on_site = Url::parse(&format!("{authority}/"))
+        .is_ok_and(|url| url.origin() == site_base_url.origin());
+
+    let opened_by_single_quote = start > 0 && bytes[start - 1] == b'\'';
+    let mut depths = BracketDepths::default();
+    let mut query_start = None;
+    let mut index = start + scheme_len;
+
+    while index < bytes.len() {
+        let character = chunk[index..]
+            .chars()
+            .next()
+            .expect("extent cursor is a character boundary");
+
+        if separator_before_scheme(bytes, index) {
+            break;
+        }
+        match character {
+            '?' if url_query_opens(chunk, hints, start, index) => {
+                query_start = Some(index);
+                index = Tail::query(chunk, opened_by_single_quote, on_site, index + 1)
+                    .scan(&mut depths, index + 1);
+                break;
+            }
+            '?' => break,
+            '#' => {
+                index = Tail::fragment(chunk, opened_by_single_quote).scan(&mut depths, index + 1);
+                break;
+            }
+            '(' | '[' | '{' | ')' | ']' | '}' => {
+                if bracket_step(&mut depths, character) == Some(false) {
+                    break;
+                }
+                index += 1;
+                if starts_with_scheme(&bytes[index..]) {
                     break;
                 }
             }
-            _ => index += 1,
-        }
-    }
-    index
-}
-
-fn authority_origin_is_site(
-    text: &str,
-    candidate_start: usize,
-    authority_end: usize,
-    site_base_url: &Url,
-) -> bool {
-    let authority = &text[candidate_start..authority_end];
-    let Some(scheme_len) = scheme_length(authority.as_bytes()) else {
-        return false;
-    };
-    let scheme = &authority[..scheme_len - 3];
-    if !scheme.eq_ignore_ascii_case(site_base_url.scheme()) {
-        return false;
-    }
-    let host_port = &authority[scheme_len..];
-    if host_port.starts_with('[') && !host_port.contains(']') {
-        return false;
-    }
-    if !host_port.is_empty()
-        && !host_port.contains('@')
-        && host_port.is_ascii()
-        && !host_port.starts_with('[')
-    {
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((host, port)) if !host.contains(':') => (host, Some(port)),
-            Some(_) => return false,
-            None => (host_port, None),
-        };
-        let port_matches = match port {
-            Some("") => false,
-            Some(port) => port
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| port.parse::<u16>().ok())
-                .flatten()
-                .is_some_and(|port| Some(port) == site_base_url.port_or_known_default()),
-            None => default_port(scheme) == site_base_url.port_or_known_default(),
-        };
-        if !port_matches || host.is_empty() {
-            return false;
-        }
-        return site_base_url
-            .host_str()
-            .is_some_and(|base_host| host.eq_ignore_ascii_case(base_host));
-    }
-
-    let mut authority_url = String::with_capacity(authority_end - candidate_start + 1);
-    authority_url.push_str(&text[candidate_start..authority_end]);
-    authority_url.push('/');
-    Url::parse(&authority_url)
-        .map(|url| url.origin() == site_base_url.origin())
-        .unwrap_or(false)
-}
-
-fn default_port(scheme: &str) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case("http") {
-        Some(80)
-    } else if scheme.eq_ignore_ascii_case("https") {
-        Some(443)
-    } else {
-        None
-    }
-}
-
-/// Scans one URL candidate in a single forward pass. The same boundary rules
-/// apply whether or not the URL is on the configured origin; only the query
-/// special-value and foreign-quote exceptions depend on the origin.
-fn scan_candidate(text: &str, bytes: &[u8], start: usize, site_base_url: &Url) -> CandidateScan {
-    let scheme_len = scheme_length(&bytes[start..]).expect("candidate starts with a scheme");
-    let authority_start = start + scheme_len;
-    let authority_end = scan_authority_end(text, bytes, authority_start);
-    let authority = &text[authority_start..authority_end];
-    let has_credentials = authority.contains('@');
-    let on_site = authority_origin_is_site(text, start, authority_end, site_base_url);
-    let opened_by_single_quote = start > 0 && bytes[start - 1] == b'\'';
-
-    let mut index = authority_end;
-    let mut region = Region::Path;
-    let mut depths = BracketDepths::default();
-    let mut query = QueryTracker::new(on_site);
-    match bytes.get(index).copied() {
-        None => {
-            return CandidateScan {
-                end: index,
-                on_site,
-                has_credentials,
-            };
-        }
-        Some(b'/') => index += 1,
-        Some(b'?') => {
-            region = Region::Query;
-            index += 1;
-        }
-        Some(b'#') => {
-            region = Region::Fragment;
-            index += 1;
-        }
-        Some(_) => {
-            return CandidateScan {
-                end: index,
-                on_site,
-                has_credentials,
-            };
-        }
-    }
-
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte >= 0x80 {
-            let character = text[index..].chars().next().expect("valid UTF-8");
-            if character.is_whitespace() {
-                break;
+            '"' | '\'' => break,
+            _ => {
+                index += character.len_utf8();
+                if !is_path_char(character) && starts_with_scheme(&bytes[index..]) {
+                    break;
+                }
             }
-            match region {
-                Region::Path => break,
-                Region::Query => {
-                    if query.non_ascii_ends() {
-                        break;
-                    }
-                }
-                Region::Fragment => {}
-            }
-            index += character.len_utf8();
-            continue;
-        }
-        if byte.is_ascii_whitespace() || byte < 0x20 || byte == 0x7f {
-            break;
-        }
-        if matches!(byte, b'<' | b'>' | b'`' | b'|' | b'^' | b'\\') {
-            break;
-        }
-        if matches!(byte, b',' | b';') && starts_with_scheme(&bytes[index + 1..]) {
-            break;
-        }
-        match region {
-            Region::Path => match byte {
-                b'?' => {
-                    region = Region::Query;
-                    query = QueryTracker::new(on_site);
-                    index += 1;
-                }
-                b'#' => {
-                    region = Region::Fragment;
-                    index += 1;
-                }
-                b'(' | b')' | b'[' | b']' | b'{' | b'}' => break,
-                b'\'' | b'"' => break,
-                _ => index += 1,
-            },
-            Region::Query => match byte {
-                b'#' => {
-                    region = Region::Fragment;
-                    index += 1;
-                }
-                b'"' => {
-                    // A double quote directly after `=` in a foreign URL's query
-                    // is part of the value, so the embedded URL stays consumed.
-                    if !on_site && index > 0 && bytes[index - 1] == b'=' {
-                        index += 1;
-                    } else {
-                        break;
-                    }
-                }
-                b'\'' => {
-                    if opened_by_single_quote {
-                        break;
-                    }
-                    query.note_key_byte(byte);
-                    index += 1;
-                }
-                b'(' | b'[' | b'{' => {
-                    depths.open(byte);
-                    index += 1;
-                }
-                b')' | b']' | b'}' => {
-                    if depths.close(byte) {
-                        index += 1;
-                    } else {
-                        break;
-                    }
-                }
-                b'&' => {
-                    query.note_ampersand();
-                    index += 1;
-                }
-                b'=' => {
-                    query.note_equals();
-                    index += 1;
-                }
-                _ => {
-                    query.note_key_byte(byte);
-                    index += 1;
-                }
-            },
-            Region::Fragment => match byte {
-                b'"' => break,
-                b'\'' => {
-                    if opened_by_single_quote {
-                        break;
-                    }
-                    index += 1;
-                }
-                b'(' | b'[' | b'{' => {
-                    depths.open(byte);
-                    index += 1;
-                }
-                b')' | b']' | b'}' => {
-                    if depths.close(byte) {
-                        index += 1;
-                    } else {
-                        break;
-                    }
-                }
-                _ => index += 1,
-            },
         }
     }
 
-    CandidateScan {
+    Extent {
         end: index,
+        path_start,
         on_site,
         has_credentials,
+        query_start,
     }
 }
 
-/// Restores HTML ampersands and turns the boundary entities `&lt;`, `&gt;` and
-/// `&quot;` into their boundary characters (an entity-quote uses a control byte
-/// so it always ends a URL, even where a raw `"` has the foreign-query exception).
+/// Content: scan the path from the authority end to its first non-path
+/// character. If that happens before the query, the query is dropped; otherwise
+/// a legal path includes the query (and any fragment) in the parsed content.
+fn content_end(chunk: &str, start: usize, extent: &Extent, opener: &[u8]) -> Option<usize> {
+    let path_limit = extent.query_start.unwrap_or(extent.end);
+    if extent.path_start > path_limit {
+        return None;
+    }
+    let content_limit = chunk[extent.path_start..path_limit]
+        .char_indices()
+        .find(|&(_, character)| !is_path_char(character))
+        .map_or(extent.end, |(offset, _)| extent.path_start + offset);
+    let end = trim_candidate_end(chunk.as_bytes(), start, content_limit, opener);
+    (end > start).then_some(end)
+}
+
+/// Returns the contiguous emphasis run (`_`, `*`, `~`) directly before the
+/// scheme. A matching run at the content's end is trimmed later.
+fn emphasis_run_before(bytes: &[u8], start: usize) -> &[u8] {
+    let mut run_start = start;
+    while run_start > 0 && matches!(bytes[run_start - 1], b'_' | b'*' | b'~') {
+        run_start -= 1;
+    }
+    &bytes[run_start..start]
+}
+
+fn scheme_length(bytes: &[u8]) -> Option<usize> {
+    (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        .then_some(8)
+        .or_else(|| (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://")).then_some(7))
+}
+
+fn starts_with_scheme(bytes: &[u8]) -> bool {
+    scheme_length(bytes).is_some()
+}
+
+/// Drops sentence punctuation that trails a URL and a matched emphasis run.
+/// A trailing `_` or `~` without an opener stays part of the URL.
+fn trim_candidate_end(bytes: &[u8], start: usize, mut end: usize, opener: &[u8]) -> usize {
+    loop {
+        let before = end;
+        while end > start && b".,;:!?*".contains(&bytes[end - 1]) {
+            end -= 1;
+        }
+        if !opener.is_empty()
+            && end >= start + opener.len()
+            && bytes[end - opener.len()..end] == *opener
+        {
+            end -= opener.len();
+        }
+        if end == before {
+            break;
+        }
+    }
+    end
+}
+
+/// Restores HTML entities that matter to URL boundaries: `&amp;`, `&lt;`,
+/// `&gt;`, `&quot;`, `&apos;`, and numeric 34, 38, 39, 60, 62 (decimal or hex,
+/// with any number of leading zeros). Unknown entities stay literal.
 fn decode_html_entities(input: &str) -> Cow<'_, str> {
     if !input.contains('&') {
         return Cow::Borrowed(input);
     }
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'&' {
-            let start = index;
-            while index < bytes.len() && bytes[index] != b'&' {
-                index += 1;
-            }
-            output.push_str(&input[start..index]);
-            continue;
-        }
-        match decode_entity_at(bytes, index) {
-            Some((length, character)) => {
-                output.push(character);
-                index += length;
-            }
-            None => {
-                output.push('&');
-                index += 1;
-            }
+    let mut copied = 0;
+    for (index, _) in input.match_indices('&') {
+        if let Some((length, character)) = decode_entity_at(bytes, index) {
+            output.push_str(&input[copied..index]);
+            output.push(character);
+            copied = index + length;
         }
     }
+    output.push_str(&input[copied..]);
     Cow::Owned(output)
 }
 
@@ -641,71 +563,51 @@ fn decode_entity_at(bytes: &[u8], start: usize) -> Option<(usize, char)> {
         (b"&amp;".as_slice(), '&'),
         (b"&lt;".as_slice(), '<'),
         (b"&gt;".as_slice(), '>'),
-        (b"&quot;".as_slice(), QUOTE_ENTITY_BOUNDARY),
+        (b"&quot;".as_slice(), '"'),
+        (b"&apos;".as_slice(), '\''),
     ] {
         if rest.len() >= entity.len() && rest[..entity.len()].eq_ignore_ascii_case(entity) {
             return Some((entity.len(), decoded));
         }
     }
-    if rest.len() >= 3 && rest[0] == b'&' && rest[1] == b'#' {
-        let mut cursor = 2;
-        let hex = cursor < rest.len() && matches!(rest[cursor], b'x' | b'X');
-        if hex {
-            cursor += 1;
-        }
-        let digits_start = cursor;
-        while cursor < rest.len()
-            && cursor - digits_start < 8
-            && if hex {
-                rest[cursor].is_ascii_hexdigit()
-            } else {
-                rest[cursor].is_ascii_digit()
-            }
-        {
-            cursor += 1;
-        }
-        if cursor > digits_start && cursor < rest.len() && rest[cursor] == b';' {
-            let digits = std::str::from_utf8(&rest[digits_start..cursor]).ok()?;
-            let code = u32::from_str_radix(digits, if hex { 16 } else { 10 }).ok()?;
-            let decoded = match code {
-                38 => Some('&'),
-                60 => Some('<'),
-                62 => Some('>'),
-                34 => Some(QUOTE_ENTITY_BOUNDARY),
-                _ => None,
-            };
-            if let Some(decoded) = decoded {
-                return Some((cursor + 1, decoded));
-            }
-        }
+    if !rest.starts_with(b"&#") {
+        return None;
     }
-    None
+    let (radix, digits_start) = if matches!(rest.get(2).copied(), Some(b'x' | b'X')) {
+        (16, 3)
+    } else {
+        (10, 2)
+    };
+    let end = rest[digits_start..]
+        .iter()
+        .position(|&byte| {
+            if radix == 16 {
+                !byte.is_ascii_hexdigit()
+            } else {
+                !byte.is_ascii_digit()
+            }
+        })
+        .map_or(rest.len(), |offset| digits_start + offset);
+    if end == digits_start || rest.get(end) != Some(&b';') {
+        return None;
+    }
+    let code = parse_entity_code(&rest[digits_start..end], radix)?;
+    let decoded = [(34, '"'), (38, '&'), (39, '\''), (60, '<'), (62, '>')]
+        .into_iter()
+        .find_map(|(code_value, character)| (code_value == code).then_some(character))?;
+    Some((end + 1, decoded))
 }
 
-/// Drops sentence punctuation that trails a URL and a matched emphasis run.
-/// A trailing `_` or `~` without an opener stays part of the URL.
-fn trim_candidate_end(bytes: &[u8], start: usize, mut end: usize, opener: &[u8]) -> usize {
-    loop {
-        let before = end;
-        while end > start
-            && matches!(
-                bytes[end - 1],
-                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'*'
-            )
-        {
-            end -= 1;
-        }
-        if !opener.is_empty()
-            && end >= start + opener.len()
-            && &bytes[end - opener.len()..end] == opener
-        {
-            end -= opener.len();
-        }
-        if end == before {
-            break;
-        }
-    }
-    end
+fn parse_entity_code(digits: &[u8], radix: u32) -> Option<u32> {
+    digits.iter().try_fold(0u32, |value, &digit| {
+        let digit = match digit {
+            b'0'..=b'9' => u32::from(digit - b'0'),
+            b'a'..=b'f' if radix == 16 => u32::from(digit - b'a' + 10),
+            b'A'..=b'F' if radix == 16 => u32::from(digit - b'A' + 10),
+            _ => return None,
+        };
+        value.checked_mul(radix)?.checked_add(digit)
+    })
 }
 
 fn classify_article(url: &Url) -> Option<u64> {
@@ -772,11 +674,7 @@ fn classify_listing(url: &Url) -> Option<Listing> {
 }
 
 fn listing_kind_for_path(path: &str) -> Option<ListingKind> {
-    fn has_identifier(rest: &str) -> bool {
-        rest.split('/')
-            .next()
-            .is_some_and(|segment| !segment.is_empty())
-    }
+    let has_identifier = |rest: &str| !rest.split('/').next().unwrap_or("").is_empty();
 
     if path == "/articles/search" || path == "/articles/search/" {
         return Some(ListingKind::Search);

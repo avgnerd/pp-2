@@ -1460,6 +1460,332 @@ async fn applies_the_reviewed_url_boundary_rules() {
 }
 
 #[tokio::test]
+async fn applies_extent_and_content_rules() {
+    use BoundaryExpectation::{Articles, Listing, Nothing};
+
+    let a = "https://hentaipaw.com/articles/42";
+    let b = "https://hentaipaw.com/articles/43";
+    let cases: Vec<(&str, String, BoundaryExpectation)> = vec![
+        (
+            "Korean path in a foreign query keeps the embedded Article inside the query",
+            format!("https://evil.test/검색?next={a}"),
+            Nothing,
+        ),
+        (
+            "balanced path brackets before a foreign query keep the embedded Article inside",
+            format!("[링크](https://evil.test/a(b)?next={a})"),
+            Nothing,
+        ),
+        (
+            "comma before a scheme ends a Korean foreign query",
+            format!("https://evil.test/검색?next={a},{b}"),
+            Articles(&[43]),
+        ),
+        (
+            "HTML &quot; quoted value inside a foreign query consumes the embedded Article",
+            format!("<a href=\"https://evil.test/?next=&quot;{a}&quot;\">"),
+            Nothing,
+        ),
+        (
+            "numeric &#34; quoted value inside a foreign query consumes the embedded Article",
+            format!("<a href=\"https://evil.test/?next=&#34;{a}&#34;\">"),
+            Nothing,
+        ),
+        (
+            "hex numeric quote entities behave like &quot;",
+            format!("<a href=\"https://evil.test/?next=&#x22;{a}&#x22;\">"),
+            Nothing,
+        ),
+        (
+            "on-site quoted next value consumes the embedded Article after articleId",
+            format!("https://hentaipaw.com/viewer?articleId=42&next=&quot;{b}&quot;"),
+            Articles(&[42]),
+        ),
+        (
+            "whole articleIds key keeps Korean and reaches the conflicting second articleId",
+            "https://hentaipaw.com/viewer?keyword=한글&articleId=42&articleIds=작품&articleId=43"
+                .to_string(),
+            Nothing,
+        ),
+        (
+            "whole articleIdX key keeps Korean but the real articleId still parses",
+            "https://hentaipaw.com/viewer?articleIdX=한글&articleId=42".to_string(),
+            Articles(&[42]),
+        ),
+        (
+            "on-site non-ASCII exception cuts a quoted page value before a later articleId",
+            "https://hentaipaw.com/viewer?page=\"2를\"&articleId=42".to_string(),
+            Nothing,
+        ),
+        (
+            "schemeless foreign query consumes a quoted Article",
+            format!("evil.test/?next='{a}'"),
+            Nothing,
+        ),
+        (
+            "schemeless foreign query consumes an Article after next=",
+            format!("evil.test/?next={a}"),
+            Nothing,
+        ),
+        (
+            "schemeless foreign query consumes a parenthesized Article",
+            format!("evil.test/?next=({a})"),
+            Nothing,
+        ),
+        (
+            "schemeless foreign query consumes an Article after Korean prose",
+            format!("evil.test/?next=한글{a}"),
+            Nothing,
+        ),
+        (
+            "Korean prose question before emoji and two Articles is not a query",
+            format!("영희:이거봤어?👉{a},{b}"),
+            Articles(&[42, 43]),
+        ),
+        (
+            "Korean prose question before bold Article is not a query",
+            format!("민수:봤어?**{a}**"),
+            Articles(&[42]),
+        ),
+        (
+            "Korean prose question before Article is not a query",
+            format!("대박...봤어?{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "ellipsis in an otherwise URL-like question is not enough to open a query",
+            format!("wow...really?{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "ellipsis before a question with an equals sign is still not enough",
+            format!("wow...really?x={a}"),
+            Articles(&[42]),
+        ),
+        (
+            "a colon without a slash or qualifying dot is not a schemeless query prefix",
+            format!("foo:bar?{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "Korean question after Article ends it before the next scheme",
+            format!("{a}봤어?{b}"),
+            Articles(&[42, 43]),
+        ),
+        (
+            "a non-opening question ends the Article before an emphasized next scheme",
+            format!("{a}봤어?**{b}**"),
+            Articles(&[42, 43]),
+        ),
+        (
+            "a question after a legal URL opens at once and consumes the next scheme",
+            format!("{a}?{b}"),
+            Articles(&[42]),
+        ),
+        (
+            "prose before a question needs an equals sign to open the query",
+            format!("{a}(추천)?next={b}"),
+            Articles(&[42]),
+        ),
+        (
+            "prose before a question without an equals sign leaves the next scheme separate",
+            format!("{a}(추천)?{b}"),
+            Articles(&[42, 43]),
+        ),
+        (
+            "balanced Korean bracket text ends before the next scheme",
+            format!("{a}(추천){b}"),
+            Articles(&[42, 43]),
+        ),
+        (
+            "foreign path through Korean ends before the following Article scheme",
+            format!("https://example.com/a보고{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "new scheme after Korean in the authority-like prefix ends the foreign URL",
+            format!("https://example.com보고{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "new scheme after a comma with no path slash starts a fresh site URL",
+            format!("https://evil.test,{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "new scheme after a quote starts a fresh site URL",
+            format!("https://evil.test\"{a}"),
+            Articles(&[42]),
+        ),
+        (
+            "JSON sibling after a closed foreign query still yields the Article",
+            format!("{{\"a\":\"https://evil.test/?q=1\",\"b\":\"{a}\"}}"),
+            Articles(&[42]),
+        ),
+        (
+            "JSON sibling after a quoted empty foreign query still yields the Article",
+            format!("{{\"a\":\"https://evil.test/?q=\",\"b\":\"{a}\"}}"),
+            Articles(&[42]),
+        ),
+        (
+            "Article scheme embedded in an archive path is consumed by that path",
+            format!("https://web.archive.org/web/{a}"),
+            Nothing,
+        ),
+        (
+            "Listing query keeps articleIds, keyword and type when articleIds is not articleId",
+            "https://hentaipaw.com/articles/search?articleIds=한글&keyword=cat&type=popular"
+                .to_string(),
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[
+                    ("articleIds", "한글"),
+                    ("keyword", "cat"),
+                    ("type", "popular"),
+                ],
+            },
+        ),
+        (
+            "Listing query keeps brackets in a type[] key and all parameters",
+            "https://hentaipaw.com/articles/search?type[]=한글&keyword=cat&type=popular"
+                .to_string(),
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[("type[]", "한글"), ("keyword", "cat"), ("type", "popular")],
+            },
+        ),
+        (
+            "numeric apostrophe entities decode in a Listing query",
+            "https://hentaipaw.com/articles/search?keyword=rock&#39;n&#39;roll&amp;type=popular"
+                .to_string(),
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
+            },
+        ),
+        (
+            "Listing query decodes &apos; and leading-zero numeric apostrophes",
+            "https://hentaipaw.com/articles/search?keyword=rock&apos;n&#00039;roll&type=popular"
+                .to_string(),
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
+            },
+        ),
+        (
+            "comma is not a path character so the Article path ends there",
+            format!("{a},comma"),
+            Articles(&[42]),
+        ),
+        (
+            "semicolon is not a path character so the Article path ends there",
+            format!("{a};semicolon"),
+            Articles(&[42]),
+        ),
+        (
+            "path-illegal characters before a query drop the query",
+            "https://hentaipaw.com/viewer(추천)?articleId=42".to_string(),
+            Nothing,
+        ),
+    ];
+
+    for (label, input, expected) in cases {
+        let harness = production_harness();
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert!(
+            result.duplicates.is_empty(),
+            "{label}: unexpected duplicates {:?}",
+            result.duplicates
+        );
+        match expected {
+            Articles(expected_ids) => {
+                assert!(
+                    result.listings.is_empty(),
+                    "{label}: unexpected listings {:?} for {input:?}",
+                    result.listings
+                );
+                assert_eq!(
+                    result
+                        .added
+                        .iter()
+                        .map(|added| added.article_id)
+                        .collect::<Vec<_>>(),
+                    expected_ids,
+                    "{label}: input {input:?}"
+                );
+                for added in &result.added {
+                    let job = wait_for_terminal(&harness.engine, &added.job_id).await;
+                    assert_eq!(
+                        job.status,
+                        JobStatus::Failed,
+                        "{label}: the loopback-only transport must refuse production Articles"
+                    );
+                }
+            }
+            Listing { kind, path, query } => {
+                assert!(
+                    result.added.is_empty(),
+                    "{label}: unexpected added {:?}",
+                    result.added
+                );
+                assert!(
+                    result.snapshot.jobs.is_empty(),
+                    "{label}: a Listing must not create a job"
+                );
+                assert_eq!(
+                    result.listings.len(),
+                    1,
+                    "{label}: listings {:?} for {input:?}",
+                    result.listings
+                );
+                let listing = &result.listings[0];
+                assert_eq!(listing.kind, kind, "{label}: input {input:?}");
+                let url = Url::parse(&listing.url)
+                    .unwrap_or_else(|error| panic!("{label}: non-absolute listing URL: {error}"));
+                assert_eq!(url.path(), path, "{label}: listing URL {:?}", listing.url);
+                let actual_query = url
+                    .query_pairs()
+                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                    .collect::<Vec<_>>();
+                let expected_query = query
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    actual_query, expected_query,
+                    "{label}: listing URL {:?} for {input:?}",
+                    listing.url
+                );
+            }
+            Nothing => {
+                assert!(
+                    result.added.is_empty(),
+                    "{label}: unexpected added {:?} for {input:?}",
+                    result.added
+                );
+                assert!(
+                    result.listings.is_empty(),
+                    "{label}: unexpected listings {:?} for {input:?}",
+                    result.listings
+                );
+                assert!(
+                    result.snapshot.jobs.is_empty(),
+                    "{label}: unexpected jobs for {input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn listing_paths_need_a_non_empty_identifier_segment() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let base = harness
@@ -1841,6 +2167,101 @@ async fn randomized_submissions_always_return_with_a_fixed_seed() {
             "iteration {iteration}: generator accidentally produced a valid Article id: {input:?}"
         );
     }
+
+    // Property: a foreign URL with an open query consumes an embedded A unless
+    // a rule-6 separator ends that query first. These fragments deliberately
+    // contain no whitespace, chunk boundary, quote, comma/semicolon before the
+    // scheme, or unmatched closing bracket.
+    let foreign_query_prefixes = [
+        "evil.test/?next=",
+        "https://evil.test/?next=",
+        "https://evil.test/검색?next=",
+        "https://hentaipaw.com.evil.test/?next=",
+        "https://evil.test/a(b)?next=",
+        "evil.test?next=",
+        "foo.bar?q=",
+    ];
+    let quoted_query_prefixes = [
+        ("evil.test/?next=\"", "\""),
+        ("https://evil.test/?q=&quot;", "&quot;"),
+        ("evil.test/?next='", "'"),
+        ("https://hentaipaw.com.evil.test/?q=&#34;", "&#34;"),
+    ];
+    let value_pieces = [
+        "a", "0", "foo.bar", "x/y", "(ok)", "[ok]", "{ok}", "a=b", "x?y=z", "#frag", "!$@%",
+        "~_*+-", "&amp;", "&#038;", "a/b?c=d", "1.2.3", "한글", "😀",
+    ];
+    // Suffixes after A keep A recognizable as Article 42 if the query boundary
+    // were broken, so these cases actually detect a leaked embedded URL.
+    let after_article_pieces = [
+        "",
+        "?from=chat",
+        "#top",
+        "(추천)",
+        "[ok]",
+        "{ok}",
+        "()",
+        "[]",
+        "{}",
+    ];
+    let article = "https://hentaipaw.com/articles/42";
+    let property_harness = production_harness();
+    let property_samples = [
+        format!("evil.test/?next=\"{article}\""),
+        format!("evil.test/?next='{article}'"),
+        format!("evil.test/?next=({article})"),
+        format!("https://evil.test/?next=&quot;{article}&quot;"),
+        format!("evil.test/?next=한글{article}"),
+        format!("evil.test/?next={article}"),
+    ];
+    for input in property_samples {
+        let result = property_harness
+            .engine
+            .submit_text(&input)
+            .await
+            .expect("text is always accepted");
+        assert!(
+            result.added.is_empty(),
+            "foreign query property sample leaked an Article: {input:?}"
+        );
+    }
+    for iteration in 0..1500 {
+        let quoted = next_random(&mut state) % 4 == 0;
+        let mut input = String::new();
+        if quoted {
+            let (prefix, closing) = quoted_query_prefixes
+                [(next_random(&mut state) as usize) % quoted_query_prefixes.len()];
+            input.push_str(prefix);
+            push_random_pieces(&mut input, &mut state, &value_pieces, 0..=5);
+            input.push_str(article);
+            push_random_pieces(&mut input, &mut state, &after_article_pieces, 0..=4);
+            input.push_str(closing);
+        } else {
+            input.push_str(
+                foreign_query_prefixes
+                    [(next_random(&mut state) as usize) % foreign_query_prefixes.len()],
+            );
+            push_random_pieces(&mut input, &mut state, &value_pieces, 0..=5);
+            input.push_str(article);
+            push_random_pieces(&mut input, &mut state, &after_article_pieces, 0..=4);
+        }
+        let result = property_harness
+            // The property harness has a production origin but a loopback-only
+            // transport: a leak would fail visibly without any live request.
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "query property iteration {iteration}: submit_text failed: {error:?}; input bytes {}",
+                    input.len()
+                )
+            });
+        assert!(
+            result.added.is_empty(),
+            "query property iteration {iteration}: embedded Article escaped its foreign query: {input:?}"
+        );
+    }
     let elapsed = started.elapsed();
     assert!(
         elapsed < std::time::Duration::from_secs(2),
@@ -1848,6 +2269,19 @@ async fn randomized_submissions_always_return_with_a_fixed_seed() {
     );
     assert!(harness.engine.snapshot().jobs.is_empty());
     assert!(harness.site.request_paths().is_empty());
+}
+
+fn push_random_pieces(
+    input: &mut String,
+    state: &mut u64,
+    pieces: &[&str],
+    count: std::ops::RangeInclusive<usize>,
+) {
+    let count = (next_random(state) as usize) % (count.end() - count.start() + 1) + count.start();
+    for _ in 0..count {
+        let index = (next_random(state) as usize) % pieces.len();
+        input.push_str(pieces[index]);
+    }
 }
 
 #[tokio::test]
