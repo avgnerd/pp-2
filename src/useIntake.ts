@@ -1,21 +1,21 @@
-import { useRef, useState } from 'react'
-import { isEngineError } from './backend'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { explain, type Failure } from './failure'
 import { isSettled, type Summary, summarize } from './submission'
 import { errorText, text } from './text'
-import { describe, type Downloader } from './useDownloader'
+import type { Downloader } from './useDownloader'
 
 /** What the user is told about the last submission, until they move on. */
 export type Feedback =
   | ({ kind: 'summary' } & Summary)
-  | {
+  | ({
       kind: 'error'
       /** The draft failed, rather than something dropped on the window. */
       ofDraft: boolean
       /** Counts failures, so that repeating one is announced again. */
       id: number
-      message: string
-      technicalDetail: string | null
-    }
+      /** The live region has said it already, so it must not be an alert too. */
+      announced: boolean
+    } & Failure)
 
 export interface Intake {
   /** The text in the input. */
@@ -31,11 +31,20 @@ export interface Intake {
 }
 
 /** Takes text in, one submission at a time, and keeps track of what came of it. */
-export function useIntake({ submit, tell }: Pick<Downloader, 'submit' | 'tell'>): Intake {
+export function useIntake(
+  { submit, tell }: Pick<Downloader, 'submit' | 'tell'>,
+  /** A dialog is open, and an alert in the main window would go unheard. */
+  covered: boolean,
+): Intake {
   const [draft, setDraft] = useState('')
   const [pending, setPending] = useState(false)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const failureCount = useRef(0)
+  // An answer has to know what is open when it arrives, not when it was asked for.
+  const isCovered = useRef(covered)
+  useLayoutEffect(() => {
+    isCovered.current = covered
+  }, [covered])
 
   async function send(input: string, ofDraft: boolean) {
     setPending(true)
@@ -46,7 +55,10 @@ export function useIntake({ submit, tell }: Pick<Downloader, 'submit' | 'tell'>)
       if (ofDraft && isSettled(result)) setDraft('')
     } catch (reason) {
       failureCount.current += 1
-      setFeedback({ kind: 'error', ofDraft, id: failureCount.current, ...explain(reason) })
+      const failure = explain(reason, (error) => errorText(error, text['error.submit.unknown']))
+      const announced = isCovered.current
+      if (announced) tell(failure.message)
+      setFeedback({ kind: 'error', ofDraft, id: failureCount.current, announced, ...failure })
     } finally {
       setPending(false)
     }
@@ -73,14 +85,4 @@ export function useIntake({ submit, tell }: Pick<Downloader, 'submit' | 'tell'>)
     feedback,
     dismissFeedback: () => setFeedback(null),
   }
-}
-
-function explain(reason: unknown): { message: string; technicalDetail: string | null } {
-  if (isEngineError(reason)) {
-    return {
-      message: errorText(reason, text['error.submit.unknown']),
-      technicalDetail: `${reason.code} · ${reason.message}`,
-    }
-  }
-  return { message: text['error.ipc.unavailable'], technicalDetail: describe(reason) }
 }

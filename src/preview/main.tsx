@@ -5,9 +5,10 @@
  * and never reaches this file.
  */
 import { StrictMode } from 'react'
+import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { App } from '../App'
-import type { DownloadJob, Language } from '../backend'
+import type { DownloadJob, ErrorCode, Language } from '../backend'
 import '../styles.css'
 import { MemoryBackend, metadata } from '../test/memoryBackend'
 
@@ -24,7 +25,7 @@ const longJapanese =
 const longChinese =
   '[示例社团 (示例作者)] 用于确认很长的占位标题在超过两行时能够在字符之间自然换行并以省略号显示其余部分的中文示例句子，为了在较宽的窗口中也能超过两行，这里继续补充一些文字作为示例标题内容，直到长度足够为止'
 
-/** Every row state, oldest first. */
+/** Every row state, oldest first. The engine never runs this many at once. */
 const everyState: Partial<DownloadJob>[] = [
   {
     status: 'failed',
@@ -83,7 +84,7 @@ const everyState: Partial<DownloadJob>[] = [
 ]
 
 function filled(jobs: Partial<DownloadJob>[]): MemoryBackend {
-  const backend = new MemoryBackend()
+  const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
   return backend
 }
@@ -145,6 +146,107 @@ const scenarios: Record<string, () => MemoryBackend> = {
     backend.hold('submitText')
     return backend
   },
+  // Settings, one state of the dialog each.
+  settings: () => inSettings(() => {}),
+  /** The folder picker answers, and a new path can be saved. */
+  'settings-long-path'() {
+    const backend = inSettings(() => {})
+    backend.settings = { downloadRoot: longFolder }
+    backend.folderToPick = `${longFolder}\\2026`
+    return backend
+  },
+  'settings-loading'() {
+    const backend = inSettings()
+    backend.hold('getSettings')
+    return backend
+  },
+  'settings-load-error'() {
+    const backend = inSettings()
+    // Twice, because StrictMode loads twice.
+    for (let count = 0; count < 2; count++) {
+      backend.failNext('getSettings', {
+        code: 'storage_error',
+        message: 'database is locked',
+        path: 'C:\\Users\\sample\\AppData\\Local\\hentaipaw-downloader\\state.sqlite',
+      })
+    }
+    return backend
+  },
+  'settings-retrying'() {
+    const backend = inSettings()
+    for (let count = 0; count < 2; count++) backend.failNext('getSettings', 'IPC error: no answer')
+    whenShown('#settings-retry', (retry) => {
+      backend.hold('getSettings')
+      retry.click()
+    })
+    return backend
+  },
+  'settings-picking'() {
+    const backend = inSettings(() => press('찾아보기...'))
+    backend.hold('pickDownloadRoot')
+    return backend
+  },
+  'settings-picker-error'() {
+    const backend = inSettings(() => press('찾아보기...'))
+    backend.failNext('pickDownloadRoot', 'the folder dialog could not be created')
+    return backend
+  },
+  'settings-saving'() {
+    const backend = inSettings((input) => {
+      type(input, 'D:\\Comics')
+      press('저장')
+    })
+    backend.hold('updateSettings')
+    return backend
+  },
+  'settings-refused': () => refusing('Z:\\Archive\\HentaiPaw', 'download_root_not_writable'),
+  /** The longest message, about a long path. */
+  'settings-refused-long': () => refusing(longFolder, 'download_root_unavailable'),
+  'settings-discard': () => inSettings(startToDiscard),
+}
+
+const longFolder =
+  '\\\\NAS-01\\Media\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\a-very-long-folder-name-without-any-spaces-to-break-at\\또 하나의 긴 하위 폴더 이름\\HentaiPaw'
+
+/** A filled queue behind Settings. `then` runs once they have been loaded. */
+function inSettings(then?: (input: HTMLInputElement) => void): MemoryBackend {
+  whenReady(() => press('설정'))
+  if (then) whenShown<HTMLInputElement>('#settings-download-root-input', then)
+  return filled(everyState)
+}
+
+/** Settings after a refused attempt to save `path`. */
+function refusing(path: string, code: ErrorCode): MemoryBackend {
+  const backend = inSettings((input) => {
+    type(input, path)
+    press('저장')
+  })
+  backend.failNext('updateSettings', {
+    code,
+    message: 'the download root was refused: Access is denied. (os error 5)',
+    path,
+  })
+  return backend
+}
+
+function startToDiscard(input: HTMLInputElement) {
+  type(input, 'D:\\Comics\\HentaiPaw')
+  press('취소')
+}
+
+/** Enters text the way React notices. */
+function type(input: HTMLInputElement, value: string) {
+  flushSync(() => {
+    input.select()
+    document.execCommand('insertText', false, value)
+  })
+}
+
+function press(label: string) {
+  const button = [...document.querySelectorAll('button')].find(
+    ({ textContent }) => textContent === label,
+  )
+  flushSync(() => button?.click())
 }
 
 const article = (id: number) => `https://hentaipaw.com/articles/${id}`
@@ -168,15 +270,16 @@ function dispatchDrag(type: 'dragenter' | 'drop', content: string | File) {
   )
 }
 
-function whenReady(action: () => void) {
-  const input = document.querySelector<HTMLTextAreaElement>('#article-url-input')
-  if (input && !input.disabled) action()
-  else requestAnimationFrame(() => whenReady(action))
+const whenReady = (action: () => void) => whenShown('#article-url-input:enabled', action)
+
+function whenShown<E extends HTMLElement>(selector: string, action: (element: E) => void) {
+  const element = document.querySelector<E>(selector)
+  if (element) action(element)
+  else requestAnimationFrame(() => whenShown(selector, action))
 }
 
-/** Moves every running job one step on, and starts waiting ones. */
+/** Moves every running job one step on. */
 function advance(backend: MemoryBackend) {
-  backend.startWaitingJobs()
   for (const job of backend.snapshot().jobs) step(backend, job)
 }
 

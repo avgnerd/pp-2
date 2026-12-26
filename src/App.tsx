@@ -1,8 +1,10 @@
-import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { BackendAdapter, DownloadJob, JobStatus } from './backend'
+import { headerButton, primaryButton } from './buttons'
 import { DropOverlay } from './DropOverlay'
 import { JobRow } from './JobRow'
-import { primaryButton, SubmitForm } from './SubmitForm'
+import { SettingsDialog } from './SettingsDialog'
+import { SubmitForm } from './SubmitForm'
 import { text } from './text'
 import { type Downloader, useDownloader } from './useDownloader'
 import { useIntake } from './useIntake'
@@ -10,10 +12,11 @@ import { useWindowDrop } from './useWindowDrop'
 
 export function App({ backend }: { backend: BackendAdapter }) {
   const downloader = useDownloader(backend)
-  const intake = useIntake(downloader)
   const ready = downloader.phase === 'ready'
+  const [inSettings, setInSettings] = useState(false)
+  const intake = useIntake(downloader, inSettings)
   const dragged = useWindowDrop({
-    accepting: ready && !intake.pending,
+    accepting: ready && !intake.pending && !inSettings,
     ownField: '#article-url-input',
     onDrop: intake.submitDropped,
   })
@@ -25,50 +28,93 @@ export function App({ backend }: { backend: BackendAdapter }) {
     if (queue.current) queue.current.scrollTop = 0
   }, [downloader.additionCount])
 
+  const settingsButton = useRef<HTMLButtonElement>(null)
+  const wasInSettings = useRef(false)
+  // The button can take the focus only once the main window is no longer inert.
+  useLayoutEffect(() => {
+    if (wasInSettings.current && !inSettings) settingsButton.current?.focus()
+    wasInSettings.current = inSettings
+  }, [inSettings])
+
+  function openSettings() {
+    setInSettings(true)
+    downloader.pauseJobNews()
+  }
+
+  function closeSettings() {
+    setInSettings(false)
+    downloader.resumeJobNews()
+  }
+
   return (
-    <div className="flex h-full flex-col font-sans text-body">
-      <header className={`${bar} h-11 bg-card`}>
-        <div className={`${column} flex h-full items-center px-4`}>
-          <h1 className="text-title">{text['app.title']}</h1>
-        </div>
-      </header>
-      <main className="flex min-h-0 flex-1 flex-col">
-        <section
-          aria-label={text['input.sectionAriaLabel']}
-          className={bar}
-        >
-          <div className={`${column} px-4 py-3`}>
-            <SubmitForm disabled={!ready} intake={intake} />
-          </div>
-        </section>
-        <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
-          <div
-            ref={queue}
-            {...(populated && {
-              role: 'group',
-              tabIndex: 0,
-              'aria-label': text['queue.listAriaLabel'],
-            })}
-            className="min-h-0 flex-1 -outline-offset-2 overflow-y-auto [scrollbar-gutter:stable]"
-          >
-            <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
-              {populated ? (
-                <Queue jobs={downloader.jobs} />
-              ) : (
-                <>
-                  <h2 id="queue-heading" className="sr-only">
-                    {text['queue.heading']}
-                  </h2>
-                  <div className="m-auto">
-                    <QueuePlaceholder downloader={downloader} />
-                  </div>
-                </>
-              )}
+    <div className="h-full font-sans text-body">
+      <div inert={inSettings} aria-hidden={inSettings || undefined} className="flex h-full flex-col">
+        <header className={`${bar} h-11 bg-card`}>
+          <div className={`${column} flex h-full items-center px-4`}>
+            <h1 className="text-title">{text['app.title']}</h1>
+            <div className="ml-auto flex items-center gap-2">
+              <button
+                ref={settingsButton}
+                type="button"
+                aria-haspopup="dialog"
+                disabled={!ready}
+                onClick={openSettings}
+                className={headerButton}
+              >
+                {text['header.settings']}
+              </button>
             </div>
           </div>
-        </section>
-      </main>
-      {dragged && <DropOverlay content={dragged} />}
+        </header>
+        <main className="flex min-h-0 flex-1 flex-col">
+          <section
+            aria-label={text['input.sectionAriaLabel']}
+            className={bar}
+          >
+            <div className={`${column} px-4 py-3`}>
+              <SubmitForm disabled={!ready} covered={inSettings} intake={intake} />
+            </div>
+          </section>
+          <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
+            <div
+              ref={queue}
+              {...(populated && {
+                role: 'group',
+                tabIndex: 0,
+                'aria-label': text['queue.listAriaLabel'],
+              })}
+              className="min-h-0 flex-1 -outline-offset-2 overflow-y-auto [scrollbar-gutter:stable]"
+            >
+              <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
+                {populated ? (
+                  <Queue jobs={downloader.jobs} />
+                ) : (
+                  <>
+                    <h2 id="queue-heading" className="sr-only">
+                      {text['queue.heading']}
+                    </h2>
+                    <div className="m-auto">
+                      <QueuePlaceholder downloader={downloader} />
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </section>
+        </main>
+        {dragged && <DropOverlay content={dragged} />}
+      </div>
+      {inSettings && (
+        <SettingsDialog
+          backend={backend}
+          onClose={closeSettings}
+          onSaved={() => {
+            downloader.tell(text['sr.settingsSaved'])
+            closeSettings()
+          }}
+        />
+      )}
+      {/* Outside the main window, so that it is never inert. */}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         <p key={downloader.announcement.id}>{downloader.announcement.text}</p>
       </div>
