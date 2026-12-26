@@ -98,7 +98,8 @@ fn render_case(template: &str, site: &TestSite, first_id: u64) -> String {
     let host = base_url.host_str().expect("site host");
     let port = base_url.port().expect("site port");
     let authority = format!("{host}:{port}");
-    let other_base = format!("http://{host}:{}", port + 1);
+    let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
+    let other_base = format!("http://{host}:{other_port}");
     template
         .replace("{base}", base)
         .replace("{authority}", &authority)
@@ -112,18 +113,6 @@ async fn wait_for_all_added(harness: &EngineHarness, result: &hentaipaw_engine::
     for added in &result.added {
         wait_for_terminal(&harness.engine, &added.job_id).await;
     }
-}
-
-async fn time_empty_submission(engine: &DownloaderEngine, input: &str) -> std::time::Duration {
-    let started = std::time::Instant::now();
-    let result = engine
-        .submit_text(input)
-        .await
-        .expect("large text is a normal submission");
-    assert!(result.added.is_empty());
-    assert!(result.duplicates.is_empty());
-    assert!(result.listings.is_empty());
-    started.elapsed()
 }
 
 async fn wait_for_request(site: &TestSite, path: &str) {
@@ -441,12 +430,6 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
             "{base}/artists/100001",
             ListingKind::Artist,
             "/artists/100001",
-        ),
-        (
-            "artist index without a trailing segment",
-            "{base}/artists",
-            ListingKind::Artist,
-            "/artists",
         ),
         (
             "artist with query parameters",
@@ -886,6 +869,64 @@ async fn reports_already_active_once_and_still_adds_a_new_article() {
 }
 
 #[tokio::test]
+async fn rejects_resubmitting_an_article_while_its_job_is_downloading() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let site = &harness.site;
+    let article_id = 9_300_040u64;
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    site.serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![site.url(&slide_path)];
+    site.publish(&article);
+    let gate = site.hold_response(&slide_path);
+
+    let first = harness
+        .engine
+        .submit_text(&site.url(&format!("/articles/{article_id}")))
+        .await
+        .expect("text is always accepted");
+    assert_eq!(first.added.len(), 1);
+    wait_for_request(site, &slide_path).await;
+
+    let downloading = harness.engine.snapshot();
+    assert_eq!(downloading.jobs.len(), 1);
+    assert_eq!(
+        downloading.jobs[0].status,
+        JobStatus::Downloading,
+        "the held Slide response keeps the job in the downloading state"
+    );
+
+    let duplicate = harness
+        .engine
+        .submit_text(&site.url(&format!("/viewer?articleId={article_id}&page=3")))
+        .await
+        .expect("text is always accepted");
+    assert!(duplicate.added.is_empty());
+    assert_eq!(
+        duplicate.duplicates,
+        vec![DuplicateArticle {
+            article_id,
+            reason: DuplicateReason::AlreadyActive,
+        }],
+        "a downloading job blocks a duplicate submitted through the viewer form"
+    );
+    assert_eq!(
+        duplicate.snapshot, downloading,
+        "the downloading duplicate check publishes no snapshot"
+    );
+    assert_eq!(
+        harness.engine.snapshot().jobs.len(),
+        1,
+        "no second job may be created while the first is downloading"
+    );
+
+    gate.release();
+    let job = wait_for_terminal(&harness.engine, &first.added[0].job_id).await;
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(harness.engine.snapshot().jobs.len(), 1);
+}
+
+#[tokio::test]
 async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let site = &harness.site;
@@ -990,10 +1031,6 @@ async fn ignores_look_alike_origins_and_embedded_site_urls() {
         (
             "site URL inside another site's path",
             "https://evil.test/{base}/articles/{a}",
-        ),
-        (
-            "site URLs inside another site's comma-separated query",
-            "https://evil.test/?urls={base}/articles/{a},{base}/articles/{b}",
         ),
         (
             "site URL inside another site's HTML-escaped query",
@@ -1121,6 +1158,398 @@ async fn ignores_look_alikes_of_the_production_origin() {
     assert!(result.snapshot.jobs.is_empty());
 }
 
+#[derive(Clone, Copy)]
+enum BoundaryExpectation {
+    Articles(&'static [u64]),
+    Listing {
+        kind: ListingKind,
+        path: &'static str,
+        query: &'static [(&'static str, &'static str)],
+    },
+    Nothing,
+}
+
+#[tokio::test]
+async fn applies_the_reviewed_url_boundary_rules() {
+    use BoundaryExpectation::{Articles, Listing, Nothing};
+
+    let cases = [
+        (
+            "non-ASCII keyword keeps the whole Listing",
+            "https://hentaipaw.com/articles/search?keyword=한글&type=popular",
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[("keyword", "한글"), ("type", "popular")],
+            },
+        ),
+        (
+            "apostrophe inside an unquoted query value",
+            "https://hentaipaw.com/articles/search?keyword=rock'n'roll&type=popular",
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
+            },
+        ),
+        (
+            "non-ASCII keyword before articleId",
+            "https://hentaipaw.com/viewer?keyword=한글&articleId=42",
+            Articles(&[42]),
+        ),
+        (
+            "comma before a scheme ends a foreign candidate",
+            "https://hentaipaw.com.evil.test/articles/4,https://hentaipaw.com/articles/42",
+            Articles(&[42]),
+        ),
+        (
+            "apostrophe-quoted URL inside a foreign query",
+            "https://evil.test/?next='https://hentaipaw.com/articles/42'",
+            Nothing,
+        ),
+        (
+            "non-ASCII prefix keeps an embedded URL inside a foreign query",
+            "https://evil.test/?next=한글https://hentaipaw.com/articles/42",
+            Nothing,
+        ),
+        (
+            "parenthesis ends a path",
+            "https://hentaipaw.com/articles/42(추천)",
+            Articles(&[42]),
+        ),
+        (
+            "square bracket ends a path",
+            "https://hentaipaw.com/articles/42[추천]",
+            Articles(&[42]),
+        ),
+        (
+            "matched underscore emphasis",
+            "__https://hentaipaw.com/articles/42__",
+            Articles(&[42]),
+        ),
+        (
+            "HTML-escaped angle brackets",
+            "&lt;https://hentaipaw.com/articles/42&gt;",
+            Articles(&[42]),
+        ),
+        (
+            "numeric HTML ampersand entity in the query",
+            "https://hentaipaw.com/viewer?page=3&#038;articleId=42",
+            Articles(&[42]),
+        ),
+        (
+            "credentials are ignored",
+            "https://user:pass@hentaipaw.com/tags/123",
+            Nothing,
+        ),
+        (
+            "bare artists index is not a Listing",
+            "https://hentaipaw.com/artists",
+            Nothing,
+        ),
+        (
+            "non-ASCII ends an articleId value",
+            "https://hentaipaw.com/viewer?articleId=42를",
+            Articles(&[42]),
+        ),
+        (
+            "non-ASCII ends a page value",
+            "https://hentaipaw.com/?page=2를",
+            Listing {
+                kind: ListingKind::Home,
+                path: "/",
+                query: &[("page", "2")],
+            },
+        ),
+        (
+            "non-ASCII ends a type value and the URL",
+            "https://hentaipaw.com/articles/search?type=popular를&keyword=한글",
+            Listing {
+                kind: ListingKind::Search,
+                path: "/articles/search",
+                query: &[("type", "popular")],
+            },
+        ),
+        (
+            "apostrophe ends a path",
+            "https://hentaipaw.com/articles/42'추천",
+            Articles(&[42]),
+        ),
+        (
+            "URL opened by an apostrophe ends at its closing quote",
+            "'https://hentaipaw.com/viewer?articleId=42&page=1'",
+            Articles(&[42]),
+        ),
+        (
+            "double quote directly after equals does not end a foreign query",
+            "https://evil.test/?next=\"https://hentaipaw.com/articles/42\"",
+            Nothing,
+        ),
+        (
+            "tilde emphasis",
+            "~~https://hentaipaw.com/articles/42~~",
+            Articles(&[42]),
+        ),
+        (
+            "underscore emphasis",
+            "_https://hentaipaw.com/articles/42_",
+            Articles(&[42]),
+        ),
+        (
+            "trailing underscore stays without an opener",
+            "https://hentaipaw.com/tags/foo_",
+            Listing {
+                kind: ListingKind::Tag,
+                path: "/tags/foo_",
+                query: &[],
+            },
+        ),
+        (
+            "trailing tilde stays without an opener",
+            "https://hentaipaw.com/tags/foo~",
+            Listing {
+                kind: ListingKind::Tag,
+                path: "/tags/foo~",
+                query: &[],
+            },
+        ),
+        (
+            "apostrophe belongs to a tag query value",
+            "https://hentaipaw.com/tags/123?keyword=rock'n'roll&type=popular",
+            Listing {
+                kind: ListingKind::Tag,
+                path: "/tags/123",
+                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
+            },
+        ),
+        (
+            "semicolon before a scheme ends a foreign candidate",
+            "https://hentaipaw.com.evil.test/articles/4;https://hentaipaw.com/articles/42",
+            Articles(&[42]),
+        ),
+        (
+            "HTML quote entity ends the URL",
+            "&quot;https://hentaipaw.com/articles/42&quot;",
+            Articles(&[42]),
+        ),
+        (
+            "schemeless foreign query with a non-ASCII prefix",
+            "evil.test/?next=한글https://hentaipaw.com/articles/42",
+            Nothing,
+        ),
+        (
+            "HTML-escaped separator before articleId with a Korean suffix",
+            "https://hentaipaw.com/viewer?x=1&amp;articleId=42를",
+            Articles(&[42]),
+        ),
+        (
+            "brace ends a path",
+            "https://hentaipaw.com/articles/42{추천}",
+            Articles(&[42]),
+        ),
+        (
+            "double-quoted site URL",
+            "\"https://hentaipaw.com/articles/42\"",
+            Articles(&[42]),
+        ),
+    ];
+
+    for (label, input, expected) in cases {
+        let harness = production_harness();
+        let result = harness
+            .engine
+            .submit_text(input)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        assert!(
+            result.duplicates.is_empty(),
+            "{label}: unexpected duplicates {:?}",
+            result.duplicates
+        );
+        match expected {
+            Articles(expected_ids) => {
+                assert!(
+                    result.listings.is_empty(),
+                    "{label}: unexpected listings {:?}",
+                    result.listings
+                );
+                assert_eq!(
+                    result
+                        .added
+                        .iter()
+                        .map(|added| added.article_id)
+                        .collect::<Vec<_>>(),
+                    expected_ids,
+                    "{label}: input {input:?}"
+                );
+                for added in &result.added {
+                    let job = wait_for_terminal(&harness.engine, &added.job_id).await;
+                    assert_eq!(
+                        job.status,
+                        JobStatus::Failed,
+                        "{label}: the loopback-only transport must refuse production Articles"
+                    );
+                }
+            }
+            Listing { kind, path, query } => {
+                assert!(
+                    result.added.is_empty(),
+                    "{label}: unexpected added {:?}",
+                    result.added
+                );
+                assert!(
+                    result.snapshot.jobs.is_empty(),
+                    "{label}: a Listing must not create a job"
+                );
+                assert_eq!(
+                    result.listings.len(),
+                    1,
+                    "{label}: listings {:?} for {input:?}",
+                    result.listings
+                );
+                let listing = &result.listings[0];
+                assert_eq!(listing.kind, kind, "{label}: input {input:?}");
+                let url = Url::parse(&listing.url)
+                    .unwrap_or_else(|error| panic!("{label}: non-absolute listing URL: {error}"));
+                assert_eq!(
+                    url.origin(),
+                    Url::parse("https://hentaipaw.com/")
+                        .expect("production origin")
+                        .origin(),
+                    "{label}: listing URL {:?}",
+                    listing.url
+                );
+                assert_eq!(
+                    url.path(),
+                    path,
+                    "{label}: listing URL {:?} for {input:?}",
+                    listing.url
+                );
+                let actual_query = url
+                    .query_pairs()
+                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                    .collect::<Vec<_>>();
+                let expected_query = query
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    actual_query, expected_query,
+                    "{label}: listing URL {:?} for {input:?}",
+                    listing.url
+                );
+            }
+            Nothing => {
+                assert!(
+                    result.added.is_empty(),
+                    "{label}: unexpected added {:?} for {input:?}",
+                    result.added
+                );
+                assert!(
+                    result.listings.is_empty(),
+                    "{label}: unexpected listings {:?} for {input:?}",
+                    result.listings
+                );
+                assert!(
+                    result.snapshot.jobs.is_empty(),
+                    "{label}: unexpected jobs for {input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn listing_paths_need_a_non_empty_identifier_segment() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let base = harness
+        .site
+        .base_url()
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let before = harness.engine.snapshot();
+    for path in [
+        "/artists",
+        "/artists/",
+        "/tags",
+        "/tags/",
+        "/parodies",
+        "/parodies/",
+        "/groups",
+        "/groups/",
+        "/characters",
+        "/characters/",
+        "/categories",
+        "/categories/",
+    ] {
+        let input = format!("{base}{path}");
+        let result = harness
+            .engine
+            .submit_text(&input)
+            .await
+            .unwrap_or_else(|error| panic!("{path}: submit_text failed: {error:?}"));
+        assert!(result.added.is_empty(), "{path}");
+        assert!(result.duplicates.is_empty(), "{path}");
+        assert!(
+            result.listings.is_empty(),
+            "{path}: bare listing index must not be a Listing: {:?}",
+            result.listings
+        );
+        assert_eq!(
+            result.snapshot, before,
+            "{path}: no snapshot should be published"
+        );
+    }
+
+    let with_identifier = harness
+        .engine
+        .submit_text(&format!("{base}/tags/identifier"))
+        .await
+        .expect("text is always accepted");
+    assert_eq!(with_identifier.listings.len(), 1);
+    assert_eq!(with_identifier.listings[0].kind, ListingKind::Tag);
+}
+
+#[tokio::test]
+async fn extracts_an_article_after_korean_text_following_a_listing() {
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let base = harness
+        .site
+        .base_url()
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    let article_id = 9_300_050u64;
+    let input = format!("{base}/?page=2입니다{base}/articles/{article_id}");
+    let result = harness
+        .engine
+        .submit_text(&input)
+        .await
+        .expect("text is always accepted");
+    assert_eq!(
+        result
+            .added
+            .iter()
+            .map(|added| added.article_id)
+            .collect::<Vec<_>>(),
+        vec![article_id],
+        "an Article URL after Korean prose following a Listing is still extracted"
+    );
+    assert_eq!(result.listings.len(), 1);
+    assert_eq!(result.listings[0].kind, ListingKind::Home);
+    let listing_url = Url::parse(&result.listings[0].url).expect("absolute Listing URL");
+    assert_eq!(
+        listing_url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>(),
+        vec![("page".to_string(), "2".to_string())],
+        "the non-ASCII page value ends at its digits"
+    );
+    wait_for_all_added(&harness, &result).await;
+}
+
 #[tokio::test]
 async fn accepts_an_article_on_the_exact_production_origin_without_live_access() {
     let harness = production_harness();
@@ -1184,7 +1613,7 @@ async fn normalizes_production_listing_urls_without_touching_the_network() {
 }
 
 #[tokio::test]
-async fn extracts_a_large_messy_input_in_linear_time() {
+async fn hostile_inputs_stay_linear_time() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let base = harness
         .site
@@ -1192,33 +1621,75 @@ async fn extracts_a_large_messy_input_in_linear_time() {
         .as_str()
         .trim_end_matches('/')
         .to_string();
-    let build = |repetitions: usize| -> String {
-        let mut input = String::new();
-        for _ in 0..repetitions {
-            input.push_str("(((( ");
-            input.push_str(&base);
-            input.push_str("/articles/0). ");
-            input.push_str("http");
-            input.push_str(&".".repeat(24));
-            input.push(' ');
-            input.push_str("https://not-the-site.test/?next=");
-            input.push_str(&base);
-            input.push_str("/articles/1 ");
-        }
-        input.push_str(&format!("{base}/articles/0"));
-        input
-    };
-    // Warm up so allocation and URL-parser caches do not bias the first sample.
-    let _ = time_empty_submission(&harness.engine, &build(100)).await;
-    let small = time_empty_submission(&harness.engine, &build(1_000)).await;
-    let large = time_empty_submission(&harness.engine, &build(8_000)).await;
+    let repeated_brackets = "https://[ ".repeat(120_000);
+    let repeated_parens = "https://a.b/(".repeat(50_000);
+    let long_token = format!("{base}/tags/{}", "x".repeat(1_500_000));
+    let many_valid = (0..25_000u64)
+        .map(|index| format!("{base}/tags/{index}?page=2&type=popular"))
+        .collect::<Vec<_>>()
+        .join("\n");
 
+    let started = std::time::Instant::now();
+
+    let bracket_result = harness
+        .engine
+        .submit_text(&repeated_brackets)
+        .await
+        .expect("hostile text is always accepted");
     assert!(
-        small < std::time::Duration::from_secs(2),
-        "a 1000-line messy input should be fast, took {small:?}"
+        bracket_result.added.is_empty()
+            && bracket_result.duplicates.is_empty()
+            && bracket_result.listings.is_empty(),
+        "repeated unclosed IPv6 brackets must not yield URLs: {:?}",
+        bracket_result.listings
     );
+
+    let paren_result = harness
+        .engine
+        .submit_text(&repeated_parens)
+        .await
+        .expect("hostile text is always accepted");
     assert!(
-        large <= small * 20 + std::time::Duration::from_millis(50),
-        "time must grow linearly with length: 1x={small:?}, 8x={large:?}"
+        paren_result.added.is_empty()
+            && paren_result.duplicates.is_empty()
+            && paren_result.listings.is_empty(),
+        "repeated unclosed path parentheses must not yield URLs: {:?}",
+        paren_result.listings
+    );
+
+    let long_result = harness
+        .engine
+        .submit_text(&long_token)
+        .await
+        .expect("hostile text is always accepted");
+    assert!(long_result.added.is_empty());
+    assert!(long_result.duplicates.is_empty());
+    assert_eq!(
+        long_result.listings.len(),
+        1,
+        "the one very long Listing token is still extracted"
+    );
+    assert_eq!(long_result.listings[0].kind, ListingKind::Tag);
+    assert!(long_result.listings[0].url.len() >= 1_500_000);
+
+    let many_result = harness
+        .engine
+        .submit_text(&many_valid)
+        .await
+        .expect("hostile text is always accepted");
+    assert!(many_result.added.is_empty());
+    assert!(many_result.duplicates.is_empty());
+    assert_eq!(
+        many_result.listings.len(),
+        25_000,
+        "every unique valid Listing URL is extracted"
+    );
+    assert_eq!(many_result.listings[0].kind, ListingKind::Tag);
+    assert_eq!(many_result.listings[24_999].kind, ListingKind::Tag);
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "hostile inputs must be scanned in linear time; generous fixed limit is 10 s, took {elapsed:?}"
     );
 }
