@@ -125,6 +125,7 @@ export const text = {
     `다운로드 완료: ${title}, 이미지 ${count}장 저장됨.`,
   'sr.completedNoCount': (title: string) => `다운로드 완료: ${title}.`,
   'sr.failed': (title: string, message: string) => `다운로드 실패: ${title}. ${message}`,
+  'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
