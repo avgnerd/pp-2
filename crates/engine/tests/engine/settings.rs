@@ -96,6 +96,92 @@ impl Drop for DenyWriteAcl {
     }
 }
 
+/// 파일은 만들 수 있지만 하위 폴더는 만들 수 없도록 ACL을 조정한 폴더.
+///
+/// 기존 파일 probe만 하던 검증이 실제 다운로드에 필요한 Article 하위 폴더
+/// 생성을 확인하는지 시험한다. Drop에서 거부 ACE를 제거한다.
+#[cfg(windows)]
+struct DenyCreateSubdirectoryAcl {
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl DenyCreateSubdirectoryAcl {
+    fn apply(path: &Path) -> Self {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg("*S-1-1-0:(AD)")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run icacls to deny subdirectory creation");
+        assert!(
+            status.success(),
+            "icacls failed to deny subdirectory creation"
+        );
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DenyCreateSubdirectoryAcl {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls")
+            .arg(&self.path)
+            .arg("/remove:d")
+            .arg("*S-1-1-0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// 하위 폴더는 만들 수 있지만 그 안에 파일은 만들 수 없도록 ACL을 조정한 폴더.
+///
+/// probe가 하위 폴더를 만든 뒤 파일 생성에 실패했을 때 빈 하위 폴더까지
+/// 지우는지 시험한다. Drop에서 거부 ACE를 제거한다.
+#[cfg(windows)]
+struct DenyInheritedFileCreationAcl {
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl DenyInheritedFileCreationAcl {
+    fn apply(path: &Path) -> Self {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg("*S-1-1-0:(OI)(CI)(WD)")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run icacls to deny inherited file creation");
+        assert!(
+            status.success(),
+            "icacls failed to deny inherited file creation"
+        );
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DenyInheritedFileCreationAcl {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls")
+            .arg(&self.path)
+            .arg("/remove:d")
+            .arg("*S-1-1-0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -354,6 +440,93 @@ async fn rejects_an_existing_folder_that_cannot_be_written() {
         .update_settings(settings_for(&locked))
         .await
         .expect("the same folder is accepted once it is writable again");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rejects_an_existing_folder_that_cannot_create_subdirectories() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let previous = temp_root(&harness).join("writable-before-subdirectory-probe");
+    harness
+        .engine()
+        .update_settings(settings_for(&previous))
+        .await
+        .expect("save a valid root first");
+
+    let locked = temp_root(&harness).join("deny-subdirectories");
+    std::fs::create_dir_all(&locked).expect("create folder to lock");
+    let acl = DenyCreateSubdirectoryAcl::apply(&locked);
+
+    let error = harness
+        .engine()
+        .update_settings(settings_for(&locked))
+        .await
+        .expect_err("a folder that cannot create the Article subdirectory must be rejected");
+    assert_eq!(error.code, ErrorCode::DownloadRootNotWritable, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(locked.to_string_lossy().as_ref())
+    );
+    assert!(
+        error.message.to_lowercase().contains("not writable"),
+        "{}",
+        error.message
+    );
+    assert_eq!(harness.engine().settings().download_root, previous);
+    assert!(
+        list_dir_sorted(&locked).is_empty(),
+        "a failed subdirectory probe must not leave anything behind"
+    );
+
+    drop(acl);
+    harness
+        .engine()
+        .update_settings(settings_for(&locked))
+        .await
+        .expect("the same folder is accepted once subdirectories can be created again");
+    assert!(list_dir_sorted(&locked).is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_probe_that_cannot_create_its_file_removes_the_subdirectory() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let previous = temp_root(&harness).join("writable-before-file-probe");
+    harness
+        .engine()
+        .update_settings(settings_for(&previous))
+        .await
+        .expect("save a valid root first");
+
+    let locked = temp_root(&harness).join("deny-files-inside-subdirectories");
+    std::fs::create_dir_all(&locked).expect("create folder to lock");
+    let acl = DenyInheritedFileCreationAcl::apply(&locked);
+
+    let error = harness
+        .engine()
+        .update_settings(settings_for(&locked))
+        .await
+        .expect_err("a folder that cannot create a file inside a subfolder must be rejected");
+    assert_eq!(error.code, ErrorCode::DownloadRootNotWritable, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(locked.to_string_lossy().as_ref())
+    );
+    assert_eq!(harness.engine().settings().download_root, previous);
+    assert!(
+        list_dir_sorted(&locked).is_empty(),
+        "the probe subdirectory must be removed when creating the probe file inside it fails"
+    );
+
+    drop(acl);
+    harness
+        .engine()
+        .update_settings(settings_for(&locked))
+        .await
+        .expect("the same folder is accepted once files can be created again");
+    assert!(list_dir_sorted(&locked).is_empty());
 }
 
 #[tokio::test]
