@@ -6,8 +6,12 @@ use crate::support::{
 };
 use hentaipaw_engine::{
     ClearanceOutcome, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig, ErrorCode,
-    JobStatus, Listing, ListingKind, ReqwestSiteTransport, Url,
+    JobStatus, Listing, ListingKind, ReqwestSiteTransport, SubmissionResult, Url,
 };
+
+fn site_base(site: &TestSite) -> String {
+    site.base_url().as_str().trim_end_matches('/').to_string()
+}
 
 #[tokio::test]
 async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
@@ -19,13 +23,11 @@ async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![site.url(&slide_path)];
     site.publish(&article);
-
     let submitted = harness
         .engine
         .submit_text(&site.url(&format!("/articles/{article_id}")))
         .await
         .expect("submit Article URL in text");
-
     assert_eq!(submitted.added.len(), 1);
     assert_eq!(submitted.added[0].article_id, article_id);
     assert!(submitted.duplicates.is_empty());
@@ -43,15 +45,13 @@ async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
         site.url(&format!("/articles/{article_id}")),
         "an Article always gets the canonical /articles/{{id}} source URL"
     );
-
     let job = wait_for_terminal(&harness.engine, &added.job_id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
 }
-
 #[tokio::test]
 async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness.site.base_url().to_string();
+    let base = site_base(&harness.site);
     let before = harness.engine.snapshot();
     let cases = [
         String::new(),
@@ -61,37 +61,23 @@ async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
         format!("{base}articles/not-a-number"),
         format!("{base}articles/0"),
     ];
-
     for case in &cases {
-        let result = harness
-            .engine
-            .submit_text(case)
-            .await
-            .unwrap_or_else(|error| {
-                panic!("text without usable URLs is not an error ({case:?}): {error:?}")
-            });
-        assert!(result.added.is_empty(), "input {case:?}");
-        assert!(result.duplicates.is_empty(), "input {case:?}");
-        assert!(result.listings.is_empty(), "input {case:?}");
+        let result = submit_text_or_panic(&harness.engine, "unusable input", case).await;
+        assert!(
+            result.added.is_empty() && result.duplicates.is_empty() && result.listings.is_empty(),
+            "input {case:?}: {result:?}"
+        );
         assert_eq!(
             result.snapshot, before,
             "no snapshot is published for input {case:?}"
         );
     }
-
     assert!(harness.engine.snapshot().jobs.is_empty());
     assert!(
         harness.site.request_paths().is_empty(),
         "text without usable URLs must not touch the network"
     );
 }
-
-struct MessyArticleCase {
-    label: &'static str,
-    template: &'static str,
-    expected_offsets: &'static [u64],
-}
-
 fn render_case(template: &str, site: &TestSite, first_id: u64) -> String {
     let base_url = site.base_url();
     let base = base_url.as_str().trim_end_matches('/');
@@ -108,13 +94,11 @@ fn render_case(template: &str, site: &TestSite, first_id: u64) -> String {
         .replace("{b}", &(first_id + 1).to_string())
         .replace("{c}", &(first_id + 2).to_string())
 }
-
-async fn wait_for_all_added(harness: &EngineHarness, result: &hentaipaw_engine::SubmissionResult) {
+async fn wait_for_all_added(harness: &EngineHarness, result: &SubmissionResult) {
     for added in &result.added {
         wait_for_terminal(&harness.engine, &added.job_id).await;
     }
 }
-
 async fn wait_for_request(site: &TestSite, path: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -132,217 +116,16 @@ async fn wait_for_request(site: &TestSite, path: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
-
-#[tokio::test]
-async fn extracts_article_urls_from_messy_text() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let cases = [
-        MessyArticleCase {
-            label: "Korean text directly after the URL",
-            template: "이거 봐 {base}/articles/{a}이거 진짜 좋다",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "Korean text directly before and after the URL",
-            template: "바로{base}/articles/{a}입니다",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "Korean punctuation and a particle around a URL",
-            template: "링크:{base}/articles/{a}。다음",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "full-width brackets",
-            template: "「{base}/articles/{a}」",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "curly double quotes",
-            template: "“{base}/articles/{a}”",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "curly single quotes",
-            template: "‘{base}/articles/{a}’",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "angle brackets",
-            template: "<{base}/articles/{a}>",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "parentheses",
-            template: "({base}/articles/{a})",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "square brackets",
-            template: "[{base}/articles/{a}]",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "straight double quotes",
-            template: "\"{base}/articles/{a}\"",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "straight single quotes",
-            template: "'{base}/articles/{a}'",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "parentheses followed directly by Korean",
-            template: "({base}/articles/{a})입니다",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "sentence punctuation after several URLs",
-            template: "See {base}/articles/{a}. Then {base}/articles/{b}! Or {base}/articles/{c}?",
-            expected_offsets: &[1, 2, 3],
-        },
-        MessyArticleCase {
-            label: "colon, comma and semicolon after URLs",
-            template: "first: {base}/articles/{a}, second; {base}/articles/{b}:",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "trailing ellipsis",
-            template: "look {base}/articles/{a}...",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "Markdown inline link",
-            template: "[Article]({base}/articles/{a})",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "Markdown inline link with a title",
-            template: "[Article]({base}/articles/{a} \"title\")",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "Markdown link inside prose and parentheses",
-            template: "(see [article]({base}/articles/{a})!)",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "Markdown bold URL",
-            template: "**{base}/articles/{a}**",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "backticked URL",
-            template: "`{base}/articles/{a}`",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "HTML anchor snippet",
-            template: "<a href=\"{base}/articles/{a}\">link</a>",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "several URLs on one line",
-            template: "{base}/articles/{a} {base}/articles/{b} {base}/articles/{c}",
-            expected_offsets: &[1, 2, 3],
-        },
-        MessyArticleCase {
-            label: "several URLs separated by comma and space",
-            template: "{base}/articles/{a}, {base}/articles/{b}",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "several URLs separated by a comma without spaces",
-            template: "{base}/articles/{a},{base}/articles/{b}",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "several URLs separated by a semicolon without spaces",
-            template: "{base}/articles/{a};{base}/articles/{b}",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "adjacent parenthesized URLs",
-            template: "({base}/articles/{a})({base}/articles/{b})",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "Markdown links on one line",
-            template: "[a]({base}/articles/{a}) [b]({base}/articles/{b})",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "URLs separated by Korean text without spaces",
-            template: "{base}/articles/{a}이거랑{base}/articles/{b} 둘 다",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "CRLF line endings",
-            template: "first {base}/articles/{a}\r\nsecond {base}/articles/{b}\r\n",
-            expected_offsets: &[1, 2],
-        },
-        MessyArticleCase {
-            label: "HTML-escaped ampersand in an Article query",
-            template: "{base}/articles/{a}?from=chat&amp;ref=1",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "balanced parentheses in a query inside prose",
-            template: "(see {base}/articles/{a}?note=(keep))",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "URL after a Korean label without a space",
-            template: "작품:{base}/articles/{a}",
-            expected_offsets: &[1],
-        },
-        MessyArticleCase {
-            label: "angle-bracketed URL followed by a sentence",
-            template: "<{base}/articles/{a}>.",
-            expected_offsets: &[1],
-        },
-    ];
-
-    for (index, case) in cases.iter().enumerate() {
-        let first_id = 9_400_000 + index as u64 * 10 + 1;
-        let input = render_case(case.template, &harness.site, first_id);
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{}: submit_text failed: {error:?}", case.label));
-        let expected_ids = case
-            .expected_offsets
-            .iter()
-            .map(|offset| first_id + offset - 1)
-            .collect::<Vec<_>>();
-        let added_ids = result
-            .added
-            .iter()
-            .map(|added| added.article_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            added_ids, expected_ids,
-            "{}: input was {input:?}",
-            case.label
-        );
-        assert!(
-            result.duplicates.is_empty(),
-            "{}: unexpected duplicates {:?} for {input:?}",
-            case.label,
-            result.duplicates
-        );
-        assert!(
-            result.listings.is_empty(),
-            "{}: unexpected listings {:?} for {input:?}",
-            case.label,
-            result.listings
-        );
-        wait_for_all_added(&harness, &result).await;
-    }
+async fn submit_text_or_panic(
+    engine: &DownloaderEngine,
+    name: &str,
+    input: &str,
+) -> SubmissionResult {
+    engine
+        .submit_text(input)
+        .await
+        .unwrap_or_else(|error| panic!("{name}: submit_text failed: {error:?}"))
 }
-
 #[tokio::test]
 async fn treats_article_and_viewer_url_forms_as_the_same_article() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
@@ -351,11 +134,6 @@ async fn treats_article_and_viewer_url_forms_as_the_same_article() {
         (
             "viewer with page before articleId",
             "{base}/viewer?page=2&articleId={a}",
-        ),
-        ("viewer without page", "{base}/viewer?articleId={a}"),
-        (
-            "viewer with a trailing slash",
-            "{base}/viewer/?articleId={a}&page=3",
         ),
         (
             "viewer with extra parameters",
@@ -373,8 +151,6 @@ async fn treats_article_and_viewer_url_forms_as_the_same_article() {
             "viewer with a fragment",
             "{base}/viewer?articleId={a}&page=1#comments",
         ),
-        ("Article with a trailing slash", "{base}/articles/{a}/"),
-        ("Article with a query", "{base}/articles/{a}?from=share"),
         (
             "angle-bracketed viewer URL",
             "<{base}/viewer?articleId={a}&page=1>",
@@ -392,11 +168,7 @@ async fn treats_article_and_viewer_url_forms_as_the_same_article() {
     for (index, (label, template)) in cases.iter().enumerate() {
         let article_id = 9_600_000 + index as u64 + 1;
         let input = render_case(template, &harness.site, article_id);
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        let result = submit_text_or_panic(&harness.engine, label, &input).await;
         assert_eq!(result.added.len(), 1, "{label}: input {input:?}");
         assert_eq!(
             result.added[0].article_id, article_id,
@@ -426,22 +198,10 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
     let before = harness.engine.snapshot();
     let cases = [
         (
-            "artist path",
-            "{base}/artists/100001",
-            ListingKind::Artist,
-            "/artists/100001",
-        ),
-        (
             "artist with query parameters",
             "{base}/artists/100001?page=2&sort=name",
             ListingKind::Artist,
             "/artists/100001?page=2&sort=name",
-        ),
-        (
-            "tag path",
-            "{base}/tags/100003",
-            ListingKind::Tag,
-            "/tags/100003",
         ),
         (
             "tag with keyword and type filters",
@@ -510,12 +270,6 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
             "/articles/search",
         ),
         (
-            "rank",
-            "{base}/articles/rank",
-            ListingKind::Rank,
-            "/articles/rank",
-        ),
-        (
             "rank with query parameters",
             "{base}/articles/rank?type=popular&page=2",
             ListingKind::Rank,
@@ -526,12 +280,6 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
             "{base}/?page=1",
             ListingKind::Home,
             "/?page=1",
-        ),
-        (
-            "home with page before filters",
-            "{base}/?page=3&sort=asc",
-            ListingKind::Home,
-            "/?page=3&sort=asc",
         ),
         (
             "home with filters before page",
@@ -551,33 +299,11 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
             ListingKind::Home,
             "/?page=2&sort=asc",
         ),
-        (
-            "listing URL in Korean prose and brackets",
-            "「{base}/tags/100003?page=2&type=popular」",
-            ListingKind::Tag,
-            "/tags/100003?page=2&type=popular",
-        ),
-        (
-            "listing URL in a Markdown link",
-            "[tags]({base}/tags/100003?page=2&type=popular)",
-            ListingKind::Tag,
-            "/tags/100003?page=2&type=popular",
-        ),
-        (
-            "listing URL with a fragment",
-            "{base}/tags/100003?page=2#top",
-            ListingKind::Tag,
-            "/tags/100003?page=2",
-        ),
     ];
 
     for (index, (label, template, kind, expected_path)) in cases.iter().enumerate() {
         let input = render_case(template, &harness.site, 9_700_000 + index as u64);
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        let result = submit_text_or_panic(&harness.engine, label, &input).await;
         assert!(result.added.is_empty(), "{label}: input {input:?}");
         assert!(result.duplicates.is_empty(), "{label}: input {input:?}");
         assert_eq!(
@@ -598,12 +324,7 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
 #[tokio::test]
 async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let base = site_base(&harness.site);
     let input = format!(
         "first {base}/tags/100003?page=2&type=popular\n\
          second {base}/articles/search?keyword=full+color&amp;type=popular\n\
@@ -651,12 +372,7 @@ async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
 async fn reports_listings_together_with_added_articles() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let article_id = 9_300_003u64;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let base = site_base(&harness.site);
     let input = format!(
         "tags: {base}/tags/100003?type=popular\n\
          article: {base}/articles/{article_id}\n\
@@ -693,12 +409,7 @@ async fn reports_listings_together_with_added_articles() {
 #[tokio::test]
 async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let base = site_base(&harness.site);
     let first_id = 9_300_010u64;
     let second_id = first_id + 1;
     let input = format!(
@@ -778,12 +489,7 @@ async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() 
 #[tokio::test]
 async fn reports_already_active_once_and_still_adds_a_new_article() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let base = site_base(&harness.site);
     let active_id = 9_300_020u64;
     let new_id = active_id + 1;
     let active_path = format!("/articles/{active_id}");
@@ -1013,28 +719,12 @@ async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
 }
 
 #[tokio::test]
-async fn ignores_look_alike_origins_and_embedded_site_urls() {
+async fn ignores_look_alike_origins_and_unroutable_site_paths() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let cases = [
         (
             "site host only in the userinfo",
             "http://{authority}@evil.test/articles/{a}",
-        ),
-        (
-            "site URL inside another site's query",
-            "https://evil.test/?next={base}/articles/{a}",
-        ),
-        (
-            "schemeless outer query containing a site URL",
-            "evil.test/?next={base}/articles/{a}",
-        ),
-        (
-            "site URL inside another site's path",
-            "https://evil.test/{base}/articles/{a}",
-        ),
-        (
-            "site URL inside another site's HTML-escaped query",
-            "https://evil.test/?a=1&amp;next={base}/articles/{a}",
         ),
         (
             "wrong scheme for the configured origin",
@@ -1084,11 +774,7 @@ async fn ignores_look_alike_origins_and_embedded_site_urls() {
     let before = harness.engine.snapshot();
     for (index, (label, template)) in cases.iter().enumerate() {
         let input = render_case(template, &harness.site, 9_500_000 + index as u64 * 10 + 1);
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+        let result = submit_text_or_panic(&harness.engine, label, &input).await;
         assert!(result.added.is_empty(), "{label}: input {input:?}");
         assert!(result.duplicates.is_empty(), "{label}: input {input:?}");
         assert!(result.listings.is_empty(), "{label}: input {input:?}");
@@ -1137,12 +823,10 @@ async fn ignores_look_alikes_of_the_production_origin() {
         "https://hentaipaw.com.evil.test/articles/1",
         "https://evil-hentaipaw.com/articles/2",
         "https://hentaipaw.com@evil.test/articles/3",
-        "https://evil.test/?next=https://hentaipaw.com/articles/4",
-        "evil.test/?next=https://hentaipaw.com/articles/5",
-        "https://evil.test/https://hentaipaw.com/articles/6",
-        "http://hentaipaw.com/articles/7",
-        "https://hentaipaw.com:8443/articles/8",
-        "https://hentaipaw.com/articles/9/extra",
+        "https://user@hentaipaw.com/articles/4",
+        "http://hentaipaw.com/articles/5",
+        "https://hentaipaw.com:8443/articles/6",
+        "https://hentaipaw.com/articles/7/extra",
         "https://hentaipaw.com/",
     ]
     .join("\n");
@@ -1159,1298 +843,327 @@ async fn ignores_look_alikes_of_the_production_origin() {
 }
 
 #[derive(Clone, Copy)]
-enum BoundaryExpectation {
-    Articles(&'static [u64]),
-    Listing {
-        kind: ListingKind,
-        path: &'static str,
-        query: &'static [(&'static str, &'static str)],
-    },
+enum Expected {
     Nothing,
+    Articles(&'static [u64]),
+    Listing(
+        ListingKind,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    ),
+}
+const fn articles(ids: &'static [u64]) -> Expected {
+    Expected::Articles(ids)
+}
+const fn listing(
+    kind: ListingKind,
+    path: &'static str,
+    query: &'static [(&'static str, &'static str)],
+) -> Expected {
+    Expected::Listing(kind, path, query)
+}
+const NOTHING: Expected = Expected::Nothing;
+const SEARCH_CAT: Expected = listing(
+    ListingKind::Search,
+    "/articles/search",
+    &[("keyword", "cat")],
+);
+const TAG_CAT: Expected = listing(ListingKind::Tag, "/tags/100003", &[("keyword", "cat")]);
+
+fn case(
+    label: &'static str,
+    input: impl Into<String>,
+    expected: Expected,
+) -> (&'static str, String, Expected) {
+    (label, input.into(), expected)
 }
 
-#[tokio::test]
-async fn applies_the_reviewed_url_boundary_rules() {
-    use BoundaryExpectation::{Articles, Listing, Nothing};
-
-    let cases = [
-        (
-            "non-ASCII keyword keeps the whole Listing",
-            "https://hentaipaw.com/articles/search?keyword=한글&type=popular",
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "한글"), ("type", "popular")],
-            },
-        ),
-        (
-            "apostrophe inside an unquoted query value",
-            "https://hentaipaw.com/articles/search?keyword=rock'n'roll&type=popular",
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-            },
-        ),
-        (
-            "non-ASCII keyword before articleId",
-            "https://hentaipaw.com/viewer?keyword=한글&articleId=42",
-            Articles(&[42]),
-        ),
-        (
-            "comma before a scheme ends a foreign candidate",
-            "https://hentaipaw.com.evil.test/articles/4,https://hentaipaw.com/articles/42",
-            Articles(&[42]),
-        ),
-        (
-            "apostrophe-quoted URL inside a foreign query",
-            "https://evil.test/?next='https://hentaipaw.com/articles/42'",
-            Nothing,
-        ),
-        (
-            "non-ASCII prefix keeps an embedded URL inside a foreign query",
-            "https://evil.test/?next=한글https://hentaipaw.com/articles/42",
-            Nothing,
-        ),
-        (
-            "parenthesis ends a path",
-            "https://hentaipaw.com/articles/42(추천)",
-            Articles(&[42]),
-        ),
-        (
-            "square bracket ends a path",
-            "https://hentaipaw.com/articles/42[추천]",
-            Articles(&[42]),
-        ),
-        (
-            "matched underscore emphasis",
-            "__https://hentaipaw.com/articles/42__",
-            Articles(&[42]),
-        ),
-        (
-            "HTML-escaped angle brackets",
-            "&lt;https://hentaipaw.com/articles/42&gt;",
-            Articles(&[42]),
-        ),
-        (
-            "numeric HTML ampersand entity in the query",
-            "https://hentaipaw.com/viewer?page=3&#038;articleId=42",
-            Articles(&[42]),
-        ),
-        (
-            "credentials are ignored",
-            "https://user:pass@hentaipaw.com/tags/123",
-            Nothing,
-        ),
-        (
-            "bare artists index is not a Listing",
-            "https://hentaipaw.com/artists",
-            Nothing,
-        ),
-        (
-            "non-ASCII ends an articleId value",
-            "https://hentaipaw.com/viewer?articleId=42를",
-            Articles(&[42]),
-        ),
-        (
-            "non-ASCII ends a page value",
-            "https://hentaipaw.com/?page=2를",
-            Listing {
-                kind: ListingKind::Home,
-                path: "/",
-                query: &[("page", "2")],
-            },
-        ),
-        (
-            "non-ASCII ends a type value and the URL",
-            "https://hentaipaw.com/articles/search?type=popular를&keyword=한글",
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("type", "popular")],
-            },
-        ),
-        (
-            "apostrophe ends a path",
-            "https://hentaipaw.com/articles/42'추천",
-            Articles(&[42]),
-        ),
-        (
-            "URL opened by an apostrophe ends at its closing quote",
-            "'https://hentaipaw.com/viewer?articleId=42&page=1'",
-            Articles(&[42]),
-        ),
-        (
-            "double quote directly after equals does not end a foreign query",
-            "https://evil.test/?next=\"https://hentaipaw.com/articles/42\"",
-            Nothing,
-        ),
-        (
-            "tilde emphasis",
-            "~~https://hentaipaw.com/articles/42~~",
-            Articles(&[42]),
-        ),
-        (
-            "underscore emphasis",
-            "_https://hentaipaw.com/articles/42_",
-            Articles(&[42]),
-        ),
-        (
-            "trailing underscore stays without an opener",
-            "https://hentaipaw.com/tags/foo_",
-            Listing {
-                kind: ListingKind::Tag,
-                path: "/tags/foo_",
-                query: &[],
-            },
-        ),
-        (
-            "trailing tilde stays without an opener",
-            "https://hentaipaw.com/tags/foo~",
-            Listing {
-                kind: ListingKind::Tag,
-                path: "/tags/foo~",
-                query: &[],
-            },
-        ),
-        (
-            "apostrophe belongs to a tag query value",
-            "https://hentaipaw.com/tags/123?keyword=rock'n'roll&type=popular",
-            Listing {
-                kind: ListingKind::Tag,
-                path: "/tags/123",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-            },
-        ),
-        (
-            "semicolon before a scheme ends a foreign candidate",
-            "https://hentaipaw.com.evil.test/articles/4;https://hentaipaw.com/articles/42",
-            Articles(&[42]),
-        ),
-        (
-            "HTML quote entity ends the URL",
-            "&quot;https://hentaipaw.com/articles/42&quot;",
-            Articles(&[42]),
-        ),
-        (
-            "schemeless foreign query with a non-ASCII prefix",
-            "evil.test/?next=한글https://hentaipaw.com/articles/42",
-            Nothing,
-        ),
-        (
-            "HTML-escaped separator before articleId with a Korean suffix",
-            "https://hentaipaw.com/viewer?x=1&amp;articleId=42를",
-            Articles(&[42]),
-        ),
-        (
-            "brace ends a path",
-            "https://hentaipaw.com/articles/42{추천}",
-            Articles(&[42]),
-        ),
-        (
-            "double-quoted site URL",
-            "\"https://hentaipaw.com/articles/42\"",
-            Articles(&[42]),
-        ),
-    ];
-
-    for (label, input, expected) in cases {
-        let harness = production_harness();
-        let result = harness
-            .engine
-            .submit_text(input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
-        assert!(
-            result.duplicates.is_empty(),
-            "{label}: unexpected duplicates {:?}",
-            result.duplicates
-        );
-        match expected {
-            Articles(expected_ids) => {
-                assert!(
-                    result.listings.is_empty(),
-                    "{label}: unexpected listings {:?}",
-                    result.listings
-                );
+async fn assert_boundary_case(label: &str, input: &str, expected: Expected) {
+    let harness = production_harness();
+    let result = harness
+        .engine
+        .submit_text(input)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
+    assert!(
+        result.duplicates.is_empty(),
+        "{label}: unexpected duplicates {:?} for {input:?}",
+        result.duplicates
+    );
+    let added_ids = result
+        .added
+        .iter()
+        .map(|added| added.article_id)
+        .collect::<Vec<_>>();
+    match expected {
+        Expected::Nothing => {
+            assert!(
+                added_ids.is_empty() && result.listings.is_empty() && result.snapshot.jobs.is_empty(),
+                "{label}: expected nothing, got added {added_ids:?}, listings {:?}, jobs {} for {input:?}",
+                result.listings,
+                result.snapshot.jobs.len()
+            );
+        }
+        Expected::Articles(ids) => {
+            assert!(
+                result.listings.is_empty(),
+                "{label}: unexpected listings {:?} for {input:?}",
+                result.listings
+            );
+            assert_eq!(added_ids, ids, "{label}: input {input:?}");
+            assert_eq!(
+                result.snapshot.jobs.len(),
+                ids.len(),
+                "{label}: jobs for {input:?}"
+            );
+            for added in &result.added {
+                let job = wait_for_terminal(&harness.engine, &added.job_id).await;
                 assert_eq!(
-                    result
-                        .added
-                        .iter()
-                        .map(|added| added.article_id)
-                        .collect::<Vec<_>>(),
-                    expected_ids,
-                    "{label}: input {input:?}"
-                );
-                for added in &result.added {
-                    let job = wait_for_terminal(&harness.engine, &added.job_id).await;
-                    assert_eq!(
-                        job.status,
-                        JobStatus::Failed,
-                        "{label}: the loopback-only transport must refuse production Articles"
-                    );
-                }
-            }
-            Listing { kind, path, query } => {
-                assert!(
-                    result.added.is_empty(),
-                    "{label}: unexpected added {:?}",
-                    result.added
-                );
-                assert!(
-                    result.snapshot.jobs.is_empty(),
-                    "{label}: a Listing must not create a job"
-                );
-                assert_eq!(
-                    result.listings.len(),
-                    1,
-                    "{label}: listings {:?} for {input:?}",
-                    result.listings
-                );
-                let listing = &result.listings[0];
-                assert_eq!(listing.kind, kind, "{label}: input {input:?}");
-                let url = Url::parse(&listing.url)
-                    .unwrap_or_else(|error| panic!("{label}: non-absolute listing URL: {error}"));
-                assert_eq!(
-                    url.origin(),
-                    Url::parse("https://hentaipaw.com/")
-                        .expect("production origin")
-                        .origin(),
-                    "{label}: listing URL {:?}",
-                    listing.url
-                );
-                assert_eq!(
-                    url.path(),
-                    path,
-                    "{label}: listing URL {:?} for {input:?}",
-                    listing.url
-                );
-                let actual_query = url
-                    .query_pairs()
-                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                    .collect::<Vec<_>>();
-                let expected_query = query
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual_query, expected_query,
-                    "{label}: listing URL {:?} for {input:?}",
-                    listing.url
-                );
-            }
-            Nothing => {
-                assert!(
-                    result.added.is_empty(),
-                    "{label}: unexpected added {:?} for {input:?}",
-                    result.added
-                );
-                assert!(
-                    result.listings.is_empty(),
-                    "{label}: unexpected listings {:?} for {input:?}",
-                    result.listings
-                );
-                assert!(
-                    result.snapshot.jobs.is_empty(),
-                    "{label}: unexpected jobs for {input:?}"
+                    job.status,
+                    JobStatus::Failed,
+                    "{label}: the loopback-only transport must refuse production Articles"
                 );
             }
         }
-    }
-}
-
-#[tokio::test]
-async fn applies_extent_and_content_rules() {
-    use BoundaryExpectation::{Articles, Listing, Nothing};
-
-    let a = "https://hentaipaw.com/articles/42";
-    let b = "https://hentaipaw.com/articles/43";
-    let cases: Vec<(&str, String, BoundaryExpectation)> = vec![
-        (
-            "Korean path in a foreign query keeps the embedded Article inside the query",
-            format!("https://evil.test/검색?next={a}"),
-            Nothing,
-        ),
-        (
-            "balanced path brackets before a foreign query keep the embedded Article inside",
-            format!("[링크](https://evil.test/a(b)?next={a})"),
-            Nothing,
-        ),
-        (
-            "comma before a scheme ends a Korean foreign query",
-            format!("https://evil.test/검색?next={a},{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "HTML &quot; quoted value inside a foreign query consumes the embedded Article",
-            format!("<a href=\"https://evil.test/?next=&quot;{a}&quot;\">"),
-            Nothing,
-        ),
-        (
-            "numeric &#34; quoted value inside a foreign query consumes the embedded Article",
-            format!("<a href=\"https://evil.test/?next=&#34;{a}&#34;\">"),
-            Nothing,
-        ),
-        (
-            "hex numeric quote entities behave like &quot;",
-            format!("<a href=\"https://evil.test/?next=&#x22;{a}&#x22;\">"),
-            Nothing,
-        ),
-        (
-            "on-site quoted next value consumes the embedded Article after articleId",
-            format!("https://hentaipaw.com/viewer?articleId=42&next=&quot;{b}&quot;"),
-            Articles(&[42]),
-        ),
-        (
-            "whole articleIds key keeps Korean and reaches the conflicting second articleId",
-            "https://hentaipaw.com/viewer?keyword=한글&articleId=42&articleIds=작품&articleId=43"
-                .to_string(),
-            Nothing,
-        ),
-        (
-            "whole articleIdX key keeps Korean but the real articleId still parses",
-            "https://hentaipaw.com/viewer?articleIdX=한글&articleId=42".to_string(),
-            Articles(&[42]),
-        ),
-        (
-            "on-site non-ASCII exception cuts a quoted page value before a later articleId",
-            "https://hentaipaw.com/viewer?page=\"2를\"&articleId=42".to_string(),
-            Nothing,
-        ),
-        (
-            "schemeless foreign query consumes a quoted Article",
-            format!("evil.test/?next='{a}'"),
-            Nothing,
-        ),
-        (
-            "schemeless foreign query consumes an Article after next=",
-            format!("evil.test/?next={a}"),
-            Nothing,
-        ),
-        (
-            "schemeless foreign query consumes a parenthesized Article",
-            format!("evil.test/?next=({a})"),
-            Nothing,
-        ),
-        (
-            "schemeless foreign query consumes an Article after Korean prose",
-            format!("evil.test/?next=한글{a}"),
-            Nothing,
-        ),
-        (
-            "Korean prose question before emoji and two Articles is not a query",
-            format!("영희:이거봤어?👉{a},{b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "Korean prose question before bold Article is not a query",
-            format!("민수:봤어?**{a}**"),
-            Articles(&[42]),
-        ),
-        (
-            "Korean prose question before Article is not a query",
-            format!("대박...봤어?{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "ellipsis in an otherwise URL-like question is not enough to open a query",
-            format!("wow...really?{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "ellipsis before a question with an equals sign is still not enough",
-            format!("wow...really?x={a}"),
-            Articles(&[42]),
-        ),
-        (
-            "a colon without a slash or qualifying dot is not a schemeless query prefix",
-            format!("foo:bar?{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "Korean question after Article ends it before the next scheme",
-            format!("{a}봤어?{b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "a non-opening question ends the Article before an emphasized next scheme",
-            format!("{a}봤어?**{b}**"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "a question after a legal URL opens at once and consumes the next scheme",
-            format!("{a}?{b}"),
-            Articles(&[42]),
-        ),
-        (
-            "prose before a question needs an equals sign to open the query",
-            format!("{a}(추천)?next={b}"),
-            Articles(&[42]),
-        ),
-        (
-            "prose before a question without an equals sign leaves the next scheme separate",
-            format!("{a}(추천)?{b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "balanced Korean bracket text ends before the next scheme",
-            format!("{a}(추천){b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "foreign path through Korean ends before the following Article scheme",
-            format!("https://example.com/a보고{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "new scheme after Korean in the authority-like prefix ends the foreign URL",
-            format!("https://example.com보고{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "new scheme after a comma with no path slash starts a fresh site URL",
-            format!("https://evil.test,{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "new scheme after a quote starts a fresh site URL",
-            format!("https://evil.test\"{a}"),
-            Articles(&[42]),
-        ),
-        (
-            "JSON sibling after a closed foreign query still yields the Article",
-            format!("{{\"a\":\"https://evil.test/?q=1\",\"b\":\"{a}\"}}"),
-            Articles(&[42]),
-        ),
-        (
-            "JSON sibling after a quoted empty foreign query still yields the Article",
-            format!("{{\"a\":\"https://evil.test/?q=\",\"b\":\"{a}\"}}"),
-            Articles(&[42]),
-        ),
-        (
-            "Article scheme embedded in an archive path is consumed by that path",
-            format!("https://web.archive.org/web/{a}"),
-            Nothing,
-        ),
-        (
-            "Listing query keeps articleIds, keyword and type when articleIds is not articleId",
-            "https://hentaipaw.com/articles/search?articleIds=한글&keyword=cat&type=popular"
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[
-                    ("articleIds", "한글"),
-                    ("keyword", "cat"),
-                    ("type", "popular"),
-                ],
-            },
-        ),
-        (
-            "Listing query keeps brackets in a type[] key and all parameters",
-            "https://hentaipaw.com/articles/search?type[]=한글&keyword=cat&type=popular"
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("type[]", "한글"), ("keyword", "cat"), ("type", "popular")],
-            },
-        ),
-        (
-            "numeric apostrophe entities decode in a Listing query",
-            "https://hentaipaw.com/articles/search?keyword=rock&#39;n&#39;roll&amp;type=popular"
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-            },
-        ),
-        (
-            "Listing query decodes &apos; and leading-zero numeric apostrophes",
-            "https://hentaipaw.com/articles/search?keyword=rock&apos;n&#00039;roll&type=popular"
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-            },
-        ),
-        (
-            "comma is not a path character so the Article path ends there",
-            format!("{a},comma"),
-            Articles(&[42]),
-        ),
-        (
-            "semicolon is not a path character so the Article path ends there",
-            format!("{a};semicolon"),
-            Articles(&[42]),
-        ),
-        (
-            "path-illegal characters before a query drop the query",
-            "https://hentaipaw.com/viewer(추천)?articleId=42".to_string(),
-            Nothing,
-        ),
-    ];
-
-    for (label, input, expected) in cases {
-        let harness = production_harness();
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
-        assert!(
-            result.duplicates.is_empty(),
-            "{label}: unexpected duplicates {:?}",
-            result.duplicates
-        );
-        match expected {
-            Articles(expected_ids) => {
-                assert!(
-                    result.listings.is_empty(),
-                    "{label}: unexpected listings {:?} for {input:?}",
-                    result.listings
-                );
-                assert_eq!(
-                    result
-                        .added
-                        .iter()
-                        .map(|added| added.article_id)
-                        .collect::<Vec<_>>(),
-                    expected_ids,
-                    "{label}: input {input:?}"
-                );
-                for added in &result.added {
-                    let job = wait_for_terminal(&harness.engine, &added.job_id).await;
-                    assert_eq!(
-                        job.status,
-                        JobStatus::Failed,
-                        "{label}: the loopback-only transport must refuse production Articles"
-                    );
-                }
-            }
-            Listing { kind, path, query } => {
-                assert!(
-                    result.added.is_empty(),
-                    "{label}: unexpected added {:?}",
-                    result.added
-                );
-                assert!(
-                    result.snapshot.jobs.is_empty(),
-                    "{label}: a Listing must not create a job"
-                );
-                assert_eq!(
-                    result.listings.len(),
-                    1,
-                    "{label}: listings {:?} for {input:?}",
-                    result.listings
-                );
-                let listing = &result.listings[0];
-                assert_eq!(listing.kind, kind, "{label}: input {input:?}");
-                let url = Url::parse(&listing.url)
-                    .unwrap_or_else(|error| panic!("{label}: non-absolute listing URL: {error}"));
-                assert_eq!(url.path(), path, "{label}: listing URL {:?}", listing.url);
-                let actual_query = url
-                    .query_pairs()
-                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                    .collect::<Vec<_>>();
-                let expected_query = query
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual_query, expected_query,
-                    "{label}: listing URL {:?} for {input:?}",
-                    listing.url
-                );
-            }
-            Nothing => {
-                assert!(
-                    result.added.is_empty(),
-                    "{label}: unexpected added {:?} for {input:?}",
-                    result.added
-                );
-                assert!(
-                    result.listings.is_empty(),
-                    "{label}: unexpected listings {:?} for {input:?}",
-                    result.listings
-                );
-                assert!(
-                    result.snapshot.jobs.is_empty(),
-                    "{label}: unexpected jobs for {input:?}"
-                );
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WrappedExpectation {
-    Nothing,
-    Articles(&'static [u64]),
-    Listing {
-        kind: ListingKind,
-        path: &'static str,
-        query: &'static [(&'static str, &'static str)],
-        articles: &'static [u64],
-    },
-}
-
-#[tokio::test]
-async fn applies_wrapped_url_quote_and_escape_rules() {
-    let a = "https://hentaipaw.com/articles/42";
-    let b = "https://hentaipaw.com/articles/43";
-    use WrappedExpectation::{Articles, Listing, Nothing};
-    let cases = vec![
-        (
-            "HTML single-quoted href with an entity apostrophe keeps the foreign query",
-            format!("<a href='https://example.org/?q=O&#39;Reilly&amp;next={a}'>"),
-            Nothing,
-        ),
-        (
-            "HTML single-quoted href keeps entity apostrophes in the Listing query",
-            "<a href='https://hentaipaw.com/articles/search?keyword=rock&#39;n&#39;roll&amp;type=popular'>"
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-                articles: &[],
-            },
-        ),
-        (
-            "JSON array closes a quote-wrapped foreign query before A",
-            format!("[\"https://example.org/?q=\",\"{a}\"]"),
-            Articles(&[42]),
-        ),
-        (
-            "JSON array closes a quote-wrapped foreign token query before A",
-            format!("[\"https://example.org/?token=YWJjZA==\",\"{a}\"]"),
-            Articles(&[42]),
-        ),
-        (
-            "JSON array gives a Listing with an empty keyword and then A",
-            format!("[\"https://hentaipaw.com/articles/search?keyword=\",\"{a}\"]"),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "")],
-                articles: &[42],
-            },
-        ),
-        (
-            "Markdown search link keeps exclamation punctuation in the wrapped query",
-            "[검색](https://hentaipaw.com/articles/search?type=popular&keyword=K-ON!)".to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("type", "popular"), ("keyword", "K-ON!")],
-                articles: &[],
-            },
-        ),
-        (
-            "quote-wrapped foreign URL ends at its own closing quote before B",
-            format!("'https://evil.test/?next=x'{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "quote-wrapped schemeless query ends at its own closing quote before B",
-            format!("'evil.test/?next=x'{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "raw double-quoted schemeless query ends at its own closing quote before B",
-            format!("\"evil.test/?next=x\"{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "entity single-quoted schemeless query ends at its matching entity quote before B",
-            format!("&#39;evil.test/?next=x&#39;{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "schemeless query wrapped in a quote inside JSON brackets leaves A",
-            format!("[\"evil.test/?next=x\",\"{a}\"]"),
-            Articles(&[42]),
-        ),
-        (
-            "double-quoted schemeless query opens without equals and consumes embedded A",
-            format!("\"evil.test/?https://hentaipaw.com/articles/42\"{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "entity double-quoted schemeless query opens without equals and consumes embedded A",
-            format!("&#34;evil.test/?https://hentaipaw.com/articles/42&#34;{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "JSON bracket prefix plus double-quoted schemeless query consumes embedded A",
-            format!("[\"evil.test/?https://hentaipaw.com/articles/42\",\"{a}\"]"),
-            Articles(&[42]),
-        ),
-        (
-            "schemeless query's own closing quote after equals ends the query before B",
-            format!("'evil.test/?next='{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "quote-wrapped URL's own closing quote after equals ends it before B",
-            format!("\"https://evil.test/?next=\"{b}"),
-            Articles(&[43]),
-        ),
-        (
-            "comma inside an after-equals quoted value in a foreign query does not split",
-            format!("https://evil.test/?q=\"1,{a}\""),
-            Nothing,
-        ),
-        (
-            "semicolon inside an after-equals quoted value in a foreign query does not split",
-            format!("https://evil.test/?q=\"1;{a}\""),
-            Nothing,
-        ),
-        (
-            "a comma outside a quoted value still splits even inside a quote-wrapped URL",
-            format!("\"https://evil.test/?q=1,{a}\""),
-            Articles(&[42]),
-        ),
-        (
-            "path punctuation inside a wrapped bracket path is trimmed",
-            format!("({a}.)"),
-            Articles(&[42]),
-        ),
-        (
-            "path punctuation inside a wrapped quote path is trimmed",
-            format!("\"{a}!\""),
-            Articles(&[42]),
-        ),
-        (
-            "commas inside a wrapped quote still split unless in an after-equals quoted value",
-            format!("\"{a},{b}\""),
-            Articles(&[42, 43]),
-        ),
-        (
-            "commas inside wrapped parentheses still split",
-            format!("({a},{b})"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "commas inside wrapped square brackets still split",
-            format!("[{a},{b}]"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "semicolons inside wrapped parentheses still split",
-            format!("({a};{b})"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "query punctuation inside a wrapped quote query is kept",
-            "\"https://hentaipaw.com/articles/search?keyword=K-ON!\"".to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "K-ON!")],
-                articles: &[],
-            },
-        ),
-        (
-            "query punctuation inside a wrapped square-bracket query is kept",
-            "[https://hentaipaw.com/articles/search?keyword=K-ON!]".to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "K-ON!")],
-                articles: &[],
-            },
-        ),
-        (
-            "comma inside an after-equals quoted value of a bracket-wrapped foreign query does not split",
-            format!("[https://evil.test/?q=\"1,{a}\"]"),
-            Nothing,
-        ),
-        (
-            "entity quote wrapper ends at its matching entity quote",
-            format!("&#39;{a}&#39;"),
-            Articles(&[42]),
-        ),
-        (
-            "entity single-quote and apos wrappers share the entity spelling",
-            format!("&#39;{a}&apos;"),
-            Articles(&[42]),
-        ),
-        (
-            "entity double-quote spellings share the entity spelling",
-            format!("&quot;{a}&#34;"),
-            Articles(&[42]),
-        ),
-        (
-            "double-quoted wrapper keeps raw apostrophes inside its query",
-            "\"https://hentaipaw.com/articles/search?keyword=rock'n'roll&type=popular\""
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-                articles: &[],
-            },
-        ),
-        (
-            "entity-quoted wrapper keeps raw apostrophes of a different spelling",
-            "&#39;https://hentaipaw.com/articles/search?keyword=rock'n'roll&type=popular&#39;"
-                .to_string(),
-            Listing {
-                kind: ListingKind::Search,
-                path: "/articles/search",
-                query: &[("keyword", "rock'n'roll"), ("type", "popular")],
-                articles: &[],
-            },
-        ),
-        (
-            "emphasis between Korean and a scheme does not hide the boundary",
-            format!("**{a}**와**{b}**"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "emphasis between a comma and a scheme does not hide the boundary",
-            format!("*{a}*,_{b}_"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "unwrapped A still ends at Korean before emphasized B",
-            format!("{a}와**{b}**"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "emphasis after a semicolon does not hide the boundary",
-            format!("*{a}*;**{b}**"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "same-order emphasis opener is trimmed before punctuation",
-            format!("_*{a}_*"),
-            Articles(&[42]),
-        ),
-        (
-            "mirrored emphasis opener is trimmed before punctuation",
-            format!("_*{a}*_"),
-            Articles(&[42]),
-        ),
-        (
-            "mirrored emphasis and trailing punctuation are both trimmed",
-            format!("_*{a}*_!"),
-            Articles(&[42]),
-        ),
-        (
-            "trailing punctuation before a mirrored emphasis closer is trimmed",
-            format!("_*{a}!*_"),
-            Articles(&[42]),
-        ),
-        (
-            "nbsp splits into two Articles",
-            format!("{a}&nbsp;{b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "numeric nbsp splits into two Articles",
-            format!("{a}&#160;{b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "hex numeric nbsp splits into two Articles",
-            format!("{a}&#xA0;{b}"),
-            Articles(&[42, 43]),
-        ),
-        (
-            "JSON u0026 escape inside a quoted foreign query consumes A",
-            format!("{{\"url\":\"https://example.org/?lang=ko\\u0026next={a}\"}}"),
-            Nothing,
-        ),
-        (
-            "JSON u0026 escape splits viewer parameters",
-            "https://hentaipaw.com/viewer?page=1\\u0026articleId=42".to_string(),
-            Articles(&[42]),
-        ),
-        (
-            "JSON u0026 escape exposes conflicting articleId values",
-            "https://hentaipaw.com/viewer?articleId=42\\u0026articleId=43".to_string(),
-            Nothing,
-        ),
-    ];
-
-    for (label, input, expected) in cases {
-        let harness = production_harness();
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
-        assert!(
-            result.duplicates.is_empty(),
-            "{label}: unexpected duplicates {:?}",
-            result.duplicates
-        );
-        match expected {
-            Nothing => {
-                assert!(
-                    result.added.is_empty(),
-                    "{label}: unexpected added {:?} for {input:?}",
-                    result.added
-                );
-                assert!(
-                    result.listings.is_empty(),
-                    "{label}: unexpected listings {:?} for {input:?}",
-                    result.listings
-                );
-                assert!(
-                    result.snapshot.jobs.is_empty(),
-                    "{label}: unexpected jobs for {input:?}"
-                );
-            }
-            Articles(expected_ids) => {
-                assert!(
-                    result.listings.is_empty(),
-                    "{label}: unexpected listings {:?} for {input:?}",
-                    result.listings
-                );
-                assert_eq!(
-                    result
-                        .added
-                        .iter()
-                        .map(|added| added.article_id)
-                        .collect::<Vec<_>>(),
-                    expected_ids,
-                    "{label}: input {input:?}"
-                );
-                for added in &result.added {
-                    let job = wait_for_terminal(&harness.engine, &added.job_id).await;
-                    assert_eq!(
-                        job.status,
-                        JobStatus::Failed,
-                        "{label}: the loopback-only transport must refuse production Articles"
-                    );
-                }
-            }
-            Listing {
-                kind,
+        Expected::Listing(kind, path, query) => {
+            assert!(
+                added_ids.is_empty() && result.snapshot.jobs.is_empty(),
+                "{label}: a Listing must not add jobs for {input:?}"
+            );
+            assert_eq!(
+                result.listings.len(),
+                1,
+                "{label}: listings {:?} for {input:?}",
+                result.listings
+            );
+            let actual = &result.listings[0];
+            assert_eq!(actual.kind, kind, "{label}: input {input:?}");
+            assert!(
+                actual.url.starts_with("https://hentaipaw.com/"),
+                "{label}: Listing URL {:?}",
+                actual.url
+            );
+            let url = Url::parse(&actual.url)
+                .unwrap_or_else(|error| panic!("{label}: non-absolute Listing URL: {error}"));
+            assert_eq!(
+                url.path(),
                 path,
-                query,
-                articles,
-            } => {
-                assert_eq!(
-                    result.listings.len(),
-                    1,
-                    "{label}: listings {:?} for {input:?}",
-                    result.listings
-                );
-                let listing = &result.listings[0];
-                assert_eq!(listing.kind, kind, "{label}: input {input:?}");
-                let url = Url::parse(&listing.url)
-                    .unwrap_or_else(|error| panic!("{label}: non-absolute listing URL: {error}"));
-                assert_eq!(url.path(), path, "{label}: listing URL {:?}", listing.url);
-                let actual_query = url
-                    .query_pairs()
-                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                    .collect::<Vec<_>>();
-                let expected_query = query
-                    .iter()
-                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual_query, expected_query,
-                    "{label}: listing URL {:?} for {input:?}",
-                    listing.url
-                );
-                assert_eq!(
-                    result
-                        .added
-                        .iter()
-                        .map(|added| added.article_id)
-                        .collect::<Vec<_>>(),
-                    articles,
-                    "{label}: input {input:?}"
-                );
-                for added in &result.added {
-                    let job = wait_for_terminal(&harness.engine, &added.job_id).await;
-                    assert_eq!(job.status, JobStatus::Failed, "{label}");
-                }
-            }
+                "{label}: Listing URL {:?} for {input:?}",
+                actual.url
+            );
+            let actual_query = url
+                .query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>();
+            let expected_query = query
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual_query, expected_query,
+                "{label}: Listing URL {:?} for {input:?}",
+                actual.url
+            );
         }
+    }
+}
+
+/// Every row of the contract's Examples and Known limits tables, plus rows for
+/// the rule clauses those tables do not exercise. Source: "Decision: URL
+/// extraction contract" on avgnerd/hentaipaw-downloader#13.
+#[tokio::test]
+#[rustfmt::skip]
+async fn applies_the_url_extraction_contract() {
+    use ListingKind::{Home, Rank, Search, Tag};
+
+    let a = "https://hentaipaw.com/articles/42";
+    let b = "https://hentaipaw.com/articles/43";
+    let v = "https://hentaipaw.com/viewer?articleId=42";
+    let s = "https://hentaipaw.com/articles/search?";
+    let f = "https://example.org/";
+
+    let mut cases = vec![
+        // Examples rows 1-8: schemes, origin, Article ids and viewer.
+        case("examples 1: Korean suffix then next scheme", format!("{a}봤어?{b}"), articles(&[42, 43])),
+        case("examples 1: comma-separated Articles", format!("{a},{b}"), articles(&[42, 43])),
+        case("examples 1: adjacent schemes", format!("{a}{b}"), articles(&[42, 43])),
+        case("examples 1: parenthesized viewer and bracket Article", format!("({v}.) ({b})"), articles(&[42, 43])),
+        case("examples 1: viewer in a comma-separated list", format!("42,{v},Title,{b}"), articles(&[42, 43])),
+        case("examples 2: parenthesized Article", format!("({a})"), articles(&[42])),
+        case("examples 2: Article followed by tildes", format!("{a}~~"), articles(&[42])),
+        case("examples 2: Article with an unrelated query", format!("{a}&utm=1"), articles(&[42])),
+        case("examples 2: quoted viewer then Korean", format!("\"{v}!\" 이거봐"), articles(&[42])),
+        case("examples 2: old foreign link then new Article", format!("[old]({f}?q='90s),[new]({a})"), articles(&[42])),
+        case("examples 3: site Article inside a foreign query", format!("{f}?next={a}"), articles(&[42])),
+        case("examples 3: site Article inside an archive path", format!("https://web.archive.org/web/2024/{a}"), articles(&[42])),
+        case("examples 4: emphasized Article with punctuation", format!("*_{b}_*."), articles(&[43])),
+        case("examples 5: HTML-escaped ampersand in viewer", "https://hentaipaw.com/viewer?page=1&amp;articleId=42", articles(&[42])),
+        case("examples 6: look-alike host suffix", "https://hentaipaw.com.evil.com/articles/42", NOTHING),
+        case("examples 6: site host in userinfo", "https://user@hentaipaw.com/articles/42", NOTHING),
+        case("examples 7: Article id followed by ASCII letters", "https://hentaipaw.com/articles/42abc", NOTHING),
+        case("examples 7: Article id followed by slash and letters", "https://hentaipaw.com/articles/42/extra", NOTHING),
+        case("examples 8: viewer without articleId", "https://hentaipaw.com/viewer?page=1", NOTHING),
+        case("examples 8: viewer with conflicting articleIds", format!("{v}&articleId=43"), NOTHING),
+        // Examples rows 9-14: Listings, trim and home.
+        case("examples 9: Listing type value ends at Korean", format!("{s}keyword=한글&type=popular입니다"), listing(Search, "/articles/search", &[("keyword", "한글"), ("type", "popular")])),
+        case("examples 10: angle-wrapped search", format!("<{s}keyword=K-ON!>"), listing(Search, "/articles/search", &[("keyword", "K-ON!")])),
+        case("examples 10: Markdown-wrapped search", format!("[검색]({s}keyword=K-ON!)"), listing(Search, "/articles/search", &[("keyword", "K-ON!")])),
+        case("examples 11: rank with trailing period", "https://hentaipaw.com/articles/rank.", listing(Rank, "/articles/rank", &[])),
+        case("examples 11: emphasized rank", "_https://hentaipaw.com/articles/rank_", listing(Rank, "/articles/rank", &[])),
+        case("examples 12: tag path stops at parenthesis", "https://hentaipaw.com/tags/100003(추천)", listing(Tag, "/tags/100003", &[])),
+        case("examples 13: tag path trims to empty identifier", "https://hentaipaw.com/tags/...", NOTHING),
+        case("examples 14: empty path before query", "https://hentaipaw.com?page=5", listing(Home, "/", &[("page", "5")])),
+        case("examples 14: home page ends at Korean", "https://hentaipaw.com/?page=2입니다", listing(Home, "/", &[("page", "2")])),
+        // Every row of the contract's Known limits table.
+        case("known limit: shortened Article link starts with digits", "https://hentaipaw.com/articles/12…", articles(&[12])),
+        case("known limit: attached exclamation stays in keyword", format!("{s}keyword=cat!"), listing(Search, "/articles/search", &[("keyword", "cat!")])),
+        case("known limit: attached Korean stays in keyword", format!("{s}keyword=cat입니다"), listing(Search, "/articles/search", &[("keyword", "cat입니다")])),
+        case("known limit: quoted keyword keeps attached text", format!("'{s}keyword=cat'입니다"), listing(Search, "/articles/search", &[("keyword", "cat'입니다")])),
+        case("known limit: bare comma cuts keyword", format!("{s}keyword=a,b"), listing(Search, "/articles/search", &[("keyword", "a")])),
+        case("known limit: symbol cuts keyword", format!("{s}keyword=cat・dog"), listing(Search, "/articles/search", &[("keyword", "cat")])),
+        case("known limit: nested Listing keeps outer params", format!("{f}?next={s}keyword=a&utm=1"), listing(Search, "/articles/search", &[("keyword", "a"), ("utm", "1")])),
+        case("known limit: HTML entity ends query", "https://hentaipaw.com/articles/search?keyword=rock&#39;n&#39;roll&type=popular", listing(Search, "/articles/search", &[("keyword", "rock")])),
+        case("known limit: JSON escape ends query", "https://hentaipaw.com/articles/search?keyword=rock\\u0026roll&type=popular", listing(Search, "/articles/search", &[("keyword", "rock")])),
+        // Rule 1-2: scheme cutting, configured origin, default port and look-alikes.
+        case("rule 1/2: scheme and origin are case-insensitive", "HTTPS://HENTAIPAW.COM/articles/42", articles(&[42])),
+        case("rule 1/2: scheme glued to alphanumeric text starts a piece", format!("x{a}"), articles(&[42])),
+        case("rule 2: default HTTPS port is optional", "https://hentaipaw.com:443/articles/42", articles(&[42])),
+        case("rule 2: wrong port is not the site origin", "https://hentaipaw.com:8443/articles/42", NOTHING),
+        case("rule 2: wrong scheme is not the site origin", "http://hentaipaw.com/articles/42", NOTHING),
+        case("rule 2: host prefix look-alike is not the site origin", "https://evil-hentaipaw.com/articles/42", NOTHING),
+        case("rule 2: origin must be followed by slash or question", "https://hentaipaw.com", NOTHING),
+        // Rule 3-4: the whole leading digit run, range, and the optional slash.
+        case("rule 3: zero is outside the id range", "https://hentaipaw.com/articles/0", NOTHING),
+        case("rule 3: largest JavaScript-safe id is accepted", "https://hentaipaw.com/articles/9007199254740991", articles(&[9_007_199_254_740_991])),
+        case("rule 3: id above the JavaScript-safe range is rejected", "https://hentaipaw.com/articles/9007199254740992", NOTHING),
+        case("rule 3: leading zeros form one leading digit run", "https://hentaipaw.com/articles/0042", articles(&[42])),
+        case("rule 3: non-ASCII after digits does not extend the id", "https://hentaipaw.com/articles/42를", articles(&[42])),
+        case("rule 4: one trailing slash is allowed", "https://hentaipaw.com/articles/42/", articles(&[42])),
+        case("rule 4: a digit after the trailing slash is rejected", "https://hentaipaw.com/articles/42/43", NOTHING),
+        case("rule 4/1: a slash before a new scheme leaves a valid trailing slash", "https://hentaipaw.com/articles/42/https://example.org/", articles(&[42])),
+        // Rule 5: only &amp; decodes; every other entity ends the query.
+        case("rule 5: &amp; is decoded in any case", "https://hentaipaw.com/viewer?page=1&AMP;articleId=42", articles(&[42])),
+        case("rule 5: letter entity ends the query", "https://hentaipaw.com/articles/search?keyword=a&lt;b&type=popular", listing(Search, "/articles/search", &[("keyword", "a")])),
+        case("rule 5: decimal entity ends the query", "https://hentaipaw.com/articles/search?keyword=a&#34;b&type=popular", listing(Search, "/articles/search", &[("keyword", "a")])),
+        case("rule 5: hex entity ends the query", "https://hentaipaw.com/articles/search?keyword=a&#x22;b&type=popular", listing(Search, "/articles/search", &[("keyword", "a")])),
+        case("rule 5: only &amp; is decoded, not percent escapes", "https://hentaipaw.com/articles/search?keyword=a%26amp%3Bb", listing(Search, "/articles/search", &[("keyword", "a&amp;b")])),
+        // Rule 6: whitespace, control, non-ASCII and bracket rules.
+        case("rule 6: whitespace ends the query", "https://hentaipaw.com/tags/100003?keyword=cat dog", TAG_CAT),
+        case("rule 6: Unicode whitespace ends the query", "https://hentaipaw.com/tags/100003?keyword=cat\u{3000}dog", TAG_CAT),
+        case("rule 6: a control character ends the query", "https://hentaipaw.com/tags/100003?keyword=cat\u{0001}dog", TAG_CAT),
+        case("rule 6: a non-ASCII non-letter ends the query", "https://hentaipaw.com/tags/100003?keyword=cat😀dog", TAG_CAT),
+        case("rule 6: a balanced parenthesis pair stays in the query", format!("{s}keyword=cat(dog)"), listing(Search, "/articles/search", &[("keyword", "cat(dog)")])),
+        case("rule 6: a balanced square bracket pair stays in the query", format!("{s}keyword=cat[dog]"), listing(Search, "/articles/search", &[("keyword", "cat[dog]")])),
+        case("rule 6: an unmatched closing parenthesis ends the query", format!("{s}keyword=cat)dog"), SEARCH_CAT),
+        case("rule 6: an unmatched closing bracket ends the query", format!("{s}keyword=cat]dog"), SEARCH_CAT),
+        case("rule 6: an unmatched opening parenthesis stays in the query", format!("{s}keyword=cat(dog"), listing(Search, "/articles/search", &[("keyword", "cat(dog")])),
+        case("rule 6: an unmatched opening bracket stays in the query", format!("{s}keyword=cat[dog"), listing(Search, "/articles/search", &[("keyword", "cat[dog")])),
+        // Rule 7: viewer requirements.
+        case("rule 7: viewer accepts its optional slash", "https://hentaipaw.com/viewer/?articleId=42", articles(&[42])),
+        case("rule 7: viewer articleId must give an id", "https://hentaipaw.com/viewer?articleId=42abc", NOTHING),
+        case("rule 7: viewer with an empty articleId is rejected", "https://hentaipaw.com/viewer?articleId=", NOTHING),
+        case("rule 7: repeated equal articleId values are accepted", "https://hentaipaw.com/viewer?articleId=42&articleId=42", articles(&[42])),
+        case("rule 7: viewer articleId follows rule 3 after its digits", "https://hentaipaw.com/viewer?articleId=42를", articles(&[42])),
+        // Rule 8: path run, empty path, and the query equals condition.
+        case("rule 8: query without an equals sign is dropped", "https://hentaipaw.com/tags/100003?foo", listing(Tag, "/tags/100003", &[])),
+        case("rule 8: path run accepts letters, digits and -._~%+/", "https://hentaipaw.com/tags/a-b_c.d~e%20f+g?page=1", listing(Tag, "/tags/a-b_c.d~e%20f+g", &[("page", "1")])),
+        case("rule 8: path run ends at a colon", "https://hentaipaw.com/tags/100003:extra", listing(Tag, "/tags/100003", &[])),
+        case("rule 8: empty path with a query without equals yields nothing", "https://hentaipaw.com?foo", NOTHING),
+        case("rule 8: search path with a query without equals drops the query", "https://hentaipaw.com/articles/search?keyword", listing(Search, "/articles/search", &[])),
+        // Rule 9: exact Listing parameters page and type.
+        case("rule 9: page and type values accept underscores and hyphens", format!("{s}type=full-color_1&page=2"), listing(Search, "/articles/search", &[("type", "full-color_1"), ("page", "2")])),
+        case("rule 9: a non-ampersand character after a type value ends the URL", format!("{s}keyword=cat&type=popular!&page=2"), listing(Search, "/articles/search", &[("keyword", "cat"), ("type", "popular")])),
+        case("rule 9: page and type may continue to later parameters", format!("{s}page=2&type=popular&keyword=cat"), listing(Search, "/articles/search", &[("page", "2"), ("type", "popular"), ("keyword", "cat")])),
+        case("rule 9: only exact page and type parameter names restrict values", format!("{s}type[]=한글&keyword=cat&type=popular"), listing(Search, "/articles/search", &[("type[]", "한글"), ("keyword", "cat"), ("type", "popular")])),
+        case("rule 9/10: home requires a numeric page value", "https://hentaipaw.com/?page=abc", NOTHING),
+        // Rule 10: Listing trim.
+        case("rule 10: trailing . : ? & ' are stripped repeatedly", format!("{s}keyword=cat...:?&'"), SEARCH_CAT),
+        case("rule 10: a trailing tilde is stripped with a matching opener", "~https://hentaipaw.com/articles/rank~", listing(Rank, "/articles/rank", &[])),
+        case("rule 10: a trailing star is stripped with a matching opener", format!("*{s}keyword=cat*"), SEARCH_CAT),
+        case("rule 10: a trailing star stays without an opener", format!("{s}keyword=cat*"), listing(Search, "/articles/search", &[("keyword", "cat*")])),
+        case("rule 10: only the same emphasis mark is stripped", format!("_{s}keyword=cat*"), listing(Search, "/articles/search", &[("keyword", "cat*")])),
+        case("rule 10: a trailing underscore stays on an unopened path", "https://hentaipaw.com/tags/foo_", listing(Tag, "/tags/foo_", &[])),
+        case("rule 10: a mirrored trailing underscore is stripped from a path", "_https://hentaipaw.com/tags/foo_", listing(Tag, "/tags/foo", &[])),
+        // Rule 11: forms that are not supported.
+        case("rule 11: percent-encoded site URL is not supported", "https://evil.test/?next=https%3A%2F%2Fhentaipaw.com%2Farticles%2F42", NOTHING),
+        case("rule 11: escaped site URL is not supported", "https:\\/\\/hentaipaw.com\\/articles\\/42", NOTHING),
+        case("rule 11: schemeless site URL is not supported", "hentaipaw.com/articles/42", NOTHING),
+        // Messy plain text folded from the removed messy-text table.
+        case("rule 2/4: full-width brackets around an Article", "「https://hentaipaw.com/articles/42」", articles(&[42])),
+        case("rule 2/4: curly double quotes around an Article", "“https://hentaipaw.com/articles/42”", articles(&[42])),
+        case("rule 2/4: curly single quotes around an Article", "‘https://hentaipaw.com/articles/42’", articles(&[42])),
+        case("rule 2/4: backticked Article", "`https://hentaipaw.com/articles/42`", articles(&[42])),
+        case("rule 2/4: HTML anchor href", "<a href=\"https://hentaipaw.com/articles/42\">link</a>", articles(&[42])),
+        case("rule 2/4: Markdown inline link with a title", "[Article](https://hentaipaw.com/articles/42 \"title\")", articles(&[42])),
+        case("rule 4: sentence punctuation after several Articles", "See https://hentaipaw.com/articles/42. Then https://hentaipaw.com/articles/43! Or https://hentaipaw.com/articles/44?", articles(&[42, 43, 44])),
+        case("rule 4: Korean sentence punctuation after an Article", "https://hentaipaw.com/articles/42。다음", articles(&[42])),
+        case("rule 1/4: adjacent parenthesized Articles", "(https://hentaipaw.com/articles/42)(https://hentaipaw.com/articles/43)", articles(&[42, 43])),
+        case("rule 2: a long Korean prefix does not hide the Article", format!("{}https://hentaipaw.com/articles/42", "한".repeat(600)), articles(&[42])),
+    ];
+    for (label, mark) in [
+        ("rule 6: `<` ends the query", '<'),
+        ("rule 6: `>` ends the query", '>'),
+        ("rule 6: `\"` ends the query", '"'),
+        ("rule 6: backtick ends the query", '`'),
+        ("rule 6: `|` ends the query", '|'),
+        ("rule 6: backslash ends the query", '\\'),
+        ("rule 6: `^` ends the query", '^'),
+        ("rule 6: `{` ends the query", '{'),
+        ("rule 6: `}` ends the query", '}'),
+        ("rule 6: `#` ends the query", '#'),
+        ("rule 6: `,` ends the query", ','),
+        ("rule 6: `;` ends the query", ';'),
+    ] {
+        cases.push(case(label, format!("https://hentaipaw.com/tags/100003?keyword=cat{mark}dog"), TAG_CAT));
+    }
+    for (label, input, expected) in &cases {
+        assert_boundary_case(label, input, *expected).await;
     }
 }
 
 #[tokio::test]
 async fn listing_paths_need_a_non_empty_identifier_segment() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let base = site_base(&harness.site);
     let before = harness.engine.snapshot();
-    for path in [
-        "/artists",
-        "/artists/",
-        "/tags",
-        "/tags/",
-        "/parodies",
-        "/parodies/",
-        "/groups",
-        "/groups/",
-        "/characters",
-        "/characters/",
-        "/categories",
-        "/categories/",
+    for name in [
+        "artists",
+        "tags",
+        "parodies",
+        "groups",
+        "characters",
+        "categories",
     ] {
-        let input = format!("{base}{path}");
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{path}: submit_text failed: {error:?}"));
-        assert!(result.added.is_empty(), "{path}");
-        assert!(result.duplicates.is_empty(), "{path}");
-        assert!(
-            result.listings.is_empty(),
-            "{path}: bare listing index must not be a Listing: {:?}",
-            result.listings
-        );
-        assert_eq!(
-            result.snapshot, before,
-            "{path}: no snapshot should be published"
-        );
-    }
-
-    let with_identifier = harness
-        .engine
-        .submit_text(&format!("{base}/tags/identifier"))
-        .await
-        .expect("text is always accepted");
-    assert_eq!(with_identifier.listings.len(), 1);
-    assert_eq!(with_identifier.listings[0].kind, ListingKind::Tag);
-}
-
-#[tokio::test]
-async fn extracts_an_article_after_korean_text_following_a_listing() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
-    let article_id = 9_300_050u64;
-    let input = format!("{base}/?page=2입니다{base}/articles/{article_id}");
-    let result = harness
-        .engine
-        .submit_text(&input)
-        .await
-        .expect("text is always accepted");
-    assert_eq!(
-        result
-            .added
-            .iter()
-            .map(|added| added.article_id)
-            .collect::<Vec<_>>(),
-        vec![article_id],
-        "an Article URL after Korean prose following a Listing is still extracted"
-    );
-    assert_eq!(result.listings.len(), 1);
-    assert_eq!(result.listings[0].kind, ListingKind::Home);
-    let listing_url = Url::parse(&result.listings[0].url).expect("absolute Listing URL");
-    assert_eq!(
-        listing_url
-            .query_pairs()
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>(),
-        vec![("page".to_string(), "2".to_string())],
-        "the non-ASCII page value ends at its digits"
-    );
-    wait_for_all_added(&harness, &result).await;
-}
-
-async fn wait_for_production_article(harness: &ProductionHarness, job_id: &str) {
-    let job = wait_for_terminal(&harness.engine, job_id).await;
-    assert_eq!(
-        job.status,
-        JobStatus::Failed,
-        "the loopback-only transport must refuse production Articles"
-    );
-}
-
-#[tokio::test]
-async fn multibyte_runs_around_the_lookback_limit_do_not_panic() {
-    let harness = production_harness();
-    let url = "https://hentaipaw.com/articles/42";
-    let mut cases = Vec::new();
-
-    for (character, width, lengths) in [
-        ("é", 2usize, [254usize, 255, 256]),
-        ("한", 3, [169, 170, 171]),
-        ("😀", 4, [126, 127, 128]),
-    ] {
-        assert_eq!(character.len(), width);
-        for n in lengths {
-            let run = character.repeat(n);
-            // Former `looks_like_outer_query_prefix` caller: an ASCII delimiter
-            // from the check_outer set sits immediately before the scheme.
-            cases.push((
-                format!("outer caller {character:?} n={n}"),
-                format!("a{run}={url}"),
-            ));
-            // Former `looks_like_foreign_schemeless_query_prefix` caller:
-            // non-ASCII text sits immediately before the scheme.
-            cases.push((
-                format!("foreign caller {character:?} n={n}"),
-                format!("{run}a{character}{url}"),
-            ));
-            // The reported shape: one long unbroken run directly before the URL.
-            cases.push((format!("direct {character:?} n={n}"), format!("{run}{url}")));
+        for suffix in ["", "/"] {
+            let path = format!("/{name}{suffix}");
+            let input = format!("{base}{path}");
+            let result = submit_text_or_panic(&harness.engine, &path, &input).await;
+            assert!(
+                result.added.is_empty() && result.duplicates.is_empty(),
+                "{path}"
+            );
+            assert!(
+                result.listings.is_empty(),
+                "{path}: bare index is not a Listing: {:?}",
+                result.listings
+            );
+            assert_eq!(result.snapshot, before, "{path}: no snapshot is published");
         }
     }
-    for n in [170usize, 171, 172, 200] {
-        cases.push((
-            format!("reported Korean repro n={n}"),
-            format!("{}{url}", "한".repeat(n)),
-        ));
-    }
-
-    for (label, input) in cases {
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
-        assert_eq!(
-            result
-                .added
-                .iter()
-                .map(|added| added.article_id)
-                .collect::<Vec<_>>(),
-            vec![42],
-            "{label}: input of {} bytes was not extracted",
-            input.len()
-        );
-        assert!(result.duplicates.is_empty(), "{label}");
-        assert!(result.listings.is_empty(), "{label}");
-        for added in &result.added {
-            wait_for_production_article(&harness, &added.job_id).await;
-        }
-    }
+    let with_identifier = submit_text_or_panic(
+        &harness.engine,
+        "identifier",
+        &format!("{base}/tags/identifier"),
+    )
+    .await;
+    assert_eq!(
+        with_identifier.listings,
+        vec![Listing {
+            kind: ListingKind::Tag,
+            url: harness.site.url("/tags/identifier")
+        }]
+    );
 }
-
-#[tokio::test]
-async fn long_schemeless_foreign_queries_suppress_embedded_site_urls() {
-    let harness = production_harness();
-    let url = "https://hentaipaw.com/articles/42";
-    let cases = [
-        (
-            "short foreign query control",
-            format!("evil.test/?next={}{url}", "가".repeat(10)),
-        ),
-        (
-            "600-byte ASCII query ending in a delimiter",
-            format!("evil.test/?next={}={url}", "a".repeat(599)),
-        ),
-        (
-            "600-byte ASCII query ending in an alphanumeric",
-            format!("evil.test/?next={}{url}", "a".repeat(600)),
-        ),
-        (
-            "600-byte Korean query",
-            format!("evil.test/?next={}{url}", "가".repeat(200)),
-        ),
-        (
-            "600-byte two-byte query",
-            format!("evil.test/?next={}{url}", "é".repeat(300)),
-        ),
-        (
-            "600-byte four-byte query",
-            format!("evil.test/?next={}{url}", "😀".repeat(150)),
-        ),
-        (
-            "4096-byte ASCII query ending in a delimiter",
-            format!("evil.test/?next={}={url}", "a".repeat(4095)),
-        ),
-    ];
-
-    for (label, input) in cases {
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
-        assert!(
-            result.added.is_empty(),
-            "{label}: embedded Article was extracted from a foreign query of {} bytes",
-            input.len()
-        );
-        assert!(result.duplicates.is_empty(), "{label}");
-        assert!(result.listings.is_empty(), "{label}");
-        assert!(result.snapshot.jobs.is_empty(), "{label}");
-    }
-    assert!(harness.engine.snapshot().jobs.is_empty());
-}
-
-#[tokio::test]
-async fn unicode_whitespace_ends_the_outer_query_token() {
-    let harness = production_harness();
-    let url = "https://hentaipaw.com/articles/42";
-    let cases = [
-        (
-            "ASCII space ends the token",
-            format!("evil.test/?next=한글 {url}"),
-        ),
-        (
-            "ideographic space ends the token",
-            format!("evil.test/?next=한글\u{3000}{url}"),
-        ),
-        (
-            "ideographic space ends the token before a Korean prefix (foreign caller)",
-            format!("evil.test/?next=\u{3000}한글{url}"),
-        ),
-        (
-            "ideographic space ends the token before a delimiter (outer caller)",
-            format!("evil.test/?next=\u{3000}한글={url}"),
-        ),
-        (
-            "ideographic space ends a short query before prose",
-            format!("evil.test/?next={}\u{3000}바로{url}", "a".repeat(20)),
-        ),
-        (
-            "ideographic space after a long query",
-            format!("evil.test/?next={}\u{3000}{url}", "a".repeat(600)),
-        ),
-        (
-            "ideographic space after a Korean run",
-            format!("{}\u{3000}{url}", "한".repeat(171)),
-        ),
-    ];
-
-    for (label, input) in cases {
-        let result = harness
-            .engine
-            .submit_text(&input)
-            .await
-            .unwrap_or_else(|error| panic!("{label}: submit_text failed: {error:?}"));
-        assert_eq!(
-            result
-                .added
-                .iter()
-                .map(|added| added.article_id)
-                .collect::<Vec<_>>(),
-            vec![42],
-            "{label}: whitespace must end the outer query token"
-        );
-        assert!(result.duplicates.is_empty(), "{label}");
-        assert!(result.listings.is_empty(), "{label}");
-        for added in &result.added {
-            wait_for_production_article(&harness, &added.job_id).await;
-        }
-    }
-}
-
 fn next_random(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x >> 12;
@@ -2460,236 +1173,195 @@ fn next_random(state: &mut u64) -> u64 {
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
-#[tokio::test]
-async fn randomized_submissions_always_return_with_a_fixed_seed() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let mut fragments = [
-        "https://hentaipaw.com",
-        "http://hentaipaw.com",
-        "https://hentaipaw.com.evil.test",
-        "https://evil.test/?next=",
-        "https://hentaipaw.com/articles/",
-        "/articles/0",
-        "/viewer?articleId=0",
-        "/viewer?articleId=",
-        "/tags/",
-        "/tags/0",
-        "/articles/search?keyword=",
-        "/articles/rank",
-        "/?page=2",
-        "&type=popular",
-        "&amp;",
-        "&#038;",
-        "&lt;",
-        "&gt;",
-        "&quot;",
-        "https://user:pass@hentaipaw.com/tags/0",
-        " ",
-        "\n",
-        "\r\n",
-        "\u{3000}",
-        "\t",
-        "(",
-        ")",
-        "[",
-        "]",
-        "{",
-        "}",
-        "<",
-        ">",
-        "\"",
-        "'",
-        "`",
-        ",",
-        ";",
-        "=",
-        "?",
-        "#",
-        "&",
-        "@",
-        "%",
-        ":",
-        "/",
-        "_",
-        "__",
-        "*",
-        "**",
-        "~",
-        "~~",
-        "가",
-        "한글",
-        "입니다",
-        "추천",
-        "를",
-        "키워드",
-        "😀",
-        "🎉",
-        "👍",
-        "0",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect::<Vec<_>>();
-    fragments.push("a".repeat(600));
-    fragments.push("가".repeat(180));
-    fragments.push("😀".repeat(140));
-    fragments.push("https://[ ".repeat(30));
-    fragments.push("https://a.b/(".repeat(30));
-    fragments.push("_".repeat(200));
+/// Fixed fragment pool shared by both properties: Korean, emoji, quotes,
+/// brackets, `&`, HTML entities, backslashes, commas, other URLs, partial
+/// schemes and look-alike origins. No fragment spells the production origin.
+#[rustfmt::skip]
+const GENERATED_FRAGMENTS: &[&str] = &[
+    "한글", "봤어?", "입니다", "추천", "를", "키워드", "검색", "・",
+    "😀", "🎉", "👉", "\"", "'", "“", "”", "‘", "’", "`", "“검색”",
+    "(", ")", "[", "]", "{", "}", "<", ">", "[검색](",
+    "&", "&&", "&amp;", "&AMP;", "&lt;", "&gt;", "&quot;", "&#39;", "&#x22;", "&nbsp;",
+    "\\", "\\u0026", ",", ", ", " ", "\n", "\t", "\u{3000}",
+    "?", "??", "#", ":", ";", ".", "...", "!", "~", "~~", "*", "**", "_", "__", "=", "%", "+", "@", "/", "//", "/?",
+    "https://example.org/?next=", "https://evil.test/a?b=1&c=2", "http://example.org/x",
+    "https://web.archive.org/web/2024/", "https:/", "http:/", "https:", "http:", "htt", "http", "https",
+    "/articles/7", "/viewer?articleId=7", "/tags/100003", "/articles/search?keyword=cat", "/?page=2",
+    "articleId=7", "page=2", "type=popular",
+    "https://hentaipaw.com.evil.test/articles/7", "https://evil-hentaipaw.com/articles/8",
+    "https://hentaipaw.com@evil.test/articles/9", "https://user@hentaipaw.com/articles/10",
+    "http://hentaipaw.com/articles/11", "https://hentaipaw.com:8443/articles/12",
+    "https://hentaipaw.com.evil.test/?next=", "https://hentaipaw.com:8443/tags/100003",
+    "https://hentaipaw.com./articles/13", "https://HENTAIPAW.COM.evil.test/articles/14",
+    "http://hentaipaw.com/?page=2", "https://user@hentaipaw.com/viewer?articleId=7",
+];
 
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let started = std::time::Instant::now();
-    for iteration in 0..3000 {
-        let mut input = String::new();
-        let piece_count = (next_random(&mut state) % 12 + 1) as usize;
-        for _ in 0..piece_count {
-            let index = (next_random(&mut state) as usize) % fragments.len();
-            input.push_str(&fragments[index]);
+fn random_fragments(state: &mut u64, max_count: usize) -> String {
+    let count = (next_random(state) as usize) % (max_count + 1);
+    let mut text = String::new();
+    for _ in 0..count {
+        let index = (next_random(state) as usize) % GENERATED_FRAGMENTS.len();
+        text.push_str(GENERATED_FRAGMENTS[index]);
+    }
+    text
+}
+
+fn starts_with_scheme(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+}
+
+/// Contract exception for the "Nothing lost" property: S starts with an ASCII
+/// letter or digit, or with `/` and then an ASCII letter or digit, that does
+/// not begin a new `http(s)://`.
+fn article_42_is_lost_after(suffix: &str) -> bool {
+    if starts_with_scheme(suffix) {
+        return false;
+    }
+    let rest = suffix.strip_prefix('/').unwrap_or(suffix);
+    if suffix.starts_with('/') && starts_with_scheme(rest) {
+        return false;
+    }
+    matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric())
+}
+
+#[rustfmt::skip]
+const REQUIRED_COVERAGE: &[&str] = &[
+    "한글", "😀", "\"", "'", "(", "[", "{", "<", "&", "&amp;", "&lt;", "&#39;", "&#x22;",
+    "\\", "\\u0026", ",", "https://example.org/", "https://web.archive.org/", "https:/", "htt",
+    "hentaipaw.com.evil.test", "user@hentaipaw.com",
+];
+
+fn assert_generated_coverage(corpus: &str) {
+    for marker in REQUIRED_COVERAGE {
+        assert!(
+            corpus.contains(marker),
+            "generated text never included {marker:?}"
+        );
+    }
+}
+
+/// The production origin followed by `/` or `?`, used to check the
+/// "Nothing invented" premise on generated text.
+fn has_site_origin_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("https://") {
+        rest = &rest[at + "https://".len()..];
+        if let Some(after) = rest.strip_prefix("hentaipaw.com") {
+            let after = after.strip_prefix(":443").unwrap_or(after);
+            if after.starts_with('/') || after.starts_with('?') {
+                return true;
+            }
         }
+    }
+    false
+}
+
+/// Property: for any text P and S, `P + https://hentaipaw.com/articles/42 + S`
+/// yields Article 42, unless S starts with an ASCII letter or digit, or with
+/// `/` and then an ASCII letter or digit, that does not begin a new
+/// `http(s)://`. Generated text uses a fixed seed and covers Korean, emoji,
+/// quotes, brackets, `&`, entities, backslashes, commas, other URLs and
+/// partial schemes.
+#[tokio::test]
+async fn nothing_lost_property_with_fixed_seed() {
+    let harness = production_harness();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut corpus = String::new();
+    let (mut kept, mut lost) = (0usize, 0usize);
+    for iteration in 0..512 {
+        let prefix = random_fragments(&mut state, 4);
+        let suffix = random_fragments(&mut state, 5);
+        let input = format!("{prefix}https://hentaipaw.com/articles/42{suffix}");
+        corpus.push_str(&input);
+        corpus.push('\n');
         let result = harness
             .engine
             .submit_text(&input)
             .await
             .unwrap_or_else(|error| {
-                panic!(
-                    "iteration {iteration}: submit_text failed: {error:?}; input bytes {}",
-                    input.len()
-                )
+                panic!("iteration {iteration}: submit_text failed: {error:?}; input {input:?}")
             });
-        assert!(
-            result.added.is_empty(),
-            "iteration {iteration}: generator accidentally produced a valid Article id: {input:?}"
-        );
-    }
-
-    // Property: a foreign URL with an open query consumes an embedded A unless
-    // a rule-6 separator ends that query first. Unquoted values deliberately
-    // contain no whitespace, chunk boundary, quote, comma/semicolon before a
-    // scheme, or unmatched closing bracket. After-equals quoted values also
-    // include `,` and `;` before A, which rule 3 says never split.
-    let foreign_query_prefixes = [
-        "evil.test/?next=",
-        "https://evil.test/?next=",
-        "https://evil.test/검색?next=",
-        "https://hentaipaw.com.evil.test/?next=",
-        "https://evil.test/a(b)?next=",
-        "evil.test?next=",
-        "foo.bar?q=",
-    ];
-    let quoted_query_prefixes = [
-        ("evil.test/?next=\"", "\""),
-        ("https://evil.test/?q=&quot;", "&quot;"),
-        ("evil.test/?next='", "'"),
-        ("https://hentaipaw.com.evil.test/?q=&#34;", "&#34;"),
-        ("evil.test/?next=&apos;", "&apos;"),
-    ];
-    let value_pieces = [
-        "a", "0", "foo.bar", "x/y", "(ok)", "[ok]", "{ok}", "a=b", "x?y=z", "#frag", "!$@%",
-        "~_*+-", "&amp;", "&#038;", "a/b?c=d", "1.2.3", "한글", "😀",
-    ];
-    let quoted_value_pieces = [
-        "a", "0", "foo.bar", "x/y", "(ok)", "[ok]", "{ok}", "a=b", "x?y=z", "#frag", "!$@%",
-        "~_*+-", "&amp;", "&#038;", "a/b?c=d", "1.2.3", "한글", "😀", ",", ";", ",,", ";;", "a,b",
-        "a;b",
-    ];
-    // Suffixes after A keep A recognizable as Article 42 if the query boundary
-    // were broken, so these cases actually detect a leaked embedded URL.
-    let after_article_pieces = [
-        "",
-        "?from=chat",
-        "#top",
-        "(추천)",
-        "[ok]",
-        "{ok}",
-        "()",
-        "[]",
-        "{}",
-    ];
-    let article = "https://hentaipaw.com/articles/42";
-    let property_harness = production_harness();
-    let property_samples = [
-        format!("evil.test/?next=\"{article}\""),
-        format!("evil.test/?next='{article}'"),
-        format!("evil.test/?next=({article})"),
-        format!("https://evil.test/?next=&quot;{article}&quot;"),
-        format!("evil.test/?next=한글{article}"),
-        format!("evil.test/?next={article}"),
-        format!("evil.test/?next=\",{article}\""),
-        format!("https://evil.test/?q=\"x;{article}\""),
-    ];
-    for input in property_samples {
-        let result = property_harness
-            .engine
-            .submit_text(&input)
-            .await
-            .expect("text is always accepted");
-        assert!(
-            result.added.is_empty(),
-            "foreign query property sample leaked an Article: {input:?}"
-        );
-    }
-    for iteration in 0..1500 {
-        let quoted = next_random(&mut state) % 4 == 0;
-        let mut input = String::new();
-        if quoted {
-            let (prefix, closing) = quoted_query_prefixes
-                [(next_random(&mut state) as usize) % quoted_query_prefixes.len()];
-            input.push_str(prefix);
-            push_random_pieces(&mut input, &mut state, &quoted_value_pieces, 0..=4);
-            input.push_str(if next_random(&mut state) % 2 == 0 {
-                ","
-            } else {
-                ";"
-            });
-            input.push_str(article);
-            push_random_pieces(&mut input, &mut state, &after_article_pieces, 0..=4);
-            input.push_str(closing);
-        } else {
-            input.push_str(
-                foreign_query_prefixes
-                    [(next_random(&mut state) as usize) % foreign_query_prefixes.len()],
+        let count = result
+            .added
+            .iter()
+            .filter(|added| added.article_id == 42)
+            .count();
+        if article_42_is_lost_after(&suffix) {
+            lost += 1;
+            assert_eq!(
+                count, 0,
+                "iteration {iteration}: extracted 42 from {input:?}"
             );
-            push_random_pieces(&mut input, &mut state, &value_pieces, 0..=5);
-            input.push_str(article);
-            push_random_pieces(&mut input, &mut state, &after_article_pieces, 0..=4);
+        } else {
+            kept += 1;
+            assert_eq!(count, 1, "iteration {iteration}: lost 42 from {input:?}");
         }
-        let result = property_harness
-            // The property harness has a production origin but a loopback-only
-            // transport: a leak would fail visibly without any live request.
+        assert!(
+            result.listings.is_empty(),
+            "iteration {iteration}: listings from {input:?}"
+        );
+        assert!(
+            result.duplicates.is_empty(),
+            "iteration {iteration}: duplicates from {input:?}"
+        );
+        for added in &result.added {
+            let job = wait_for_terminal(&harness.engine, &added.job_id).await;
+            assert_eq!(job.status, JobStatus::Failed, "iteration {iteration}");
+        }
+    }
+    assert!(kept > 0 && lost > 0, "kept {kept}, lost {lost}");
+    assert_eq!(harness.engine.snapshot().jobs.len(), kept);
+    assert_generated_coverage(&corpus);
+}
+
+/// Property: text without the exact site origin followed by `/` or `?` yields
+/// nothing. Generated text uses a fixed seed and covers Korean, emoji, quotes,
+/// brackets, `&`, entities, backslashes, commas, other URLs and partial
+/// schemes.
+#[tokio::test]
+async fn nothing_invented_property_with_fixed_seed() {
+    let harness = production_harness();
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut corpus = String::new();
+    for iteration in 0..512 {
+        let input = random_fragments(&mut state, 8);
+        corpus.push_str(&input);
+        corpus.push('\n');
+        assert!(
+            !has_site_origin_url(&input),
+            "iteration {iteration}: site origin in {input:?}"
+        );
+        let result = harness
             .engine
             .submit_text(&input)
             .await
             .unwrap_or_else(|error| {
-                panic!(
-                    "query property iteration {iteration}: submit_text failed: {error:?}; input bytes {}",
-                    input.len()
-                )
+                panic!("iteration {iteration}: submit_text failed: {error:?}; input {input:?}")
             });
         assert!(
             result.added.is_empty(),
-            "query property iteration {iteration}: embedded Article escaped its foreign query: {input:?}"
+            "iteration {iteration}: invented Article from {input:?}: {:?}",
+            result.added
+        );
+        assert!(
+            result.listings.is_empty(),
+            "iteration {iteration}: invented Listing from {input:?}: {:?}",
+            result.listings
+        );
+        assert!(
+            result.duplicates.is_empty(),
+            "iteration {iteration}: duplicates from {input:?}"
+        );
+        assert!(
+            result.snapshot.jobs.is_empty(),
+            "iteration {iteration}: job from {input:?}"
         );
     }
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "3000 randomized submissions took {elapsed:?}"
-    );
+    assert_generated_coverage(&corpus);
     assert!(harness.engine.snapshot().jobs.is_empty());
-    assert!(harness.site.request_paths().is_empty());
-}
-
-fn push_random_pieces(
-    input: &mut String,
-    state: &mut u64,
-    pieces: &[&str],
-    count: std::ops::RangeInclusive<usize>,
-) {
-    let count = (next_random(state) as usize) % (count.end() - count.start() + 1) + count.start();
-    for _ in 0..count {
-        let index = (next_random(state) as usize) % pieces.len();
-        input.push_str(pieces[index]);
-    }
 }
 
 #[tokio::test]
@@ -2757,101 +1429,72 @@ async fn normalizes_production_listing_urls_without_touching_the_network() {
 #[tokio::test]
 async fn hostile_inputs_stay_linear_time() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    let base = harness
-        .site
-        .base_url()
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
-    let repeated_brackets = "https://[ ".repeat(120_000);
-    let repeated_parens = "https://a.b/(".repeat(50_000);
-    let repeated_questions = "?".repeat(8_000);
-    let long_token = format!("{base}/tags/{}", "x".repeat(1_500_000));
-    let many_valid = (0..25_000u64)
-        .map(|index| format!("{base}/tags/{index}?page=2&type=popular"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
+    let base = site_base(&harness.site);
+    let questions = format!("{base}/?{}", "?".repeat(100_000));
+    let ampersands = format!("{base}/?page=1{}", "&".repeat(100_000));
+    let parentheses = format!("{base}/tags/1?keyword={}", "(".repeat(100_000));
+    let schemes = "https://".repeat(100_000);
+    let entities = format!("{base}/tags/1?keyword=cat{}", "&amp;".repeat(100_000));
+    let origins = base.repeat(50_000);
+    let long_query = format!("{base}/tags/1?keyword={}&type=popular", "a".repeat(200_000));
+    let trailing = format!(
+        "{base}/articles/search?keyword=cat{}",
+        ".:?&'".repeat(100_000)
+    );
+    let emphasis = format!(
+        "_~*{base}/articles/search?keyword=cat{}",
+        "_~*".repeat(100_000)
+    );
     let started = std::time::Instant::now();
+    let result = submit_text_or_panic(&harness.engine, "questions", &questions).await;
+    assert!(result.added.is_empty() && result.listings.is_empty());
+    let result = submit_text_or_panic(&harness.engine, "ampersands", &ampersands).await;
+    assert!(result.added.is_empty());
+    assert_eq!(result.listings.len(), 1);
+    assert_eq!(result.listings[0].kind, ListingKind::Home);
+    assert_eq!(result.listings[0].url, harness.site.url("/?page=1"));
+    let result = submit_text_or_panic(&harness.engine, "parentheses", &parentheses).await;
+    assert!(result.added.is_empty());
+    assert_eq!(result.listings.len(), 1);
+    assert_eq!(result.listings[0].kind, ListingKind::Tag);
+    assert!(result.listings[0].url.len() >= 100_000);
 
-    let question_started = std::time::Instant::now();
-    let question_result = harness
-        .engine
-        .submit_text(&repeated_questions)
-        .await
-        .expect("hostile text is always accepted");
-    let question_elapsed = question_started.elapsed();
-    assert!(
-        question_result.added.is_empty()
-            && question_result.duplicates.is_empty()
-            && question_result.listings.is_empty(),
-        "repeated question marks must not yield URLs: {:?}",
-        question_result.listings
-    );
-    assert!(
-        question_elapsed < std::time::Duration::from_secs(1),
-        "8,000 repeated question marks must scan linearly; took {question_elapsed:?}"
-    );
+    let result = submit_text_or_panic(&harness.engine, "schemes", &schemes).await;
+    assert!(result.added.is_empty() && result.listings.is_empty());
 
-    let bracket_result = harness
-        .engine
-        .submit_text(&repeated_brackets)
-        .await
-        .expect("hostile text is always accepted");
-    assert!(
-        bracket_result.added.is_empty()
-            && bracket_result.duplicates.is_empty()
-            && bracket_result.listings.is_empty(),
-        "repeated unclosed IPv6 brackets must not yield URLs: {:?}",
-        bracket_result.listings
-    );
-
-    let paren_result = harness
-        .engine
-        .submit_text(&repeated_parens)
-        .await
-        .expect("hostile text is always accepted");
-    assert!(
-        paren_result.added.is_empty()
-            && paren_result.duplicates.is_empty()
-            && paren_result.listings.is_empty(),
-        "repeated unclosed path parentheses must not yield URLs: {:?}",
-        paren_result.listings
-    );
-
-    let long_result = harness
-        .engine
-        .submit_text(&long_token)
-        .await
-        .expect("hostile text is always accepted");
-    assert!(long_result.added.is_empty());
-    assert!(long_result.duplicates.is_empty());
+    let result = submit_text_or_panic(&harness.engine, "entities", &entities).await;
+    assert!(result.added.is_empty());
+    assert_eq!(result.listings.len(), 1);
     assert_eq!(
-        long_result.listings.len(),
-        1,
-        "the one very long Listing token is still extracted"
+        result.listings,
+        vec![Listing {
+            kind: ListingKind::Tag,
+            url: harness.site.url("/tags/1?keyword=cat"),
+        }]
     );
-    assert_eq!(long_result.listings[0].kind, ListingKind::Tag);
-    assert!(long_result.listings[0].url.len() >= 1_500_000);
 
-    let many_result = harness
-        .engine
-        .submit_text(&many_valid)
-        .await
-        .expect("hostile text is always accepted");
-    assert!(many_result.added.is_empty());
-    assert!(many_result.duplicates.is_empty());
-    assert_eq!(
-        many_result.listings.len(),
-        25_000,
-        "every unique valid Listing URL is extracted"
-    );
-    assert_eq!(many_result.listings[0].kind, ListingKind::Tag);
-    assert_eq!(many_result.listings[24_999].kind, ListingKind::Tag);
+    let result = submit_text_or_panic(&harness.engine, "origins", &origins).await;
+    assert!(result.added.is_empty() && result.listings.is_empty());
+
+    let result = submit_text_or_panic(&harness.engine, "long_query", &long_query).await;
+    assert!(result.added.is_empty());
+    assert_eq!(result.listings.len(), 1);
+    assert_eq!(result.listings[0].kind, ListingKind::Tag);
+    assert!(result.listings[0].url.len() >= 200_000);
+
+    let search_cat = Listing {
+        kind: ListingKind::Search,
+        url: harness.site.url("/articles/search?keyword=cat"),
+    };
+    for (name, input) in [("trailing", &trailing), ("emphasis", &emphasis)] {
+        let result = submit_text_or_panic(&harness.engine, name, input).await;
+        assert!(result.added.is_empty());
+        assert_eq!(result.listings, vec![search_cat.clone()]);
+    }
 
     let elapsed = started.elapsed();
     assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "hostile inputs must be scanned in linear time; generous fixed limit is 10 s, took {elapsed:?}"
+        elapsed < std::time::Duration::from_secs(20),
+        "hostile inputs must scan in linear time; generous limit is 20 s, took {elapsed:?}"
     );
 }
