@@ -810,8 +810,7 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
     );
 
     // shutdown을 한 번 poll하면 shutdown_requested만 설정되고, 위 제출의
-    // lifecycle read를 기다리느라 아직 완료되지 않는다. 이 중간 상태에서도
-    // 새 제출과 Settings 변경은 즉시 거부되어야 한다.
+    // lifecycle read를 기다리느라 아직 완료되지 않는다.
     let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
     let shutdown_engine = engine.clone();
     let shutdown_task = tokio::spawn(async move {
@@ -833,6 +832,16 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
     assert!(
         !shutdown_task.is_finished(),
         "shutdown must wait for the blocked submission's lifecycle read guard"
+    );
+    // shutdown future를 실제로 취소한다. 취소가 확인된 뒤에도
+    // shutdown_requested는 남아 있어야 새 제출과 Settings 변경이 거부된다.
+    shutdown_task.abort();
+    let join_error = shutdown_task
+        .await
+        .expect_err("the aborted shutdown task must not complete normally");
+    assert!(
+        join_error.is_cancelled(),
+        "shutdown task must be cancelled: {join_error:?}"
     );
 
     let rejected_url = harness.site.url(&format!("/articles/{rejected_article}"));
@@ -887,9 +896,7 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
     drop(blocker);
-    tokio::time::timeout(Duration::from_secs(10), shutdown_task)
+    tokio::time::timeout(Duration::from_secs(10), harness.close())
         .await
-        .expect("shutdown timed out")
-        .expect("join shutdown");
-    harness.close().await;
+        .expect("closing the harness after the aborted shutdown timed out");
 }

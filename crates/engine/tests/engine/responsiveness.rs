@@ -551,99 +551,96 @@ async fn cancelling_a_blocked_submission_still_starts_its_committed_jobs() {
     harness.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_panic() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
-    let first = 9_710_040u64;
-    let second = 9_710_041u64;
-    for article_id in [first, second] {
-        publish_article(&harness, article_id, 1);
-    }
-    let engine = harness
-        .try_open()
-        .await
-        .expect("open the engine whose last handle will be dropped");
-    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
-    blocker
-        .execute_batch("BEGIN IMMEDIATE;")
-        .expect("hold SQLite writer lock");
-    let input = format!(
-        "{} {}",
-        article_url(&harness, first),
-        article_url(&harness, second)
-    );
-    let cancelled =
-        tokio::time::timeout(Duration::from_millis(150), engine.submit_text(&input)).await;
-    assert!(
-        cancelled.is_err(),
-        "the two-Article submission must be waiting on the writer lock when its future is dropped"
-    );
+#[test]
+fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_panic() {
+    const WORKER_RUNTIME_NAME: &str = "hentaipaw-drop-last-handle-runtime";
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name(WORKER_RUNTIME_NAME)
+        .enable_all()
+        .build()
+        .expect("build the named engine runtime");
 
-    // Drop 경로의 begin_shutdown은 lifecycle write를 기다리지 않는다. 그래서
-    // blocking closure 안의 spawn_job이 false를 정상적으로 돌려줄 수 있다.
-    // blocking thread의 debug_assert panic은 caller로 전파되지 않으므로,
-    // 이 테스트 동안만 panic hook으로 기록해 “panic 없음”을 확인한다.
+    // 전용 런타임의 worker/blocking thread에서 난 panic만 기록한다. 이 이름은
+    // 다른 테스트의 스레드 이름과 겹치지 않으므로 병렬 실행 중인 테스트의
+    // panic과 섞이지 않는다. panic 메시지는 보지 않는다.
     let previous_hook = Arc::new(std::panic::take_hook());
     let previous_hook_for_hook = Arc::clone(&previous_hook);
-    let debug_panic = Arc::new(AtomicBool::new(false));
-    let debug_panic_for_hook = Arc::clone(&debug_panic);
+    let worker_panicked = Arc::new(AtomicBool::new(false));
+    let worker_panicked_for_hook = Arc::clone(&worker_panicked);
     std::panic::set_hook(Box::new(move |info| {
-        let payload = info.payload();
-        let message = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-        if message.is_some_and(|message| message.contains("holds the lifecycle read gate")) {
-            debug_panic_for_hook.store(true, Ordering::SeqCst);
+        if std::thread::current().name() == Some(WORKER_RUNTIME_NAME) {
+            worker_panicked_for_hook.store(true, Ordering::SeqCst);
         }
         previous_hook_for_hook(info);
     }));
 
-    drop(engine);
-    blocker
-        .execute_batch("ROLLBACK;")
-        .expect("release SQLite writer lock");
-    drop(blocker);
-
-    // 취소한 제출의 blocking closure가 커밋을 마쳤는지 공개 DB 상태로
-    // 동기화한 뒤 재오픈한다. SQL assertion이 아니라 setup 관찰용이다.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let committed: i64 = {
-            let connection =
-                Connection::open(harness.database_path()).expect("open observer connection");
-            connection
-                .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
-                .expect("count committed Download Jobs")
-        };
-        if committed == 2 {
-            break;
+    let final_snapshot = runtime.block_on(async {
+        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let first = 9_710_040u64;
+        let second = 9_710_041u64;
+        for article_id in [first, second] {
+            publish_article(&harness, article_id, 1);
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for the cancelled submission's commit, got {committed} rows"
+        let engine = harness
+            .try_open()
+            .await
+            .expect("open the engine whose last handle will be dropped");
+        let mut closed = engine.subscribe();
+        let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold SQLite writer lock");
+        let input = format!(
+            "{} {}",
+            article_url(&harness, first),
+            article_url(&harness, second)
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(150), engine.submit_text(&input)).await;
+        assert!(
+            cancelled.is_err(),
+            "the two-Article submission must be waiting on the writer lock when its future is dropped"
+        );
 
-    harness.open().await;
-    let final_snapshot = tokio::time::timeout(
-        Duration::from_secs(10),
-        wait_until_all_terminal(
-            harness.engine(),
-            2,
-            "jobs recovered after dropping the last handle",
-        ),
-    )
-    .await
-    .expect("committed jobs must be recovered and finish after the last handle is dropped");
-    harness.close().await;
+        drop(engine);
+        blocker
+            .execute_batch("ROLLBACK;")
+            .expect("release SQLite writer lock");
+        drop(blocker);
+
+        // 마지막 handle이 떨어진 뒤 blocking closure가 Inner를 놓으면 snapshot
+        // watch의 sender도 사라져 subscribe receiver가 닫힌다. 원시 SQL 대신
+        // 이 공개 신호를 기다린 다음 재오픈한다.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while closed.changed().await.is_ok() {}
+        })
+        .await
+        .expect(
+            "the snapshot channel must close after the last handle and its blocking submission finish",
+        );
+
+        harness.open().await;
+        let final_snapshot = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_until_all_terminal(
+                harness.engine(),
+                2,
+                "jobs recovered after dropping the last handle",
+            ),
+        )
+        .await
+        .expect("committed jobs must be recovered and finish after the last handle is dropped");
+        harness.close().await;
+        final_snapshot
+    });
+    drop(runtime);
 
     let _ = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| previous_hook(info)));
     assert!(
-        !debug_panic.load(Ordering::SeqCst),
-        "spawn_job returning false after Drop must be a normal stop, not a debug assertion"
+        !worker_panicked.load(Ordering::SeqCst),
+        "an engine worker thread panicked during the drop scenario"
     );
     assert!(
         final_snapshot
@@ -659,6 +656,6 @@ async fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_
             .iter()
             .map(|job| job.article_id)
             .collect::<Vec<_>>(),
-        vec![first, second]
+        vec![9_710_040u64, 9_710_041u64]
     );
 }

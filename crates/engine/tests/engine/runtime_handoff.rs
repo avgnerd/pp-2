@@ -8,8 +8,9 @@ use hentaipaw_engine::{
     ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport,
 };
 
-/// 엔진을 연 Tokio 런타임이 끝난 뒤 다른 런타임에서 제출해도 worker가 그
-/// 제출한 런타임에서 실행되어야 한다.
+/// 여는 런타임에는 끝날 시점에 시작된 worker가 없다. 엔진이 연 런타임의
+/// 핸들을 들고 있지 않고, 새 작업을 제출한 런타임에서 worker를 시작해야 한다는
+/// 계약을 확인한다.
 #[test]
 fn an_engine_opened_on_one_runtime_starts_jobs_on_the_submitting_runtime() {
     let submitting_runtime = tokio::runtime::Builder::new_multi_thread()
