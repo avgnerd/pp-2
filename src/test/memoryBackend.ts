@@ -1,6 +1,8 @@
 import type {
   ArticleMetadata,
   BackendAdapter,
+  ClearanceState,
+  ClearanceStatus,
   DownloadJob,
   EngineError,
   EngineSnapshot,
@@ -16,6 +18,8 @@ type Command =
   | 'getSettings'
   | 'updateSettings'
   | 'pickDownloadRoot'
+  | 'getClearanceStatus'
+  | 'openClearanceWindow'
 
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
@@ -35,6 +39,8 @@ export class MemoryBackend implements BackendAdapter {
   settings: Settings = { downloadRoot: 'C:\\Downloads\\HentaiPaw' }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null
+  /** 인증 창을 열거나 앞으로 가져온 횟수. 거부된 호출은 세지 않는다. */
+  clearanceWindowRequests = 0
 
   #revision = 0
   #jobs: DownloadJob[] = []
@@ -42,6 +48,8 @@ export class MemoryBackend implements BackendAdapter {
   #failures = new Map<Command, unknown[]>()
   #holds = new Map<Command, Promise<void>>()
   #heldEvents: EngineSnapshot[] | null = null
+  #clearance: ClearanceStatus = { revision: 0, state: 'idle' }
+  #clearanceListeners = new Set<(status: ClearanceStatus) => void>()
 
   constructor({
     origin = 'https://hentaipaw.com',
@@ -112,6 +120,36 @@ export class MemoryBackend implements BackendAdapter {
 
   async pickDownloadRoot(): Promise<string | null> {
     return this.#answer('pickDownloadRoot', () => this.folderToPick)
+  }
+
+  async getClearanceStatus(): Promise<ClearanceStatus> {
+    return this.#answer('getClearanceStatus', () => structuredClone(this.#clearance))
+  }
+
+  /** 창에서 일어나는 일은 흉내 내지 않는다. 그 결과는 `setClearance`로 알린다. */
+  async openClearanceWindow(): Promise<void> {
+    return this.#answer('openClearanceWindow', () => {
+      this.clearanceWindowRequests += 1
+      const { state } = this.#clearance
+      if (state !== 'verifying' && state !== 'checking') this.setClearance('verifying')
+    })
+  }
+
+  async onClearanceChanged(listener: (status: ClearanceStatus) => void): Promise<() => void> {
+    this.#clearanceListeners.add(listener)
+    return () => this.#clearanceListeners.delete(listener)
+  }
+
+  /** 상태를 바꾸고 새 `revision`으로 알린다. */
+  setClearance(state: ClearanceState, error?: EngineError): void {
+    const revision = this.#clearance.revision + 1
+    this.#clearance = { revision, state, ...(error && { error }) }
+    this.deliverClearance(this.#clearance)
+  }
+
+  /** 늦게 도착한 것처럼, 아무 상태나 그대로 보낸다. */
+  deliverClearance(status: ClearanceStatus): void {
+    for (const listener of [...this.#clearanceListeners]) listener(structuredClone(status))
   }
 
   /**
