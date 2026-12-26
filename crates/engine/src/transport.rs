@@ -165,6 +165,16 @@ pub struct VerifiedSession {
     origin: SiteOrigin,
 }
 
+/// 리다이렉트를 따라갈 범위.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectScope {
+    /// 다운로드 요청: 다른 출처로 가는 리다이렉트도 따라간다. 쿠키는 목적지
+    /// 출처가 설정된 사이트와 같을 때만 붙는다.
+    Any,
+    /// 세션 확인: 사이트 출처 밖으로 가는 리다이렉트는 요청하지 않고 실패한다.
+    SiteOriginOnly,
+}
+
 impl fmt::Debug for VerifiedSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("VerifiedSession")
@@ -342,7 +352,7 @@ impl ReqwestSiteTransport {
         }
         let request = SiteRequest::document(verify_url.clone());
         let verification = async {
-            self.fetch_with_session(&request, Some(&session), false)
+            self.fetch_with_session(&request, Some(&session), RedirectScope::SiteOriginOnly)
                 .await?;
             Ok(VerifiedSession {
                 session,
@@ -432,12 +442,13 @@ impl ReqwestSiteTransport {
         Ok(builder)
     }
 
-    /// `follow_off_site_redirects`가 거짓이면 사이트 출처 밖 리다이렉트를 따르지 않는다.
+    /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
+    /// 리다이렉트를 따르지 않는다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
         session: Option<&ClearanceSession>,
-        follow_off_site_redirects: bool,
+        redirects: RedirectScope,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
 
@@ -481,7 +492,9 @@ impl ReqwestSiteTransport {
                             "redirect has an invalid Location URL".to_string(),
                         )
                     })?;
-                    if !follow_off_site_redirects && !self.site_origin.matches(&next) {
+                    if redirects == RedirectScope::SiteOriginOnly
+                        && !self.site_origin.matches(&next)
+                    {
                         return Err(TransportError::UnexpectedContent(
                             "the clearance verification redirect leaves the configured site origin"
                                 .to_string(),
@@ -584,7 +597,7 @@ impl ReqwestSiteTransport {
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
         let session = self.current_session();
-        self.fetch_with_session(&request, session.as_ref(), true)
+        self.fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
             .await
     }
 }
