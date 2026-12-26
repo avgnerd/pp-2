@@ -15,8 +15,9 @@
 //! - 창이 열려 있는 동안에는 `cf_clearance`가 새로 생기거나 바뀐 경우에만
 //!   확인한다(인증 전 쿠키만으로는 확인하지 않는다). 통과하면 창을 연 이유와
 //!   관계없이 `ready`이며, 챌린지 때문에 연 창만 저절로 닫는다.
-//! - 확인 중 다른 URL의 챌린지가 기록됐으면, 확인이 통과해도 같은 세션으로
-//!   기록한 URL을 이어서 한 번 더 확인한다. 그동안 상태는 `checking` 그대로다.
+//! - 확인은 URL 하나를 한 번 확인하고 끝난다. 확인 중 받은 챌린지는 기록만
+//!   남기고 상태와 revision을 바꾸지 않는다. 통과하면 기록을 지우고 `ready`가
+//!   되며, 통과하지 못하면 기록이 남아 다음 확인과 창 열기에 쓰인다.
 //! - 닫기를 요청하면 창을 즉시 숨기고 쿠키·User-Agent를 읽은 뒤 창을 없앤다.
 //!   확인은 창이 없는 상태에서 돌고, 결과는 계약 표(통과 → `ready`, 챌린지와
 //!   `cf_clearance` → `failed`, 챌린지와 `cf_clearance` 없음 → `required`,
@@ -116,10 +117,9 @@ pub enum Instruction {
 pub struct Outcome {
     pub status: ClearanceStatus,
     pub instruction: Option<Instruction>,
-    /// [`ClearanceMachine::check_finished`]가 이 결과로 확인을 끝내도 되는지.
-    /// 취소되었거나 다른 확인으로 대체된 늦은 결과, 또는 통과했지만 기록한
-    /// 챌린지 URL을 이어서 확인해야 하는 결과면 `false`다. 셸은 이 값이 `true`이고
-    /// 결과가 통과일 때만 세션을 설치한다.
+    /// [`ClearanceMachine::check_finished`]가 받아들인 현재 확인의 결과인지.
+    /// 취소되었거나 다른 확인으로 대체된 늦은 결과면 `false`다. 셸은 이 값이
+    /// `true`이고 결과가 통과일 때만 세션을 설치한다.
     pub accepted: bool,
 }
 
@@ -218,9 +218,6 @@ struct ActiveCheck {
     /// 후보 쿠키에 `cf_clearance`가 있었는지. 최종 확인의 챌린지 분기에 쓴다.
     cf_clearance_present: bool,
     purpose: CheckPurpose,
-    /// 이 확인이 요청하는 URL. 통과했을 때 기록한 챌린지 URL과 다르면 같은
-    /// 세션으로 그 URL을 이어서 확인한다.
-    verify_url: Url,
 }
 
 /// Clearance 상태 기계.
@@ -379,9 +376,8 @@ impl ClearanceMachine {
     /// 진행 중이던 확인이 끝났을 때 호출한다.
     ///
     /// 지금 진행 중인 확인의 `check_id`가 아니면 늦게 도착한 결과이므로 버린다.
-    /// 실제로 받아들여 확인을 끝낼 수 있는 결과면 [`Outcome::accepted`]가
-    /// `true`다. 기록한 챌린지 URL을 이어서 확인해야 하는 통과 결과는 `false`다.
-    /// 셸은 이 값과 `Ok` 여부를 함께 보고 통과한 세션을 설치한다.
+    /// 지금 진행 중인 확인의 결과면 [`Outcome::accepted`]가 `true`다. 셸은 이
+    /// 값과 `Ok` 여부를 함께 보고 통과한 세션을 설치한다.
     pub fn check_finished(&mut self, check_id: u64, result: Result<(), TransportError>) -> Outcome {
         let matches_active = self
             .check
@@ -395,12 +391,7 @@ impl ClearanceMachine {
             CheckPurpose::PageLoad => self.finish_page_load_check(active, result),
             CheckPurpose::Final => self.finish_final_check(active, result),
         };
-        let chained = outcome.status.state == ClearanceState::Checking
-            && matches!(
-                outcome.instruction.as_ref(),
-                Some(Instruction::StartCheck { .. })
-            );
-        outcome.accepted = !chained;
+        outcome.accepted = true;
         outcome
     }
 
@@ -612,7 +603,6 @@ impl ClearanceMachine {
             session: session.clone(),
             cf_clearance_present,
             purpose,
-            verify_url: verify_url.clone(),
         });
         self.set_status(ClearanceState::Checking, None);
         self.outcome(Some(Instruction::StartCheck {
@@ -620,22 +610,6 @@ impl ClearanceMachine {
             session,
             verify_url,
         }))
-    }
-
-    /// 통과한 확인의 URL과 지금 기록한 챌린지 URL이 다르면 같은 세션·같은
-    /// 목적으로 기록한 URL을 이어서 확인한다.
-    fn continue_recorded_challenge(&mut self, active: &ActiveCheck) -> Option<Outcome> {
-        let recorded = self.challenge_url.as_ref()?;
-        if recorded == &active.verify_url {
-            return None;
-        }
-        let verify_url = recorded.clone();
-        Some(self.start_check(
-            active.session.clone(),
-            active.cf_clearance_present,
-            active.purpose,
-            verify_url,
-        ))
     }
 
     /// 창이 열려 있는 동안(page-load)의 확인 결과를 반영한다.
@@ -646,9 +620,6 @@ impl ClearanceMachine {
     ) -> Outcome {
         match result {
             Ok(()) => {
-                if let Some(outcome) = self.continue_recorded_challenge(&active) {
-                    return outcome;
-                }
                 self.last_verified = Some(active.session);
                 self.challenge_url = None;
                 let auto_close = match self.window.as_mut() {
@@ -696,9 +667,6 @@ impl ClearanceMachine {
     ) -> Outcome {
         match result {
             Ok(()) => {
-                if let Some(outcome) = self.continue_recorded_challenge(&active) {
-                    return outcome;
-                }
                 self.last_verified = Some(active.session);
                 self.challenge_url = None;
                 self.set_status(ClearanceState::Ready, None);
@@ -1085,71 +1053,102 @@ mod tests {
     }
 
     #[test]
-    fn challenge_while_verifying_or_checking_changes_nothing_until_the_check_finishes() {
-        // verifying: 창을 연 직후.
-        let mut verifying = new_machine();
-        open_window(&mut verifying);
-        let before = verifying.status();
-        let same = verifying.challenge_received(challenged());
-        assert_eq!(same, before);
-
-        // checking: 페이지 로드 확인이 도는 중. 상태와 revision은 그대로다.
-        let mut checking = new_machine();
-        open_window(&mut checking);
-        let outcome = checking.page_load_observed(with_cf("v1"));
-        let (first_id, session, verify_url) = started_check(&outcome);
-        assert_eq!(verify_url, home());
-        let before = checking.status();
-        assert_eq!(before.state, ClearanceState::Checking);
-        let same = checking.challenge_received(challenged());
-        assert_eq!(same, before);
-
-        // 먼저 시작한 확인이 성공해도 기록한 챌린지 URL이 다르면 ready가 되지
-        // 않고, 같은 세션·같은 목적으로 기록한 URL을 이어서 확인한다.
-        let outcome = checking.check_finished(first_id, Ok(()));
-        assert_eq!(outcome.status, before);
-        assert!(
-            !outcome.accepted,
-            "이어서 확인할 앞 결과로는 세션을 설치하지 않는다"
-        );
-        let (next_id, next_session, next_url) = started_check(&outcome);
-        assert!(next_id > first_id);
-        assert_eq!(next_session, session);
-        assert_eq!(next_url, challenged());
-
-        // 이어지는 확인이 성공하면 ready가 된다.
-        let passed = checking.check_finished(next_id, Ok(()));
-        assert!(passed.accepted);
-        assert_eq!(passed.status.state, ClearanceState::Ready);
-    }
-
-    #[test]
-    fn a_challenge_while_a_final_check_runs_is_followed_by_one_more_check_before_ready() {
+    fn a_first_screen_check_that_passes_after_a_challenge_record_is_ready_without_another_check() {
         let mut machine = new_machine();
+        let observation = with_cf("v1");
         open_window(&mut machine);
-        let _ = machine.close_requested();
-        let outcome = machine.finalize_close(Some(with_cf("v1")));
-        let (first_id, session, verify_url) = started_check(&outcome);
+        let outcome = machine.page_load_observed(observation.clone());
+        let (check_id, _, verify_url) = started_check(&outcome);
         assert_eq!(verify_url, home());
         let before = machine.status();
         assert_eq!(before.state, ClearanceState::Checking);
 
-        // 확인 중 챌린지를 받으면 상태·revision은 그대로이고 URL만 기록된다.
+        // 확인 중 챌린지는 상태·revision을 바꾸지 않고 URL만 기록한다.
         assert_eq!(machine.challenge_received(challenged()), before);
 
-        // 앞 결과가 성공해도 기록한 URL이 다르면 ready가 아니라 이어서 확인한다.
-        let outcome = machine.check_finished(first_id, Ok(()));
-        assert_eq!(outcome.status, before);
-        assert!(!outcome.accepted);
-        let (second_id, second_session, second_url) = started_check(&outcome);
-        assert!(second_id > first_id);
-        assert_eq!(second_session, session);
-        assert_eq!(second_url, challenged());
+        // 확인이 통과하면 기록한 URL을 이어서 확인하지 않고 ready가 된다.
+        let passed = machine.check_finished(check_id, Ok(()));
+        assert!(passed.accepted);
+        assert_eq!(passed.status.state, ClearanceState::Ready);
+        assert_eq!(passed.status.revision, before.revision + 1);
+        assert_no_instruction(&passed);
 
-        // checking 중에는 기록이 바뀌지 않으므로 추가 확인은 한 번으로 끝난다.
+        // 통과하며 기록을 지웠으므로 닫을 때의 확인 주소는 처음 연 홈이다.
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve { verify_url: home() }
+        );
+        let closed = machine.finalize_close(Some(observation));
+        assert_eq!(closed.status.state, ClearanceState::Ready);
+        assert_no_instruction(&closed);
+
+        // 통과한 뒤 새 챌린지를 받으면 창이 없으므로 required로 간다.
+        let next_challenge = url("http://127.0.0.1:48777/articles/77");
+        let status = machine.challenge_received(next_challenge.clone());
+        assert_eq!(status.state, ClearanceState::Required);
+        assert!(status.error.is_none());
+        assert_eq!(status.revision, closed.status.revision + 1);
+        assert_eq!(
+            machine.begin_open(),
+            OpenPlan::Create(NewWindow {
+                url: next_challenge,
+                auto_close: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_check_after_a_challenge_record_keeps_it_for_the_next_window() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let outcome = machine.page_load_observed(with_cf("v1"));
+        let (check_id, _, verify_url) = started_check(&outcome);
+        assert_eq!(verify_url, home());
+        let before = machine.status();
+
+        assert_eq!(machine.challenge_received(challenged()), before);
+        // 이미 기록한 URL이 있으면 확인 중 받은 다른 챌린지로 바꾸지 않는다.
         let other = url("http://127.0.0.1:48777/articles/77");
         assert_eq!(machine.challenge_received(other), before);
-        let passed = machine.check_finished(second_id, Ok(()));
+
+        let failed = machine.check_finished(check_id, Err(TransportError::AccessDenied));
+        assert!(failed.accepted);
+        assert_failed(&failed.status, ErrorCode::AccessDenied);
+        assert_no_instruction(&failed);
+
+        // 통과하지 못했으므로 기록이 남아 다음 창은 기록한 URL로 열린다.
+        assert_eq!(
+            machine.close_requested(),
+            CloseRequest::HideAndObserve {
+                verify_url: challenged()
+            }
+        );
+        let closed = machine.finalize_close(None);
+        assert_eq!(closed.status.state, ClearanceState::Required);
+        assert!(closed.status.error.is_none());
+        assert_eq!(
+            machine.begin_open(),
+            OpenPlan::Create(NewWindow {
+                url: challenged(),
+                auto_close: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_challenge_while_a_final_check_runs_does_not_start_another_check() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let _ = machine.close_requested();
+        let outcome = machine.finalize_close(Some(with_cf("v1")));
+        let (check_id, _, verify_url) = started_check(&outcome);
+        assert_eq!(verify_url, home());
+        let before = machine.status();
+        assert_eq!(before.state, ClearanceState::Checking);
+
+        assert_eq!(machine.challenge_received(challenged()), before);
+
+        let passed = machine.check_finished(check_id, Ok(()));
         assert!(passed.accepted);
         assert_eq!(passed.status.state, ClearanceState::Ready);
         assert_no_instruction(&passed);
