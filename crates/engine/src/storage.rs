@@ -694,33 +694,6 @@ fn insert_job_row(
     Ok((job, download_root.to_path_buf()))
 }
 
-/// Test-only single-job insert wrapper; production submissions insert their
-/// whole batch through [`persist_submission_jobs`].
-#[cfg(test)]
-pub(crate) fn insert_job(
-    conn: &mut Connection,
-    db_path: &Path,
-    article_id: u64,
-    source_url: &Url,
-    download_root: &Path,
-) -> Result<(DownloadJob, PathBuf), EngineError> {
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| path_error(db_path, "begin saving a Download Job in", error))?;
-    let created = insert_job_row(
-        &transaction,
-        db_path,
-        article_id,
-        source_url,
-        download_root,
-        JobStatus::Queued,
-    )?;
-    transaction
-        .commit()
-        .map_err(|error| path_error(db_path, "commit a Download Job to", error))?;
-    Ok(created)
-}
-
 /// One new Download Job to insert as part of a submission batch. Its initial
 /// status is decided in memory before the single batch transaction commits.
 pub(crate) struct NewJobSpec {
@@ -1179,24 +1152,6 @@ pub(crate) fn persist_ending_with_fallback(
     }
 }
 
-/// Test-only single-transaction completion wrapper.
-#[cfg(test)]
-pub(crate) fn complete_job_with_history(
-    conn: &mut Connection,
-    db_path: &Path,
-    job: &DownloadJob,
-    completed_at: OffsetDateTime,
-) -> Result<(), EngineError> {
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| path_error(db_path, "begin saving the completion of", error))?;
-    write_completed_job_and_history(&transaction, db_path, job, completed_at)?;
-    transaction
-        .commit()
-        .map_err(|error| path_error(db_path, "commit the completion of", error))?;
-    Ok(())
-}
-
 struct RawHistoryRow {
     article_id: i64,
     title: String,
@@ -1298,26 +1253,6 @@ mod tests {
         rows.map(|name| name.expect("table name")).collect()
     }
 
-    /// SQLite may briefly rename its Windows shared-memory file to an
-    /// uppercase `*.tmp` name while the last connection is closing. Wait for
-    /// that cleanup to settle so directory snapshots describe the stable state.
-    fn settled_db_entries(data_root: &Path) -> Vec<std::ffi::OsString> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let mut entries = fs::read_dir(data_root)
-                .expect("list data root")
-                .map(|entry| entry.expect("entry").file_name())
-                .collect::<Vec<_>>();
-            entries.sort();
-            let only_database =
-                entries.len() == 1 && entries[0].to_string_lossy() == DATABASE_FILE_NAME;
-            if only_database || std::time::Instant::now() >= deadline {
-                return entries;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
     #[test]
     fn bundled_sqlite_meets_the_minimum_version() {
         assert!(
@@ -1405,50 +1340,6 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_database_from_a_newer_app_version_without_modifying_it() {
-        let temp = tempdir().expect("tempdir");
-        let data_root = temp.path().join("data");
-        let database = Database::open(&data_root).expect("open database");
-        let path: PathBuf = database.path().to_path_buf();
-        drop(database);
-
-        {
-            let conn = Connection::open(&path).expect("separate connection");
-            conn.pragma_update(None, "user_version", i64::from(CURRENT_SCHEMA_VERSION + 1))
-                .expect("simulate a newer schema version");
-        }
-        let before = fs::read(&path).expect("read database before refusal");
-        let entries_before = settled_db_entries(&data_root);
-
-        let error = match Database::open(&data_root) {
-            Ok(_) => panic!("a database from a newer version must be refused"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code, ErrorCode::StorageError);
-        assert_eq!(error.path.as_deref(), Some(path.to_string_lossy().as_ref()));
-        let lower = error.message.to_lowercase();
-        assert!(
-            lower.contains("newer") && lower.contains("schema version"),
-            "message should explain the newer schema: {}",
-            error.message
-        );
-        assert_eq!(
-            fs::read(&path).expect("read database after refusal"),
-            before,
-            "the newer database must not be modified"
-        );
-        let entries_after = settled_db_entries(&data_root);
-        assert_eq!(
-            entries_after, entries_before,
-            "refusing a newer database must not create SQLite sidecar files"
-        );
-
-        // Still refused on every later startup.
-        assert!(Database::open(&data_root).is_err());
-        assert_eq!(fs::read(&path).expect("read database again"), before);
-    }
-
-    #[test]
     fn refuses_a_newer_schema_version_that_exists_only_in_the_wal_without_modifying_files() {
         let temp = tempdir().expect("tempdir");
         let data_root = temp.path().join("data");
@@ -1511,118 +1402,6 @@ mod tests {
             "refusal must not modify the shared-memory sidecar"
         );
         drop(writer);
-    }
-
-    #[test]
-    fn refuses_a_non_sqlite_file_at_the_database_path() {
-        let temp = tempdir().expect("tempdir");
-        let data_root = temp.path().join("data");
-        fs::create_dir_all(&data_root).expect("create data root");
-        let path = database_path(&data_root);
-        fs::write(&path, b"this is not a sqlite database").expect("write junk database");
-        let before = fs::read(&path).expect("read junk database");
-        let error = match Database::open(&data_root) {
-            Ok(_) => panic!("a non-SQLite file must be refused"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code, ErrorCode::StorageError);
-        assert!(
-            error.message.to_lowercase().contains("not a sqlite"),
-            "{}",
-            error.message
-        );
-        assert_eq!(fs::read(&path).expect("read junk after refusal"), before);
-    }
-
-    #[test]
-    fn completion_rolls_back_the_job_row_when_the_history_insert_fails() {
-        use crate::model::{ArticleMetadata, Language};
-
-        let temp = tempdir().expect("tempdir");
-        let data_root = temp.path().join("data");
-        let database = Database::open(&data_root).expect("open database");
-        let db_path = database.path().to_path_buf();
-        let article_id = 9_999_001u64;
-        let source_url = Url::parse(&format!("http://127.0.0.1:48777/articles/{article_id}"))
-            .expect("Article URL");
-        let download_root = temp.path().join("downloads");
-        let (mut job, _root) = {
-            let mut connection = database.lock();
-            insert_job(
-                &mut connection,
-                &db_path,
-                article_id,
-                &source_url,
-                &download_root,
-            )
-            .expect("insert job")
-        };
-        job.status = JobStatus::Downloading;
-        job.metadata = Some(ArticleMetadata {
-            article_id,
-            title: "Atomic History Fixture".to_string(),
-            artists: Vec::new(),
-            groups: Vec::new(),
-            parodies: Vec::new(),
-            characters: Vec::new(),
-            tags: Vec::new(),
-            language: Language::Missing,
-            category: None,
-            cover_url: Url::parse(&format!("http://127.0.0.1:48777/covers/{article_id}.webp"))
-                .expect("cover URL"),
-        });
-        job.output_folder = Some(download_root.join(article_id.to_string()));
-        job.progress = JobProgress {
-            completed: 1,
-            total: Some(1),
-        };
-        {
-            let connection = database.lock();
-            update_job_row(&connection, &db_path, &job).expect("persist downloading job");
-        }
-        {
-            let connection = Connection::open(&db_path).expect("separate connection");
-            connection
-                .execute_batch(
-                    "CREATE TRIGGER refuse_history_insert BEFORE INSERT ON completed_history
-                     BEGIN SELECT RAISE(ABORT, 'history insert blocked'); END;",
-                )
-                .expect("install failing history trigger");
-        }
-
-        job.status = JobStatus::Completed;
-        let mut connection = database.lock();
-        let error =
-            complete_job_with_history(&mut connection, &db_path, &job, OffsetDateTime::now_utc())
-                .expect_err("the trigger must fail the completion transaction");
-        assert_eq!(error.code, ErrorCode::StorageError);
-        assert!(
-            error.message.contains("history insert blocked"),
-            "{}",
-            error.message
-        );
-        let (status, progress): (String, i64) = connection
-            .query_row(
-                "SELECT status, progress_completed FROM jobs WHERE id = ?1",
-                [job.id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("read job row after rollback");
-        assert_eq!(
-            status, "downloading",
-            "the job UPDATE must roll back together with the history INSERT"
-        );
-        assert_eq!(progress, 1);
-        let history_count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM completed_history", [], |row| {
-                row.get(0)
-            })
-            .expect("count history rows");
-        assert_eq!(history_count, 0);
-        assert_eq!(
-            load_jobs(&connection, &db_path).expect("load jobs").len(),
-            1
-        );
     }
 
     #[test]

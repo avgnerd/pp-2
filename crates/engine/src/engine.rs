@@ -139,6 +139,10 @@ struct Inner {
     state: Mutex<State>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// 작업별 worker가 완전히 반환했는지 테스트가 관찰할 수 있도록 job id별
+    /// 완료 신호를 보관한다. terminal 스냅샷만 보고 임시 디렉터리를 지우면
+    /// 아직 엔진을 들고 있는 worker와 경합할 수 있기 때문이다.
+    worker_done: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
     /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -230,12 +234,22 @@ struct SubmissionPlan {
 }
 
 impl DownloaderEngine {
-    /// Open (creating if needed) the durable store under `data_root`, restore
-    /// persisted state and start any Download Jobs that were not terminal when
-    /// the app last closed.
+    /// `data_root` 아래의 내구성 저장소를 열고(필요하면 만들고), 저장된 상태를
+    /// 복원하며, 앱이 마지막으로 닫힐 때 terminal이 아니었던 Download Job을
+    /// 시작한다.
     ///
-    /// Must be called from within a Tokio runtime. Blocking database and
-    /// validation work runs on blocking threads, never on Tokio workers.
+    /// 복구 트랜잭션은 Article마다 가장 최신 행이 미완료일 때만 그 행을
+    /// `queued`로 되돌리고, 더 새로운 행이 있는 오래된 미완료 행은
+    /// `failed(storage_error)`로 확정한다. `open`은 복구된 상태로 revision 0
+    /// 스냅샷을 만든 뒤 자동 복구 패스를 한 번 예약한다. 그 패스는 호출자가
+    /// 첫 `snapshot()`을 읽기 전에 클레임과 스냅샷을 발행할 수 있으므로, 첫
+    /// 스냅샷이 모두 `queued`인 revision 0이라고 보장하지 않는다. 호출자는
+    /// 모두 `queued`인 스냅샷이나 앞쪽 작업이 `resolving`/`downloading`으로
+    /// 클레임된 더 뒤의 스냅샷을 볼 수 있다. 어느 경우에도 활성 작업은 두 개를
+    /// 넘지 않는다.
+    ///
+    /// Tokio 런타임 안에서 호출해야 한다. 블로킹 데이터베이스와 검증 작업은
+    /// Tokio worker가 아니라 blocking thread에서 실행된다.
     pub async fn open(
         config: EngineConfig,
         data_root: impl Into<PathBuf>,
@@ -285,6 +299,7 @@ impl DownloaderEngine {
             }),
             snapshot_tx,
             tasks: Mutex::new(Vec::new()),
+            worker_done: Mutex::new(HashMap::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             runtime: tokio::runtime::Handle::current(),
             db_ops: ActiveDbOps::new(),
@@ -308,6 +323,27 @@ impl DownloaderEngine {
     /// larger `revision` than the previous one.
     pub fn subscribe(&self) -> watch::Receiver<EngineSnapshot> {
         self.inner.snapshot_tx.subscribe()
+    }
+
+    /// 지정한 Download Job을 실행한 worker가 완전히 반환할 때까지 기다린다.
+    /// terminal 스냅샷 뒤 worker가 엔진 참조를 놓쳤음을 확인해 테스트가 임시
+    /// 디렉터리를 안전하게 정리할 수 있게 한다.
+    pub async fn wait_for_worker_to_stop(&self, job_id: &str) {
+        let mut completed = self
+            .inner
+            .worker_done
+            .lock()
+            .expect("engine worker completion mutex poisoned")
+            .get(job_id)
+            .cloned();
+        let Some(receiver) = completed.as_mut() else {
+            return;
+        };
+        while !*receiver.borrow() {
+            if receiver.changed().await.is_err() {
+                break;
+            }
+        }
     }
 
     /// Current Settings: the saved download root, or the configured default
@@ -600,10 +636,13 @@ impl Inner {
         ))
     }
 
-    /// Claim at most the free active slots for jobs restored as `queued`.
-    /// Called once after `open` from a lifecycle-read task so the initial
-    /// recovery snapshot can show every unfinished job reset to `queued`
-    /// without starting more than two of them.
+    /// `queued`로 복원된 작업에 빈 활성 슬롯을 최대한 클레임한다.
+    ///
+    /// `open`이 초기 스냅샷을 발행한 뒤 한 번 예약하는 복구 패스에서 호출한다.
+    /// 이 패스는 호출자가 `snapshot()`을 처음 읽기 전에 실행을 마칠 수 있어,
+    /// 호출자의 첫 조회가 모두 `queued`인 revision 0이거나 이 패스가 클레임을
+    /// 발행한 더 뒤의 스냅샷일 수 있다. 어느 경우에도 활성 슬롯과 Article당
+    /// 하나 제한을 지키며 제출 순서대로 최대 두 개만 클레임한다.
     fn claim_recovered_blocking(&self) -> Vec<String> {
         let mut connection = self.db.lock();
         if self.shutdown_requested.load(Ordering::SeqCst)
@@ -925,7 +964,14 @@ impl Inner {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let handle = self.runtime.spawn(run_job(Arc::clone(self), job_id));
+        let (done_tx, done_rx) = watch::channel(false);
+        self.worker_done
+            .lock()
+            .expect("engine worker completion mutex poisoned")
+            .insert(job_id.clone(), done_rx);
+        let handle = self
+            .runtime
+            .spawn(run_job_tracked(Arc::clone(self), job_id, done_tx));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
         true
@@ -1034,6 +1080,30 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
 async fn run_job(inner: Arc<Inner>, job_id: String) {
     let error = execute_job(&inner, &job_id).await.err();
     inner.finish_job(job_id, error).await;
+}
+
+struct WorkerDone(Option<watch::Sender<bool>>);
+
+impl WorkerDone {
+    fn signal(mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(true);
+        }
+    }
+}
+
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(true);
+        }
+    }
+}
+
+async fn run_job_tracked(inner: Arc<Inner>, job_id: String, done: watch::Sender<bool>) {
+    let completion = WorkerDone(Some(done));
+    run_job(inner, job_id).await;
+    completion.signal();
 }
 
 async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError> {

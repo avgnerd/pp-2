@@ -623,9 +623,9 @@ impl DurableHarness {
 }
 
 pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
-    collect_states_until_terminal(engine.subscribe(), job_id)
-        .await
-        .0
+    let (job, _) = collect_states_until_terminal(engine.subscribe(), job_id).await;
+    engine.wait_for_worker_to_stop(&job.id).await;
+    job
 }
 
 /// Submits text through the public intake and returns the one added Download
@@ -683,12 +683,9 @@ where
             seen.push((snapshot.revision, job.clone()));
             on_job(job);
             if job.status.is_terminal() {
-                // A terminal snapshot is published from inside the worker's
-                // final database write. Give the worker a moment to return and
-                // release its engine reference before the test drops the
-                // harness, so its Windows temp directory can be removed.
-                tokio::task::yield_now().await;
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                // terminal 스냅샷은 worker의 마지막 데이터베이스 쓰기 안에서
+                // 발행된다. 호출자가 worker가 엔진 참조를 놓칠 때까지 기다릴 수
+                // 있도록 여기서는 바로 반환하고, 대기 메서드가 그 동기화를 맡는다.
                 return (job.clone(), seen);
             }
         }

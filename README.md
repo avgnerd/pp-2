@@ -195,6 +195,11 @@ locked data root.
 - **Single instance**: an exclusive share-mode-0 open of
   `<data root>\.instance.lock`; the OS releases it on process exit. A second
   instance on the same data root exits with code `2` before opening a WebView.
+- **시작 오류 표시**: `AlreadyRunning`과 거부된 설정(`Config`)을 제외한 모든
+  `StartupError`는 종료 전에 제목 `HentaiPaw Downloader`의 네이티브 오류 메시지
+  상자를 띄운다. 저장소 오류는 데이터베이스 파일 경로·원인·잠금 해제 안내를
+  보여 주고, 그 밖의 오류는 원인만 보여 준다. 표준 오류 출력과 종료 코드는
+  그대로 유지하며, 상자는 Tauri 초기화 전에도 동작하는 `MessageBoxW`로 표시한다.
 
 ## Backend contract (frozen for the UI)
 
@@ -206,8 +211,11 @@ The engine is Tauri-independent; `src-tauri/src/commands.rs` exposes only:
 - `get_settings()` → `Settings` (infallible)
 - `update_settings({ settings: Settings })` → the saved `Settings`; rejects with
   an `EngineError` object
-- `pick_download_root()` → selected path string, or `null` when cancelled; opens
-  the native folder picker titled `저장 폴더 선택` and never saves anything
+- `pick_download_root()` → 선택한 폴더 경로 문자열이며 사용자가 취소했을 때만
+  `null`이다. 제목 `저장 폴더 선택`의 네이티브 폴더 선택 창을 열고 아무것도
+  저장하지 않는다. 경로 변환 실패·유효하지 않은 Unicode 경로·콜백 유실은
+  `EngineError`로 거절한다. rfd 0.18은 네이티브 대화상자 자체의 오류를 `None`으로
+  바꾸므로 창을 열지 못한 실패는 취소와 구분할 수 없다.
 - event `jobs-changed` → `EngineSnapshot`
 
 `SubmissionResult = { snapshot: EngineSnapshot, added: { jobId, articleId }[],
@@ -295,14 +303,16 @@ completion updates it.
   - `completed_history(article_id INTEGER PRIMARY KEY, title TEXT, source_url
     TEXT, output_folder TEXT, slide_count INTEGER, completed_at TEXT)` — no
     foreign key to `jobs`; files are never checked.
-- **Write serialization and publication order**: every durable mutation takes
-  the single SQLite connection mutex first and the engine state mutex second,
-  commits its transaction, updates memory and then publishes one snapshot
-  before releasing either lock. No path takes the state mutex before the
-  database mutex. Submission duplicate checks, inserts, slot claims and
-  publication and job endings all use that order, so they cannot interleave
-  with each other. Per-Slide progress is a state-only memory update; it never
-  changes statuses, claim state or active slots.
+- **Write serialization and publication order**: 모든 내구성 변경은 단일 SQLite
+  연결 뮤텍스를 먼저 잡고 끝까지 유지한다. 두 락을 함께 잡을 때는 항상 SQLite
+  연결 뮤텍스가 먼저고 엔진 상태 뮤텍스가 나중이며, 상태 뮤텍스는 계획 단계와
+  SQLite가 돌아온 뒤 작업 id별 적용·스냅샷 발행 단계에서만 잡는다. SQLite가
+  다른 writer를 기다리는 동안 상태 뮤텍스를 잡고 있지 않으므로 설정 조회와
+  진행률 갱신은 막히지 않고, 그동안 들어온 진행률 갱신은 오래된 목록을 통째로
+  되돌려 쓰지 않고 작업 id별 적용으로 보존한다. 변동을 커밋한 제출·복구
+  클레임·작업 종료는 각각 정확히 하나의 스냅샷을 발행한다. 제출 중복 검사,
+  활성 슬롯·Article당 하나 제한 판단은 하나의 클레임 플래너를 쓴다. Per-Slide
+  진행률은 상태 메모리만 바꾸며 상태·클레임·활성 슬롯을 바꾸지 않는다.
 - **Submission transaction**: one `submit_text` call that changes the queue
   opens one Immediate transaction, moves any already-queued jobs that claim a
   free slot to `resolving`, inserts every new job with its initial `resolving`
@@ -329,16 +339,23 @@ completion updates it.
   terminal row cannot be written, the engine publishes the terminal state and
   the next claims from memory so the queue never stalls; SQLite keeps the last
   committed nonterminal row, which is recovered on the next start.
-- **Recovery**: jobs that were `queued`, `resolving` or `downloading` on the
-  previous run are reset to `queued` with zero progress in one transaction
-  (metadata and the captured output folder are kept); the initial snapshot
-  shows them all queued. An automatic startup pass then claims at most the
-  first two in original order in one transaction, publishes that claim
-  snapshot and starts only those workers; the rest stay queued and start as
-  slots free. Terminal jobs are restored unchanged and never restart. Every
-  unfinished recovered job (queued, resolving or downloading) counts as active
-  for `already_active`; completed or failed jobs do not block adding the same
-  Article again.
+- **Recovery**: 이전 실행에서 `queued`, `resolving`, `downloading`으로 남은
+  미완료 행은 한 트랜잭션에서 Article마다 가장 최신 행만 `queued`로 되돌리고
+  진행률을 0으로 맞춘다(메타데이터와 캡처한 output folder는 유지). 같은
+  Article에 더 새로운 행이 있으면 그보다 오래된 미완료 행은
+  `failed(storage_error)`로 확정하며 다시 실행하지 않는다. 따라서 오래된
+  시도가 새 Completed History나 output folder를 덮어쓰지 않는다. terminal 행은
+  그대로 복원되며 다시 시작하지 않는다. `open`은 복구된 상태로 revision 0
+  스냅샷을 만들고 자동 복구 패스를 한 번 예약한다. 그 패스가 호출자의 첫
+  조회보다 먼저 클레임 스냅샷을 발행할 수 있으므로, 첫 스냅샷이 모두
+  `queued`인 revision 0일 수도 있고 앞쪽 최대 두 작업이
+  `resolving`/`downloading`인 더 뒤의 스냅샷일 수도 있다. 어느 경우에도 활성
+  작업은 최대 두 개이며, 복구 패스는 제출 순서대로 빈 슬롯과 Article당 하나
+  제한을 지키는 작업만 클레임한다. 모든 미완료 복구 작업은 `already_active`
+  판단에서 활성으로 세고, completed/failed 작업은 같은 Article의 새 제출을
+  막지 않는다. 저장된 Download Job이나 Settings의 download root가 빈
+  문자열이거나 절대 경로가 아니면 작업을 시작하기 전에 `storage_error`로
+  거부하며, 드라이브가 연결되어 있지 않은 유효한 절대 경로는 시작을 막지 않는다.
 - **Shutdown**: stops accepting submissions and Settings changes. The request
   is signalled before waiting for in-flight work, so a job ending that is
   still in flight may commit its terminal state but does not launch waiting
@@ -347,9 +364,11 @@ completion updates it.
   After those lifecycle readers finish, active workers are aborted and
   blocking database work drains. Every unfinished job remains nonterminal in
   SQLite and is recoverable on the next start.
-- **Settings**: saving really uses the folder — a missing folder is created, a
-  small probe file is written, synced and removed. A rejected value or a failed
-  database write leaves the previous setting untouched.
+- **Settings**: 저장은 실제로 폴더를 사용한다 — 없는 폴더는 만들고, 그 안에
+  고유한 이름의 하위 폴더를 만든 다음 그 안의 파일을 쓰기·sync·삭제하고 하위
+  폴더를 지운다. 그래서 파일만 만들 수 있고 Article 하위 폴더는 만들 수 없는
+  폴더도 거부된다. 거부된 값이나 데이터베이스 쓰기 실패는 이전 설정을 바꾸지
+  않는다.
 - **Completed History**: marking a job completed and upserting its history
   record happen in one SQLite transaction; failure rolls both back. A later
   completion replaces that Article's record.

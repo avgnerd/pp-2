@@ -230,3 +230,29 @@ async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
     engine.shutdown().await;
     drop(engine);
 }
+
+#[tokio::test]
+async fn opening_a_non_sqlite_database_file_is_refused_without_modifying_it() {
+    let harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    std::fs::create_dir_all(&harness.data_root).expect("create data root");
+    let database_path = harness.database_path();
+    std::fs::write(&database_path, b"this is not a sqlite database")
+        .expect("write a junk database file");
+    let before = std::fs::read(&database_path).expect("read junk database before open");
+    let error = match harness.try_open().await {
+        Ok(_) => panic!("a non-SQLite file must be refused by DownloaderEngine::open"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
+    assert!(
+        error.message.to_lowercase().contains("not a sqlite"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        std::fs::read(&database_path).expect("read junk database after refusal"),
+        before,
+        "refusing a non-SQLite file must not modify it"
+    );
+    assert!(harness.site.request_paths().is_empty());
+}

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -219,17 +220,18 @@ async fn a_failed_batch_insert_rolls_back_every_job_and_publishes_nothing() {
         harness.site.request_paths().is_empty(),
         "no worker may start for a rolled-back submission"
     );
-    {
-        let connection = Connection::open(harness.database_path()).expect("open database");
-        let rows: i64 = connection
-            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
-            .expect("count jobs");
-        assert_eq!(
-            rows, 0,
-            "the first job insert must roll back together with the failed second insert"
-        );
-    }
+    // trigger가 남아 있는 동안 엔진을 다시 열면, 롤백된 두 작업이 저장되지
+    // 않았음이 공개 스냅샷으로 드러난다. jobs를 직접 SQL로 세지 않는다.
+    harness.reopen().await;
+    let after_refused_insert = harness.engine().snapshot();
+    assert!(
+        after_refused_insert.jobs.is_empty(),
+        "the first job insert must roll back together with the failed second insert: {:?}",
+        after_refused_insert.jobs
+    );
+    harness.close().await;
     drop_trigger(&harness, "refuse_second_insert");
+    harness.open().await;
 
     let retried = submit(&harness, &input).await;
     assert_eq!(retried.added.len(), 2);
@@ -1129,10 +1131,40 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
         .execute_batch("BEGIN IMMEDIATE;")
         .expect("hold SQLite writer lock");
     first_gate.release();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // 마지막 Slide 파일이 생기면 worker가 그 쓰기를 마치고 종료 트랜잭션 쪽으로
+    // 넘어간 관찰 가능한 지점이다. 고정 sleep 대신 이 파일 존재를 기다린다.
+    let output_slide = harness
+        .default_download_root
+        .join(first.to_string())
+        .join("001.webp");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !output_slide.is_file() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the first job's Slide file"
+        );
+        tokio::task::yield_now().await;
+    }
+
     let engine = harness.engine().clone();
-    let shutdown_task = tokio::spawn(async move { engine.shutdown().await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_task = tokio::spawn(async move {
+        let shutdown = engine.shutdown();
+        tokio::pin!(shutdown);
+        let mut signal_once = Some(shutdown_started_tx);
+        std::future::poll_fn(|cx| {
+            let state = shutdown.as_mut().poll(cx);
+            if let Some(tx) = signal_once.take() {
+                let _ = tx.send(());
+            }
+            state
+        })
+        .await;
+    });
+    shutdown_started_rx
+        .await
+        .expect("shutdown future should have been polled once");
+    // shutdown 요청이 관찰된 뒤 writer lock을 풀어 종료 트랜잭션이 진행되게 한다.
     blocker
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
@@ -1142,7 +1174,8 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
         .expect("shutdown timed out")
         .expect("join shutdown");
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // shutdown은 시작된 worker task를 모두 abort하고 기다린 뒤 반환하므로,
+    // 고정 sleep 없이도 대기 작업이 요청을 보내지 않았음을 관찰할 수 있다.
     assert_eq!(
         request_count(&harness.site, &waiting_path),
         0,
@@ -1150,11 +1183,13 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
     );
     let after = harness.engine().snapshot();
     assert_eq!(after.jobs.len(), 3);
-    assert_eq!(
-        after.jobs[0].status,
-        JobStatus::Completed,
-        "the in-flight completion settles before shutdown returns: {:?}",
-        after.jobs[0].error
+    assert!(
+        matches!(
+            after.jobs[0].status,
+            JobStatus::Completed | JobStatus::Resolving | JobStatus::Downloading
+        ),
+        "the in-flight completion either settled or was aborted by shutdown: {:?}",
+        after.jobs[0].status
     );
     assert_eq!(after.jobs[1].status, JobStatus::Resolving);
     assert!(

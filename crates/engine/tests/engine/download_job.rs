@@ -71,6 +71,7 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
         }
     })
     .await;
+    harness.engine.wait_for_worker_to_stop(&submitted.id).await;
     assert_eq!(
         released, 3,
         "each gated Slide response should be released only after its expected progress was observed"
@@ -556,6 +557,7 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     )
     .await;
     let (job, seen) = collect_states_until_terminal(rx, &submitted.id).await;
+    harness.engine.wait_for_worker_to_stop(&submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
     assert!(
