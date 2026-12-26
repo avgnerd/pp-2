@@ -74,17 +74,34 @@ pub fn is_allowed_clearance_navigation(candidate: &Url, site_origin: &SiteOrigin
         && candidate.port_or_known_default() == Some(443)
 }
 
+/// 상태가 `verifying`일 때 자동으로 닫을 수 있는 인증 창 핸들.
+trait DestroyableWindow: Send + Sync {
+    fn destroy(&self) -> Result<(), String>;
+}
+
+impl DestroyableWindow for WebviewWindow {
+    fn destroy(&self) -> Result<(), String> {
+        WebviewWindow::destroy(self).map_err(|error| error.to_string())
+    }
+}
+
+/// 열려 있거나 표시 중인 인증 창 하나. 표시 전에는 번호만 있고, 표시가 성공하면
+/// 같은 상태 잠금 안에서 핸들을 채운다. 번호와 핸들은 함께 지워진다.
+struct RuntimeWindow {
+    id: u64,
+    handle: Option<Box<dyn DestroyableWindow>>,
+}
+
 /// 셸이 공유하는 상태 기계와 실행 중인 작업 핸들.
 struct Runtime {
     machine: ClearanceMachine,
     /// 진행 중인(또는 마지막으로 시작한) 확인 작업. 새 확인을 시작하거나 창·닫기
     /// 사건이 확인을 취소할 때 abort한다.
     check_task: Option<tauri::async_runtime::JoinHandle<()>>,
-    /// 지금 기계가 열린 창으로 아는 창 번호. 상태 잠금 안에서는 이 번호만
-    /// 비교한다(네이티브 창 함수는 메인 스레드 응답을 기다릴 수 있다).
-    open_window_id: Option<u64>,
-    /// 지금 열려 있는 네이티브 인증 창. 자동 닫힘 때 정확히 이 창만 없앤다.
-    open_window: Option<WebviewWindow>,
+    /// 지금 기계가 열린 창으로 아는 창. 상태 잠금 안에서는 이 번호만 비교한다
+    /// (네이티브 창 함수는 메인 스레드 응답을 기다릴 수 있다). 표시에 성공하면
+    /// 자동 닫힘에 쓸 핸들을 같은 잠금 안에서 채운다.
+    open_window: Option<RuntimeWindow>,
     /// CloseRequested를 받아 쿠키를 읽고 창을 없애는 중인지. 이 동안 새 창 열기는
     /// 이 과정이 끝나기를 기다린다.
     closing: bool,
@@ -97,7 +114,6 @@ impl Runtime {
         Self {
             machine: ClearanceMachine::new(site_home),
             check_task: None,
-            open_window_id: None,
             open_window: None,
             closing: false,
             next_window_id: 0,
@@ -116,21 +132,25 @@ impl Runtime {
     fn register_window_for_open(&mut self) -> u64 {
         self.next_window_id += 1;
         let window_id = self.next_window_id;
-        self.open_window_id = Some(window_id);
+        self.open_window = Some(RuntimeWindow {
+            id: window_id,
+            handle: None,
+        });
         window_id
     }
 
     /// 이 번호의 창 등록을 지운다. 다른 창 번호면 건드리지 않는다.
     fn clear_window_registration(&mut self, window_id: u64) {
         if self.is_current_window(window_id) {
-            self.open_window_id = None;
             self.open_window = None;
         }
     }
 
     /// 이벤트 콜백이 들고 온 창 번호가 지금 기계가 아는 창인지.
     fn is_current_window(&self, window_id: u64) -> bool {
-        self.open_window_id == Some(window_id)
+        self.open_window
+            .as_ref()
+            .is_some_and(|window| window.id == window_id)
     }
 
     /// 닫기 요청을 상태 기계에 넘기고 창 등록을 지운다. 창을 닫기 시작했으면
@@ -141,7 +161,6 @@ impl Runtime {
             self.closing = true;
             self.cancel_check();
         }
-        self.open_window_id = None;
         self.open_window = None;
         request
     }
@@ -230,19 +249,18 @@ impl ClearanceCoordinator {
     }
 
     /// 번호 등록 → 만들기 → 표시 → 상태 반영을 한 곳에서 실행한다. 만들기·표시는
-    /// 상태 잠금 밖에서 부르고, `remember`는 상태를 반영하는 잠금 안에서 창
-    /// 핸들을 기억한다. 실패하면 등록을 해제해 만든 창을 함께 돌려준다.
-    fn open_window_in_order<W, B, S, R>(
+    /// 상태 잠금 밖에서 부르고, 표시가 성공하면 같은 잠금 안에서 창 핸들을
+    /// Runtime에 저장한다. 실패하면 등록을 해제해 만든 창을 함께 돌려준다.
+    fn open_window_in_order<W, B, S>(
         &self,
         new_window: NewWindow,
         build: B,
         show: S,
-        remember: R,
     ) -> Result<(u64, W), (EngineError, Option<W>)>
     where
         B: FnOnce(u64) -> Result<W, String>,
         S: FnOnce(&W) -> Result<(), String>,
-        R: FnOnce(&mut Runtime, &W),
+        W: DestroyableWindow + Clone + 'static,
     {
         let window_id = self.lock_runtime().register_window_for_open();
         let window = match build(window_id) {
@@ -266,7 +284,10 @@ impl ClearanceCoordinator {
                 )),
                 Ok(()) => {
                     let status = runtime.machine.window_opened(new_window);
-                    remember(&mut runtime, &window);
+                    runtime.open_window = Some(RuntimeWindow {
+                        id: window_id,
+                        handle: Some(Box::new(window.clone())),
+                    });
                     runtime.cancel_check();
                     Ok(status)
                 }
@@ -320,7 +341,6 @@ impl ClearanceCoordinator {
                         let before = runtime.machine.status().revision;
                         let outcome = runtime.machine.window_destroyed();
                         runtime.cancel_check();
-                        runtime.open_window_id = None;
                         runtime.open_window = None;
                         let status = outcome.map(|outcome| outcome.status);
                         drop(runtime);
@@ -375,7 +395,6 @@ impl ClearanceCoordinator {
                 Ok(window)
             },
             |window| window.show().map_err(|error| error.to_string()),
-            |runtime, window| runtime.open_window = Some(window.clone()),
         );
         let (_, window) = match opened {
             Ok(opened) => opened,
@@ -553,7 +572,6 @@ impl ClearanceCoordinator {
             if !runtime.is_current_window(window_id) {
                 return;
             }
-            runtime.open_window_id = None;
             runtime.open_window = None;
             let before = runtime.machine.status().revision;
             let Some(outcome) = runtime.machine.window_destroyed() else {
@@ -653,8 +671,7 @@ impl ClearanceCoordinator {
                 }
             }
             let window = if outcome.instruction == Some(Instruction::CloseWindow) {
-                runtime.open_window_id = None;
-                runtime.open_window.take()
+                runtime.open_window.take().and_then(|window| window.handle)
             } else {
                 None
             };
@@ -865,6 +882,7 @@ mod tests {
     use crate::clearance_state::ClearanceState;
     use hentaipaw_engine::{RetryPolicy, SiteRequest, SiteTransport};
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -968,12 +986,7 @@ mod tests {
 
     fn open_stub_window(coordinator: &Arc<ClearanceCoordinator>, plan: NewWindow) -> u64 {
         let (window_id, _) = coordinator
-            .open_window_in_order(
-                plan,
-                |window_id| Ok(TestWindow { id: window_id }),
-                |_| Ok(()),
-                |_, _| {},
-            )
+            .open_window_in_order(plan, |window_id| Ok(TestWindow::new(window_id)), |_| Ok(()))
             .expect("shown");
         window_id
     }
@@ -1091,9 +1104,30 @@ mod tests {
         assert_eq!(coordinator.status().state, ClearanceState::Required);
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug)]
     struct TestWindow {
         id: u64,
+        destroys: Arc<AtomicUsize>,
+    }
+
+    impl TestWindow {
+        fn new(id: u64) -> Self {
+            Self {
+                id,
+                destroys: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn destroys(&self) -> usize {
+            self.destroys.load(Ordering::SeqCst)
+        }
+    }
+
+    impl DestroyableWindow for TestWindow {
+        fn destroy(&self) -> Result<(), String> {
+            self.destroys.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     fn plan_for_challenge(coordinator: &Arc<ClearanceCoordinator>) -> (NewWindow, ClearanceStatus) {
@@ -1128,7 +1162,7 @@ mod tests {
                     "상태 잠금을 쥔 채 창을 만들면 안 된다"
                 );
                 built_id.set(window_id);
-                Ok(TestWindow { id: window_id })
+                Ok(TestWindow::new(window_id))
             },
             |window| {
                 assert!(
@@ -1138,7 +1172,6 @@ mod tests {
                 assert_eq!(window.id, built_id.get());
                 Ok(())
             },
-            |_, _| {},
         );
 
         let (window_id, window) = result.expect("the window opens");
@@ -1149,98 +1182,14 @@ mod tests {
     }
 
     #[test]
-    fn open_window_in_order_stores_the_window_handle_under_the_verifying_lock() {
-        let coordinator = test_coordinator();
-        let plan = {
-            let mut runtime = coordinator.lock_runtime();
-            match runtime.machine.begin_open() {
-                OpenPlan::Create(window) => window,
-                other => panic!("expected Create, got {other:?}"),
-            }
-        };
-        let stored = Arc::new(Mutex::new(None::<u64>));
-        let saved_at_verifying = Arc::new(Mutex::new(Vec::new()));
-        let observer_handle = Arc::new(Mutex::new(None));
-        let result = coordinator.open_window_in_order(
-            plan,
-            |window_id| Ok(TestWindow { id: window_id }),
-            {
-                let coordinator = Arc::clone(&coordinator);
-                let stored = Arc::clone(&stored);
-                let saved_at_verifying = Arc::clone(&saved_at_verifying);
-                let observer_handle = Arc::clone(&observer_handle);
-                move |_: &TestWindow| {
-                    let handle = std::thread::spawn(move || {
-                        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                        loop {
-                            if coordinator.status().state == ClearanceState::Verifying {
-                                saved_at_verifying
-                                    .lock()
-                                    .expect("saved_at_verifying lock")
-                                    .push(stored.lock().expect("stored lock").is_some());
-                                return;
-                            }
-                            if std::time::Instant::now() >= deadline {
-                                saved_at_verifying
-                                    .lock()
-                                    .expect("saved_at_verifying lock")
-                                    .push(false);
-                                return;
-                            }
-                            std::thread::yield_now();
-                        }
-                    });
-                    *observer_handle.lock().expect("observer_handle lock") = Some(handle);
-                    Ok(())
-                }
-            },
-            {
-                let coordinator = Arc::clone(&coordinator);
-                let stored = Arc::clone(&stored);
-                move |runtime: &mut Runtime, window: &TestWindow| {
-                    assert_eq!(
-                        runtime.machine.status().state,
-                        ClearanceState::Verifying,
-                        "상태 전이 뒤 같은 잠금 안에서 핸들을 저장한다"
-                    );
-                    assert!(
-                        coordinator.runtime.try_lock().is_err(),
-                        "창 핸들은 상태 잠금을 쥔 채 저장해야 한다"
-                    );
-                    *stored.lock().expect("stored lock") = Some(window.id);
-                }
-            },
-        );
-        let (window_id, _) = result.expect("the window opens");
-        assert_eq!(coordinator.status().state, ClearanceState::Verifying);
-        assert_eq!(
-            *stored.lock().expect("stored lock"),
-            Some(window_id),
-            "밖에서 verifying을 보는 시점에 핸들이 이미 저장돼 있다"
-        );
-        let observer = observer_handle
-            .lock()
-            .expect("observer_handle lock")
-            .take()
-            .expect("the observer thread was started while showing");
-        observer.join().expect("the observer thread finishes");
-        assert_eq!(
-            *saved_at_verifying.lock().expect("saved_at_verifying lock"),
-            vec![true],
-            "the observer saw verifying with the handle already stored"
-        );
-    }
-
-    #[test]
     fn a_show_failure_leaves_state_unchanged_and_uses_clearance_unavailable() {
         let coordinator = test_coordinator();
         let (plan, before) = plan_for_challenge(&coordinator);
 
         let result = coordinator.open_window_in_order(
             plan.clone(),
-            |window_id| Ok(TestWindow { id: window_id }),
+            |window_id| Ok(TestWindow::new(window_id)),
             |_| Err("simulated show failure".to_string()),
-            |_, _| {},
         );
         let (error, window) = result.expect_err("a show failure must be rejected");
         assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
@@ -1253,18 +1202,17 @@ mod tests {
         );
         assert_eq!(window.map(|window| window.id), Some(1));
         assert_eq!(coordinator.status(), before);
-        assert!(coordinator.lock_runtime().open_window_id.is_none());
+        assert!(coordinator.lock_runtime().open_window.is_none());
 
         // 표시까지 성공했을 때만 verifying으로 전이한다.
         let mut shown = false;
         let result = coordinator.open_window_in_order(
             plan,
-            |window_id| Ok(TestWindow { id: window_id }),
+            |window_id| Ok(TestWindow::new(window_id)),
             |_| {
                 shown = true;
                 Ok(())
             },
-            |_, _| {},
         );
         let (window_id, window) = result.expect("shown");
         assert!(shown);
@@ -1289,7 +1237,6 @@ mod tests {
                 shown = true;
                 Ok(())
             },
-            |_, _| {},
         );
 
         let (error, window) = result.expect_err("a build failure must be rejected");
@@ -1303,7 +1250,7 @@ mod tests {
         assert!(window.is_none());
         assert!(!shown);
         assert_eq!(coordinator.status(), before);
-        assert!(coordinator.lock_runtime().open_window_id.is_none());
+        assert!(coordinator.lock_runtime().open_window.is_none());
     }
 
     #[test]
@@ -1312,21 +1259,20 @@ mod tests {
         let (plan, before) = plan_for_challenge(&coordinator);
         let result = coordinator.open_window_in_order(
             plan,
-            |window_id| Ok(TestWindow { id: window_id }),
+            |window_id| Ok(TestWindow::new(window_id)),
             |window| {
                 let mut runtime = coordinator.lock_runtime();
                 assert_eq!(runtime.begin_close(), CloseRequest::Allow);
                 assert!(!runtime.is_current_window(window.id));
                 Ok(())
             },
-            |_, _| {},
         );
 
         let (error, window) = result.expect_err("a window closed while showing must be rejected");
         assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
         assert_eq!(window.map(|window| window.id), Some(1));
         assert_eq!(coordinator.status(), before);
-        assert!(coordinator.lock_runtime().open_window_id.is_none());
+        assert!(coordinator.lock_runtime().open_window.is_none());
     }
 
     #[test]
@@ -1335,13 +1281,12 @@ mod tests {
         let (plan, before) = plan_for_challenge(&coordinator);
         let result = coordinator.open_window_in_order(
             plan,
-            |window_id| Ok(TestWindow { id: window_id }),
+            |window_id| Ok(TestWindow::new(window_id)),
             |window| {
                 coordinator.on_destroyed(window.id);
                 assert!(!coordinator.lock_runtime().is_current_window(window.id));
                 Ok(())
             },
-            |_, _| {},
         );
 
         let (error, window) =
@@ -1349,7 +1294,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
         assert_eq!(window.map(|window| window.id), Some(1));
         assert_eq!(coordinator.status(), before);
-        assert!(coordinator.lock_runtime().open_window_id.is_none());
+        assert!(coordinator.lock_runtime().open_window.is_none());
     }
 
     const CANCELLATION_UA: &str = "Mozilla/5.0 WebView2 Cancellation Test";
@@ -1642,15 +1587,7 @@ mod tests {
             let _ = runtime.begin_close();
             let outcome = runtime.machine.finalize_close(Some(observation));
             runtime.closing = false;
-            let (check_id, session, check_url) = match outcome.instruction {
-                Some(Instruction::StartCheck {
-                    check_id,
-                    session,
-                    verify_url,
-                }) => (check_id, session, verify_url),
-                other => panic!("expected StartCheck, got {other:?}"),
-            };
-            coordinator.launch_check(&mut runtime, check_id, session, check_url);
+            coordinator.apply_check_instruction(&mut runtime, outcome.instruction);
         }
         wait_for_event(&server.probe, "started", "old").await;
 
@@ -1697,15 +1634,7 @@ mod tests {
             let _ = runtime.begin_close();
             let outcome = runtime.machine.finalize_close(Some(observation));
             runtime.closing = false;
-            let (check_id, session, check_url) = match outcome.instruction {
-                Some(Instruction::StartCheck {
-                    check_id,
-                    session,
-                    verify_url,
-                }) => (check_id, session, verify_url),
-                other => panic!("expected StartCheck, got {other:?}"),
-            };
-            coordinator.launch_check(&mut runtime, check_id, session, check_url);
+            coordinator.apply_check_instruction(&mut runtime, outcome.instruction);
             let before = runtime.machine.status();
             let next = match runtime.machine.begin_open() {
                 OpenPlan::Create(window) => window,
@@ -1715,9 +1644,8 @@ mod tests {
         };
         let shown = coordinator.open_window_in_order(
             next,
-            |window_id| Ok(TestWindow { id: window_id }),
+            |window_id| Ok(TestWindow::new(window_id)),
             |_| Err("simulated show failure".to_string()),
-            |_, _| {},
         );
         assert!(shown.is_err());
         {
@@ -1727,7 +1655,7 @@ mod tests {
                 before,
                 "표시 실패는 상태와 revision을 바꾸지 않는다"
             );
-            assert!(runtime.open_window_id.is_none());
+            assert!(runtime.open_window.is_none());
             assert!(
                 runtime.check_task.is_some(),
                 "표시 실패는 진행 중 확인을 취소하지 않는다"
@@ -1788,7 +1716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_challenge_window_verifies_the_recorded_challenge_url() {
+    async fn a_challenge_window_page_load_check_through_apply_instruction_auto_closes_once() {
         let server = start_cancellation_server().await;
         let coordinator = cancellation_coordinator(&server.origin);
         let challenge_url = server.origin.join("articles/42").expect("challenge URL");
@@ -1800,42 +1728,47 @@ mod tests {
                 other => panic!("expected Create, got {other:?}"),
             }
         };
-        coordinator
-            .open_window_in_order(
-                plan,
-                |window_id| Ok(TestWindow { id: window_id }),
-                |_| Ok(()),
-                |_, _| {},
-            )
+        let (window_id, window) = coordinator
+            .open_window_in_order(plan, |window_id| Ok(TestWindow::new(window_id)), |_| Ok(()))
             .expect("the challenge window opens");
+        assert_eq!(window.destroys(), 0);
 
-        let outcome = coordinator
-            .lock_runtime()
-            .machine
-            .page_load_observed(cancellation_observation());
-        let (check_id, session, verify_url) = match outcome.instruction {
-            Some(Instruction::StartCheck {
-                check_id,
-                session,
-                verify_url,
-            }) => (check_id, session, verify_url),
-            other => panic!("expected StartCheck, got {other:?}"),
-        };
-        assert_eq!(verify_url, challenge_url);
-        {
+        let status = {
             let mut runtime = coordinator.lock_runtime();
-            coordinator.launch_check(&mut runtime, check_id, session, verify_url);
-        }
+            let outcome = runtime
+                .machine
+                .page_load_observed(cancellation_observation());
+            coordinator.apply_check_instruction(&mut runtime, outcome.instruction);
+            outcome.status
+        };
+        assert_eq!(status.state, ClearanceState::Checking);
         wait_for_ready(&coordinator, &server.probe).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while window.destroys() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "auto-close must destroy the stored window"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            window.destroys(),
+            1,
+            "auto-close must destroy the stored window exactly once"
+        );
         assert_eq!(
             server.probe.paths(),
             vec!["/articles/42".to_string()],
-            "the challenge window must verify the recorded challenge URL"
+            "the state-machine instruction must verify the recorded challenge URL"
         );
+        let runtime = coordinator.lock_runtime();
+        assert!(runtime.open_window.is_none());
+        assert!(!runtime.is_current_window(window_id));
     }
 
     #[tokio::test]
-    async fn a_manual_window_verifies_the_site_home() {
+    async fn a_manual_window_page_load_check_through_apply_instruction_keeps_the_window() {
         let server = start_cancellation_server().await;
         let coordinator = cancellation_coordinator(&server.origin);
         let plan = {
@@ -1846,37 +1779,85 @@ mod tests {
             }
         };
         assert_eq!(plan.url, server.origin);
-        coordinator
-            .open_window_in_order(
-                plan,
-                |window_id| Ok(TestWindow { id: window_id }),
-                |_| Ok(()),
-                |_, _| {},
-            )
+        let (window_id, window) = coordinator
+            .open_window_in_order(plan, |window_id| Ok(TestWindow::new(window_id)), |_| Ok(()))
             .expect("the manual window opens");
 
-        let outcome = coordinator
-            .lock_runtime()
-            .machine
-            .page_load_observed(cancellation_observation());
-        let (check_id, session, verify_url) = match outcome.instruction {
-            Some(Instruction::StartCheck {
-                check_id,
-                session,
-                verify_url,
-            }) => (check_id, session, verify_url),
-            other => panic!("expected StartCheck, got {other:?}"),
-        };
-        assert_eq!(verify_url, server.origin);
-        {
+        let status = {
             let mut runtime = coordinator.lock_runtime();
-            coordinator.launch_check(&mut runtime, check_id, session, verify_url);
-        }
+            let outcome = runtime
+                .machine
+                .page_load_observed(cancellation_observation());
+            coordinator.apply_check_instruction(&mut runtime, outcome.instruction);
+            outcome.status
+        };
+        assert_eq!(status.state, ClearanceState::Checking);
         wait_for_ready(&coordinator, &server.probe).await;
         assert_eq!(
             server.probe.paths(),
             vec!["/".to_string()],
-            "the manually opened window must verify the site home"
+            "the state-machine instruction must verify the site home"
+        );
+        assert_eq!(
+            window.destroys(),
+            0,
+            "a directly opened window must stay open"
+        );
+        let runtime = coordinator.lock_runtime();
+        assert!(runtime.is_current_window(window_id));
+        assert!(runtime
+            .open_window
+            .as_ref()
+            .is_some_and(|window| window.handle.is_some()));
+    }
+
+    async fn final_check_path(challenge: bool) -> Vec<String> {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            if challenge {
+                runtime
+                    .machine
+                    .challenge_received(server.origin.join("articles/42").expect("challenge URL"));
+            }
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let _ = coordinator
+            .open_window_in_order(plan, |window_id| Ok(TestWindow::new(window_id)), |_| Ok(()))
+            .expect("the window opens");
+        let status = {
+            let mut runtime = coordinator.lock_runtime();
+            assert!(matches!(
+                runtime.begin_close(),
+                CloseRequest::HideAndObserve { .. }
+            ));
+            let outcome = runtime
+                .machine
+                .finalize_close(Some(cancellation_observation()));
+            runtime.closing = false;
+            coordinator.apply_check_instruction(&mut runtime, outcome.instruction);
+            outcome.status
+        };
+        assert_eq!(status.state, ClearanceState::Checking);
+        wait_for_ready(&coordinator, &server.probe).await;
+        server.probe.paths()
+    }
+
+    #[tokio::test]
+    async fn final_checks_through_apply_instruction_use_the_challenge_url_and_home() {
+        assert_eq!(
+            final_check_path(true).await,
+            vec!["/articles/42".to_string()],
+            "a close-time final check must use the recorded challenge URL"
+        );
+        assert_eq!(
+            final_check_path(false).await,
+            vec!["/".to_string()],
+            "a close-time final check without a challenge must use the site home"
         );
     }
 
@@ -1891,49 +1872,33 @@ mod tests {
         )
         .expect("observation");
 
-        let (check_id, session) = {
+        let plan = {
             let mut runtime = coordinator.lock_runtime();
-            let plan = match runtime.machine.begin_open() {
+            match runtime.machine.begin_open() {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
-            };
-            let _ = runtime.machine.window_opened(plan);
+            }
+        };
+        let (_, window) = coordinator
+            .open_window_in_order(plan, |window_id| Ok(TestWindow::new(window_id)), |_| Ok(()))
+            .expect("the manual window opens");
+        {
+            let mut runtime = coordinator.lock_runtime();
             let outcome = runtime.machine.page_load_observed(observation);
-            let (check_id, session, verify_url) = match outcome.instruction {
-                Some(Instruction::StartCheck {
-                    check_id,
-                    session,
-                    verify_url,
-                }) => (check_id, session, verify_url),
-                other => panic!("expected StartCheck, got {other:?}"),
-            };
-            assert_eq!(verify_url, server.origin);
             let before = runtime.machine.status();
+            assert_eq!(before.state, ClearanceState::Checking);
             assert_eq!(
                 runtime.machine.challenge_received(challenge_url.clone()),
                 before
             );
-            assert_eq!(before.state, ClearanceState::Checking);
-            (check_id, session)
-        };
-
-        {
-            let mut runtime = coordinator.lock_runtime();
-            coordinator.launch_check(&mut runtime, check_id, session, server.origin.clone());
+            coordinator.apply_check_instruction(&mut runtime, outcome.instruction);
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while coordinator.status().state != ClearanceState::Ready {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the first-screen check must finish: {:?}",
-                server.probe.snapshot()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_ready(&coordinator, &server.probe).await;
 
         // 통과한 확인은 홈 한 번뿐이고, 확인 중 기록한 URL로 추가 요청을 보내지 않는다.
         assert_eq!(server.probe.paths(), vec!["/".to_string()]);
         assert_eq!(server.probe.count("started", "old"), 1);
+        assert_eq!(window.destroys(), 0);
 
         // 통과한 세션을 설치했으므로 다운로드가 그 쿠키를 쓴다.
         let document = coordinator
