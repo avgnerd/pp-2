@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, screen, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ClearanceState, EngineError } from './backend'
 import {
   badge,
@@ -170,11 +170,14 @@ describe('보안 인증 배지', () => {
   it('다시 시도하기 전에 화면이 사라지면 구독하지 않는다', async () => {
     const backend = new MemoryBackend()
     backend.failNext('onClearanceChanged', 'IPC error')
+    const subscribe = vi.spyOn(backend, 'onClearanceChanged')
     const release = backend.hold('getClearanceStatus')
     const user = await start(backend)
     await user.click(badge())
     cleanup()
     await settle(release)
+    // 구독했다가 바로 끝내도 남은 수는 0이므로, 부른 횟수를 본다.
+    expect(subscribe).toHaveBeenCalledTimes(1)
     expect(backend.clearanceSubscriptions).toBe(0)
   })
 
