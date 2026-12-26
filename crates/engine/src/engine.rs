@@ -21,6 +21,35 @@ use crate::viewer::parse_slide_sequence;
 
 const MAX_ACTIVE_JOBS: usize = 2;
 
+/// 대기 중인 작업에 빈 활성 슬롯을 배정하는 유일한 판단 지점이다.
+///
+/// `jobs`는 대기 순서대로 `(status, article_id)`를 담는다. 활성 작업은
+/// [`MAX_ACTIVE_JOBS`]개를 넘을 수 없고, 같은 Article에 이미 활성(또는 이번에
+/// 배정하려는) 작업이 있으면 해당 대기 작업은 건너뛴다. 반환된 인덱스는 대기
+/// 순서대로 클레임된다.
+fn plan_claim_indices(jobs: &[(JobStatus, u64)]) -> Vec<usize> {
+    let mut active_articles: HashSet<u64> = HashSet::new();
+    let mut active = 0usize;
+    for (status, article_id) in jobs {
+        if matches!(status, JobStatus::Resolving | JobStatus::Downloading) {
+            active += 1;
+            active_articles.insert(*article_id);
+        }
+    }
+    let mut claimed = Vec::new();
+    for (index, (status, article_id)) in jobs.iter().enumerate() {
+        if active >= MAX_ACTIVE_JOBS {
+            break;
+        }
+        if *status == JobStatus::Queued && !active_articles.contains(article_id) {
+            active += 1;
+            active_articles.insert(*article_id);
+            claimed.push(index);
+        }
+    }
+    claimed
+}
+
 /// Configuration injected into [`DownloaderEngine`].
 ///
 /// `site_base_url` is the origin that serves Article and viewer documents.
@@ -186,6 +215,14 @@ struct State {
     /// not part of `DownloadJob`'s UI contract.
     job_roots: HashMap<String, PathBuf>,
     settings: Settings,
+}
+
+struct SubmissionPlan {
+    listings: Vec<Listing>,
+    duplicates: Vec<DuplicateArticle>,
+    new_specs: Vec<storage::NewJobSpec>,
+    claimed_existing: Vec<DownloadJob>,
+    download_root: PathBuf,
 }
 
 impl DownloaderEngine {
@@ -395,138 +432,144 @@ impl Inner {
             .await
     }
 
-    /// The single lock order every durable mutation follows is
-    /// **database connection mutex -> engine state mutex**. Holding both while
-    /// the duplicate check, the Immediate transaction, the in-memory state
-    /// change and the one snapshot publication happen makes a submission
-    /// indivisible with respect to other submissions and job endings.
+    /// 내구성 변경은 **데이터베이스 연결 뮤텍스 -> 엔진 상태 뮤텍스** 순서를
+    /// 따르지만, SQLite가 실행되는 동안 상태 뮤텍스를 잡고 있지는 않는다.
+    /// 이 제출은 상태 뮤텍스로 계획만 세운 뒤 Immediate 트랜잭션을 위해
+    /// 놓아 주고, 트랜잭션이 끝나면 작업 id별로 적용하고 스냅샷을 한 번
+    /// 발행하기 위해서만 다시 잡는다. 데이터베이스 뮤텍스를 끝까지 유지하므로
+    /// 다른 제출이나 작업 종료와 겹쳐 실행되지 않는다.
     fn add_submission_blocking(
         &self,
         listings: Vec<Listing>,
         occurrences: Vec<(u64, Url)>,
     ) -> Result<(SubmissionResult, Vec<String>), EngineError> {
         let mut connection = self.db.lock();
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let plan = {
+            let state = self.state.lock().expect("engine state mutex poisoned");
 
-        let active_before: HashSet<u64> = state
-            .jobs
-            .iter()
-            .filter(|job| !job.status.is_terminal())
-            .map(|job| job.article_id)
-            .collect();
-        let mut added_articles: HashSet<u64> = HashSet::new();
-        let mut duplicate_articles: HashSet<u64> = HashSet::new();
-        let mut duplicates: Vec<DuplicateArticle> = Vec::new();
-        let mut new_articles: Vec<(u64, Url)> = Vec::new();
-        for (article_id, source_url) in occurrences {
-            if active_before.contains(&article_id) {
-                if duplicate_articles.insert(article_id) {
-                    duplicates.push(DuplicateArticle {
-                        article_id,
-                        reason: DuplicateReason::AlreadyActive,
-                    });
+            let active_before: HashSet<u64> = state
+                .jobs
+                .iter()
+                .filter(|job| !job.status.is_terminal())
+                .map(|job| job.article_id)
+                .collect();
+            let mut added_articles: HashSet<u64> = HashSet::new();
+            let mut duplicate_articles: HashSet<u64> = HashSet::new();
+            let mut duplicates: Vec<DuplicateArticle> = Vec::new();
+            let mut new_articles: Vec<(u64, Url)> = Vec::new();
+            for (article_id, source_url) in occurrences {
+                if active_before.contains(&article_id) {
+                    if duplicate_articles.insert(article_id) {
+                        duplicates.push(DuplicateArticle {
+                            article_id,
+                            reason: DuplicateReason::AlreadyActive,
+                        });
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if !added_articles.insert(article_id) {
-                if duplicate_articles.insert(article_id) {
-                    duplicates.push(DuplicateArticle {
-                        article_id,
-                        reason: DuplicateReason::RepeatedInSubmission,
-                    });
+                if !added_articles.insert(article_id) {
+                    if duplicate_articles.insert(article_id) {
+                        duplicates.push(DuplicateArticle {
+                            article_id,
+                            reason: DuplicateReason::RepeatedInSubmission,
+                        });
+                    }
+                    continue;
                 }
-                continue;
+                new_articles.push((article_id, source_url));
             }
-            new_articles.push((article_id, source_url));
-        }
 
-        // Work out which waiting jobs, including newly added ones, claim the
-        // free active slots. Existing queued jobs keep their earlier position.
-        let mut active_articles: HashSet<u64> = state
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
-            .map(|job| job.article_id)
-            .collect();
-        let mut active = state
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
-            .count();
-        let mut claimed_existing: Vec<DownloadJob> = Vec::new();
-        for job in &state.jobs {
-            if active >= MAX_ACTIVE_JOBS {
-                break;
-            }
-            if job.status == JobStatus::Queued && !active_articles.contains(&job.article_id) {
-                let mut claimed = job.clone();
-                claimed.status = JobStatus::Resolving;
-                claimed.error = None;
-                claimed_existing.push(claimed);
-                active_articles.insert(job.article_id);
-                active += 1;
-            }
-        }
-        let new_claim_count = MAX_ACTIVE_JOBS
-            .saturating_sub(active)
-            .min(new_articles.len());
-
-        if new_articles.is_empty() && claimed_existing.is_empty() {
-            // All duplicates or listings only: no transaction, no publication.
-            return Ok((
-                SubmissionResult {
-                    snapshot: EngineSnapshot {
-                        revision: state.revision,
-                        jobs: state.jobs.clone(),
-                    },
-                    added: Vec::new(),
-                    duplicates,
-                    listings,
-                },
-                Vec::new(),
-            ));
-        }
-
-        let download_root = state.settings.download_root.clone();
-        let new_specs = new_articles
-            .iter()
-            .enumerate()
-            .map(|(index, (article_id, source_url))| storage::NewJobSpec {
-                article_id: *article_id,
-                source_url: source_url.clone(),
-                status: if index < new_claim_count {
-                    JobStatus::Resolving
+            let existing_count = state.jobs.len();
+            let mut candidates: Vec<(JobStatus, u64)> = state
+                .jobs
+                .iter()
+                .map(|job| (job.status, job.article_id))
+                .collect();
+            candidates.extend(
+                new_articles
+                    .iter()
+                    .map(|(article_id, _)| (JobStatus::Queued, *article_id)),
+            );
+            let mut claimed_existing: Vec<DownloadJob> = Vec::new();
+            let mut new_claim_flags = vec![false; new_articles.len()];
+            for claimed_index in plan_claim_indices(&candidates) {
+                if claimed_index < existing_count {
+                    let mut claimed = state.jobs[claimed_index].clone();
+                    claimed.status = JobStatus::Resolving;
+                    claimed.error = None;
+                    claimed_existing.push(claimed);
                 } else {
-                    JobStatus::Queued
-                },
-            })
-            .collect::<Vec<_>>();
+                    new_claim_flags[claimed_index - existing_count] = true;
+                }
+            }
+            if new_articles.is_empty() && claimed_existing.is_empty() {
+                // 중복 또는 Listing만 있는 경우다. 트랜잭션도, 스냅샷 발행도 하지 않는다.
+                return Ok((
+                    SubmissionResult {
+                        snapshot: EngineSnapshot {
+                            revision: state.revision,
+                            jobs: state.jobs.clone(),
+                        },
+                        added: Vec::new(),
+                        duplicates,
+                        listings,
+                    },
+                    Vec::new(),
+                ));
+            }
+            let new_specs = new_articles
+                .iter()
+                .enumerate()
+                .map(|(index, (article_id, source_url))| storage::NewJobSpec {
+                    article_id: *article_id,
+                    source_url: source_url.clone(),
+                    status: if new_claim_flags[index] {
+                        JobStatus::Resolving
+                    } else {
+                        JobStatus::Queued
+                    },
+                })
+                .collect::<Vec<_>>();
+            SubmissionPlan {
+                listings,
+                duplicates,
+                new_specs,
+                claimed_existing,
+                download_root: state.settings.download_root.clone(),
+            }
+        };
+
         let created = storage::persist_submission_jobs(
             &mut connection,
             self.db.path(),
-            &download_root,
-            &claimed_existing,
-            &new_specs,
+            &plan.download_root,
+            &plan.claimed_existing,
+            &plan.new_specs,
         )?;
 
-        // The transaction is committed. Apply exactly the persisted state and
-        // publish one snapshot while still holding both locks.
-        for claimed in &claimed_existing {
-            if let Some(existing) = state
-                .jobs
-                .iter_mut()
-                .find(|existing| existing.id == claimed.id)
-            {
-                *existing = claimed.clone();
+        // 트랜잭션이 커밋되었다. SQLite를 기다리는 동안 들어온 진행률 갱신을
+        // 보존하도록 현재 항목에 작업 id별로 적용하고 스냅샷을 정확히 한 번
+        // 발행한다.
+        let snapshot = {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            for claimed in &plan.claimed_existing {
+                if let Some(existing) = state
+                    .jobs
+                    .iter_mut()
+                    .find(|existing| existing.id == claimed.id)
+                {
+                    existing.status = claimed.status;
+                    existing.error = claimed.error.clone();
+                }
             }
-        }
-        for job in &created {
-            state
-                .job_roots
-                .insert(job.id.clone(), download_root.clone());
-        }
-        state.jobs.extend(created.iter().cloned());
-        let snapshot = self.publish_snapshot_locked(&mut state);
+            for job in &created {
+                state
+                    .job_roots
+                    .insert(job.id.clone(), plan.download_root.clone());
+            }
+            state.jobs.extend(created.iter().cloned());
+            self.publish_snapshot_locked(&mut state)
+        };
 
         let added = created
             .iter()
@@ -535,7 +578,8 @@ impl Inner {
                 article_id: job.article_id,
             })
             .collect();
-        let mut claimed_ids = claimed_existing
+        let mut claimed_ids = plan
+            .claimed_existing
             .iter()
             .map(|job| job.id.clone())
             .collect::<Vec<_>>();
@@ -549,8 +593,8 @@ impl Inner {
             SubmissionResult {
                 snapshot,
                 added,
-                duplicates,
-                listings,
+                duplicates: plan.duplicates,
+                listings: plan.listings,
             },
             claimed_ids,
         ))
@@ -562,41 +606,32 @@ impl Inner {
     /// without starting more than two of them.
     fn claim_recovered_blocking(&self) -> Vec<String> {
         let mut connection = self.db.lock();
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
         if self.shutdown_requested.load(Ordering::SeqCst)
             || self.shutting_down.load(Ordering::SeqCst)
         {
             return Vec::new();
         }
-        let mut active_articles: HashSet<u64> = state
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
-            .map(|job| job.article_id)
-            .collect();
-        let active = state
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
-            .count();
-        if active >= MAX_ACTIVE_JOBS {
-            return Vec::new();
-        }
-        let mut claimed = Vec::new();
-        for job in state.jobs.iter_mut() {
-            if active + claimed.len() >= MAX_ACTIVE_JOBS {
-                break;
+        let claimed = {
+            let state = self.state.lock().expect("engine state mutex poisoned");
+            let candidates: Vec<(JobStatus, u64)> = state
+                .jobs
+                .iter()
+                .map(|job| (job.status, job.article_id))
+                .collect();
+            let claimed_indices = plan_claim_indices(&candidates);
+            if claimed_indices.is_empty() {
+                return Vec::new();
             }
-            if job.status == JobStatus::Queued && !active_articles.contains(&job.article_id) {
-                job.status = JobStatus::Resolving;
-                job.error = None;
-                active_articles.insert(job.article_id);
-                claimed.push(job.clone());
-            }
-        }
-        if claimed.is_empty() {
-            return Vec::new();
-        }
+            claimed_indices
+                .into_iter()
+                .map(|index| {
+                    let mut job = state.jobs[index].clone();
+                    job.status = JobStatus::Resolving;
+                    job.error = None;
+                    job
+                })
+                .collect::<Vec<_>>()
+        };
         if let Err(error) = storage::persist_claimed_jobs(&mut connection, self.db.path(), &claimed)
         {
             // Recovery still starts the first two jobs from memory; their own
@@ -605,7 +640,16 @@ impl Inner {
                 "HentaiPaw Downloader: could not persist recovered Download Job claims; starting them from memory: {error}"
             );
         }
-        self.publish_locked(&mut state);
+        {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            for claimed_job in &claimed {
+                if let Some(job) = state.jobs.iter_mut().find(|job| job.id == claimed_job.id) {
+                    job.status = JobStatus::Resolving;
+                    job.error = None;
+                }
+            }
+            self.publish_locked(&mut state);
+        }
         claimed.into_iter().map(|job| job.id).collect()
     }
 
@@ -663,170 +707,113 @@ impl Inner {
         }
     }
 
-    /// Persist a job ending and its freed-slot claims, or fall back in stages
-    /// so an ending can never stall the queue:
+    /// 작업 하나를 끝내고, 비워진 슬롯을 쓸 수 있는 대기 작업을 클레임한다.
     ///
-    /// 1. terminal row (+ Completed History on success) + claimed jobs in one
-    ///    transaction;
-    /// 2. on a failure, commit just the terminal state (so a rejected claim
-    ///    row does not discard a valid completion), then try the claims in a
-    ///    separate transaction;
-    /// 3. if a successful completion's terminal row or history was the write
-    ///    that failed, persist it as a failed job (`storage_error`) and claim
-    ///    the freed slot;
-    /// 4. if even that terminal write fails, publish the terminal state and
-    ///    claims from memory anyway so the slot is released. The last
-    ///    committed job row is then still unfinished and is recovered on the
-    ///    next start.
+    /// 상태 뮤텍스는 계획할 때와 SQLite가 돌아온 뒤 작업 id별로 적용해
+    /// 스냅샷 하나를 발행할 때만 잡는다. 데이터베이스 연결 뮤텍스는 끝까지
+    /// 유지하므로 이 종료는 모든 제출 및 다른 종료와 직렬화된다. SQLite를
+    /// 기다리는 동안 진행률 갱신이 들어올 수 있으므로, 오래된 작업 목록을
+    /// 통째로 되돌려 쓰지 않고 작업 id별로 적용해 보존한다.
     ///
-    /// A failure to persist the terminal state of an already-failed job keeps
-    /// that job's original error. The returned ids are started after the
-    /// single terminal snapshot has been published, unless shutdown was
-    /// requested meanwhile; then any claimed jobs stay unfinished for the next
-    /// start.
+    /// 영속화 폴백은 [`storage::persist_ending_with_fallback`]에 맡기며, 그
+    /// 반환값은 실제로 무엇이 커밋되었는지 알려 준다. 반환된 종료 상태는
+    /// SQLite가 바쁘거나 최종 쓰기를 거부해도 슬롯을 비우도록 항상 메모리에
+    /// 적용된다. 반환된 id는 터미널 스냅샷을 한 번 발행한 뒤 시작하며, 그
+    /// 사이 종료가 요청되었다면 시작하지 않는다.
     fn finish_job_blocking(&self, job_id: String, error: Option<EngineError>) -> Vec<String> {
         let mut connection = self.db.lock();
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
         let allow_claims = !self.shutdown_requested.load(Ordering::SeqCst)
             && !self.shutting_down.load(Ordering::SeqCst);
-        let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
-            return Vec::new();
+        let (requested_ending, claimed) = {
+            let state = self.state.lock().expect("engine state mutex poisoned");
+            let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
+                return Vec::new();
+            };
+            if state.jobs[index].status.is_terminal() {
+                return Vec::new();
+            }
+            let mut ending = state.jobs[index].clone();
+            match &error {
+                Some(failure) => {
+                    ending.status = JobStatus::Failed;
+                    ending.error = Some(failure.clone());
+                }
+                None => {
+                    let total = ending.progress.total.unwrap_or(ending.progress.completed);
+                    ending.status = JobStatus::Completed;
+                    ending.progress.completed = total;
+                    ending.progress.total = Some(total);
+                    ending.error = None;
+                }
+            }
+            let claimed = if allow_claims {
+                let mut candidates: Vec<(JobStatus, u64)> = state
+                    .jobs
+                    .iter()
+                    .map(|job| (job.status, job.article_id))
+                    .collect();
+                candidates[index] = (ending.status, ending.article_id);
+                plan_claim_indices(&candidates)
+                    .into_iter()
+                    .map(|claimed_index| {
+                        let mut job = state.jobs[claimed_index].clone();
+                        job.status = JobStatus::Resolving;
+                        job.error = None;
+                        job
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (ending, claimed)
         };
-        if state.jobs[index].status.is_terminal() {
-            return Vec::new();
-        }
-        let mut ending = state.jobs[index].clone();
-        match &error {
-            Some(failure) => {
-                ending.status = JobStatus::Failed;
-                ending.error = Some(failure.clone());
-            }
-            None => {
-                let total = ending.progress.total.unwrap_or(ending.progress.completed);
-                ending.status = JobStatus::Completed;
-                ending.progress.completed = total;
-                ending.progress.total = Some(total);
-                ending.error = None;
-            }
-        }
-        let ending_was_success = ending.status == JobStatus::Completed;
 
-        let mut working_jobs = state.jobs.clone();
-        working_jobs[index] = ending.clone();
-        let mut claimed_jobs: Vec<(usize, DownloadJob)> = Vec::new();
-        if allow_claims {
-            let mut active_articles: HashSet<u64> = working_jobs
-                .iter()
-                .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
-                .map(|job| job.article_id)
-                .collect();
-            let mut active = working_jobs
-                .iter()
-                .filter(|job| matches!(job.status, JobStatus::Resolving | JobStatus::Downloading))
-                .count();
-            for (candidate_index, job) in working_jobs.iter_mut().enumerate() {
-                if active >= MAX_ACTIVE_JOBS {
-                    break;
-                }
-                if job.status == JobStatus::Queued && !active_articles.contains(&job.article_id) {
-                    job.status = JobStatus::Resolving;
-                    job.error = None;
-                    active_articles.insert(job.article_id);
-                    claimed_jobs.push((candidate_index, job.clone()));
-                    active += 1;
-                }
-            }
-        }
-        let claimed: Vec<DownloadJob> = claimed_jobs.iter().map(|(_, job)| job.clone()).collect();
-        let claimed_ids: Vec<String> = claimed.iter().map(|job| job.id.clone()).collect();
-        let database_path = self.db.path().to_path_buf();
         // Timestamp after taking the single writer lock.
         let completed_at = time::OffsetDateTime::now_utc();
-
-        let first_attempt = storage::persist_job_ending(
+        let persistence = storage::persist_ending_with_fallback(
             &mut connection,
-            &database_path,
-            &ending,
+            self.db.path(),
+            &requested_ending,
             &claimed,
             completed_at,
         );
-        if first_attempt.is_err() {
-            // The completion and its history may be writable while only a
-            // claim row is rejected. Try the terminal state on its own first,
-            // so a successful download is not discarded because the next job's
-            // claim row failed.
-            match storage::persist_job_ending(
-                &mut connection,
-                &database_path,
-                &ending,
-                &[],
-                completed_at,
-            ) {
-                Ok(()) => {
-                    if !claimed.is_empty() {
-                        if let Err(claim_error) =
-                            storage::persist_claimed_jobs(&mut connection, &database_path, &claimed)
-                        {
-                            eprintln!(
-                                "HentaiPaw Downloader: saved the terminal state of {job_id} but not its next job claims; continuing from memory: {claim_error}"
-                            );
-                        }
-                    }
-                }
-                Err(terminal_error) => {
-                    if ending_was_success {
-                        // Completed state or history could not be written:
-                        // persist the job as Failed(storage_error) instead.
-                        ending.status = JobStatus::Failed;
-                        ending.error = Some(terminal_error);
-                        match storage::persist_job_ending(
-                            &mut connection,
-                            &database_path,
-                            &ending,
-                            &claimed,
-                            completed_at,
-                        ) {
-                            Ok(()) => {}
-                            Err(second_error) => {
-                                match storage::persist_job_ending(
-                                    &mut connection,
-                                    &database_path,
-                                    &ending,
-                                    &[],
-                                    completed_at,
-                                ) {
-                                    Ok(()) => {
-                                        eprintln!(
-                                            "HentaiPaw Downloader: saved the failed terminal state of {job_id} but not its next job claims; continuing from memory: {second_error}"
-                                        );
-                                    }
-                                    Err(third_error) => {
-                                        eprintln!(
-                                            "HentaiPaw Downloader: could not persist the terminal state of {job_id}; releasing its slot from memory so the queue continues: {third_error}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        eprintln!(
-                            "HentaiPaw Downloader: could not persist the failed terminal state of {job_id}; releasing its slot from memory so the queue continues: {terminal_error}"
-                        );
-                    }
-                }
-            }
-        }
+        let _outcome = persistence.outcome;
+        let final_ending = persistence.ending;
 
-        // Whatever the database accepted, apply the terminal state and the
-        // claimed slots to memory and publish them together exactly once.
-        state.jobs[index] = ending;
-        for (candidate_index, job) in claimed_jobs {
-            if let Some(existing) = state.jobs.get_mut(candidate_index) {
-                *existing = job;
+        // 다른 writer를 기다리는 동안 보고된 진행률을 보존하도록 현재 항목에
+        // 작업 id별로 적용한다. 종료와 클레임에 대한 스냅샷은 이 한 번뿐이다.
+        {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            if let Some(current) = state.jobs.iter_mut().find(|job| job.id == final_ending.id) {
+                current.status = final_ending.status;
+                current.error = final_ending.error.clone();
+                if final_ending.status == JobStatus::Completed {
+                    current.progress = final_ending.progress;
+                } else {
+                    current.progress.completed = current
+                        .progress
+                        .completed
+                        .max(final_ending.progress.completed);
+                    if final_ending.progress.total.is_some() {
+                        current.progress.total = final_ending.progress.total;
+                    }
+                }
+                if final_ending.metadata.is_some() {
+                    current.metadata = final_ending.metadata;
+                }
+                if final_ending.output_folder.is_some() {
+                    current.output_folder = final_ending.output_folder;
+                }
             }
+            for claimed_job in &claimed {
+                if let Some(current) = state.jobs.iter_mut().find(|job| job.id == claimed_job.id) {
+                    current.status = JobStatus::Resolving;
+                    current.error = None;
+                }
+            }
+            self.publish_locked(&mut state);
         }
-        self.publish_locked(&mut state);
-        claimed_ids
+        claimed.into_iter().map(|job| job.id).collect()
     }
 
     async fn update_settings(

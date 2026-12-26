@@ -11,6 +11,7 @@ mod durable_queue;
 mod history;
 mod persistence;
 mod proxy;
+mod responsiveness;
 mod serialization_contract;
 mod settings;
 mod submission_queue;

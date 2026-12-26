@@ -944,6 +944,187 @@ pub(crate) fn persist_job_ending(
     Ok(())
 }
 
+/// 작업 종료 영속화 연산이 SQLite에 실제로 커밋한 내용.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndingOutcome {
+    /// 요청한 종료(Completed + 히스토리, 또는 원래의 Failed)와 모든 클레임이
+    /// 커밋되었다.
+    EndingAndClaims,
+    /// 요청한 종료는 커밋되었지만 클레임은 커밋되지 않았다.
+    EndingOnly,
+    /// 성공한 완료를 영속화하지 못해 대신 `failed(storage_error)` 종료와 모든
+    /// 클레임이 커밋되었다.
+    FailedInsteadOfCompletedAndClaims,
+    /// 요청한 완료 대신 `failed(storage_error)` 종료가 커밋되었지만 클레임은
+    /// 커밋되지 않았다.
+    FailedInsteadOfCompletedOnly,
+    /// 아무것도 커밋되지 않았다. 종료 상태와 클레임은 메모리에만 있다.
+    Nothing,
+}
+
+/// 메모리에 표시할 최종 종료 상태와 SQLite가 받아들인 결과.
+pub(crate) struct EndingPersistence {
+    pub(crate) ending: DownloadJob,
+    pub(crate) outcome: EndingOutcome,
+}
+
+/// 다른 writer가 데이터베이스 잠금을 쥐고 있어 발생한 SQLite 오류다. 단계적
+/// 폴백을 계속하면 매번 5초 busy timeout을 다시 기다리게 되므로, 이런 오류가
+/// 나면 데이터베이스 쓰기 시도를 멈춰야 한다.
+fn is_busy_error(error: &EngineError) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    message.contains("database is locked")
+        || message.contains("database is busy")
+        || message.contains("database table is locked")
+}
+
+/// 작업 종료를 영속화한다. 완료 히스토리나 터미널 UPDATE를 거부하는 트리거처럼
+/// busy가 아닌 쓰기 실패에는 단계적으로 폴백한다. 반환된 결과는 무엇이
+/// 커밋되었는지 정확히 나타내며, 호출자는 SQLite를 쓸 수 없더라도 슬롯을
+/// 비우도록 반환된 종료 상태와 계획한 클레임을 항상 메모리에 적용한다.
+///
+/// busy 실패는 한 번의 5초 busy timeout 뒤 즉시 멈추고 나머지 폴백 시도를
+/// 실행하지 않는다. 따라서 최악의 경우에도 작업 종료당 busy 대기는 한 번뿐이고
+/// 네 번까지 반복되지 않는다.
+pub(crate) fn persist_ending_with_fallback(
+    conn: &mut Connection,
+    db_path: &Path,
+    requested_ending: &DownloadJob,
+    claimed: &[DownloadJob],
+    completed_at: OffsetDateTime,
+) -> EndingPersistence {
+    let requested_success = requested_ending.status == JobStatus::Completed;
+    let mut ending = requested_ending.clone();
+    let claims_requested = !claimed.is_empty();
+
+    match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
+        Ok(()) => {
+            return EndingPersistence {
+                ending,
+                outcome: EndingOutcome::EndingAndClaims,
+            };
+        }
+        Err(first_error) => {
+            if is_busy_error(&first_error) {
+                eprintln!(
+                    "HentaiPaw Downloader: the database is busy while saving Download Job {}; releasing its slot from memory after one busy timeout: {first_error}",
+                    ending.id
+                );
+                if requested_success {
+                    ending.status = JobStatus::Failed;
+                    ending.error = Some(first_error);
+                }
+                return EndingPersistence {
+                    ending,
+                    outcome: EndingOutcome::Nothing,
+                };
+            }
+        }
+    }
+
+    // 클레임 행(또는 히스토리 삽입)이 거부되어도 터미널 상태는 쓸 수 있을 수
+    // 있다. 종료의 의미를 바꾸기 전에 터미널 상태만 먼저 커밋한다.
+    match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
+        Ok(()) => {
+            let claims_committed = if claims_requested {
+                match persist_claimed_jobs(conn, db_path, claimed) {
+                    Ok(()) => true,
+                    Err(claim_error) => {
+                        eprintln!(
+                            "HentaiPaw Downloader: saved the terminal state of {} but not its next job claims; continuing from memory: {claim_error}",
+                            ending.id
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            return EndingPersistence {
+                ending,
+                outcome: if claims_committed {
+                    EndingOutcome::EndingAndClaims
+                } else {
+                    EndingOutcome::EndingOnly
+                },
+            };
+        }
+        Err(terminal_error) => {
+            if is_busy_error(&terminal_error) {
+                eprintln!(
+                    "HentaiPaw Downloader: the database is busy while saving the terminal state of {}; releasing its slot from memory after one busy timeout: {terminal_error}",
+                    ending.id
+                );
+                if requested_success {
+                    ending.status = JobStatus::Failed;
+                    ending.error = Some(terminal_error);
+                }
+                return EndingPersistence {
+                    ending,
+                    outcome: EndingOutcome::Nothing,
+                };
+            }
+            if !requested_success {
+                eprintln!(
+                    "HentaiPaw Downloader: could not persist the failed terminal state of {}; releasing its slot from memory so the queue continues: {terminal_error}",
+                    ending.id
+                );
+                return EndingPersistence {
+                    ending,
+                    outcome: EndingOutcome::Nothing,
+                };
+            }
+
+            // 요청한 Completed 상태나 히스토리를 쓸 수 없으므로 이 작업은
+            // Failed(storage_error)로 끝난다. 사용자에게 보여 준 상태와 같다.
+            ending.status = JobStatus::Failed;
+            ending.error = Some(terminal_error);
+            match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
+                Ok(()) => {
+                    return EndingPersistence {
+                        ending,
+                        outcome: EndingOutcome::FailedInsteadOfCompletedAndClaims,
+                    };
+                }
+                Err(failed_with_claims_error) => {
+                    if is_busy_error(&failed_with_claims_error) {
+                        eprintln!(
+                            "HentaiPaw Downloader: the database is busy while saving the failed state of {}; releasing its slot from memory after one busy timeout: {failed_with_claims_error}",
+                            ending.id
+                        );
+                        return EndingPersistence {
+                            ending,
+                            outcome: EndingOutcome::Nothing,
+                        };
+                    }
+                    match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
+                        Ok(()) => {
+                            eprintln!(
+                                "HentaiPaw Downloader: saved the failed terminal state of {} but not its next job claims; continuing from memory: {failed_with_claims_error}",
+                                ending.id
+                            );
+                            return EndingPersistence {
+                                ending,
+                                outcome: EndingOutcome::FailedInsteadOfCompletedOnly,
+                            };
+                        }
+                        Err(failed_only_error) => {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not persist the terminal state of {}; releasing its slot from memory so the queue continues: {failed_only_error}",
+                                ending.id
+                            );
+                            return EndingPersistence {
+                                ending,
+                                outcome: EndingOutcome::Nothing,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Test-only single-transaction completion wrapper.
 #[cfg(test)]
 pub(crate) fn complete_job_with_history(
