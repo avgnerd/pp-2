@@ -12,7 +12,7 @@ use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
     ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
-    EngineSnapshot, ReqwestSiteTransport, Url,
+    EngineSnapshot, ReqwestSiteTransport, SiteOrigin, Url,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -235,6 +235,16 @@ impl TestResponse {
         self.headers.push((name.to_string(), value.to_string()));
         self
     }
+
+    /// Cloudflare 챌린지 응답: HTTP 403과 `cf-mitigated: challenge`.
+    pub fn challenge() -> Self {
+        Self {
+            status: 403,
+            content_type: "text/html; charset=utf-8".to_string(),
+            headers: vec![("cf-mitigated".to_string(), "challenge".to_string())],
+            body: b"<html><body>Just a moment...</body></html>".to_vec(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +252,25 @@ pub struct RecordedRequest {
     pub method: String,
     pub path: String,
     pub host: String,
+    pub cookie: Option<String>,
+    pub user_agent: Option<String>,
+    pub accept: Option<String>,
+    pub accept_encoding: Option<String>,
+    pub referer: Option<String>,
+}
+
+impl RecordedRequest {
+    /// `Cookie` 헤더에 `name=value` 쌍이 정확히 들어 있는지 확인한다.
+    pub fn has_cookie(&self, name: &str, value: &str) -> bool {
+        self.cookie.as_deref().is_some_and(|header| {
+            header.split(';').any(|pair| {
+                let Some((pair_name, pair_value)) = pair.trim().split_once('=') else {
+                    return false;
+                };
+                pair_name.trim() == name && pair_value.trim() == value
+            })
+        })
+    }
 }
 
 struct SiteState {
@@ -249,6 +278,8 @@ struct SiteState {
     requests: Mutex<Vec<RecordedRequest>>,
     path_challenges: Mutex<HashMap<String, usize>>,
     gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
+    /// 설정되면 이 쿠키 쌍을 `Cookie` 헤더에 싣지 않은 요청은 모두 챌린지를 받는다.
+    required_cookie: Mutex<Option<(String, String)>>,
 }
 
 /// Release handle for one gated response. The sender stays with the test, so
@@ -277,6 +308,7 @@ impl TestSite {
             requests: Mutex::new(Vec::new()),
             path_challenges: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
+            required_cookie: Mutex::new(None),
         });
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -343,6 +375,18 @@ impl TestSite {
             .insert(path.to_string(), count);
     }
 
+    /// `name=value` 쿠키 쌍이 없는 요청에는 경로와 관계없이 챌린지로 답한다.
+    ///
+    /// 세션을 넣기 전에는 모든 요청이 challenged 상태이고, 세션을 넣은 뒤에는
+    /// 다운로드용 요청이 쿠키를 실제로 싣는지 확인할 때 쓴다.
+    pub fn challenge_unless_cookie(&self, name: &str, value: &str) {
+        *self
+            .state
+            .required_cookie
+            .lock()
+            .expect("required cookie lock") = Some((name.to_string(), value.to_string()));
+    }
+
     /// Holds the next response for `path` until the returned handle is
     /// released, so a test can observe progress before the next Slide
     /// completes. The receiver is taken by the handler, so the test must keep
@@ -366,13 +410,11 @@ impl TestSite {
     }
 }
 
-fn challenge_response() -> TestResponse {
-    TestResponse {
-        status: 403,
-        content_type: "text/html; charset=utf-8".to_string(),
-        headers: vec![("cf-mitigated".to_string(), "challenge".to_string())],
-        body: b"<html><body>Just a moment...</body></html>".to_vec(),
-    }
+fn header_text(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 async fn handle_request(
@@ -391,15 +433,26 @@ async fn handle_request(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    state
-        .requests
+    let recorded = RecordedRequest {
+        method,
+        path: path.clone(),
+        host,
+        cookie: header_text(request.headers(), "cookie"),
+        user_agent: header_text(request.headers(), "user-agent"),
+        accept: header_text(request.headers(), "accept"),
+        accept_encoding: header_text(request.headers(), "accept-encoding"),
+        referer: header_text(request.headers(), "referer"),
+    };
+    let missing_required_cookie = match state
+        .required_cookie
         .lock()
-        .expect("requests lock")
-        .push(RecordedRequest {
-            method,
-            path: path.clone(),
-            host,
-        });
+        .expect("required cookie lock")
+        .as_ref()
+    {
+        Some((name, value)) => !recorded.has_cookie(name, value),
+        None => false,
+    };
+    state.requests.lock().expect("requests lock").push(recorded);
 
     let gate = state.gates.lock().expect("gates lock").remove(&path);
     if let Some(gate) = gate {
@@ -416,8 +469,8 @@ async fn handle_request(
             _ => false,
         }
     };
-    if path_challenge {
-        return build_response(challenge_response());
+    if path_challenge || missing_required_cookie {
+        return build_response(TestResponse::challenge());
     }
 
     let response = state
@@ -445,6 +498,7 @@ fn build_response(response: TestResponse) -> Response<Body> {
 pub struct TestClearanceProvider {
     outcome: ClearanceOutcome,
     calls: AtomicUsize,
+    challenged_urls: Mutex<Vec<Url>>,
 }
 
 impl TestClearanceProvider {
@@ -452,18 +506,31 @@ impl TestClearanceProvider {
         Arc::new(Self {
             outcome,
             calls: AtomicUsize::new(0),
+            challenged_urls: Mutex::new(Vec::new()),
         })
     }
 
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// `provide_clearance`가 호출 순서대로 받은 챌린지 URL.
+    pub fn received_urls(&self) -> Vec<Url> {
+        self.challenged_urls
+            .lock()
+            .expect("challenged URLs lock")
+            .clone()
+    }
 }
 
 #[async_trait]
 impl ClearanceProvider for TestClearanceProvider {
-    async fn provide_clearance(&self) -> ClearanceOutcome {
+    async fn provide_clearance(&self, challenged_url: Url) -> ClearanceOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.challenged_urls
+            .lock()
+            .expect("challenged URLs lock")
+            .push(challenged_url);
         self.outcome
     }
 }
@@ -472,6 +539,8 @@ pub struct EngineHarness {
     pub engine: DownloaderEngine,
     pub site: TestSite,
     pub clearance: Arc<TestClearanceProvider>,
+    /// 실제 `ReqwestSiteTransport`. 세션 교체처럼 transport에 직접 해야 하는 검증에 쓴다.
+    pub transport: Arc<ReqwestSiteTransport>,
     downloads: TempDir,
 }
 
@@ -482,14 +551,23 @@ impl EngineHarness {
     }
 
     pub async fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
-        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        let transport = Arc::new(
+            ReqwestSiteTransport::new(
+                SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
+            )
+            .expect("build reqwest transport"),
+        );
         Self::with_transport(site, outcome, transport).await
     }
 
     pub async fn start_loopback_override(outcome: ClearanceOutcome) -> Self {
         let site = TestSite::start().await;
-        let transport =
-            Arc::new(ReqwestSiteTransport::loopback_only().expect("build loopback transport"));
+        let transport = Arc::new(
+            ReqwestSiteTransport::loopback_only(
+                SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
+            )
+            .expect("build loopback transport"),
+        );
         Self::with_transport(site, outcome, transport).await
     }
 
@@ -499,7 +577,11 @@ impl EngineHarness {
     ) -> Self {
         let site = TestSite::start().await;
         let transport = Arc::new(
-            ReqwestSiteTransport::with_read_timeout(read_timeout).expect("build reqwest transport"),
+            ReqwestSiteTransport::with_read_timeout(
+                SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
+                read_timeout,
+            )
+            .expect("build reqwest transport"),
         );
         Self::with_transport(site, outcome, transport).await
     }
@@ -522,6 +604,7 @@ impl EngineHarness {
             engine,
             site,
             clearance,
+            transport,
             downloads,
         }
     }
@@ -583,7 +666,12 @@ impl DurableHarness {
         &self,
         default_download_root: PathBuf,
     ) -> Result<DownloaderEngine, EngineError> {
-        let transport = Arc::new(ReqwestSiteTransport::new().expect("build reqwest transport"));
+        let transport = Arc::new(
+            ReqwestSiteTransport::new(
+                SiteOrigin::from_url(self.site.base_url()).expect("TestSite URL is an http origin"),
+            )
+            .expect("build reqwest transport"),
+        );
         let config = EngineConfig::new(self.site.base_url().clone(), default_download_root)
             .expect("valid engine config");
         DownloaderEngine::open(

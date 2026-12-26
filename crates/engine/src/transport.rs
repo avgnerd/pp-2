@@ -1,13 +1,74 @@
-use std::sync::Once;
-use std::time::Duration;
+//! `reqwest` 기반 **SiteTransport** 구현.
+//!
+//! 이 모듈은 설정된 사이트 출처(스킴·호스트·포트)를 알고, 메모리 안의
+//! **Clearance Session**(쿠키 + WebView2 User-Agent)을 요청에 반영한다. 쿠키는
+//! 행을 만들지 않고 직접 `Cookie` 헤더로 만들며, 리다이렉트를 따라갈 때마다
+//! 목적지 출처를 다시 비교한다.
+
+use std::io::ErrorKind;
+use std::sync::{Once, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, LOCATION, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, REFERER, RETRY_AFTER,
+    USER_AGENT,
+};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
+use crate::session::{ClearanceSession, SiteOrigin};
+
+/// 세션이 없을 때 모든 요청에 쓰는 앱의 User-Agent.
+const APP_USER_AGENT: &str = concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION"));
+
+/// 문서와 **Slide**에 각각 맞는 `Accept` 헤더. 실제 사이트 스파이크에서 쓴 값이다.
+const DOCUMENT_ACCEPT: &str = "text/html";
+const SLIDE_ACCEPT: &str = "image/*,*/*;q=0.8";
+const ACCEPT_LANGUAGE_VALUE: &str = "ko,en;q=0.8";
+
+/// 성공한 응답을 기다리는 동안 한 번의 읽기 사이에 허용하는 시간.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 연결 수립 실패를 다시 시도하는 정책.
+///
+/// `budget`은 한 요청의 연결 수립에 쓰는 전체 예산이고, `attempt_timeout`은 한
+/// 번의 연결 시도에 허용하는 시간이다. 실제 사이트 측정값(ADR-0003: 콜드 TLS
+/// 핸드셰이크 성공률이 낮고 한 요청이 28초·28회 재시도가 필요했음)을 반영해
+/// 기본 예산을 60초로 두고, 한 번의 시도는 예산보다 충분히 짧은 10초로 둔다.
+/// 테스트는 이 값을 줄여서 빠르게 검증한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// 한 요청의 연결 수립에 쓰는 전체 예산.
+    pub budget: Duration,
+    /// 실패한 시도와 다음 시도 사이의 간격.
+    pub interval: Duration,
+    /// 한 번의 연결 시도(연결 타임아웃)에 허용하는 시간.
+    pub attempt_timeout: Duration,
+}
+
+impl RetryPolicy {
+    /// 새 정책을 만든다. 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
+    pub fn new(budget: Duration, interval: Duration, attempt_timeout: Duration) -> Self {
+        Self {
+            budget,
+            interval,
+            attempt_timeout,
+        }
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            budget: Duration::from_secs(60),
+            interval: Duration::from_millis(400),
+            attempt_timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 /// Distinguishes site documents from **Slide** downloads at the transport boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,60 +131,231 @@ fn ensure_rustls_provider() {
 }
 
 /// Production [`SiteTransport`] backed by `reqwest` and `rustls` (`ring`).
+///
+/// The transport keeps the latest verified [`ClearanceSession`] in memory only;
+/// there is no cookie jar. Every request decides afresh, from its own URL and
+/// every redirect hop's URL, whether the configured site origin matches before
+/// attaching `Cookie`.
 pub struct ReqwestSiteTransport {
     client: reqwest::Client,
+    site_origin: SiteOrigin,
     loopback_only: bool,
+    retry: RetryPolicy,
+    /// `retry.attempt_timeout`을 `budget`보다 크지 않게 자른 실제 연결 제한.
+    attempt_timeout: Duration,
+    session: RwLock<Option<ClearanceSession>>,
 }
 
 impl ReqwestSiteTransport {
-    /// Between-read timeout for the production transport. It resets after every
-    /// successful read, so a slow but progressing Slide is not cut off by a
-    /// total-request deadline.
-    const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-    pub fn new() -> Result<Self, TransportInitError> {
-        Self::build(false, Self::DEFAULT_READ_TIMEOUT)
+    /// 설정된 사이트 출처를 아는 전송을 만든다.
+    pub fn new(site_origin: SiteOrigin) -> Result<Self, TransportInitError> {
+        Self::build(
+            site_origin,
+            false,
+            DEFAULT_READ_TIMEOUT,
+            RetryPolicy::default(),
+            Vec::new(),
+        )
     }
 
     /// Build the loopback-only transport used while `HENTAIPAW_SITE_BASE_URL`
     /// is active. Its client ignores every proxy (environment, system and
     /// explicitly configured) and every request and redirect hop is checked
     /// against the loopback predicate.
-    pub fn loopback_only() -> Result<Self, TransportInitError> {
-        Self::build(true, Self::DEFAULT_READ_TIMEOUT)
+    pub fn loopback_only(site_origin: SiteOrigin) -> Result<Self, TransportInitError> {
+        Self::build(
+            site_origin,
+            true,
+            DEFAULT_READ_TIMEOUT,
+            RetryPolicy::default(),
+            Vec::new(),
+        )
     }
 
     /// Build the transport with an explicit per-read timeout. Tests inject a
     /// short duration instead of waiting 30 seconds for a stalled body.
-    pub fn with_read_timeout(read_timeout: Duration) -> Result<Self, TransportInitError> {
-        Self::build(false, read_timeout)
+    pub fn with_read_timeout(
+        site_origin: SiteOrigin,
+        read_timeout: Duration,
+    ) -> Result<Self, TransportInitError> {
+        Self::build(
+            site_origin,
+            false,
+            read_timeout,
+            RetryPolicy::default(),
+            Vec::new(),
+        )
     }
 
-    fn build(loopback_only: bool, read_timeout: Duration) -> Result<Self, TransportInitError> {
+    /// Build the transport with explicit read timeout and connection-retry
+    /// policy. Tests use small budgets and intervals.
+    pub fn with_policy(
+        site_origin: SiteOrigin,
+        read_timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Result<Self, TransportInitError> {
+        Self::build(site_origin, false, read_timeout, retry, Vec::new())
+    }
+
+    /// 테스트에서 로컬 HTTPS 서버를 신뢰시키기 위한 사설 생성자다. 프로덕션
+    /// 경로는 추가 루트 없이 플랫폼 검증기를 쓴다.
+    #[cfg(test)]
+    fn with_policy_and_extra_roots(
+        site_origin: SiteOrigin,
+        read_timeout: Duration,
+        retry: RetryPolicy,
+        extra_roots: Vec<reqwest::Certificate>,
+    ) -> Result<Self, TransportInitError> {
+        Self::build(site_origin, false, read_timeout, retry, extra_roots)
+    }
+
+    fn build(
+        site_origin: SiteOrigin,
+        loopback_only: bool,
+        read_timeout: Duration,
+        retry: RetryPolicy,
+        extra_roots: Vec<reqwest::Certificate>,
+    ) -> Result<Self, TransportInitError> {
         ensure_rustls_provider();
+        if retry.budget.is_zero() {
+            return Err(TransportInitError(
+                "the connection retry budget must be greater than zero".to_string(),
+            ));
+        }
+        if retry.attempt_timeout.is_zero() {
+            return Err(TransportInitError(
+                "the connection attempt timeout must be greater than zero".to_string(),
+            ));
+        }
+        let attempt_timeout = retry.attempt_timeout.min(retry.budget);
         let mut builder = reqwest::Client::builder()
-            .user_agent(concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(30))
+            .user_agent(APP_USER_AGENT)
+            .connect_timeout(attempt_timeout)
             .read_timeout(read_timeout)
+            // 리다이렉트는 직접 따라가며 홉마다 출처를 다시 검사한다.
             .redirect(reqwest::redirect::Policy::none());
         if loopback_only {
             // Loopback fixtures are local; inherited environment/system proxies
             // must never divert them.
             builder = builder.no_proxy();
         }
+        for certificate in extra_roots {
+            builder = builder.add_root_certificate(certificate);
+        }
         let client = builder
             .build()
             .map_err(|error| TransportInitError(error.to_string()))?;
         Ok(Self {
             client,
+            site_origin,
             loopback_only,
+            retry,
+            attempt_timeout,
+            session: RwLock::new(None),
         })
     }
-}
 
-#[async_trait]
-impl SiteTransport for ReqwestSiteTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+    fn current_session(&self) -> Option<ClearanceSession> {
+        self.session
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 후보 세션으로 `verify_url`을 실제 다운로드용 연결로 한 번 요청한다.
+    ///
+    /// 통과(정상 응답, 챌린지 아님)하면 그 세션을 메모리에 넣고 `Ok(())`를
+    /// 돌려준다. 실패하면 오류를 그대로 돌려주고 **이전 세션은 바꾸지 않는다**.
+    /// 쿠키가 없거나 User-Agent가 비어 있는 후보는 세션으로 받지 않는다.
+    pub async fn replace_session_if_verified(
+        &self,
+        session: ClearanceSession,
+        verify_url: &Url,
+    ) -> Result<(), TransportError> {
+        if !session.has_cookies() {
+            return Err(TransportError::UnexpectedContent(
+                "the clearance session has no cookies to verify".to_string(),
+            ));
+        }
+        if session.user_agent().trim().is_empty() {
+            return Err(TransportError::UnexpectedContent(
+                "the clearance session has no WebView2 User-Agent".to_string(),
+            ));
+        }
+        if !self.site_origin.matches(verify_url) {
+            return Err(TransportError::UnexpectedContent(format!(
+                "the clearance verification URL {verify_url} is outside the configured site origin"
+            )));
+        }
+        let request = SiteRequest::document(verify_url.clone());
+        self.fetch_with_session(&request, Some(&session)).await?;
+        *self
+            .session
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+        Ok(())
+    }
+
+    /// 요청에 붙일 헤더를 구성한다.
+    ///
+    /// 세션의 User-Agent 정책: 세션이 있는 동안에는 **모든 호스트**에 WebView2의
+    /// User-Agent를 쓴다. 스파이크가 문서와 `cdn.imagedeliveries.com` **Slide**
+    /// 모두에서 WebView2 UA로 성공했고, **Slide** URL이나 이미지 서버가 브라우저
+    /// 세션과 같은 클라이언트를 기대할 수 있기 때문이다. 반면 `Cookie`는 설정된
+    /// 사이트 출처와 정확히 같을 때만 붙는다. 세션이 없으면 모든 호스트에 앱의
+    /// User-Agent를 쓴다.
+    fn build_request(
+        &self,
+        url: &Url,
+        kind: ResourceKind,
+        session: Option<&ClearanceSession>,
+    ) -> Result<reqwest::RequestBuilder, TransportError> {
+        let user_agent = session
+            .map(ClearanceSession::user_agent)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(APP_USER_AGENT);
+        let user_agent = HeaderValue::from_str(user_agent).map_err(|_| {
+            TransportError::RequestFailed(
+                "the User-Agent header value is not valid HTTP".to_string(),
+            )
+        })?;
+        let mut builder = self
+            .client
+            .get(url.clone())
+            .header(USER_AGENT, user_agent)
+            .header(ACCEPT_LANGUAGE, ACCEPT_LANGUAGE_VALUE);
+        match kind {
+            ResourceKind::Document => {
+                builder = builder.header(ACCEPT, DOCUMENT_ACCEPT);
+            }
+            ResourceKind::Slide => {
+                // 이미지 서버는 사이트 루트를 Referer로 요구한다(스파이크와 동일).
+                builder = builder
+                    .header(ACCEPT, SLIDE_ACCEPT)
+                    .header(REFERER, self.site_origin.root_url().as_str());
+            }
+        }
+        if self.site_origin.matches(url) {
+            if let Some(session) = session {
+                if let Some(cookie_header) = session.cookie_header() {
+                    let cookie = HeaderValue::from_str(&cookie_header).map_err(|_| {
+                        TransportError::RequestFailed(
+                            "the clearance cookie header is not a valid HTTP header value"
+                                .to_string(),
+                        )
+                    })?;
+                    builder = builder.header(COOKIE, cookie);
+                }
+            }
+        }
+        Ok(builder)
+    }
+
+    async fn fetch_with_session(
+        &self,
+        request: &SiteRequest,
+        session: Option<&ClearanceSession>,
+    ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
 
         let mut url = request.url.clone();
@@ -137,18 +369,13 @@ impl SiteTransport for ReqwestSiteTransport {
             if self.loopback_only && !is_loopback_host(&url) {
                 return Err(loopback_refusal(&url, None));
             }
-            let response = self
-                .client
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(map_request_error)?;
+            let response = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
             let headers = response.headers().clone();
             // A challenge can arrive with a redirect; it must be handled before
-            // the Location is followed.
+            // the Location is followed. The challenged URL is this hop's URL.
             if is_challenge(&headers) {
-                return Err(TransportError::ChallengeRequired);
+                return Err(TransportError::ChallengeRequired(url));
             }
 
             let is_redirect = matches!(
@@ -225,6 +452,58 @@ impl SiteTransport for ReqwestSiteTransport {
             return Ok(SiteResponse { bytes, final_url });
         }
     }
+
+    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 예산 안에서 순서대로 다시
+    /// 시도한다.
+    ///
+    /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
+    /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
+    /// 태스크를 만들지 않는다.
+    async fn send_with_retry(
+        &self,
+        url: &Url,
+        kind: ResourceKind,
+        session: Option<&ClearanceSession>,
+    ) -> Result<reqwest::Response, TransportError> {
+        let deadline = Instant::now() + self.retry.budget;
+        let mut attempts = 0usize;
+        loop {
+            if attempts > 0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let needed = self.retry.interval.saturating_add(self.attempt_timeout);
+                if remaining < needed {
+                    return Err(TransportError::ConnectionResetExhausted);
+                }
+                if !self.retry.interval.is_zero() {
+                    tokio::time::sleep(self.retry.interval).await;
+                }
+                // 타이머 오차로 남은 시간이 조금 줄었을 수 있다. 한 번의 시도를
+                // 온전히 보낼 수 없으면 예산을 넘기지 않고 여기서 끝낸다.
+                if deadline.saturating_duration_since(Instant::now()) < self.attempt_timeout {
+                    return Err(TransportError::ConnectionResetExhausted);
+                }
+            }
+            attempts += 1;
+            let request = self.build_request(url, kind, session)?;
+            match request.send().await {
+                Ok(response) => return Ok(response),
+                Err(error) if is_retryable_connect_failure(&error) => {
+                    if Instant::now() >= deadline {
+                        return Err(TransportError::ConnectionResetExhausted);
+                    }
+                }
+                Err(error) => return Err(map_request_error(error)),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SiteTransport for ReqwestSiteTransport {
+    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+        let session = self.current_session();
+        self.fetch_with_session(&request, session.as_ref()).await
+    }
 }
 
 /// Shared loopback-host predicate for the smoke override rule in the shell and
@@ -263,12 +542,364 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// 원인 사슬에서 `std::io::Error`의 종류와 OS 오류 코드를 재귀적으로 모은다.
+///
+/// Windows에서는 tokio가 `io::Error { kind: Other, error: Os { code: 10053,
+/// kind: ConnectionAborted, .. } }`처럼 OS 오류를 한 겹 더 감싼다. 그래서
+/// 바깥 `io::Error`의 `kind()`만 보면 `Other`로 보이고, 안쪽의
+/// `get_ref()`에 있는 `std::io::Error`를 이어서 봐야 재설정·중단 코드를 알 수
+/// 있다. `reqwest::Error::is_connect()`는 `hyper_util`의 연결 오류만 찾으므로,
+/// DNS 실패·연결 거부·TLS 핸드셰이크 중 종료를 구분하려면 이 사슬을 봐야 한다.
+fn collect_io_facts(
+    error: &(dyn std::error::Error + 'static),
+    facts: &mut Vec<(ErrorKind, Option<i32>)>,
+) {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        facts.push((io.kind(), io.raw_os_error()));
+        if let Some(inner) = io.get_ref() {
+            collect_io_facts(inner, facts);
+        }
+    }
+    let mut source = error.source();
+    while let Some(next) = source {
+        collect_io_facts(next, facts);
+        source = next.source();
+    }
+}
+
+fn io_error_facts(error: &reqwest::Error) -> Vec<(ErrorKind, Option<i32>)> {
+    let mut facts = Vec::new();
+    collect_io_facts(error, &mut facts);
+    facts
+}
+
+/// 연결 수립 실패의 분류 규칙. `reqwest::Error`에서 뽑은 사실만 받는 순수
+/// 함수라서 단위 테스트로 모든 경계를 고정할 수 있다.
+///
+/// - 연결 단계(`is_connect`)가 아니면 재시도하지 않는다. 요청을 보낸 뒤의
+///   오류(응답 대기 중 시간 초과, 본문 읽기 실패 등)는 여기에 오지 않는다.
+/// - DNS 실패와 연결 거부는 즉시 실패다.
+/// - 시간 초과와, 재설정·중단·끊긴 파이프·예상치 못한 EOF(TLS 핸드셰이크 중
+///   상대가 닫은 경우)만 다시 시도한다.
+fn classify_connect_failure(
+    is_connect: bool,
+    is_dns: bool,
+    is_timeout: bool,
+    facts: &[(ErrorKind, Option<i32>)],
+) -> bool {
+    if !is_connect || is_dns {
+        return false;
+    }
+    let connection_refused = facts
+        .iter()
+        .any(|(kind, code)| *kind == ErrorKind::ConnectionRefused || matches!(*code, Some(10061)));
+    if connection_refused {
+        return false;
+    }
+    if is_timeout {
+        return true;
+    }
+    facts.iter().any(|(kind, code)| {
+        matches!(
+            *kind,
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+        ) || matches!(*code, Some(10053) | Some(10054) | Some(10060))
+    })
+}
+
+/// 연결 수립 중 일시적인 끊김이나 시간 초과인지 판단한다.
+fn is_retryable_connect_failure(error: &reqwest::Error) -> bool {
+    classify_connect_failure(
+        error.is_connect(),
+        error.is_dns(),
+        error.is_timeout(),
+        &io_error_facts(error),
+    )
+}
+
 fn map_request_error(error: reqwest::Error) -> TransportError {
-    if error.is_timeout() {
-        TransportError::RequestFailed(format!("request timed out: {error}"))
+    if error.is_dns() {
+        TransportError::RequestFailed(format!("could not resolve the site host: {error}"))
     } else if error.is_connect() {
-        TransportError::RequestFailed(format!("could not connect: {error}"))
+        if error.is_timeout() {
+            TransportError::RequestFailed(format!("timed out while connecting: {error}"))
+        } else {
+            TransportError::RequestFailed(format!("could not connect: {error}"))
+        }
+    } else if error.is_timeout() {
+        TransportError::RequestFailed(format!("request timed out: {error}"))
     } else {
         TransportError::RequestFailed(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+    use tokio_rustls::TlsAcceptor;
+
+    use super::*;
+
+    // 테스트 전용 로컬 루트 CA와 127.0.0.1용 서버 인증서. 실제 사이트나 신뢰
+    // 저장소와는 무관하며, 이 테스트의 전송에만 추가 루트로 넣는다.
+    const ROOT_DER: &[u8] = include_bytes!("../tests/fixtures/transport/local-root.der");
+    const SERVER_DER: &[u8] = include_bytes!("../tests/fixtures/transport/local-server.der");
+    const SERVER_KEY_PK8: &[u8] =
+        include_bytes!("../tests/fixtures/transport/local-server-key.pk8");
+
+    #[test]
+    fn default_retry_policy_keeps_attempt_timeout_well_below_the_budget() {
+        let policy = RetryPolicy::default();
+        assert_eq!(policy.budget, Duration::from_secs(60));
+        assert_eq!(policy.attempt_timeout, Duration::from_secs(10));
+        assert_eq!(policy.interval, Duration::from_millis(400));
+        assert!(
+            policy.attempt_timeout * 2 <= policy.budget,
+            "한 번의 연결 시도 제한은 예산보다 충분히 짧아야 한다"
+        );
+    }
+
+    #[test]
+    fn invalid_retry_policies_are_rejected() {
+        let origin = SiteOrigin::from_url(&Url::parse("https://hentaipaw.com/").unwrap()).unwrap();
+        let zero_budget = RetryPolicy::new(Duration::ZERO, Duration::ZERO, Duration::from_secs(1));
+        assert!(ReqwestSiteTransport::with_policy(
+            origin.clone(),
+            Duration::from_secs(1),
+            zero_budget
+        )
+        .is_err());
+        let zero_attempt = RetryPolicy::new(Duration::from_secs(1), Duration::ZERO, Duration::ZERO);
+        assert!(
+            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_attempt)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn connect_failure_classification_matches_the_contract() {
+        // 연결 거부와 DNS 실패는 즉시 실패다.
+        assert!(!classify_connect_failure(
+            true,
+            false,
+            false,
+            &[(ErrorKind::ConnectionRefused, None)]
+        ));
+        assert!(!classify_connect_failure(
+            true,
+            false,
+            false,
+            &[(ErrorKind::Other, Some(10061))]
+        ));
+        assert!(!classify_connect_failure(true, true, false, &[]));
+        assert!(!classify_connect_failure(true, true, true, &[]));
+
+        // 연결 수립 중 시간 초과는 재시도한다.
+        assert!(classify_connect_failure(true, false, true, &[]));
+
+        // 재설정·중단·TLS 도중 종료(EOF)는 재시도한다. Windows는 OS 오류를
+        // kind=Other 안에 감싸므로 OS 코드도 본다.
+        for (kind, code) in [
+            (ErrorKind::ConnectionReset, None),
+            (ErrorKind::ConnectionAborted, None),
+            (ErrorKind::UnexpectedEof, None),
+            (ErrorKind::BrokenPipe, None),
+            (ErrorKind::Other, Some(10053)),
+            (ErrorKind::Other, Some(10054)),
+        ] {
+            assert!(
+                classify_connect_failure(true, false, false, &[(kind, code)]),
+                "{kind:?}/{code:?} must be retryable"
+            );
+        }
+
+        // 일시적이지 않은 연결 단계 오류(예: 인증서 검증 실패)와 요청을 보낸
+        // 뒤의 오류는 재시도하지 않는다.
+        assert!(!classify_connect_failure(
+            true,
+            false,
+            false,
+            &[(ErrorKind::InvalidData, None)]
+        ));
+        assert!(!classify_connect_failure(true, false, false, &[]));
+        assert!(!classify_connect_failure(
+            false,
+            false,
+            true,
+            &[(ErrorKind::TimedOut, None)]
+        ));
+    }
+
+    #[allow(deprecated)] // ring은 Windows에서 NASM 없이 쓰는 선택한 제공자다.
+    fn tls_acceptor() -> TlsAcceptor {
+        ensure_rustls_provider();
+        let certificate = rustls::pki_types::CertificateDer::from(SERVER_DER.to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(SERVER_KEY_PK8.to_vec()),
+        );
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .expect("valid local TLS server certificate");
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    struct TlsTestServer {
+        port: u16,
+        accepts: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for TlsTestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// 로컬 TLS 서버. `fail_first`개의 첫 TCP 연결은 TLS 핸드셰이크 전에
+    /// 끊고, 그 다음 연결부터 정상적으로 HTTP 200 `cleared`를 돌려준다.
+    async fn start_tls_server(fail_first: usize) -> TlsTestServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind TLS test server");
+        let port = listener.local_addr().expect("TLS address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let acceptor = tls_acceptor();
+        let task = {
+            let accepts = Arc::clone(&accepts);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let connection = accepts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if connection <= fail_first {
+                            drop(stream);
+                            return;
+                        }
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match tls.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => {
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncleared",
+                            )
+                            .await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            })
+        };
+        TlsTestServer {
+            port,
+            accepts,
+            task,
+        }
+    }
+
+    fn tls_url(port: u16) -> Url {
+        Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid TLS URL")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_handshake_cuts_are_retried_and_a_later_attempt_can_succeed() {
+        let server = start_tls_server(2).await;
+        let url = tls_url(server.port);
+        let origin = SiteOrigin::from_url(&url).expect("valid origin");
+        let root = reqwest::Certificate::from_der(ROOT_DER).expect("valid local root certificate");
+        let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
+            origin,
+            Duration::from_secs(2),
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            ),
+            vec![root],
+        )
+        .expect("build transport with local test root");
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(6),
+            transport.fetch(SiteRequest::document(url)),
+        )
+        .await
+        .expect("TLS retry must not hang")
+        .expect("a later TLS attempt succeeds");
+        assert_eq!(response.bytes, b"cleared");
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            3,
+            "two cut TLS handshakes are retried in order before the third succeeds"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_certificate_failure_during_connect_is_not_retried() {
+        let server = start_tls_server(0).await;
+        let url = tls_url(server.port);
+        let origin = SiteOrigin::from_url(&url).expect("valid origin");
+        let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
+            origin,
+            Duration::from_secs(2),
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            ),
+            Vec::new(),
+        )
+        .expect("build transport without the local root");
+
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(6),
+            transport.fetch(SiteRequest::document(url)),
+        )
+        .await
+        .expect("certificate failure must not hang")
+        .expect_err("an untrusted local certificate must be rejected");
+        assert!(
+            matches!(error, TransportError::RequestFailed(_)),
+            "non-transient connect failure must be RequestFailed, got {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "certificate failure must not spend the retry budget; took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            1,
+            "a certificate failure during connect must not be retried"
+        );
     }
 }

@@ -6,7 +6,7 @@ use crate::support::{
 };
 use hentaipaw_engine::{
     ClearanceOutcome, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig, ErrorCode,
-    JobStatus, Listing, ListingKind, ReqwestSiteTransport, SubmissionResult, Url,
+    JobStatus, Listing, ListingKind, ReqwestSiteTransport, SiteOrigin, SubmissionResult, Url,
 };
 
 fn site_base(site: &TestSite) -> String {
@@ -825,13 +825,13 @@ struct ProductionHarness {
 /// accidental extraction can never reach the live site.
 async fn production_harness() -> ProductionHarness {
     let downloads = tempfile::tempdir().expect("temporary download root");
-    let config = EngineConfig::new(
-        Url::parse("https://hentaipaw.com/").expect("production origin"),
-        downloads.path().join("downloads"),
-    )
-    .expect("valid production engine config");
-    let transport =
-        Arc::new(ReqwestSiteTransport::loopback_only().expect("build loopback-only transport"));
+    let base_url = Url::parse("https://hentaipaw.com/").expect("production origin");
+    let origin = SiteOrigin::from_url(&base_url).expect("production origin");
+    let config = EngineConfig::new(base_url, downloads.path().join("downloads"))
+        .expect("valid production engine config");
+    let transport = Arc::new(
+        ReqwestSiteTransport::loopback_only(origin).expect("build loopback-only transport"),
+    );
     let clearance = TestClearanceProvider::new(ClearanceOutcome::Unavailable);
     let engine = DownloaderEngine::open(
         config,

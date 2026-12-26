@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Url;
 
 /// Invalid [`crate::EngineConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -12,8 +13,12 @@ pub struct ConfigError(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransportError {
     /// The site answered with `cf-mitigated: challenge`.
+    ///
+    /// Carries the URL of the request or redirect hop that received the
+    /// challenge, so callers can tell a configured-site challenge from a
+    /// challenge on another origin (for example the image server).
     #[error("the site requires a Clearance Session (challenge response)")]
-    ChallengeRequired,
+    ChallengeRequired(Url),
     /// The site answered HTTP 403 without a challenge header.
     #[error("the site denied access (HTTP 403)")]
     AccessDenied,

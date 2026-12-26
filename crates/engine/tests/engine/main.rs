@@ -5,6 +5,7 @@
 mod support;
 
 mod article_metadata;
+mod clearance;
 mod config;
 mod download_job;
 mod durable_queue;

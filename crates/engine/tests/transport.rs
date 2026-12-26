@@ -1,0 +1,1126 @@
+//! `ReqwestSiteTransport`의 실제 동작을 로컬 서버로 검증한다.
+//!
+//! 실제 사이트나 외부 호스트에는 접속하지 않는다. 모든 서버는 127.0.0.1의
+//! 임시 포트에서 뜬다.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use hentaipaw_engine::{
+    ClearanceSession, ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport,
+    TransportError, Url,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+const WEBVIEW_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0";
+const OLD_SECRET: &str = "SECRET_OLD_COOKIE_VALUE_7Q";
+const NEW_SECRET: &str = "SECRET_NEW_COOKIE_VALUE_8Z";
+const BAD_SECRET: &str = "SECRET_BAD_COOKIE_VALUE_9X";
+const SLIDE_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 fake-slide-bytes";
+
+fn app_user_agent() -> String {
+    format!("HentaiPawDownloader/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn session(cookies: &[(&str, &str)], user_agent: &str) -> ClearanceSession {
+    ClearanceSession::new(
+        cookies.iter().map(|(name, value)| (*name, *value)),
+        user_agent,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 작은 로컬 HTTP/1.1 서버. 요청 헤더를 기록하고, 연결 수를 세고, 원하는 응답을
+// 돌려준다. 연결 재사용과 응답 중간 절단까지 시험하려고 직접 구현했다.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+}
+
+impl RecordedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    fn cookie(&self) -> Option<&str> {
+        self.header("cookie")
+    }
+
+    fn user_agent(&self) -> Option<&str> {
+        self.header("user-agent")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HttpReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    close: bool,
+    delay: Duration,
+    declared_length: Option<usize>,
+}
+
+impl HttpReply {
+    fn text(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            headers: vec![(
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            )],
+            body: body.as_bytes().to_vec(),
+            close: false,
+            delay: Duration::ZERO,
+            declared_length: None,
+        }
+    }
+
+    fn html(body: &str) -> Self {
+        Self {
+            status: 200,
+            headers: vec![(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            )],
+            body: body.as_bytes().to_vec(),
+            close: false,
+            delay: Duration::ZERO,
+            declared_length: None,
+        }
+    }
+
+    fn bytes(body: &[u8]) -> Self {
+        Self {
+            status: 200,
+            headers: vec![(
+                "content-type".to_string(),
+                "application/octet-stream".to_string(),
+            )],
+            body: body.to_vec(),
+            close: false,
+            delay: Duration::ZERO,
+            declared_length: None,
+        }
+    }
+
+    fn redirect(location: &str) -> Self {
+        Self::text(302, "")
+            .with_header("location", location)
+            .close()
+    }
+
+    fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    fn close(mut self) -> Self {
+        self.close = true;
+        self
+    }
+
+    fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    fn with_declared_length(mut self, length: usize) -> Self {
+        self.declared_length = Some(length);
+        self
+    }
+}
+
+struct ServerState {
+    requests: Mutex<Vec<RecordedRequest>>,
+    connections: AtomicUsize,
+}
+
+type Handler = Arc<dyn Fn(&RecordedRequest) -> HttpReply + Send + Sync>;
+
+struct TestServer {
+    origin: Url,
+    state: Arc<ServerState>,
+    task: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(
+        handler: impl Fn(&RecordedRequest) -> HttpReply + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let address = listener.local_addr().expect("local test server address");
+        let state = Arc::new(ServerState {
+            requests: Mutex::new(Vec::new()),
+            connections: AtomicUsize::new(0),
+        });
+        let handler: Handler = Arc::new(handler);
+        let accept_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_state.connections.fetch_add(1, Ordering::SeqCst);
+                let state = Arc::clone(&accept_state);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    serve_connection(stream, state, handler).await;
+                });
+            }
+        });
+        Self {
+            origin: Url::parse(&format!("http://127.0.0.1:{}/", address.port()))
+                .expect("valid local origin"),
+            state,
+            task,
+        }
+    }
+
+    fn url(&self, path: &str) -> Url {
+        self.origin.join(path).expect("valid local path")
+    }
+
+    fn origin(&self) -> SiteOrigin {
+        SiteOrigin::from_url(&self.origin).expect("valid local site origin")
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.requests.lock().expect("requests lock").clone()
+    }
+
+    fn requests_for(&self, path: &str) -> Vec<RecordedRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path == path)
+            .collect()
+    }
+
+    fn connection_count(&self) -> usize {
+        self.state.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>, handler: Handler) {
+    let mut buffer = Vec::new();
+    loop {
+        let Some(request) = read_request(&mut stream, &mut buffer).await else {
+            return;
+        };
+        state
+            .requests
+            .lock()
+            .expect("requests lock")
+            .push(request.clone());
+        let reply = handler(&request);
+        if !reply.delay.is_zero() {
+            tokio::time::sleep(reply.delay).await;
+        }
+        let request_wants_close = request
+            .header("connection")
+            .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+        let close = reply.close || request_wants_close;
+        let declared_length = reply.declared_length.unwrap_or(reply.body.len());
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            reply.status,
+            reason_phrase(reply.status)
+        );
+        for (name, value) in &reply.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {declared_length}\r\n"));
+        head.push_str(if close {
+            "Connection: close\r\n"
+        } else {
+            "Connection: keep-alive\r\n"
+        });
+        head.push_str("\r\n");
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        if !reply.body.is_empty() && stream.write_all(&reply.body).await.is_err() {
+            return;
+        }
+        let _ = stream.flush().await;
+        if close {
+            return;
+        }
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+async fn read_request(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Option<RecordedRequest> {
+    loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..position]).into_owned();
+            buffer.drain(..position + 4);
+            return Some(parse_request(&head));
+        }
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn parse_request(head: &str) -> RecordedRequest {
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            headers
+                .entry(name)
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(&value);
+                })
+                .or_insert(value);
+        }
+    }
+    RecordedRequest {
+        method,
+        path,
+        headers,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 헤더와 본문
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn document_and_slide_requests_send_their_expected_headers() {
+    let server = TestServer::start(|request| {
+        if request.path.starts_with("/cdn/") {
+            HttpReply::bytes(SLIDE_BYTES).with_header("content-type", "image/webp")
+        } else {
+            HttpReply::html("<html>article</html>")
+        }
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+
+    let document_url = server.url("/articles/123");
+    let slide_url = server.url("/cdn/1/1.webp");
+    let document = transport
+        .fetch(SiteRequest::document(document_url.clone()))
+        .await
+        .expect("document fetch succeeds");
+    let slide = transport
+        .fetch(SiteRequest::slide(slide_url.clone()))
+        .await
+        .expect("slide fetch succeeds");
+
+    assert_eq!(document.bytes, b"<html>article</html>");
+    assert_eq!(document.final_url, document_url);
+    assert_eq!(slide.bytes, SLIDE_BYTES);
+    assert_eq!(slide.final_url, slide_url);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let document_request = &requests[0];
+    let slide_request = &requests[1];
+    let app_ua = app_user_agent();
+
+    assert_eq!(document_request.method, "GET");
+    assert_eq!(slide_request.method, "GET");
+    assert_eq!(document_request.header("accept"), Some("text/html"));
+    assert_eq!(document_request.user_agent(), Some(app_ua.as_str()));
+    assert_eq!(
+        document_request.header("accept-language"),
+        Some("ko,en;q=0.8")
+    );
+    assert_eq!(document_request.cookie(), None);
+    assert_eq!(document_request.header("referer"), None);
+    let encodings = document_request
+        .header("accept-encoding")
+        .unwrap_or_default();
+    assert!(encodings.contains("gzip"), "accept-encoding: {encodings}");
+    assert!(encodings.contains("br"), "accept-encoding: {encodings}");
+
+    assert_eq!(slide_request.header("accept"), Some("image/*,*/*;q=0.8"));
+    assert_eq!(
+        slide_request.header("referer"),
+        Some(server.origin.as_str())
+    );
+    assert_eq!(slide_request.user_agent(), Some(app_ua.as_str()));
+    assert_eq!(slide_request.cookie(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gzip_and_brotli_responses_are_decoded_for_the_caller() {
+    const GZIP_BYTES: &[u8] = include_bytes!("fixtures/transport/gzip-body.bin");
+    const BROTLI_BYTES: &[u8] = include_bytes!("fixtures/transport/brotli-body.bin");
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/gzip" => HttpReply {
+            status: 200,
+            headers: vec![
+                ("content-type".to_string(), "text/plain".to_string()),
+                ("content-encoding".to_string(), "gzip".to_string()),
+            ],
+            body: GZIP_BYTES.to_vec(),
+            close: false,
+            delay: Duration::ZERO,
+            declared_length: None,
+        },
+        "/brotli" => HttpReply {
+            status: 200,
+            headers: vec![
+                ("content-type".to_string(), "text/plain".to_string()),
+                ("content-encoding".to_string(), "br".to_string()),
+            ],
+            body: BROTLI_BYTES.to_vec(),
+            close: false,
+            delay: Duration::ZERO,
+            declared_length: None,
+        },
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+
+    let gzip = transport
+        .fetch(SiteRequest::document(server.url("/gzip")))
+        .await
+        .expect("gzip response decodes");
+    assert_eq!(gzip.bytes, b"gzip clearance payload 0123456789");
+
+    let brotli = transport
+        .fetch(SiteRequest::document(server.url("/brotli")))
+        .await
+        .expect("brotli response decodes");
+    assert_eq!(brotli.bytes, b"brotli clearance payload abcdefghij");
+}
+
+// ---------------------------------------------------------------------------
+// 세션: 정확한 출처에만 쿠키, 리다이렉트 홉마다 재판단, 실패 시 이전 세션 유지
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cookies_follow_only_the_exact_site_origin_across_redirects() {
+    let site_url: Arc<OnceLock<Url>> = Arc::new(OnceLock::new());
+    let other_url: Arc<OnceLock<Url>> = Arc::new(OnceLock::new());
+    let other = {
+        let site_url = Arc::clone(&site_url);
+        TestServer::start(move |request| match request.path.as_str() {
+            "/landing" => HttpReply::html("other landing"),
+            "/back" => HttpReply::redirect(
+                site_url
+                    .get()
+                    .expect("site URL set")
+                    .join("final")
+                    .unwrap()
+                    .as_str(),
+            ),
+            _ => HttpReply::text(404, "missing"),
+        })
+        .await
+    };
+    let site = {
+        let other_url = Arc::clone(&other_url);
+        TestServer::start(move |request| match request.path.as_str() {
+            "/verify" => {
+                if request
+                    .cookie()
+                    .is_some_and(|cookie| cookie.contains("cf_clearance=good"))
+                {
+                    HttpReply::html("verified")
+                } else {
+                    HttpReply::text(403, "no").with_header("cf-mitigated", "challenge")
+                }
+            }
+            "/doc" => HttpReply::html("document"),
+            "/redirect-to-other" => {
+                let target = other_url
+                    .get()
+                    .expect("other URL set")
+                    .join("landing")
+                    .unwrap();
+                HttpReply::redirect(target.as_str())
+            }
+            "/round-trip" => {
+                let target = other_url
+                    .get()
+                    .expect("other URL set")
+                    .join("back")
+                    .unwrap();
+                HttpReply::redirect(target.as_str())
+            }
+            "/final" => HttpReply::html("site final"),
+            _ => HttpReply::text(404, "missing"),
+        })
+        .await
+    };
+    site_url.set(site.origin.clone()).unwrap();
+    other_url.set(other.origin.clone()).unwrap();
+
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let candidate = session(
+        &[("cf_clearance", "good"), ("__cf_bm", "preauth-value")],
+        WEBVIEW_UA,
+    );
+    transport
+        .replace_session_if_verified(candidate, &site.url("/verify"))
+        .await
+        .expect("candidate verifies");
+
+    let site_document = transport
+        .fetch(SiteRequest::document(site.url("/doc")))
+        .await
+        .expect("site document");
+    assert_eq!(site_document.bytes, b"document");
+
+    // 다른 포트(다른 출처)로 가는 요청에는 쿠키가 없어야 하고, User-Agent는
+    // 세션의 WebView2 UA를 그대로 쓴다.
+    let other_document = transport
+        .fetch(SiteRequest::document(other.url("/landing")))
+        .await
+        .expect("other document");
+    assert_eq!(other_document.bytes, b"other landing");
+
+    let cross_origin_redirect = transport
+        .fetch(SiteRequest::document(site.url("/redirect-to-other")))
+        .await
+        .expect("cross-origin redirect is followed");
+    assert_eq!(cross_origin_redirect.final_url, other.url("/landing"));
+
+    // 다른 출처로 갔다가 다시 사이트로 돌아오면 사이트 홉에만 쿠키를 다시 붙인다.
+    let round_trip = transport
+        .fetch(SiteRequest::document(site.url("/round-trip")))
+        .await
+        .expect("round-trip redirect");
+    assert_eq!(round_trip.final_url, site.url("/final"));
+
+    for request in site.requests() {
+        let expected = request.path == "/verify"
+            || request.path == "/doc"
+            || request.path == "/redirect-to-other"
+            || request.path == "/round-trip"
+            || request.path == "/final";
+        assert_eq!(
+            request.cookie().is_some(),
+            expected,
+            "site hop {} cookie policy",
+            request.path
+        );
+        if expected {
+            let cookie = request.cookie().expect("site cookie");
+            assert!(cookie.contains("cf_clearance=good"), "{cookie}");
+            assert!(cookie.contains("__cf_bm=preauth-value"), "{cookie}");
+        }
+        assert_eq!(request.user_agent(), Some(WEBVIEW_UA), "site UA");
+    }
+    for request in other.requests() {
+        assert_eq!(
+            request.cookie(),
+            None,
+            "other-origin hop {} must never receive site cookies",
+            request.path
+        );
+        assert_eq!(
+            request.user_agent(),
+            Some(WEBVIEW_UA),
+            "session UA is used on all hosts while a session exists"
+        );
+    }
+    assert!(
+        !other.requests().is_empty(),
+        "other origin was actually visited"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothing() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                HttpReply::html("old session works")
+            }
+            Some(cookie) if cookie.contains(&format!("cf_clearance={BAD_SECRET}")) => {
+                HttpReply::text(403, "plain denied")
+            }
+            _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        },
+        "/doc" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                HttpReply::html("document for old")
+            }
+            _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        },
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let verify_url = server.url("/verify");
+
+    let old_session = session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA);
+    transport
+        .replace_session_if_verified(old_session.clone(), &verify_url)
+        .await
+        .expect("old session verifies");
+
+    // 후보가 챌린지를 받으면 실패하고 이전 세션이 남는다.
+    let challenged_candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let error = transport
+        .replace_session_if_verified(challenged_candidate, &verify_url)
+        .await
+        .expect_err("challenged candidate must fail");
+    assert_eq!(error, TransportError::ChallengeRequired(verify_url.clone()));
+
+    // 후보가 챌린지가 아닌 403을 받아도 실패하고 이전 세션이 남는다.
+    let denied_candidate = session(&[("cf_clearance", BAD_SECRET)], WEBVIEW_UA);
+    let error = transport
+        .replace_session_if_verified(denied_candidate, &verify_url)
+        .await
+        .expect_err("denied candidate must fail");
+    assert_eq!(error, TransportError::AccessDenied);
+
+    // 실패한 후보의 쿠키 이름·값·세션 표현은 오류 문자열에 나오지 않는다.
+    let error_text = format!("{error} {error:?}");
+    for secret in [OLD_SECRET, NEW_SECRET, BAD_SECRET, "cf_clearance"] {
+        assert!(
+            !error_text.contains(secret),
+            "error leaked cookie material {secret:?}: {error_text}"
+        );
+    }
+    let candidate_debug = format!("{old_session:?}");
+    assert!(!candidate_debug.contains(OLD_SECRET));
+    assert!(!candidate_debug.contains("cf_clearance"));
+
+    // 실패한 뒤에도 다운로드용 연결은 이전 세션(쿠키와 UA)을 쓴다.
+    let document = transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("old session still works");
+    assert_eq!(document.bytes, b"document for old");
+    let document_request = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        document_request.cookie(),
+        Some(format!("cf_clearance={OLD_SECRET}").as_str())
+    );
+    assert_eq!(document_request.user_agent(), Some(WEBVIEW_UA));
+
+    // 빈 쿠키·빈 UA·다른 출처의 확인 URL은 요청조차 만들지 않고 거부한다.
+    let requests_before = server.requests().len();
+    let empty = ClearanceSession::new(Vec::<(String, String)>::new(), WEBVIEW_UA);
+    assert!(matches!(
+        transport
+            .replace_session_if_verified(empty, &verify_url)
+            .await,
+        Err(TransportError::UnexpectedContent(_))
+    ));
+    let no_ua = session(&[("cf_clearance", NEW_SECRET)], "   ");
+    assert!(matches!(
+        transport
+            .replace_session_if_verified(no_ua, &verify_url)
+            .await,
+        Err(TransportError::UnexpectedContent(_))
+    ));
+    let foreign_url = Url::parse("https://example.invalid/verify").expect("valid URL");
+    let valid_material = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    assert!(matches!(
+        transport
+            .replace_session_if_verified(valid_material, &foreign_url)
+            .await,
+        Err(TransportError::UnexpectedContent(_))
+    ));
+    assert_eq!(
+        server.requests().len(),
+        requests_before,
+        "rejected candidates must not send a verification request"
+    );
+
+    // 이전 세션은 여전히 그대로다.
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("previous session survives every rejected candidate");
+}
+
+// ---------------------------------------------------------------------------
+// 타입이 있는 오류
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_typed_transport_failure_is_produced_from_a_real_response() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/challenge" => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        "/challenge-redirect" => HttpReply::redirect("/challenge-target"),
+        "/challenge-target" => {
+            HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge")
+        }
+        "/not-a-challenge" => {
+            HttpReply::text(403, "denied").with_header("cf-mitigated", "challenge-not")
+        }
+        "/denied" => HttpReply::text(403, "denied"),
+        "/missing" => HttpReply::text(404, "missing"),
+        "/limited" => HttpReply::text(429, "slow down").with_header("retry-after", "7"),
+        "/limited-without-header" => HttpReply::text(429, "slow down"),
+        "/server-error" => HttpReply::text(500, "boom"),
+        "/no-content" => HttpReply::text(204, ""),
+        "/created" => HttpReply::text(201, "made"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+
+    let challenge_url = server.url("/challenge");
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(challenge_url.clone()))
+            .await,
+        Err(TransportError::ChallengeRequired(challenge_url))
+    );
+
+    // 리다이렉트 홉이 챌린지를 받으면 그 홉의 URL이 오류에 실린다.
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/challenge-redirect")))
+            .await,
+        Err(TransportError::ChallengeRequired(
+            server.url("/challenge-target")
+        ))
+    );
+
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/not-a-challenge")))
+            .await,
+        Err(TransportError::AccessDenied)
+    );
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/denied")))
+            .await,
+        Err(TransportError::AccessDenied)
+    );
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/missing")))
+            .await,
+        Err(TransportError::NotFound)
+    );
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/limited")))
+            .await,
+        Err(TransportError::RateLimited {
+            retry_after: Some(Duration::from_secs(7))
+        })
+    );
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/limited-without-header")))
+            .await,
+        Err(TransportError::RateLimited { retry_after: None })
+    );
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/server-error")))
+            .await,
+        Err(TransportError::HttpError { status: 500 })
+    );
+    assert!(matches!(
+        transport
+            .fetch(SiteRequest::document(server.url("/no-content")))
+            .await,
+        Err(TransportError::UnexpectedContent(_))
+    ));
+    assert!(matches!(
+        transport
+            .fetch(SiteRequest::document(server.url("/created")))
+            .await,
+        Err(TransportError::UnexpectedContent(_))
+    ));
+
+    // 챌린지 응답 본문은 오류로 노출되지 않는다.
+    let error_text = format!(
+        "{:?}",
+        transport
+            .fetch(SiteRequest::document(server.url("/challenge")))
+            .await
+            .unwrap_err()
+    );
+    assert!(!error_text.contains("challenged"), "{error_text}");
+}
+
+// ---------------------------------------------------------------------------
+// 연결 수립 실패 분류와 재시도
+// ---------------------------------------------------------------------------
+
+struct RawAcceptServer {
+    port: u16,
+    accepts: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+    _held: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+/// TCP 연결은 받아들이되 아무것도 응답하지 않는 서버. TLS 핸드셰이크가
+/// 진행되지 않으므로 `connect_timeout`이 걸린다.
+async fn stalling_tcp_server() -> RawAcceptServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let task = {
+        let accepts = Arc::clone(&accepts);
+        let held = Arc::clone(&held);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts.fetch_add(1, Ordering::SeqCst);
+                held.lock().expect("held lock").push(stream);
+            }
+        })
+    };
+    RawAcceptServer {
+        port,
+        accepts,
+        task,
+        _held: held,
+    }
+}
+
+/// TCP 연결을 받자마자 실패시키는 서버. `reset`이 참이면 RST, 아니면 FIN으로
+/// 닫아 TLS 핸드셰이크 도중 종료를 만든다.
+async fn failling_tcp_server(reset: bool) -> RawAcceptServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let task = {
+        let accepts = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts.fetch_add(1, Ordering::SeqCst);
+                if reset {
+                    // SO_LINGER 0은 TCP 연결을 RST로 끊어 Windows의 10054
+                    // (ConnectionReset) 경로를 만든다.
+                    #[allow(deprecated)]
+                    let _ = stream.set_linger(Some(Duration::ZERO));
+                }
+                drop(stream);
+            }
+        })
+    };
+    RawAcceptServer {
+        port,
+        accepts,
+        task,
+        _held: held,
+    }
+}
+
+impl Drop for RawAcceptServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn https_transport(
+    port: u16,
+    budget: Duration,
+    interval: Duration,
+    attempt: Duration,
+) -> ReqwestSiteTransport {
+    let url = Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid URL");
+    let origin = SiteOrigin::from_url(&url).expect("valid origin");
+    ReqwestSiteTransport::with_policy(
+        origin,
+        Duration::from_secs(2),
+        RetryPolicy::new(budget, interval, attempt),
+    )
+    .expect("build transport")
+}
+
+// 이 환경의 Windows 방화벽은 닫힌 loopback 포트로 가는 SYN을 RST 대신 버려서
+// 실제 연결 거부 오류를 로컬 서버로 만들 수 없다. 연결 거부가 즉시 실패인지는
+// transport.rs 단위 테스트의 분류 규칙과, 인증서처럼 일시적이지 않은 연결
+// 실패가 재시도 없이 RequestFailed로 끝나는 실제 TLS 시험으로 고정한다.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dns_failure_fails_immediately_without_retrying() {
+    let url = Url::parse("http://clearance-retry-test.invalid/doc").expect("valid URL");
+    let origin = SiteOrigin::from_url(&url).expect("valid origin");
+    let transport = ReqwestSiteTransport::with_policy(
+        origin,
+        Duration::from_secs(1),
+        RetryPolicy::new(
+            Duration::from_secs(3),
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        ),
+    )
+    .expect("build transport");
+
+    let started = Instant::now();
+    let error = transport
+        .fetch(SiteRequest::document(url))
+        .await
+        .expect_err("invalid hostname does not resolve");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, TransportError::RequestFailed(_)),
+        "DNS failure must be RequestFailed, got {error:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "DNS failure must not spend the retry budget; took {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_timeouts_are_retried_in_order_until_the_budget_is_exhausted() {
+    let server = stalling_tcp_server().await;
+    let transport = https_transport(
+        server.port,
+        Duration::from_millis(450),
+        Duration::from_millis(20),
+        Duration::from_millis(100),
+    );
+    let url = transport_url(server.port);
+
+    let started = Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.fetch(SiteRequest::document(url)),
+    )
+    .await
+    .expect("connect timeout must bound each attempt, not hang")
+    .expect_err("every attempt times out");
+    let elapsed = started.elapsed();
+
+    assert_eq!(error, TransportError::ConnectionResetExhausted);
+    let accepts = server.accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts >= 2,
+        "connect timeout should be retried; accepts={accepts}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed <= Duration::from_millis(900),
+        "retry loop should end near the reduced budget, took {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_handshake_eof_is_retried_until_the_budget_is_exhausted() {
+    let server = failling_tcp_server(false).await;
+    let transport = https_transport(
+        server.port,
+        Duration::from_millis(500),
+        Duration::from_millis(20),
+        Duration::from_millis(200),
+    );
+    let url = transport_url(server.port);
+
+    let started = Instant::now();
+    let error = transport
+        .fetch(SiteRequest::document(url))
+        .await
+        .expect_err("TLS handshake is cut off");
+    let elapsed = started.elapsed();
+
+    assert_eq!(error, TransportError::ConnectionResetExhausted);
+    let accepts = server.accepts.load(Ordering::SeqCst);
+    assert!(accepts >= 2, "TLS EOF should be retried; accepts={accepts}");
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed <= Duration::from_millis(1000),
+        "retry loop should stay within the reduced budget, took {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_handshake_reset_is_retried_until_the_budget_is_exhausted() {
+    let server = failling_tcp_server(true).await;
+    let transport = https_transport(
+        server.port,
+        Duration::from_millis(500),
+        Duration::from_millis(20),
+        Duration::from_millis(200),
+    );
+    let url = transport_url(server.port);
+
+    let started = Instant::now();
+    let error = transport
+        .fetch(SiteRequest::document(url))
+        .await
+        .expect_err("TLS handshake is reset");
+    let elapsed = started.elapsed();
+
+    assert_eq!(error, TransportError::ConnectionResetExhausted);
+    let accepts = server.accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts >= 2,
+        "TLS reset should be retried; accepts={accepts}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed <= Duration::from_millis(1000),
+        "retry loop should stay within the reduced budget, took {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_fetch_future_stops_the_retries_immediately() {
+    let server = failling_tcp_server(false).await;
+    let transport = Arc::new(https_transport(
+        server.port,
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+        Duration::from_millis(300),
+    ));
+    let url = transport_url(server.port);
+    let handle = tokio::spawn({
+        let transport = Arc::clone(&transport);
+        async move { transport.fetch(SiteRequest::document(url)).await }
+    });
+
+    let wait_started = Instant::now();
+    while server.accepts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(3),
+            "first attempt never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handle.abort();
+    let _ = handle.await;
+    // 취소 직후 이미 커널에 들어가 있던 연결 하나가 수락될 수 있으므로 잠깐
+    // 기다린 뒤 기준을 잡는다. 그 뒤로는 새 연결 시도가 없어야 한다.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let after_abort = server.accepts.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let later = server.accepts.load(Ordering::SeqCst);
+    assert_eq!(
+        later, after_abort,
+        "dropped future must not keep retrying in the background (accepts {after_abort} -> {later})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failures_after_the_request_is_sent_are_not_retried() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/broken" => HttpReply::text(200, "short")
+            .with_declared_length(100)
+            .close(),
+        "/slow" => HttpReply::text(200, "late").delay(Duration::from_millis(500)),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_millis(150),
+        RetryPolicy::new(
+            Duration::from_millis(900),
+            Duration::from_millis(20),
+            Duration::from_millis(250),
+        ),
+    )
+    .expect("build transport");
+
+    let broken = transport
+        .fetch(SiteRequest::document(server.url("/broken")))
+        .await
+        .expect_err("a body cut off mid-stream is an error");
+    assert!(
+        matches!(broken, TransportError::RequestFailed(_)),
+        "{broken:?}"
+    );
+    assert_eq!(
+        server.requests_for("/broken").len(),
+        1,
+        "a body read failure must not be retried"
+    );
+
+    let started = Instant::now();
+    let slow = transport
+        .fetch(SiteRequest::document(server.url("/slow")))
+        .await
+        .expect_err("a delayed response times out");
+    assert!(
+        matches!(slow, TransportError::RequestFailed(_)),
+        "response timeout must be RequestFailed, got {slow:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "a response timeout must not restart the connect retry loop"
+    );
+    assert_eq!(
+        server.requests_for("/slow").len(),
+        1,
+        "a timeout after the request was sent must not be retried"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_connections_are_reused_between_requests() {
+    let server = TestServer::start(|_| HttpReply::html("<html>reused</html>")).await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+
+    for path in ["/one", "/two", "/three"] {
+        let response = transport
+            .fetch(SiteRequest::document(server.url(path)))
+            .await
+            .expect("fetch succeeds");
+        assert_eq!(response.bytes, b"<html>reused</html>");
+    }
+    assert_eq!(server.requests().len(), 3);
+    assert_eq!(
+        server.connection_count(),
+        1,
+        "sequential warm requests should share one pooled connection"
+    );
+}
+
+fn transport_url(port: u16) -> Url {
+    Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid URL")
+}

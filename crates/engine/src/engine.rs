@@ -15,6 +15,7 @@ use crate::model::{
     AddedJob, CompletedHistoryRecord, DownloadJob, DuplicateArticle, DuplicateReason,
     EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
 };
+use crate::session::SiteOrigin;
 use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
@@ -155,6 +156,8 @@ impl Drop for DownloaderEngine {
 
 struct Inner {
     config: EngineConfig,
+    /// 설정된 사이트의 출처. 같은 출처에서 받은 챌린지만 ClearanceProvider에 묻는다.
+    site_origin: SiteOrigin,
     db: Arc<Database>,
     transport: Arc<dyn SiteTransport>,
     clearance: Arc<dyn ClearanceProvider>,
@@ -274,6 +277,11 @@ impl DownloaderEngine {
         clearance: Arc<dyn ClearanceProvider>,
     ) -> Result<Self, EngineError> {
         let data_root = data_root.into();
+        let site_origin = SiteOrigin::from_url(config.site_base_url()).map_err(|error| {
+            configuration_error(format!(
+                "Could not determine the site origin from the configured site base URL: {error}"
+            ))
+        })?;
         let database_path = storage::database_path(&data_root);
         let database = {
             let data_root = data_root.clone();
@@ -305,6 +313,7 @@ impl DownloaderEngine {
         });
         let inner = Arc::new(Inner {
             config,
+            site_origin,
             db: database,
             transport,
             clearance,
@@ -1223,6 +1232,14 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError
     Ok(())
 }
 
+/// 요청 하나를 수행하고, 챌린지를 받으면 설정된 사이트 출처일 때만
+/// [`ClearanceProvider`]에 묻는다.
+///
+/// 챌린지를 받은 URL(리다이렉트 홉이면 그 홉)이 설정된 사이트 출처 밖이면 인증
+/// 창으로 풀 수 없으므로 provider를 부르지 않고 바로
+/// [`ErrorCode::ChallengeRequired`]로 실패시킨다. 같은 출처의 챌린지에
+/// `Renewed`를 받으면 정확히 한 번 다시 시도하며, 그 재시도가 어느 출처에서든
+/// 다시 챌린지를 받으면 provider를 다시 부르지 않고 `ChallengeRequired`로 끝낸다.
 async fn fetch_with_clearance(
     inner: &Inner,
     request: SiteRequest,
@@ -1231,23 +1248,32 @@ async fn fetch_with_clearance(
 ) -> Result<SiteResponse, EngineError> {
     match inner.transport.fetch(request.clone()).await {
         Ok(response) => Ok(response),
-        Err(TransportError::ChallengeRequired) => match inner.clearance.provide_clearance().await {
-            ClearanceOutcome::Renewed => inner
-                .transport
-                .fetch(request)
-                .await
-                .map_err(|error| transport_engine_error(error, label, slide_index)),
-            ClearanceOutcome::Dismissed => Err(EngineError::new(
-                ErrorCode::ClearanceRejected,
-                "Clearance rejected: verification was dismissed before it completed.",
-            )
-            .with_optional_slide_index(slide_index)),
-            ClearanceOutcome::Unavailable => Err(EngineError::new(
-                ErrorCode::ClearanceUnavailable,
-                "Clearance unavailable: this Article needs a Clearance Session, and verification is not available yet.",
-            )
-            .with_optional_slide_index(slide_index)),
-        },
+        Err(TransportError::ChallengeRequired(challenged_url)) => {
+            if !inner.site_origin.matches(&challenged_url) {
+                return Err(transport_engine_error(
+                    TransportError::ChallengeRequired(challenged_url),
+                    label,
+                    slide_index,
+                ));
+            }
+            match inner.clearance.provide_clearance(challenged_url).await {
+                ClearanceOutcome::Renewed => inner
+                    .transport
+                    .fetch(request)
+                    .await
+                    .map_err(|error| transport_engine_error(error, label, slide_index)),
+                ClearanceOutcome::Dismissed => Err(EngineError::new(
+                    ErrorCode::ClearanceRejected,
+                    "Clearance rejected: verification was dismissed before it completed.",
+                )
+                .with_optional_slide_index(slide_index)),
+                ClearanceOutcome::Unavailable => Err(EngineError::new(
+                    ErrorCode::ClearanceUnavailable,
+                    "Clearance unavailable: this Article needs a Clearance Session, and verification is not available yet.",
+                )
+                .with_optional_slide_index(slide_index)),
+            }
+        }
         Err(error) => Err(transport_engine_error(error, label, slide_index)),
     }
 }
@@ -1258,7 +1284,7 @@ fn transport_engine_error(
     slide_index: Option<u32>,
 ) -> EngineError {
     let error = match error {
-        TransportError::ChallengeRequired => EngineError::new(
+        TransportError::ChallengeRequired(_) => EngineError::new(
             ErrorCode::ChallengeRequired,
             format!("The site requires a Clearance Session for the {label} (challenge response)."),
         ),
