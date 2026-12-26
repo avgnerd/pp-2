@@ -1,10 +1,10 @@
 /**
- * Every Korean string a user can see or hear, keyed as in section 7 of
- * `docs/ux/main-window.md`, section 5 of `docs/ux/url-intake.md`, section 6 of
- * `docs/ux/settings.md` and section 6 of `docs/ux/clearance.md`.
+ * 사용자가 보거나 듣는 모든 한국어 문구. 키는 `docs/ux/main-window.md` 7절,
+ * `docs/ux/url-intake.md` 5절, `docs/ux/settings.md` 6절,
+ * `docs/ux/clearance.md` 6절을 따른다.
  *
- * Interpolated values are never followed by a particle that depends on the
- * preceding letter (such as 은/는 or 을/를); keep it that way when editing.
+ * 치환 값 뒤에는 앞 글자에 따라 달라지는 조사(은/는, 을/를 등)를 붙이지 않는다.
+ * 고칠 때도 지킨다.
  */
 import type { EngineError, ErrorCode, JobStatus } from './backend'
 

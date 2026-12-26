@@ -2,9 +2,8 @@
 @source "./**/*.tsx";
 @source "./buttons.ts";
 
-/* Design tokens: docs/ux/main-window.md, section 6, with the additions of
-   docs/ux/url-intake.md, section 4, docs/ux/settings.md, section 5, and
-   docs/ux/clearance.md, section 5. */
+/* 디자인 토큰: docs/ux/main-window.md 6절에 docs/ux/url-intake.md 4절,
+   docs/ux/settings.md 5절, docs/ux/clearance.md 5절의 추가분을 더했다. */
 :root {
   color-scheme: light dark;
 
