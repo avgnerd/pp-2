@@ -20,6 +20,8 @@ const WEBVIEW_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const OLD_SECRET: &str = "SECRET_OLD_COOKIE_VALUE_7Q";
 const NEW_SECRET: &str = "SECRET_NEW_COOKIE_VALUE_8Z";
 const BAD_SECRET: &str = "SECRET_BAD_COOKIE_VALUE_9X";
+/// 잘못된 Location의 쿼리 앞부분에 넣어 주소 자체가 드러나지 않는지 확인하는 표식.
+const BAD_LOCATION_MARKER: &str = "LEAK_BAD_LOCATION_QUERY_PREFIX_6M";
 const SLIDE_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 fake-slide-bytes";
 
 fn non_text_location_with_cookies() -> Vec<u8> {
@@ -376,6 +378,7 @@ fn assert_errors_do_not_echo_server_addresses_or_cookies(error: &TransportError,
             "received=",
             "leak-",
             "outside.invalid",
+            BAD_LOCATION_MARKER,
         ] {
             assert!(
                 !rendered.contains(forbidden),
@@ -882,7 +885,10 @@ async fn session_verification_errors_hide_cookie_bearing_redirect_targets() {
                 "/verify-http" => redirect_with_received_cookie(request, "/leak-http-target"),
                 "/verify-body" => redirect_with_received_cookie(request, "/leak-body-target"),
                 "/verify-loop" => redirect_with_received_cookie(request, "/verify-loop"),
-                "/verify-bad-location" => redirect_with_received_cookie(request, "http://[bad"),
+                "/verify-bad-location" => redirect_with_received_cookie(
+                    request,
+                    &format!("http://[bad-{BAD_LOCATION_MARKER}"),
+                ),
                 "/verify-non-text" => {
                     HttpReply::text(302, "").with_raw_header("location", &non_text)
                 }
@@ -1061,7 +1067,10 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
                 "/go-http" => redirect_with_received_cookie(request, "/leak-http-target"),
                 "/go-body" => redirect_with_received_cookie(request, "/leak-body-target"),
                 "/go-loop" => redirect_with_received_cookie(request, "/go-loop"),
-                "/go-bad-location" => redirect_with_received_cookie(request, "http://[bad"),
+                "/go-bad-location" => redirect_with_received_cookie(
+                    request,
+                    &format!("http://[bad-{BAD_LOCATION_MARKER}"),
+                ),
                 "/go-non-text" => HttpReply::text(302, "").with_raw_header("location", &non_text),
                 "/go-challenge" => redirect_with_received_cookie(request, "/leak-challenge-target"),
                 "/leak-http-target" => HttpReply::text(503, "unavailable"),
