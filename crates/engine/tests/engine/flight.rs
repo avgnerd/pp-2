@@ -429,6 +429,32 @@ async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_non_f
 }
 
 #[tokio::test]
+async fn accepts_a_trailing_semicolon_after_the_last_flight_push() {
+    let article_id = 9_100_022;
+    let paths = ["/cdn/9100022/trailing-semicolon.webp"];
+    let (harness, job) = run_viewer(article_id, &paths, |urls| {
+        let payload = format!("15:{}\n", article_json(article_id, urls));
+        format!(
+            concat!(
+                "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
+                "<script>(self.__next_f=self.__next_f||[]).push([0]);",
+                "self.__next_f.push([2,null]);</script>",
+                "<script>self.__next_f.push([1,{payload}]);</script>",
+                "</body></html>",
+            ),
+            payload = json_string_for_script(&payload),
+        )
+    })
+    .await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    assert_eq!(job.progress.total, Some(1));
+    assert_requested_slides(&harness, article_id, &paths);
+    assert_eq!(read_saved_files(&harness, &job)[0].1, slide_body(0));
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn decodes_base64_envelopes_and_skips_binary_and_newline_rows_by_boundary() {
     let article_id = 9_100_002;
     let paths = ["/cdn/9100002/hangul.webp", "/cdn/9100002/emoji.webp"];
@@ -919,7 +945,7 @@ async fn rejects_tails_outside_the_flight_push_grammar() {
             push("[1,\"x\"]) trailing"),
         ),
         ("token after separator", push("[1,\"x\"]); trailing")),
-        ("dangling semicolon", push("[1,\"x\"]);")),
+        ("second trailing semicolon", push("[1,\"x\"]);;")),
         ("extra push argument", push("[1,\"x\"], [2,\"y\"])")),
     ];
 

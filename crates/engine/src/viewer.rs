@@ -6,7 +6,8 @@
 //! 1. 문서 순서대로 `<script>` 를 보고, 공백을 뺀 시작이 Next.js Flight push
 //!    문법인 스크립트만 읽는다. 그 문법은
 //!    `self.__next_f.push(<JSON>)` 또는
-//!    `(self.__next_f=self.__next_f||[]).push(<JSON>)` 를 `;` 로 이은 것이다.
+//!    `(self.__next_f=self.__next_f||[]).push(<JSON>)` 를 `;` 로 이은 것이고,
+//!    마지막 호출 뒤에는 공백과 선택적 `;` 하나가 붙을 수 있다.
 //!    다른 스크립트는 `__next_f` 라는 글이 들어 있어도 무시한다. 인자 하나는
 //!    `serde_json` 스트림 역직렬화로 값 하나를 읽고 그 바로 뒤의 `)` 를
 //!    확인한다. Flight 스크립트로 시작했는데 나머지가 이 문법에 맞지 않으면
@@ -45,15 +46,6 @@ use crate::error::SiteLayoutError;
 const DIRECT_PUSH_PREFIX: &str = "self.__next_f.push(";
 const BOOTSTRAP_PUSH_PREFIX: &str = "(self.__next_f=self.__next_f||[]).push(";
 
-/// 봉투에서 꺼낸 Flight 본문 바이트 조각.
-///
-/// 봉투 `1` 은 텍스트를 UTF-8 바이트로, 봉투 `3` 은 base64 를 디코딩한 원시
-/// 바이트로 만든다. 두 조각을 문서 순서대로 이어 붙여야 행이 복원된다.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FlightEnvelope {
-    bytes: Vec<u8>,
-}
-
 fn layout_error(detail: impl Into<String>) -> SiteLayoutError {
     SiteLayoutError::new(format!(
         "The Slide Sequence could not be decoded from the viewer Flight payload: {}",
@@ -65,23 +57,26 @@ pub(crate) fn parse_slide_sequence(
     html: &str,
     article_id: u64,
 ) -> Result<Vec<Url>, SiteLayoutError> {
-    let envelopes = extract_flight_envelopes(html)?;
-    decode_envelopes(&envelopes, article_id)
+    let payload = extract_flight_payload(html)?;
+    decode_flight_payload(payload.as_deref(), article_id)
 }
 
-fn extract_flight_envelopes(html: &str) -> Result<Vec<FlightEnvelope>, SiteLayoutError> {
+/// viewer 문서의 Flight 본문 바이트를 문서 순서대로 한 버퍼에 모은다.
+///
+/// 본문 봉투(`1`·`3`)가 하나도 없으면 `None`, 하나 이상 있으면 `Some` 이다.
+/// 본문 봉투가 빈 문자열이어도 `Some(Vec::new())` 로 남겨, 본문 봉투 자체가
+/// 없던 문서와 빈 본문을 구분한다.
+fn extract_flight_payload(html: &str) -> Result<Option<Vec<u8>>, SiteLayoutError> {
     let document = Html::parse_document(html);
     let script_selector = Selector::parse("script").expect("static script selector");
-    let mut envelopes = Vec::new();
+    let mut payload = None;
     for script in document.select(&script_selector) {
         let source = script.text().collect::<String>();
         for value in flight_push_values(&source)? {
-            if let Some(envelope) = decode_push_argument(value)? {
-                envelopes.push(envelope);
-            }
+            append_push_payload(value, &mut payload)?;
         }
     }
-    Ok(envelopes)
+    Ok(payload)
 }
 
 /// Next.js 가 만든 Flight 스크립트 하나에서 push 인자 JSON 값들을 읽는다.
@@ -90,7 +85,8 @@ fn extract_flight_envelopes(html: &str) -> Result<Vec<FlightEnvelope>, SiteLayou
 /// 스크립트가 아니므로 빈 목록을 돌려준다. Flight 스크립트로 시작했으면 끝까지
 /// 같은 문법이어야 하며, 어긋나면 형식 오류다. 인자는 `serde_json` 스트림
 /// 역직렬화로 값 하나만 읽고 그 위치에서 `)` 를 확인하므로 괄호를 직접 세지
-/// 않는다. 호출 사이는 `;` 로 잇고 마지막 호출 뒤에는 공백만 허용한다.
+/// 않는다. 호출 사이는 `;` 로 잇고 마지막 호출 뒤에는 공백과 선택적 `;`
+/// 하나를 허용한다. `;` 뒤에 다른 글이 오면 형식 오류다.
 fn flight_push_values(source: &str) -> Result<Vec<Value>, SiteLayoutError> {
     let mut remaining = source.trim();
     if !remaining.starts_with(DIRECT_PUSH_PREFIX) && !remaining.starts_with(BOOTSTRAP_PUSH_PREFIX) {
@@ -141,18 +137,18 @@ fn flight_push_values(source: &str) -> Result<Vec<Value>, SiteLayoutError> {
         };
         remaining = after_separator.trim_start();
         if remaining.is_empty() {
-            return Err(layout_error(
-                "a Next.js Flight script ended with a dangling ';'",
-            ));
+            break;
         }
     }
     Ok(values)
 }
 
-/// 하나의 Next.js Flight push 인자 값을 봉투로 해석한다.
+/// 하나의 Next.js Flight push 인자 값을 해석해 본문 바이트를 `payload` 에
+/// 바로 이어 붙인다.
 ///
-/// `Ok(None)` 은 Flight 본문이 아닌 봉투 `0`·`2` 이다.
-fn decode_push_argument(value: Value) -> Result<Option<FlightEnvelope>, SiteLayoutError> {
+/// `0`·`2` 는 본문이 아니므로 `payload` 를 건드리지 않는다. `1` 은 텍스트를
+/// UTF-8 바이트로, `3` 은 base64 를 디코딩한 원시 바이트로 붙인다.
+fn append_push_payload(value: Value, payload: &mut Option<Vec<u8>>) -> Result<(), SiteLayoutError> {
     let Some(items) = value.as_array() else {
         return Err(layout_error(
             "a Next.js Flight push argument was not an array",
@@ -164,16 +160,17 @@ fn decode_push_argument(value: Value) -> Result<Option<FlightEnvelope>, SiteLayo
         ));
     };
     match kind {
-        0 | 2 => Ok(None),
+        0 | 2 => Ok(()),
         1 => {
             let Some(text) = items.get(1).and_then(Value::as_str) else {
                 return Err(layout_error(
                     "a Next.js Flight text envelope did not carry a string payload",
                 ));
             };
-            Ok(Some(FlightEnvelope {
-                bytes: text.as_bytes().to_vec(),
-            }))
+            payload
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(text.as_bytes());
+            Ok(())
         }
         3 => {
             let Some(encoded) = items.get(1).and_then(Value::as_str) else {
@@ -181,14 +178,14 @@ fn decode_push_argument(value: Value) -> Result<Option<FlightEnvelope>, SiteLayo
                     "a Next.js Flight binary envelope did not carry a base64 string payload",
                 ));
             };
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
+            let buffer = payload.get_or_insert_with(Vec::new);
+            base64::engine::general_purpose::STANDARD
+                .decode_vec(encoded, buffer)
                 .map_err(|error| {
                     layout_error(format!(
                         "a Next.js Flight binary envelope was not valid base64: {error}"
                     ))
-                })?;
-            Ok(Some(FlightEnvelope { bytes }))
+                })
         }
         other => Err(layout_error(format!(
             "unknown Next.js Flight envelope kind {other}; refusing to skip a chunk that might carry part of the Slide Sequence"
@@ -196,29 +193,21 @@ fn decode_push_argument(value: Value) -> Result<Option<FlightEnvelope>, SiteLayo
     }
 }
 
-fn join_envelopes(envelopes: &[FlightEnvelope]) -> Vec<u8> {
-    let total = envelopes.iter().map(|envelope| envelope.bytes.len()).sum();
-    let mut buffer = Vec::with_capacity(total);
-    for envelope in envelopes {
-        buffer.extend_from_slice(&envelope.bytes);
-    }
-    buffer
-}
-
-fn decode_envelopes(
-    envelopes: &[FlightEnvelope],
+fn decode_flight_payload(
+    payload: Option<&[u8]>,
     article_id: u64,
 ) -> Result<Vec<Url>, SiteLayoutError> {
-    let buffer = join_envelopes(envelopes);
+    let Some(buffer) = payload else {
+        return Err(SiteLayoutError::new(
+            "Viewer document did not contain a Flight payload, so the Slide Sequence could not be found",
+        ));
+    };
     if buffer.is_empty() {
-        let message = if envelopes.is_empty() {
-            "Viewer document did not contain a Flight payload, so the Slide Sequence could not be found"
-        } else {
-            "The viewer Flight payload was empty, so the Slide Sequence could not be found"
-        };
-        return Err(SiteLayoutError::new(message));
+        return Err(SiteLayoutError::new(
+            "The viewer Flight payload was empty, so the Slide Sequence could not be found",
+        ));
     }
-    let sources = flight::decode_slide_sources(&buffer, article_id)?;
+    let sources = flight::decode_slide_sources(buffer, article_id)?;
     slide_urls_from_sources(&sources, article_id)
 }
 
@@ -275,23 +264,54 @@ mod tests {
 
     #[test]
     fn splits_the_sanitized_fixture_at_every_byte_position() {
-        let envelopes = extract_flight_envelopes(FIXTURE).expect("fixture Flight envelopes");
-        let buffer = join_envelopes(&envelopes);
+        let buffer = extract_flight_payload(FIXTURE)
+            .expect("fixture Flight payload")
+            .expect("fixture should contain a Flight body");
         assert_eq!(buffer.len(), 18_155, "fixture Flight buffer size");
         let expected = fixture_urls();
 
         for split in 0..=buffer.len() {
-            let chunks = [
-                FlightEnvelope {
-                    bytes: buffer[..split].to_vec(),
-                },
-                FlightEnvelope {
-                    bytes: buffer[split..].to_vec(),
-                },
-            ];
-            let actual = decode_envelopes(&chunks, FIXTURE_ARTICLE_ID)
+            let mut reassembled = Vec::with_capacity(buffer.len());
+            reassembled.extend_from_slice(&buffer[..split]);
+            reassembled.extend_from_slice(&buffer[split..]);
+            let actual = decode_flight_payload(Some(&reassembled), FIXTURE_ARTICLE_ID)
                 .unwrap_or_else(|error| panic!("split at byte {split} failed: {error:?}"));
             assert_eq!(actual, expected, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn keeps_no_payload_and_empty_payload_errors_distinct() {
+        let no_flight = parse_slide_sequence("<html><body>nothing</body></html>", 1)
+            .expect_err("no Flight script")
+            .message;
+        assert!(
+            no_flight.contains("did not contain a Flight payload"),
+            "{no_flight}"
+        );
+
+        let bootstrap_only = parse_slide_sequence(
+            r#"<script>(self.__next_f=self.__next_f||[]).push([0])</script>"#,
+            1,
+        )
+        .expect_err("bootstrap only")
+        .message;
+        assert!(
+            bootstrap_only.contains("did not contain a Flight payload"),
+            "{bootstrap_only}"
+        );
+
+        for body in [
+            r#"self.__next_f.push([1,""])"#,
+            r#"self.__next_f.push([3,""])"#,
+        ] {
+            let empty_payload = parse_slide_sequence(&format!("<script>{body}</script>"), 1)
+                .expect_err("empty Flight payload")
+                .message;
+            assert!(
+                empty_payload.contains("Flight payload was empty"),
+                "{empty_payload}"
+            );
         }
     }
 }
