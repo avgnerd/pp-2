@@ -29,8 +29,8 @@ use hentaipaw_engine::{
 };
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{
-    AppHandle, CloseRequestApi, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, CloseRequestApi, Emitter, EventTarget, Manager, Runtime as TauriRuntime, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::clearance_state::{
@@ -79,7 +79,7 @@ trait DestroyableWindow: Send + Sync {
     fn destroy(&self) -> Result<(), String>;
 }
 
-impl DestroyableWindow for WebviewWindow {
+impl<R: TauriRuntime> DestroyableWindow for WebviewWindow<R> {
     fn destroy(&self) -> Result<(), String> {
         WebviewWindow::destroy(self).map_err(|error| error.to_string())
     }
@@ -153,6 +153,28 @@ impl Runtime {
             .is_some_and(|window| window.id == window_id)
     }
 
+    /// 표시가 성공한 창을 `verifying`으로 전환하고 같은 상태 잠금 안에서 창 핸들을
+    /// 기존 등록에 채운다. `&mut self`를 받으므로 호출자는 상태 잠금을 쥐고 있어야
+    /// 한다. 등록이 그 사이 지워졌거나 다른 번호면 상태를 바꾸지 않고 `None`을
+    /// 돌려주며, 지워진 등록을 되살리지 않는다.
+    fn window_opened(
+        &mut self,
+        window_id: u64,
+        new_window: NewWindow,
+        handle: Box<dyn DestroyableWindow>,
+    ) -> Option<ClearanceStatus> {
+        if !self.is_current_window(window_id) {
+            return None;
+        }
+        let status = self.machine.window_opened(new_window);
+        self.open_window
+            .as_mut()
+            .expect("위에서 현재 창 등록을 확인했다")
+            .handle = Some(handle);
+        self.cancel_check();
+        Some(status)
+    }
+
     /// 닫기 요청을 상태 기계에 넘기고 창 등록을 지운다. 창을 닫기 시작했으면
     /// 진행 중인 확인을 취소한다.
     fn begin_close(&mut self) -> CloseRequest {
@@ -168,11 +190,14 @@ impl Runtime {
 
 /// 인증 창·확인 상태를 소유하는 조정자.
 ///
+/// 기본 런타임은 실제 앱과 같은 `Wry`다. 시험은 `MockRuntime`으로 같은
+/// `clearance-changed` 발행 경로를 관찰한다.
+///
 /// 엔진의 [`ClearanceProvider`]로 주입되고, `get_clearance_status`와
 /// `open_clearance_window` 명령도 이 객체를 공유한다.
-pub struct ClearanceCoordinator {
+pub struct ClearanceCoordinator<R: TauriRuntime = tauri::Wry> {
     /// `setup`에서 한 번 붙인다. 테스트에서는 비어 있을 수 있다.
-    app: OnceLock<AppHandle>,
+    app: OnceLock<AppHandle<R>>,
     runtime: Mutex<Runtime>,
     site_origin: SiteOrigin,
     /// 인증 창 전용 WebView2 user-data 디렉터리(`<data root>\clearance`).
@@ -185,7 +210,7 @@ pub struct ClearanceCoordinator {
     close_done: tokio::sync::Notify,
 }
 
-impl ClearanceCoordinator {
+impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 사이트 홈·출처·데이터 폴더·공유 전송으로 조정자를 만든다.
     /// 초기 상태는 revision 0의 `idle`이다.
     pub fn new(
@@ -206,7 +231,7 @@ impl ClearanceCoordinator {
     }
 
     /// 실행 중인 앱 핸들을 붙인다. `setup`에서 한 번 호출한다.
-    pub fn attach_app(&self, app: AppHandle) {
+    pub fn attach_app(&self, app: AppHandle<R>) {
         if self.app.set(app).is_err() {
             eprintln!("Clearance: the app handle was attached more than once");
         }
@@ -249,8 +274,9 @@ impl ClearanceCoordinator {
     }
 
     /// 번호 등록 → 만들기 → 표시 → 상태 반영을 한 곳에서 실행한다. 만들기·표시는
-    /// 상태 잠금 밖에서 부르고, 표시가 성공하면 같은 잠금 안에서 창 핸들을
-    /// Runtime에 저장한다. 실패하면 등록을 해제해 만든 창을 함께 돌려준다.
+    /// 상태 잠금 밖에서 부르고, 표시가 성공하면 같은 잠금 안에서
+    /// [`Runtime::window_opened`]가 창 핸들을 저장하며 `verifying`으로 바꾼다.
+    /// 실패하면 등록을 해제해 만든 창을 함께 돌려준다.
     fn open_window_in_order<W, B, S>(
         &self,
         new_window: NewWindow,
@@ -279,18 +305,11 @@ impl ClearanceCoordinator {
                     runtime.clear_window_registration(window_id);
                     Err(window_show_error(&reason))
                 }
-                Ok(()) if !runtime.is_current_window(window_id) => Err(window_show_error(
-                    "the clearance window closed before it could be shown",
-                )),
-                Ok(()) => {
-                    let status = runtime.machine.window_opened(new_window);
-                    runtime.open_window = Some(RuntimeWindow {
-                        id: window_id,
-                        handle: Some(Box::new(window.clone())),
-                    });
-                    runtime.cancel_check();
-                    Ok(status)
-                }
+                Ok(()) => runtime
+                    .window_opened(window_id, new_window, Box::new(window.clone()))
+                    .ok_or_else(|| {
+                        window_show_error("the clearance window closed before it could be shown")
+                    }),
             };
             (before, outcome)
         };
@@ -302,7 +321,9 @@ impl ClearanceCoordinator {
             Err(error) => Err((error, Some(window))),
         }
     }
+}
 
+impl ClearanceCoordinator<tauri::Wry> {
     /// 인증 창을 연다. 이미 열려 있으면 위치·크기를 유지한 채 앞으로 가져온다.
     ///
     /// 데이터 폴더를 만들지 못하면 `io_error`(경로 포함), 창을 만들지 못하면
@@ -412,7 +433,9 @@ impl ClearanceCoordinator {
 
         Ok(())
     }
+}
 
+impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 닫기 처리가 끝날 때까지 기다린다. 닫기와 무관하면 바로 돌아온다.
     async fn wait_for_close_sequence(&self) -> Result<(), EngineError> {
         loop {
@@ -436,10 +459,10 @@ impl ClearanceCoordinator {
     /// 이동 허용 목록, 새 창 차단, 다운로드 차단, 페이지 로드 콜백만 등록한다.
     fn build_window(
         self: &Arc<Self>,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         url: &Url,
         window_id: u64,
-    ) -> Result<WebviewWindow, String> {
+    ) -> Result<WebviewWindow<R>, String> {
         let site_origin = self.site_origin.clone();
         let page_load_coordinator = Arc::clone(self);
         let builder = WebviewWindowBuilder::new(
@@ -490,7 +513,7 @@ impl ClearanceCoordinator {
     fn on_window_event(
         self: &Arc<Self>,
         window_id: u64,
-        window: &WebviewWindow,
+        window: &WebviewWindow<R>,
         event: &WindowEvent,
     ) {
         match event {
@@ -507,7 +530,7 @@ impl ClearanceCoordinator {
     fn on_close_requested(
         self: &Arc<Self>,
         window_id: u64,
-        window: &WebviewWindow,
+        window: &WebviewWindow<R>,
         api: &CloseRequestApi,
     ) {
         let request = {
@@ -538,7 +561,7 @@ impl ClearanceCoordinator {
     }
 
     /// 숨긴 창에서 쿠키·User-Agent를 읽고 창을 없앤 뒤 최종 결과를 반영한다.
-    async fn finish_close(self: Arc<Self>, window: WebviewWindow, verify_url: Url) {
+    async fn finish_close(self: Arc<Self>, window: WebviewWindow<R>, verify_url: Url) {
         let observation = self.read_observation(&window, verify_url).await;
         let app = window.app_handle().clone();
         // 쿠키·UA를 읽은 뒤 창을 없앤다. 확인은 창이 없는 상태에서 시작한다.
@@ -584,7 +607,7 @@ impl ClearanceCoordinator {
     }
 
     /// PageLoad Finished 관찰 처리. 쿠키·UA는 비동기로 읽어 온다.
-    async fn handle_page_loaded(self: Arc<Self>, event_window: WebviewWindow, window_id: u64) {
+    async fn handle_page_loaded(self: Arc<Self>, event_window: WebviewWindow<R>, window_id: u64) {
         // 창 열기(창 생성 → window_opened)가 끝날 때까지 기다린다. 초기 페이지
         // 로드가 window_opened보다 먼저 끝나도 관찰을 잃지 않는다.
         let _gate = self.window_gate.lock().await;
@@ -694,7 +717,7 @@ impl ClearanceCoordinator {
     /// 없이 세션이 저장되는 일은 없다.
     async fn read_observation(
         &self,
-        window: &WebviewWindow,
+        window: &WebviewWindow<R>,
         cookie_url: Url,
     ) -> Option<ObservedSession> {
         let cookie_window = window.clone();
@@ -739,7 +762,7 @@ impl ClearanceCoordinator {
 }
 
 #[async_trait]
-impl ClearanceProvider for ClearanceCoordinator {
+impl<R: TauriRuntime> ClearanceProvider for ClearanceCoordinator<R> {
     /// 엔진 작업이 같은 출처에서 챌린지를 받았을 때 불린다.
     ///
     /// 받은 URL을 상태 기계에 알려 `required`(창이 열려 있으면 `verifying`)로
@@ -759,7 +782,7 @@ impl ClearanceProvider for ClearanceCoordinator {
 
 /// 창이 관리자에서 사라질 때까지 잠깐 기다린다. `destroy()`는 이벤트 루프로
 /// 메시지를 보내므로 호출 직후에는 아직 등록되어 있을 수 있다.
-async fn wait_until_window_gone(app: &AppHandle) -> bool {
+async fn wait_until_window_gone<R: TauriRuntime>(app: &AppHandle<R>) -> bool {
     let started = std::time::Instant::now();
     while app.get_webview_window(CLEARANCE_WINDOW_LABEL).is_some() {
         if started.elapsed() >= WINDOW_GONE_TIMEOUT {
@@ -771,7 +794,7 @@ async fn wait_until_window_gone(app: &AppHandle) -> bool {
 }
 
 /// 보여 주지 못한 창을 없애고 사라지기를 기다린다. 실패는 기록만 한다.
-async fn discard_unshown_window(app: &AppHandle, window: &WebviewWindow) {
+async fn discard_unshown_window<R: TauriRuntime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     if let Err(error) = window.destroy() {
         eprintln!("Clearance: could not destroy the unshown clearance window: {error}");
     } else if !wait_until_window_gone(app).await {
@@ -781,7 +804,7 @@ async fn discard_unshown_window(app: &AppHandle, window: &WebviewWindow) {
 
 /// 확보한 창을 앞으로 가져온다. 위치·크기는 건드리지 않고 최소화만 되돌린다.
 /// 숨김은 되돌리지 않는다: 숨겨진 창은 닫는 중이므로 열기 요청은 새 창을 기다린다.
-fn focus_clearance_window(window: &WebviewWindow) -> Result<(), EngineError> {
+fn focus_clearance_window<R: TauriRuntime>(window: &WebviewWindow<R>) -> Result<(), EngineError> {
     let result = (|| -> tauri::Result<()> {
         if window.is_minimized().unwrap_or(false) {
             window.unminimize()?;
@@ -841,7 +864,9 @@ async fn ensure_data_dir(path: &Path) -> Result<(), String> {
 /// 이 함수는 `with_webview` 결과를 기다리므로 반드시 async 작업(메인 스레드가 아닌
 /// 곳)에서 불러야 한다.
 #[cfg(windows)]
-async fn read_settings_user_agent(window: &WebviewWindow) -> Result<String, String> {
+async fn read_settings_user_agent<R: TauriRuntime>(
+    window: &WebviewWindow<R>,
+) -> Result<String, String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
     use windows_core::{Interface, PWSTR};
 
@@ -872,7 +897,9 @@ async fn read_settings_user_agent(window: &WebviewWindow) -> Result<String, Stri
 }
 
 #[cfg(not(windows))]
-async fn read_settings_user_agent(_window: &WebviewWindow) -> Result<String, String> {
+async fn read_settings_user_agent<R: TauriRuntime>(
+    _window: &WebviewWindow<R>,
+) -> Result<String, String> {
     Err("WebView2 is only available on Windows".to_string())
 }
 
@@ -883,6 +910,8 @@ mod tests {
     use hentaipaw_engine::{RetryPolicy, SiteRequest, SiteTransport};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tauri::test::{mock_app, MockRuntime};
+    use tauri::Listener;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1179,6 +1208,88 @@ mod tests {
         assert_eq!(window.id, window_id);
         assert_eq!(coordinator.status().state, ClearanceState::Verifying);
         assert!(coordinator.lock_runtime().is_current_window(window_id));
+    }
+
+    #[test]
+    fn the_window_handle_is_already_stored_when_verifying_is_published() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Announcement {
+            revision: u64,
+            window_id: Option<u64>,
+            handle_stored: bool,
+        }
+
+        let app = mock_app();
+        let site_home = url("http://127.0.0.1:48777/");
+        let site_origin = SiteOrigin::from_url(&site_home).expect("출처");
+        let transport =
+            Arc::new(ReqwestSiteTransport::loopback_only(site_origin.clone()).expect("전송"));
+        let coordinator = Arc::new(ClearanceCoordinator::<MockRuntime>::new(
+            site_home,
+            site_origin,
+            std::env::temp_dir().join("hentaipaw-clearance-publish-test"),
+            transport,
+        ));
+        coordinator.attach_app(app.handle().clone());
+
+        // mock 앱의 리스너는 발행 안에서 동기적으로 돌므로, 상태가 verifying으로
+        // 나가는 순간의 상태 잠금 안 내용을 타이밍에 기대지 않고 본다.
+        let announcements = Arc::new(Mutex::new(Vec::new()));
+        let listener_coordinator = Arc::downgrade(&coordinator);
+        let listener_announcements = Arc::clone(&announcements);
+        let listener_id = app.listen_any(CLEARANCE_CHANGED_EVENT, move |event| {
+            let status: ClearanceStatus =
+                serde_json::from_str(event.payload()).expect("ClearanceStatus 이벤트 payload");
+            if status.state != ClearanceState::Verifying {
+                return;
+            }
+            let coordinator = listener_coordinator
+                .upgrade()
+                .expect("조정자는 이벤트 리스너보다 오래 산다");
+            let runtime = coordinator
+                .runtime
+                .try_lock()
+                .expect("상태 발행은 상태 잠금 밖에서 해야 한다");
+            listener_announcements
+                .lock()
+                .expect("발행 관찰 기록 잠금")
+                .push(Announcement {
+                    revision: status.revision,
+                    window_id: runtime.open_window.as_ref().map(|window| window.id),
+                    handle_stored: runtime
+                        .open_window
+                        .as_ref()
+                        .is_some_and(|window| window.handle.is_some()),
+                });
+        });
+
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("Create를 기대했지만 {other:?}가 나왔다"),
+            }
+        };
+        let (window_id, window) = coordinator
+            .open_window_in_order(plan, |window_id| Ok(TestWindow::new(window_id)), |_| Ok(()))
+            .expect("창이 열린다");
+        assert_eq!(window.id, window_id);
+
+        assert_eq!(
+            *announcements.lock().expect("발행 관찰 기록 잠금"),
+            vec![Announcement {
+                revision: 1,
+                window_id: Some(window_id),
+                handle_stored: true,
+            }],
+            "verifying을 발표하는 순간 창 핸들이 이미 같은 상태 잠금 안에서 저장돼 있어야 한다"
+        );
+        app.unlisten(listener_id);
+
+        coordinator.on_destroyed(window_id);
+        let runtime = coordinator.lock_runtime();
+        assert!(!runtime.is_current_window(window_id));
+        assert_eq!(runtime.machine.status().state, ClearanceState::Idle);
     }
 
     #[test]
@@ -1747,7 +1858,7 @@ mod tests {
         while window.destroys() == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "auto-close must destroy the stored window"
+                "자동 닫기는 저장한 창을 없애야 한다"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1755,12 +1866,12 @@ mod tests {
         assert_eq!(
             window.destroys(),
             1,
-            "auto-close must destroy the stored window exactly once"
+            "자동 닫기는 저장한 창을 정확히 한 번만 없애야 한다"
         );
         assert_eq!(
             server.probe.paths(),
             vec!["/articles/42".to_string()],
-            "the state-machine instruction must verify the recorded challenge URL"
+            "상태 기계 지시는 기록한 챌린지 URL로 확인해야 한다"
         );
         let runtime = coordinator.lock_runtime();
         assert!(runtime.open_window.is_none());
@@ -1796,13 +1907,9 @@ mod tests {
         assert_eq!(
             server.probe.paths(),
             vec!["/".to_string()],
-            "the state-machine instruction must verify the site home"
+            "상태 기계 지시는 사이트 첫 화면으로 확인해야 한다"
         );
-        assert_eq!(
-            window.destroys(),
-            0,
-            "a directly opened window must stay open"
-        );
+        assert_eq!(window.destroys(), 0, "직접 연 창은 열린 채로 남아야 한다");
         let runtime = coordinator.lock_runtime();
         assert!(runtime.is_current_window(window_id));
         assert!(runtime
@@ -1852,12 +1959,12 @@ mod tests {
         assert_eq!(
             final_check_path(true).await,
             vec!["/articles/42".to_string()],
-            "a close-time final check must use the recorded challenge URL"
+            "닫을 때의 최종 확인은 기록한 챌린지 URL을 써야 한다"
         );
         assert_eq!(
             final_check_path(false).await,
             vec!["/".to_string()],
-            "a close-time final check without a challenge must use the site home"
+            "챌린지가 없을 때 닫을 때의 최종 확인은 사이트 첫 화면을 써야 한다"
         );
     }
 
