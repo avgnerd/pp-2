@@ -12,11 +12,11 @@ pub struct ConfigError(pub String);
 /// Typed failures produced by a [`crate::SiteTransport`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransportError {
-    /// The site answered with `cf-mitigated: challenge`.
+    /// 사이트가 `cf-mitigated: challenge`로 응답했다.
     ///
-    /// Carries the URL of the request or redirect hop that received the
-    /// challenge, so callers can tell a configured-site challenge from a
-    /// challenge on another origin (for example the image server).
+    /// 챌린지를 받은 요청 또는 리다이렉트 홉의 URL을 싣는다. 호출자는 이 URL로
+    /// 설정된 사이트 출처의 챌린지와 다른 출처(예: 이미지 서버)에서 온 챌린지를
+    /// 구분할 수 있다.
     #[error("the site requires a Clearance Session (challenge response)")]
     ChallengeRequired(Url),
     /// The site answered HTTP 403 without a challenge header.

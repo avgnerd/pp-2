@@ -150,7 +150,7 @@ fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
     format!("15:{text}\n")
 }
 
-/// A synthetic Next.js Flight viewer document carrying the given model row(s).
+/// 주어진 모델 행을 담은 합성 Next.js Flight viewer 문서.
 pub fn viewer_html_with_payload(payload: &str) -> String {
     let script_payload = serde_json::to_string(payload).expect("JSON string");
     format!(
