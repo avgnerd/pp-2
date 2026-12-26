@@ -369,18 +369,6 @@ impl ReqwestSiteTransport {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verified.session);
     }
 
-    /// 셸 호출부를 [`Self::verify_session`]·[`Self::install_session`]으로 옮기기
-    /// 전까지 두는 임시 호환 래퍼다. 다음 커밋에서 셸과 함께 없앤다.
-    pub async fn replace_session_if_verified(
-        &self,
-        session: ClearanceSession,
-        verify_url: &Url,
-    ) -> Result<(), TransportError> {
-        let verified = self.verify_session(session, verify_url).await?;
-        self.install_session(verified);
-        Ok(())
-    }
-
     /// 요청에 붙일 헤더를 구성한다.
     ///
     /// 세션의 User-Agent 정책: 세션이 있는 동안에는 **모든 호스트**에 WebView2의

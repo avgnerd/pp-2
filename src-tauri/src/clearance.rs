@@ -12,6 +12,8 @@
 //!   채널로 async 작업이 받아 온다.
 //! - 확인 작업은 하나만 산다. 새 확인·새 창·닫기·예상 밖 파괴가 이전 작업을
 //!   abort하고, 늦게 도착한 결과는 상태 기계가 확인 번호로 버린다.
+//! - 창은 만들기 전에 발급한 번호로 구분한다. 상태 잠금 안에서는 `hwnd()`처럼
+//!   메인 스레드의 응답을 기다리는 Tauri 창 함수를 부르지 않는다.
 //! - 쿠키 이름·값과 세션은 로그·오류·상태 어디에도 내보내지 않는다.
 
 use std::path::{Path, PathBuf};
@@ -30,7 +32,8 @@ use tauri::{
 };
 
 use crate::clearance_state::{
-    ClearanceMachine, ClearanceStatus, CloseRequest, Instruction, ObservedSession, OpenPlan,
+    ClearanceMachine, ClearanceStatus, CloseRequest, Instruction, NewWindow, ObservedSession,
+    OpenPlan,
 };
 use crate::window::{
     clearance_window_placement, CLEARANCE_WINDOW_HEIGHT, CLEARANCE_WINDOW_LABEL,
@@ -75,18 +78,77 @@ struct Runtime {
     /// 진행 중인(또는 마지막으로 시작한) 확인 작업. 새 확인을 시작하거나 창·닫기
     /// 사건이 확인을 취소할 때 abort한다.
     check_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// 지금 기계가 열린 창으로 아는 창 번호. 상태 잠금 안에서는 이 번호만
+    /// 비교한다(네이티브 창 함수는 메인 스레드 응답을 기다릴 수 있다).
+    open_window_id: Option<u64>,
     /// 지금 열려 있는 네이티브 인증 창. 자동 닫힘 때 정확히 이 창만 없앤다.
     open_window: Option<WebviewWindow>,
     /// CloseRequested를 받아 쿠키를 읽고 창을 없애는 중인지. 이 동안 새 창 열기는
     /// 이 과정이 끝나기를 기다린다.
     closing: bool,
+    /// 다음에 만들 창에 붙일 번호. 창을 만들기 전에 발급한다.
+    next_window_id: u64,
 }
 
 impl Runtime {
+    fn new(site_home: Url) -> Self {
+        Self {
+            machine: ClearanceMachine::new(site_home),
+            check_task: None,
+            open_window_id: None,
+            open_window: None,
+            closing: false,
+            next_window_id: 0,
+        }
+    }
+
     fn cancel_check(&mut self) {
         if let Some(task) = self.check_task.take() {
             task.abort();
         }
+    }
+
+    /// 새 창 번호를 하나 발급한다. 창을 만들기 전에 불러 페이지 로드·창 이벤트
+    /// 콜백에 싣는다.
+    fn allocate_window_id(&mut self) -> u64 {
+        self.next_window_id += 1;
+        self.next_window_id
+    }
+
+    /// 이벤트 콜백이 들고 온 창 번호가 지금 기계가 아는 창인지.
+    fn is_current_window(&self, window_id: u64) -> bool {
+        self.open_window_id == Some(window_id)
+    }
+
+    /// 창을 보여 준 결과를 받아 새 창 상태를 적용한다.
+    ///
+    /// 표시에 성공했을 때만 `verifying`으로 전이하고 이전 확인을 취소한다. 표시에
+    /// 실패하면 상태·revision·진행 중 확인을 그대로 둔다(호출자가 만든 창을
+    /// 없애고 `clearance_unavailable`로 거부한다).
+    fn apply_window_shown(
+        &mut self,
+        shown: Result<(), String>,
+        window_id: u64,
+        new_window: NewWindow,
+    ) -> Result<ClearanceStatus, String> {
+        shown?;
+        let status = self.machine.window_opened(new_window);
+        self.cancel_check();
+        self.open_window_id = Some(window_id);
+        Ok(status)
+    }
+
+    /// 닫기 요청을 상태 기계에 넘기고, 창을 닫기 시작했으면 진행 중인 확인을
+    /// 취소하고 창 상태를 정리한다.
+    fn begin_close(&mut self) -> CloseRequest {
+        let request = self.machine.close_requested();
+        if matches!(request, CloseRequest::HideAndObserve { .. }) {
+            self.closing = true;
+            self.cancel_check();
+            self.open_window_id = None;
+            self.open_window = None;
+        }
+        request
     }
 }
 
@@ -120,12 +182,7 @@ impl ClearanceCoordinator {
     ) -> Self {
         Self {
             app: OnceLock::new(),
-            runtime: Mutex::new(Runtime {
-                machine: ClearanceMachine::new(site_home),
-                check_task: None,
-                open_window: None,
-                closing: false,
-            }),
+            runtime: Mutex::new(Runtime::new(site_home)),
             site_origin,
             data_dir,
             transport,
@@ -169,6 +226,14 @@ impl ClearanceCoordinator {
         }
     }
 
+    /// 상태 전이가 실제로 revision을 올렸을 때만 메인 창에 알린다.
+    /// 상태 잠금을 쥐지 않은 곳에서 부른다.
+    fn publish_if_changed(&self, before_revision: u64, status: &ClearanceStatus) {
+        if status.revision != before_revision {
+            self.publish(status);
+        }
+    }
+
     /// 인증 창을 연다. 이미 열려 있으면 위치·크기를 유지한 채 앞으로 가져온다.
     ///
     /// 데이터 폴더를 만들지 못하면 `io_error`(경로 포함), 창을 만들지 못하면
@@ -206,13 +271,12 @@ impl ClearanceCoordinator {
                         let before = runtime.machine.status().revision;
                         let outcome = runtime.machine.window_destroyed();
                         runtime.cancel_check();
+                        runtime.open_window_id = None;
                         runtime.open_window = None;
                         let status = outcome.map(|outcome| outcome.status);
                         drop(runtime);
                         if let Some(status) = status {
-                            if status.revision != before {
-                                self.publish(&status);
-                            }
+                            self.publish_if_changed(before, &status);
                         }
                         continue;
                     }
@@ -245,24 +309,13 @@ impl ClearanceCoordinator {
             return Err(data_dir_error(&self.data_dir, &reason));
         }
 
-        let window = match self.build_window(&app, &new_window.url) {
+        // 창 번호는 창을 만들기 전에 발급해 페이지 로드·창 이벤트 콜백이 들고
+        // 다니게 한다. 상태 잠금 안에서는 이 번호만 비교한다.
+        let window_id = self.lock_runtime().allocate_window_id();
+        let window = match self.build_window(&app, &new_window.url, window_id) {
             Ok(window) => window,
             Err(error) => return Err(window_build_error(&error)),
         };
-
-        // 창이 실제로 만들어진 뒤에만 verifying으로 전이하고 진행 중이던 확인을
-        // 취소한다. 이전 확인의 늦은 결과는 확인 번호로 버려진다.
-        let (status, changed) = {
-            let mut runtime = self.lock_runtime();
-            let before = runtime.machine.status().revision;
-            let status = runtime.machine.window_opened(new_window);
-            runtime.cancel_check();
-            runtime.open_window = Some(window.clone());
-            (status.clone(), status.revision != before)
-        };
-        if changed {
-            self.publish(&status);
-        }
 
         // 메인 창이 놓인 모니터 작업 영역 안, 메인 창 중앙에 둔다. 모니터 정보를
         // 얻지 못하면 빌더의 `.center()`가 그대로 남는다.
@@ -273,9 +326,32 @@ impl ClearanceCoordinator {
                 }
             }
         }
-        if let Err(error) = window.show() {
-            eprintln!("Clearance: could not show the clearance window: {error}");
-        }
+
+        // 창을 보여 준 뒤에만 verifying으로 전이하고 진행 중이던 확인을 취소한다.
+        // 표시에 실패하면 만든 창을 없애고 clearance_unavailable로 거부하며 상태·
+        // revision·진행 중 확인은 그대로 둔다.
+        let shown = window.show().map_err(|error| error.to_string());
+        let (before, shown_status) = {
+            let mut runtime = self.lock_runtime();
+            let before = runtime.machine.status().revision;
+            let shown_status = match runtime.apply_window_shown(shown, window_id, new_window) {
+                Ok(status) => {
+                    runtime.open_window = Some(window.clone());
+                    Ok(status)
+                }
+                Err(reason) => Err(reason),
+            };
+            (before, shown_status)
+        };
+        let status = match shown_status {
+            Ok(status) => status,
+            Err(reason) => {
+                discard_unshown_window(&app, &window).await;
+                return Err(window_show_error(&reason));
+            }
+        };
+        self.publish_if_changed(before, &status);
+
         if let Err(error) = window.set_focus() {
             eprintln!("Clearance: could not focus the clearance window: {error}");
         }
@@ -299,12 +375,17 @@ impl ClearanceCoordinator {
         }
     }
 
-    /// 인증 창 빌더를 만들고 숨긴 창을 만든다. 보여 주는 일은 상태를 바꾼 뒤
+    /// 인증 창 빌더를 만들고 숨긴 창을 만든다. 보여 주는 일과 상태 전이는
     /// `open_window`가 맡는다.
     ///
     /// 페이지에 앱 스크립트나 안내를 주입하지 않는다(초기화 스크립트·eval 없음).
     /// 이동 허용 목록, 새 창 차단, 다운로드 차단, 페이지 로드 콜백만 등록한다.
-    fn build_window(self: &Arc<Self>, app: &AppHandle, url: &Url) -> Result<WebviewWindow, String> {
+    fn build_window(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        url: &Url,
+        window_id: u64,
+    ) -> Result<WebviewWindow, String> {
         let site_origin = self.site_origin.clone();
         let page_load_coordinator = Arc::clone(self);
         let builder = WebviewWindowBuilder::new(
@@ -333,7 +414,7 @@ impl ClearanceCoordinator {
                 // 콜백은 메인 스레드에서 돈다. 쿠키·UA 읽기와 상태 처리는 비동기
                 // 작업으로 넘겨 콜백을 즉시 돌려보낸다.
                 tauri::async_runtime::spawn(async move {
-                    coordinator.handle_page_loaded(window).await;
+                    coordinator.handle_page_loaded(window, window_id).await;
                 });
             }
         });
@@ -343,32 +424,44 @@ impl ClearanceCoordinator {
         // 일은 하지 않는다.
         let event_coordinator = Arc::clone(self);
         let event_window = window.clone();
-        window
-            .on_window_event(move |event| event_coordinator.on_window_event(&event_window, event));
+        window.on_window_event(move |event| {
+            event_coordinator.on_window_event(window_id, &event_window, event)
+        });
         Ok(window)
     }
 
     /// 창 이벤트 콜백. 메인 스레드에서 불리므로 여기서 기다리지 않는다.
-    fn on_window_event(self: &Arc<Self>, window: &WebviewWindow, event: &WindowEvent) {
+    /// 콜백은 창을 만들 때 발급한 번호를 들고 다니며, 상태 잠금 안에서는 번호만
+    /// 비교한다.
+    fn on_window_event(
+        self: &Arc<Self>,
+        window_id: u64,
+        window: &WebviewWindow,
+        event: &WindowEvent,
+    ) {
         match event {
-            WindowEvent::CloseRequested { api, .. } => self.on_close_requested(window, api),
-            WindowEvent::Destroyed => self.on_destroyed(),
+            WindowEvent::CloseRequested { api, .. } => {
+                self.on_close_requested(window_id, window, api)
+            }
+            WindowEvent::Destroyed => self.on_destroyed(window_id),
             _ => {}
         }
     }
 
     /// 사용자가 창을 닫으려 할 때. 창을 즉시 숨기고, 쿠키·User-Agent를 읽은 뒤
     /// 창을 없애고, 확인은 창이 없는 상태에서 시작한다.
-    fn on_close_requested(self: &Arc<Self>, window: &WebviewWindow, api: &CloseRequestApi) {
+    fn on_close_requested(
+        self: &Arc<Self>,
+        window_id: u64,
+        window: &WebviewWindow,
+        api: &CloseRequestApi,
+    ) {
         let request = {
             let mut runtime = self.lock_runtime();
-            let request = runtime.machine.close_requested();
-            if matches!(request, CloseRequest::HideAndObserve { .. }) {
-                runtime.closing = true;
-                runtime.cancel_check();
-                runtime.open_window = None;
+            if !runtime.is_current_window(window_id) {
+                return;
             }
-            request
+            runtime.begin_close()
         };
         match request {
             CloseRequest::Allow => {
@@ -401,57 +494,50 @@ impl ClearanceCoordinator {
             eprintln!("Clearance: the clearance window did not disappear in time");
         }
 
-        let (status, changed) = {
+        let (before, status) = {
             let mut runtime = self.lock_runtime();
             let before = runtime.machine.status().revision;
             let outcome = runtime.machine.finalize_close(observation);
-            let changed = outcome.status.revision != before;
-            if let Some(Instruction::StartCheck {
-                check_id,
-                session,
-                verify_url,
-            }) = outcome.instruction
-            {
-                self.launch_check(&mut runtime, check_id, session, verify_url);
-            }
-            (outcome.status, changed)
+            self.apply_check_instruction(&mut runtime, outcome.instruction);
+            (before, outcome.status)
         };
-        if changed {
-            self.publish(&status);
-        }
+        self.publish_if_changed(before, &status);
 
         // 닫기 과정이 끝났다. 기다리던 열기 요청을 깨운다.
         self.lock_runtime().closing = false;
         self.close_done.notify_one();
     }
 
-    /// 창이 실제로 사라졌을 때. 닫기 흐름에서 이미 넘긴 창이면 아무 일도 없다(진행
-    /// 중인 최종 확인을 건드리지 않는다). 예상 밖 파괴면 확인을 취소하고
-    /// `verifying`·`checking`을 `required`/`idle`로 되돌린다.
-    fn on_destroyed(self: &Arc<Self>) {
-        let (status, changed) = {
+    /// 창이 실제로 사라졌을 때. 닫기 흐름에서 이미 넘긴 창이거나 새 창으로 대체된
+    /// 옛 창이면 아무 일도 없다(진행 중인 최종 확인과 새 창을 건드리지 않는다).
+    /// 지금 창이 예상 밖으로 파괴됐으면 확인을 취소하고 `verifying`·`checking`을
+    /// `required`/`idle`로 되돌린다.
+    fn on_destroyed(self: &Arc<Self>, window_id: u64) {
+        let (before, status) = {
             let mut runtime = self.lock_runtime();
-            let before = runtime.machine.status().revision;
+            if !runtime.is_current_window(window_id) {
+                return;
+            }
+            runtime.open_window_id = None;
             runtime.open_window = None;
+            let before = runtime.machine.status().revision;
             let Some(outcome) = runtime.machine.window_destroyed() else {
                 return;
             };
             runtime.cancel_check();
-            (outcome.status.clone(), outcome.status.revision != before)
+            (before, outcome.status)
         };
-        if changed {
-            self.publish(&status);
-        }
+        self.publish_if_changed(before, &status);
     }
 
     /// PageLoad Finished 관찰 처리. 쿠키·UA는 비동기로 읽어 온다.
-    async fn handle_page_loaded(self: Arc<Self>, event_window: WebviewWindow) {
+    async fn handle_page_loaded(self: Arc<Self>, event_window: WebviewWindow, window_id: u64) {
         // 창 열기(창 생성 → window_opened)가 끝날 때까지 기다린다. 초기 페이지
         // 로드가 window_opened보다 먼저 끝나도 관찰을 잃지 않는다.
         let _gate = self.window_gate.lock().await;
         let verify_url = {
             let runtime = self.lock_runtime();
-            if !is_current_window(&runtime, &event_window) {
+            if !runtime.is_current_window(window_id) {
                 return;
             }
             match runtime.machine.verification_url() {
@@ -462,26 +548,34 @@ impl ClearanceCoordinator {
         let Some(observation) = self.read_observation(&event_window, verify_url).await else {
             return;
         };
-        let (status, changed) = {
+        let (before, status) = {
             let mut runtime = self.lock_runtime();
-            if !is_current_window(&runtime, &event_window) {
+            if !runtime.is_current_window(window_id) {
                 return;
             }
             let before = runtime.machine.status().revision;
             let outcome = runtime.machine.page_load_observed(observation);
-            let changed = outcome.status.revision != before;
-            if let Some(Instruction::StartCheck {
-                check_id,
-                session,
-                verify_url: check_url,
-            }) = outcome.instruction
-            {
-                self.launch_check(&mut runtime, check_id, session, check_url);
-            }
-            (outcome.status, changed)
+            self.apply_check_instruction(&mut runtime, outcome.instruction);
+            (before, outcome.status)
         };
-        if changed {
-            self.publish(&status);
+        self.publish_if_changed(before, &status);
+    }
+
+    /// 상태 기계가 돌려준 지시 중 확인 시작을 실행한다. 호출자는 런타임 잠금을
+    /// 쥐고 있어야 한다. `CloseWindow` 지시는 자동 닫힘을 다루는 `run_check`가
+    /// 따로 처리한다.
+    fn apply_check_instruction(
+        self: &Arc<Self>,
+        runtime: &mut Runtime,
+        instruction: Option<Instruction>,
+    ) {
+        if let Some(Instruction::StartCheck {
+            check_id,
+            session,
+            verify_url,
+        }) = instruction
+        {
+            self.launch_check(runtime, check_id, session, verify_url);
         }
     }
 
@@ -502,34 +596,40 @@ impl ClearanceCoordinator {
         runtime.check_task = Some(task);
     }
 
-    /// 다운로드용 연결로 후보 세션을 확인하고 결과를 상태 기계에 넘긴다.
+    /// 다운로드용 연결로 후보 세션을 확인하고, 상태 잠금 안에서 상태 기계가 그
+    /// 결과를 받아들였을 때만 통과한 세션을 설치한다.
     async fn run_check(self: Arc<Self>, check_id: u64, session: ClearanceSession, verify_url: Url) {
-        let result = self
-            .transport
-            .replace_session_if_verified(session, &verify_url)
-            .await;
-        let (status, changed, auto_close_window) = {
+        let verified = self.transport.verify_session(session, &verify_url).await;
+        let check_result = match &verified {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.clone()),
+        };
+        let (before, status, window_to_close) = {
             let mut runtime = self.lock_runtime();
             let before = runtime.machine.status().revision;
-            let outcome = runtime.machine.check_finished(check_id, result);
-            let changed = outcome.status.revision != before;
-            let auto_close_window = outcome.instruction == Some(Instruction::CloseWindow);
-            let window = if auto_close_window {
+            let outcome = runtime.machine.check_finished(check_id, check_result);
+            // 취소되었거나 다른 확인으로 대체된 결과는 세션을 바꾸지 않는다.
+            // 받아들인 통과 결과만 같은 상태 잠금 안에서 설치한다.
+            if outcome.accepted {
+                if let Ok(verified) = verified {
+                    self.transport.install_session(verified);
+                }
+            }
+            let window = if outcome.instruction == Some(Instruction::CloseWindow) {
+                runtime.open_window_id = None;
                 runtime.open_window.take()
             } else {
                 None
             };
-            (outcome.status, changed, window)
+            (before, outcome.status, window)
         };
-        if let Some(window) = auto_close_window {
+        if let Some(window) = window_to_close {
             // 챌린지 때문에 연 창이 통과했다. 이 창만 없앤다.
             if let Err(error) = window.destroy() {
                 eprintln!("Clearance: could not close the clearance window: {error}");
             }
         }
-        if changed {
-            self.publish(&status);
-        }
+        self.publish_if_changed(before, &status);
     }
 
     /// 쿠키와 WebView2 User-Agent를 읽어 관찰값을 만든다.
@@ -592,26 +692,15 @@ impl ClearanceProvider for ClearanceCoordinator {
     /// 만들고 메인 창에 이벤트를 보낸다. 이 셸은 자동으로 세션을 갱신하지 않는다.
     /// 사용자가 인증 창에서 마친 뒤 URL을 다시 추가한다.
     async fn provide_clearance(&self, challenged_url: Url) -> ClearanceOutcome {
-        let (status, changed) = {
+        let (before, status) = {
             let mut runtime = self.lock_runtime();
             let before = runtime.machine.status().revision;
             let status = runtime.machine.challenge_received(challenged_url);
-            (status.clone(), status.revision != before)
+            (before, status)
         };
-        if changed {
-            self.publish(&status);
-        }
+        self.publish_if_changed(before, &status);
         ClearanceOutcome::Unavailable
     }
-}
-
-/// 지금 기계가 열린 창으로 알고 있는 네이티브 창과 같은 창인지 확인한다.
-/// 닫힌 뒤 다시 연 창과 구분하려면 HWND를 비교해야 한다.
-fn is_current_window(runtime: &Runtime, event_window: &WebviewWindow) -> bool {
-    runtime
-        .open_window
-        .as_ref()
-        .is_some_and(|current| same_native_window(current, event_window))
 }
 
 /// 창이 관리자에서 사라질 때까지 잠깐 기다린다. `destroy()`는 이벤트 루프로
@@ -625,6 +714,15 @@ async fn wait_until_window_gone(app: &AppHandle) -> bool {
         tokio::time::sleep(WINDOW_GONE_POLL).await;
     }
     true
+}
+
+/// 보여 주지 못한 창을 없애고 사라지기를 기다린다. 실패는 기록만 한다.
+async fn discard_unshown_window(app: &AppHandle, window: &WebviewWindow) {
+    if let Err(error) = window.destroy() {
+        eprintln!("Clearance: could not destroy the unshown clearance window: {error}");
+    } else if !wait_until_window_gone(app).await {
+        eprintln!("Clearance: the unshown clearance window did not disappear in time");
+    }
 }
 
 /// 확보한 창을 앞으로 가져온다. 위치·크기는 건드리지 않고 최소화만 되돌린다.
@@ -666,6 +764,14 @@ fn window_build_error(reason: &str) -> EngineError {
     )
 }
 
+/// 인증 창을 보여 주지 못했을 때의 거부 오류(`clearance_unavailable`).
+fn window_show_error(reason: &str) -> EngineError {
+    EngineError::new(
+        ErrorCode::ClearanceUnavailable,
+        format!("Could not show the clearance window: {reason}"),
+    )
+}
+
 /// 인증 창 데이터 폴더를 만든다. 파일 시스템 작업은 블로킹 풀에서 한다.
 async fn ensure_data_dir(path: &Path) -> Result<(), String> {
     let path = path.to_path_buf();
@@ -674,19 +780,6 @@ async fn ensure_data_dir(path: &Path) -> Result<(), String> {
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => Err(error.to_string()),
     }
-}
-
-#[cfg(windows)]
-fn same_native_window(a: &WebviewWindow, b: &WebviewWindow) -> bool {
-    match (a.hwnd(), b.hwnd()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-#[cfg(not(windows))]
-fn same_native_window(a: &WebviewWindow, b: &WebviewWindow) -> bool {
-    a.label() == b.label()
 }
 
 /// `ICoreWebView2Settings2::UserAgent()`를 메인 스레드에서 읽어 oneshot으로 돌려준다.
@@ -733,6 +826,9 @@ async fn read_settings_user_agent(_window: &WebviewWindow) -> Result<String, Str
 mod tests {
     use super::*;
     use crate::clearance_state::ClearanceState;
+    use hentaipaw_engine::{RetryPolicy, SiteRequest, SiteTransport};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     fn url(raw: &str) -> Url {
         raw.parse().expect("valid test URL")
@@ -911,6 +1007,447 @@ mod tests {
         assert_eq!(
             error.path.as_deref(),
             Some(data_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // 창 번호·표시 실패·확인 취소
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_stale_destroyed_event_does_not_touch_the_new_window() {
+        let coordinator = test_coordinator();
+        {
+            let mut runtime = coordinator.lock_runtime();
+            runtime
+                .machine
+                .challenge_received(url("http://127.0.0.1:48777/articles/42"));
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+        }
+
+        // 새 창(번호 1)이 열린 뒤 옛 창(번호 0)의 Destroyed가 늦게 도착해도
+        // 새 창의 상태를 건드리지 않는다.
+        coordinator.on_destroyed(0);
+        assert!(coordinator.lock_runtime().is_current_window(1));
+        assert_eq!(coordinator.status().state, ClearanceState::Verifying);
+
+        coordinator.on_destroyed(1);
+        assert!(!coordinator.lock_runtime().is_current_window(1));
+        assert_eq!(coordinator.status().state, ClearanceState::Required);
+    }
+
+    #[test]
+    fn a_show_failure_leaves_state_unchanged_and_uses_clearance_unavailable() {
+        let coordinator = test_coordinator();
+        let mut runtime = coordinator.lock_runtime();
+        runtime
+            .machine
+            .challenge_received(url("http://127.0.0.1:48777/articles/42"));
+        let before = runtime.machine.status();
+        let plan = match runtime.machine.begin_open() {
+            OpenPlan::Create(window) => window,
+            other => panic!("expected Create, got {other:?}"),
+        };
+
+        let failed =
+            runtime.apply_window_shown(Err("simulated show failure".to_string()), 1, plan.clone());
+        assert!(failed.is_err());
+        assert_eq!(runtime.machine.status(), before);
+        assert!(!runtime.is_current_window(1));
+        assert!(runtime.open_window_id.is_none());
+
+        // 표시까지 성공했을 때만 verifying으로 전이한다.
+        let status = runtime.apply_window_shown(Ok(()), 2, plan).expect("shown");
+        assert_eq!(status.state, ClearanceState::Verifying);
+        assert_eq!(status.revision, before.revision + 1);
+        assert!(runtime.is_current_window(2));
+
+        let error = window_show_error("simulated show failure");
+        assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
+        assert!(error.path.is_none());
+        assert!(
+            error
+                .message
+                .contains("Could not show the clearance window"),
+            "{error:?}"
+        );
+    }
+
+    const CANCELLATION_UA: &str = "Mozilla/5.0 WebView2 Cancellation Test";
+
+    #[derive(Default)]
+    struct CancellationProbe {
+        events: Mutex<Vec<(&'static str, &'static str)>>,
+    }
+
+    impl CancellationProbe {
+        fn record(&self, kind: &'static str, label: &'static str) {
+            self.events.lock().expect("probe lock").push((kind, label));
+        }
+
+        fn has(&self, kind: &str, label: &str) -> bool {
+            self.events
+                .lock()
+                .expect("probe lock")
+                .iter()
+                .any(|(event_kind, event_label)| *event_kind == kind && *event_label == label)
+        }
+
+        fn count(&self, kind: &str, label: &str) -> usize {
+            self.events
+                .lock()
+                .expect("probe lock")
+                .iter()
+                .filter(|(event_kind, event_label)| *event_kind == kind && *event_label == label)
+                .count()
+        }
+
+        fn snapshot(&self) -> Vec<(&'static str, &'static str)> {
+            self.events.lock().expect("probe lock").clone()
+        }
+    }
+
+    struct CancellationServer {
+        origin: Url,
+        probe: Arc<CancellationProbe>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for CancellationServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// 확인 요청을 받은 뒤 응답하지 않고 기다리는 로컬 서버. 클라이언트가 요청을
+    /// 끊으면 연결이 닫혀 `cancelled`, 그대로 살아 있으면 250ms 뒤 `answered`를
+    /// 기록한다. 쿠키 값으로 어느 확인의 요청인지 구분한다.
+    async fn start_cancellation_server() -> CancellationServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cancellation server");
+        let address = listener.local_addr().expect("server address");
+        let origin =
+            Url::parse(&format!("http://127.0.0.1:{}/", address.port())).expect("server origin");
+        let probe = Arc::new(CancellationProbe::default());
+        let accept_probe = Arc::clone(&probe);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let probe = Arc::clone(&accept_probe);
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => {
+                                buffer.extend_from_slice(&chunk[..read]);
+                                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buffer).to_ascii_lowercase();
+                    let label = if head.contains("cf_clearance=old") {
+                        "old"
+                    } else if head.contains("cf_clearance=new") {
+                        "new"
+                    } else {
+                        "other"
+                    };
+                    probe.record("started", label);
+
+                    let mut byte = [0u8; 1];
+                    match tokio::time::timeout(Duration::from_millis(250), stream.read(&mut byte))
+                        .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) => probe.record("cancelled", label),
+                        Ok(Ok(_)) => probe.record("still_open", label),
+                        Err(_) => {
+                            probe.record("answered", label);
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = stream.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+        CancellationServer {
+            origin,
+            probe,
+            task,
+        }
+    }
+
+    fn cancellation_coordinator(origin: &Url) -> Arc<ClearanceCoordinator> {
+        let site_origin = SiteOrigin::from_url(origin).expect("site origin");
+        let transport = Arc::new(
+            ReqwestSiteTransport::with_policy(
+                site_origin.clone(),
+                Duration::from_secs(2),
+                RetryPolicy::default(),
+            )
+            .expect("transport"),
+        );
+        Arc::new(ClearanceCoordinator::new(
+            origin.clone(),
+            site_origin,
+            std::env::temp_dir().join("hentaipaw-clearance-cancel-test"),
+            transport,
+        ))
+    }
+
+    async fn wait_for_event(probe: &CancellationProbe, kind: &str, label: &str) {
+        let started = std::time::Instant::now();
+        while !probe.has(kind, label) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "timed out waiting for {kind:?} {label:?}: {:?}",
+                probe.snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn cancellation_session(cookie: &str) -> ClearanceSession {
+        ClearanceSession::new([("cf_clearance", cookie)], CANCELLATION_UA)
+    }
+
+    #[tokio::test]
+    async fn a_new_check_aborts_the_previous_verification_request() {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let verify_url = server.origin.join("verify").expect("verify URL");
+        {
+            let mut runtime = coordinator.lock_runtime();
+            coordinator.launch_check(
+                &mut runtime,
+                1,
+                cancellation_session("old"),
+                verify_url.clone(),
+            );
+        }
+        wait_for_event(&server.probe, "started", "old").await;
+
+        {
+            let mut runtime = coordinator.lock_runtime();
+            coordinator.launch_check(&mut runtime, 2, cancellation_session("new"), verify_url);
+        }
+        wait_for_event(&server.probe, "started", "new").await;
+        wait_for_event(&server.probe, "cancelled", "old").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !server.probe.has("answered", "old"),
+            "취소된 확인의 요청은 응답을 받지 않아야 한다: {:?}",
+            server.probe.snapshot()
+        );
+
+        coordinator.lock_runtime().cancel_check();
+    }
+
+    #[tokio::test]
+    async fn closing_the_window_aborts_the_running_verification_request() {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let verify_url = server.origin.join("verify").expect("verify URL");
+        {
+            let mut runtime = coordinator.lock_runtime();
+            runtime.machine.challenge_received(verify_url.clone());
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+            coordinator.launch_check(
+                &mut runtime,
+                1,
+                cancellation_session("old"),
+                verify_url.clone(),
+            );
+        }
+        wait_for_event(&server.probe, "started", "old").await;
+
+        {
+            let mut runtime = coordinator.lock_runtime();
+            assert_eq!(
+                runtime.begin_close(),
+                CloseRequest::HideAndObserve {
+                    verify_url: verify_url.clone()
+                }
+            );
+            assert!(runtime.closing);
+            assert!(!runtime.is_current_window(1));
+        }
+        wait_for_event(&server.probe, "cancelled", "old").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !server.probe.has("answered", "old"),
+            "닫기로 취소된 확인의 요청은 응답을 받지 않아야 한다: {:?}",
+            server.probe.snapshot()
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_a_new_window_aborts_the_previous_verification_request() {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let verify_url = server.origin.join("verify").expect("verify URL");
+        let observation = ObservedSession::from_cookies(
+            &[("cf_clearance".to_string(), "old".to_string())],
+            CANCELLATION_UA,
+        )
+        .expect("observation");
+        {
+            let mut runtime = coordinator.lock_runtime();
+            runtime.machine.challenge_received(verify_url.clone());
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+            let _ = runtime.begin_close();
+            let outcome = runtime.machine.finalize_close(Some(observation));
+            runtime.closing = false;
+            let (check_id, session, check_url) = match outcome.instruction {
+                Some(Instruction::StartCheck {
+                    check_id,
+                    session,
+                    verify_url,
+                }) => (check_id, session, verify_url),
+                other => panic!("expected StartCheck, got {other:?}"),
+            };
+            coordinator.launch_check(&mut runtime, check_id, session, check_url);
+        }
+        wait_for_event(&server.probe, "started", "old").await;
+
+        {
+            let mut runtime = coordinator.lock_runtime();
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            let status = runtime.apply_window_shown(Ok(()), 2, plan).expect("shown");
+            assert_eq!(status.state, ClearanceState::Verifying);
+            assert!(runtime.is_current_window(2));
+        }
+        wait_for_event(&server.probe, "cancelled", "old").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !server.probe.has("answered", "old"),
+            "새 창으로 대체된 확인의 요청은 응답을 받지 않아야 한다: {:?}",
+            server.probe.snapshot()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_show_does_not_abort_the_running_verification_request() {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let verify_url = server.origin.join("verify").expect("verify URL");
+        let observation = ObservedSession::from_cookies(
+            &[("cf_clearance".to_string(), "old".to_string())],
+            CANCELLATION_UA,
+        )
+        .expect("observation");
+        {
+            let mut runtime = coordinator.lock_runtime();
+            runtime.machine.challenge_received(verify_url.clone());
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+            let _ = runtime.begin_close();
+            let outcome = runtime.machine.finalize_close(Some(observation));
+            runtime.closing = false;
+            let (check_id, session, check_url) = match outcome.instruction {
+                Some(Instruction::StartCheck {
+                    check_id,
+                    session,
+                    verify_url,
+                }) => (check_id, session, verify_url),
+                other => panic!("expected StartCheck, got {other:?}"),
+            };
+            coordinator.launch_check(&mut runtime, check_id, session, check_url);
+            let before = runtime.machine.status();
+            let next = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            let shown =
+                runtime.apply_window_shown(Err("simulated show failure".to_string()), 2, next);
+            assert!(shown.is_err());
+            assert_eq!(
+                runtime.machine.status(),
+                before,
+                "표시 실패는 상태와 revision을 바꾸지 않는다"
+            );
+            assert!(!runtime.is_current_window(2));
+            assert!(
+                runtime.check_task.is_some(),
+                "표시 실패는 진행 중 확인을 취소하지 않는다"
+            );
+        }
+
+        // 취소되지 않았으므로 요청은 살아 남아 응답을 받는다.
+        wait_for_event(&server.probe, "answered", "old").await;
+        assert!(!server.probe.has("cancelled", "old"));
+        coordinator.lock_runtime().cancel_check();
+    }
+
+    #[tokio::test]
+    async fn a_stale_verification_result_does_not_replace_the_installed_session() {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let verify_url = server.origin.join("verify").expect("verify URL");
+
+        // 먼저 통과한 세션을 설치해 둔다.
+        let verified = coordinator
+            .transport
+            .verify_session(cancellation_session("old"), &verify_url)
+            .await
+            .expect("the old session verifies");
+        coordinator.transport.install_session(verified);
+        assert_eq!(server.probe.count("started", "old"), 1);
+
+        // 활성 확인이 아닌 번호(취소되었거나 다른 확인으로 대체된 확인)로 후보의
+        // 통과 결과가 늦게 도착한다. 확인 요청은 실제로 나가 200을 받지만,
+        // 상태 기계가 받아들이지 않았으므로 세션을 설치하면 안 된다.
+        Arc::clone(&coordinator)
+            .run_check(77, cancellation_session("new"), verify_url)
+            .await;
+        assert_eq!(server.probe.count("started", "new"), 1);
+        assert_eq!(server.probe.count("answered", "new"), 1);
+
+        let document = coordinator
+            .transport
+            .fetch(SiteRequest::document(
+                server.origin.join("doc").expect("doc URL"),
+            ))
+            .await
+            .expect("document fetch with the old session");
+        assert_eq!(document.bytes, b"ok");
+        assert_eq!(
+            server.probe.count("started", "old"),
+            2,
+            "다운로드 요청은 이전에 통과한 세션(old)을 써야 한다"
+        );
+        assert_eq!(
+            server.probe.count("started", "new"),
+            1,
+            "늦은 통과 결과(new)는 세션을 바꾸지 않았다"
         );
     }
 }
