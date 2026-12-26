@@ -52,6 +52,11 @@ describe('dropping text on the window', () => {
       submits: article(12),
     },
     {
+      carrying: 'a link that the text mentions among other words',
+      data: { 'text/uri-list': article(12), 'text/plain': `추천 ${article(12)}` },
+      submits: `추천 ${article(12)}`,
+    },
+    {
       carrying: 'a link whose URL begins another one in the text',
       data: { 'text/uri-list': article(12), 'text/plain': `see ${article(123)}` },
       submits: `see ${article(123)}\n${article(12)}`,
@@ -103,6 +108,27 @@ describe('dropping text on the window', () => {
     expect(screen.getByText('internal_error · worker is gone')).toHaveAttribute('lang', 'en')
     expect(urlInput()).toBeValid()
     expect(urlInput()).toHaveValue('my draft')
+  })
+
+  it.each([
+    { focused: 'the queue', target: () => screen.getByLabelText('다운로드 작업 영역') },
+    { focused: 'nothing', target: () => document.body },
+  ])('leaves the focus alone while a drop runs and fails, with $focused focused', async ({ target }) => {
+    const backend = new MemoryBackend()
+    backend.addJob()
+    backend.failNext('submitText', 'ipc channel closed')
+    await start(backend)
+    urlInput().blur()
+    target().focus()
+    const release = backend.hold('submitText')
+
+    await send('drop', heading(), linkDrag(article(5)))
+    expect(screen.getByRole('button', { name: '추가 중...' })).toBeDisabled()
+    expect(target()).toHaveFocus()
+
+    await settle(release)
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(target()).toHaveFocus()
   })
 
   it('keeps the focus in the input when the control that had it goes away', async () => {
