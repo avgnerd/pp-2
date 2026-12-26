@@ -155,11 +155,24 @@ fn ensure_rustls_provider() {
 /// 확인을 통과한 **Clearance Session**.
 ///
 /// [`ReqwestSiteTransport::verify_session`]이 확인을 통과시킨 값만 이 타입으로
-/// 만들어지며, 밖에서 만들 수 있는 공개 생성자나 필드는 없다.
+/// 만들어지며, 밖에서 만들 수 있는 공개 생성자나 필드는 없다. 확인한 사이트
+/// 출처를 함께 가지므로 다른 출처의 전송에는 설치할 수 없다.
 /// [`ReqwestSiteTransport::install_session`]에 넘겨야 다운로드용 세션으로
 /// 설치된다. 쿠키 이름과 값은 [`fmt::Debug`]에 나오지 않는다.
 pub struct VerifiedSession {
     session: ClearanceSession,
+    /// 이 세션을 확인한 사이트 출처. 다른 출처의 전송에는 설치할 수 없다.
+    origin: SiteOrigin,
+}
+
+/// 리다이렉트를 따라갈 범위.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectScope {
+    /// 다운로드 요청: 다른 출처로 가는 리다이렉트도 따라간다. 쿠키는 목적지
+    /// 출처가 설정된 사이트와 같을 때만 붙는다.
+    Any,
+    /// 세션 확인: 사이트 출처 밖으로 가는 리다이렉트는 요청하지 않고 실패한다.
+    SiteOriginOnly,
 }
 
 impl fmt::Debug for VerifiedSession {
@@ -308,11 +321,11 @@ impl ReqwestSiteTransport {
     /// 후보 세션으로 `verify_url`에 실제 다운로드용 연결로 요청해 확인한다.
     ///
     /// 쿠키가 없거나 User-Agent가 비어 있거나 `verify_url`이 설정된 사이트
-    /// 출처 밖이면 요청을 보내지 않고 거부한다. 확인은 연결 재시도·리다이렉트·
-    /// 본문 읽기를 포함해 [`RetryPolicy::verification_timeout`] 안에 끝나야 하며,
-    /// 넘으면 `RequestFailed`로 실패한다. 본문까지 읽은 뒤 최종 응답의
-    /// `final_url`이 설정된 사이트 출처와 정확히 같을 때만 [`VerifiedSession`]을
-    /// 돌려주고, 다른 출처에서 끝나면 `UnexpectedContent`로 실패한다.
+    /// 출처 밖이면 요청을 보내지 않고 거부한다. 확인은 연결 재시도·사이트 안
+    /// 리다이렉트·본문 읽기를 포함해 [`RetryPolicy::verification_timeout`] 안에
+    /// 끝나야 하며, 넘으면 `RequestFailed`로 실패한다. 사이트 출처 밖으로 가는
+    /// 리다이렉트는 그 주소에 요청하지 않고 `UnexpectedContent`로 실패한다.
+    /// 통과하면 확인한 출처를 함께 가진 [`VerifiedSession`]을 돌려준다.
     ///
     /// 통과해도 세션을 설치하지 않는다. 호출자가 상태를 확인한 뒤
     /// [`Self::install_session`]으로 설치한다. 실패하면 오류만 돌려주며 메모리의
@@ -339,14 +352,12 @@ impl ReqwestSiteTransport {
         }
         let request = SiteRequest::document(verify_url.clone());
         let verification = async {
-            let response = self.fetch_with_session(&request, Some(&session)).await?;
-            if !self.site_origin.matches(&response.final_url) {
-                return Err(TransportError::UnexpectedContent(format!(
-                    "the clearance verification for {verify_url} ended at {} outside the configured site origin",
-                    response.final_url
-                )));
-            }
-            Ok(VerifiedSession { session })
+            self.fetch_with_session(&request, Some(&session), RedirectScope::SiteOriginOnly)
+                .await?;
+            Ok(VerifiedSession {
+                session,
+                origin: self.site_origin.clone(),
+            })
         };
         match tokio::time::timeout(self.retry.verification_timeout, verification).await {
             Ok(result) => result,
@@ -360,13 +371,20 @@ impl ReqwestSiteTransport {
     /// 확인을 통과한 세션을 다운로드용 메모리 세션으로 설치한다.
     ///
     /// [`VerifiedSession`]은 [`Self::verify_session`]이 통과시킨 값만 만들 수
-    /// 있으므로 확인되지 않은 세션은 설치할 수 없다. 이전 세션이 있으면
-    /// 교체한다.
-    pub fn install_session(&self, verified: VerifiedSession) {
+    /// 있으므로 확인되지 않은 세션은 설치할 수 없다. 확인한 출처가 이 전송의
+    /// 사이트 출처와 다르면 설치하지 않고 `UnexpectedContent`를 돌려준다. 이전
+    /// 세션이 있으면 교체한다.
+    pub fn install_session(&self, verified: VerifiedSession) -> Result<(), TransportError> {
+        if verified.origin != self.site_origin {
+            return Err(TransportError::UnexpectedContent(
+                "the clearance session was verified for another site origin".to_string(),
+            ));
+        }
         *self
             .session
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verified.session);
+        Ok(())
     }
 
     /// 요청에 붙일 헤더를 구성한다.
@@ -428,6 +446,7 @@ impl ReqwestSiteTransport {
         &self,
         request: &SiteRequest,
         session: Option<&ClearanceSession>,
+        redirects: RedirectScope,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
 
@@ -471,6 +490,13 @@ impl ReqwestSiteTransport {
                             "redirect Location {location:?} from {url} is not a valid URL: {error}"
                         ))
                     })?;
+                    if redirects == RedirectScope::SiteOriginOnly
+                        && !self.site_origin.matches(&next)
+                    {
+                        return Err(TransportError::UnexpectedContent(format!(
+                            "the clearance verification redirect from {url} to {next} leaves the configured site origin"
+                        )));
+                    }
                     if redirects_followed >= MAX_REDIRECTS {
                         return Err(TransportError::RequestFailed(format!(
                             "too many redirects (more than {MAX_REDIRECTS}) while fetching {url}"
@@ -569,7 +595,8 @@ impl ReqwestSiteTransport {
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
         let session = self.current_session();
-        self.fetch_with_session(&request, session.as_ref()).await
+        self.fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
+            .await
     }
 }
 

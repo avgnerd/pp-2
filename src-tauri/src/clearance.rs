@@ -612,14 +612,20 @@ impl ClearanceCoordinator {
             // 받아들인 통과 결과만 같은 상태 잠금 안에서 설치한다.
             if outcome.accepted {
                 if let Ok(verified) = verified {
-                    self.transport.install_session(verified);
+                    if let Err(error) = self.transport.install_session(verified) {
+                        eprintln!("Clearance: could not install the verified session: {error}");
+                    }
                 }
             }
-            let window = if outcome.instruction == Some(Instruction::CloseWindow) {
-                runtime.open_window_id = None;
-                runtime.open_window.take()
-            } else {
-                None
+            let window = match outcome.instruction {
+                Some(Instruction::CloseWindow) => {
+                    runtime.open_window_id = None;
+                    runtime.open_window.take()
+                }
+                instruction => {
+                    self.apply_check_instruction(&mut runtime, instruction);
+                    None
+                }
             };
             (before, outcome.status, window)
         };
@@ -1419,7 +1425,10 @@ mod tests {
             .verify_session(cancellation_session("old"), &verify_url)
             .await
             .expect("the old session verifies");
-        coordinator.transport.install_session(verified);
+        coordinator
+            .transport
+            .install_session(verified)
+            .expect("verified session installs on its own transport");
         assert_eq!(server.probe.count("started", "old"), 1);
 
         // 활성 확인이 아닌 번호(취소되었거나 다른 확인으로 대체된 확인)로 후보의

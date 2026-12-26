@@ -505,7 +505,9 @@ async fn cookies_follow_only_the_exact_site_origin_across_redirects() {
         .verify_session(candidate, &site.url("/verify"))
         .await
         .expect("candidate verifies");
-    transport.install_session(verified);
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
 
     let site_document = transport
         .fetch(SiteRequest::document(site.url("/doc")))
@@ -601,7 +603,9 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
         .verify_session(old_session.clone(), &verify_url)
         .await
         .expect("old session verifies");
-    transport.install_session(verified);
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
 
     // 후보가 챌린지를 받으면 실패하고 이전 세션이 남는다.
     let challenged_candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
@@ -679,7 +683,7 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_successful_redirect_off_the_site_origin_does_not_verify_a_session() {
+async fn a_redirect_off_the_site_origin_during_verification_is_not_followed() {
     let other = TestServer::start(|request| match request.path.as_str() {
         "/landing" => HttpReply::html("other landing"),
         _ => HttpReply::text(404, "missing"),
@@ -711,16 +715,18 @@ async fn a_successful_redirect_off_the_site_origin_does_not_verify_a_session() {
         .verify_session(old_session, &verify_url)
         .await
         .expect("the old session verifies");
-    transport.install_session(verified);
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
 
     let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
     let error = transport
         .verify_session(candidate, &verify_url)
         .await
-        .expect_err("a successful response from another origin must not verify a session");
+        .expect_err("a verification redirect to another origin must not verify a session");
     assert!(
         matches!(error, TransportError::UnexpectedContent(_)),
-        "a verification that ends on another origin must be UnexpectedContent, got {error:?}"
+        "a verification redirect off the site origin must be UnexpectedContent, got {error:?}"
     );
     let rendered = format!("{error} {error:?}");
     for secret in [OLD_SECRET, NEW_SECRET, "cf_clearance"] {
@@ -746,12 +752,53 @@ async fn a_successful_redirect_off_the_site_origin_does_not_verify_a_session() {
     );
     assert_eq!(document_request.user_agent(), Some(WEBVIEW_UA));
 
-    // 리다이렉트가 다른 출처의 성공 응답까지 실제로 따라갔음을 확인한다.
+    // 다른 출처로 가는 리다이렉트는 따라가지 않는다: 그 서버는 요청을 하나도
+    // 받지 않았어야 한다.
     assert_eq!(
-        other.requests_for("/landing").len(),
-        1,
-        "the redirect target really returned the successful response"
+        other.requests().len(),
+        0,
+        "the off-origin redirect target must not receive any request"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_same_origin_redirect_during_verification_is_followed() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => HttpReply::redirect("/verify-final"),
+        "/verify-final" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={NEW_SECRET}")) => {
+                HttpReply::html("same-origin redirect verified")
+            }
+            _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        },
+        "/doc" => HttpReply::html("document"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let verified = transport
+        .verify_session(candidate, &server.url("/verify"))
+        .await
+        .expect("a same-origin redirect during verification is followed");
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
+
+    transport
+        .fetch(SiteRequest::document(server.url("/doc")))
+        .await
+        .expect("document fetch uses the verified session");
+    let document_request = server
+        .requests_for("/doc")
+        .pop()
+        .expect("document request recorded");
+    assert_eq!(
+        document_request.cookie(),
+        Some(format!("cf_clearance={NEW_SECRET}").as_str())
+    );
+    assert_eq!(server.requests_for("/verify").len(), 1);
+    assert_eq!(server.requests_for("/verify-final").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -798,7 +845,9 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
         "without an installed session the app User-Agent is used"
     );
 
-    transport.install_session(verified_old);
+    transport
+        .install_session(verified_old)
+        .expect("verified old session installs on its own origin");
     let new = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
     let verified_new = transport
         .verify_session(new, &verify_url)
@@ -828,7 +877,9 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
         );
     }
 
-    transport.install_session(verified_new);
+    transport
+        .install_session(verified_new)
+        .expect("verified new session installs on its own origin");
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
@@ -843,6 +894,92 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
         "install_session installs the verified candidate"
     );
     assert_eq!(after_install.user_agent(), Some(WEBVIEW_UA));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verified_session_cannot_be_installed_into_another_origin_transport() {
+    let site = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={NEW_SECRET}")) => {
+                HttpReply::html("candidate verified on the site")
+            }
+            _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        },
+        "/doc" => HttpReply::html("site document"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let other = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => match request.cookie() {
+            Some(cookie) if cookie.contains(&format!("cf_clearance={OLD_SECRET}")) => {
+                HttpReply::html("old session verified on the other origin")
+            }
+            _ => HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge"),
+        },
+        "/doc" => HttpReply::html("other document"),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let site_transport = ReqwestSiteTransport::new(site.origin()).expect("build site transport");
+    let other_transport = ReqwestSiteTransport::new(other.origin()).expect("build other transport");
+
+    // 다른 출처의 전송에는 그 출처에서 확인한 세션을 먼저 설치해 둔다.
+    let old = session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA);
+    let verified_old = other_transport
+        .verify_session(old, &other.url("/verify"))
+        .await
+        .expect("the old session verifies on the other origin");
+    other_transport
+        .install_session(verified_old)
+        .expect("a session verified on the same origin installs");
+
+    // 사이트에서 통과한 세션은 다른 출처 전송에 설치할 수 없다.
+    let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
+    let verified = site_transport
+        .verify_session(candidate, &site.url("/verify"))
+        .await
+        .expect("the candidate verifies on the site");
+    let error = other_transport
+        .install_session(verified)
+        .expect_err("a session verified for another origin must not install");
+    assert!(
+        matches!(error, TransportError::UnexpectedContent(_)),
+        "a mismatched-origin install must be UnexpectedContent, got {error:?}"
+    );
+    let rendered = format!("{error} {error:?}");
+    for secret in [OLD_SECRET, NEW_SECRET, "cf_clearance"] {
+        assert!(
+            !rendered.contains(secret),
+            "mismatched-origin error leaked cookie material {secret:?}: {rendered}"
+        );
+    }
+
+    // 기존 세션은 그대로 남고, 사이트 쪽에도 후보가 설치되지 않았다.
+    let other_document = other_transport
+        .fetch(SiteRequest::document(other.url("/doc")))
+        .await
+        .expect("the other transport still downloads with its old session");
+    assert_eq!(other_document.bytes, b"other document");
+    let other_request = other
+        .requests_for("/doc")
+        .pop()
+        .expect("other document request recorded");
+    assert_eq!(
+        other_request.cookie(),
+        Some(format!("cf_clearance={OLD_SECRET}").as_str())
+    );
+    assert_eq!(other_request.user_agent(), Some(WEBVIEW_UA));
+
+    let site_document = site_transport
+        .fetch(SiteRequest::document(site.url("/doc")))
+        .await
+        .expect("the site transport downloads without a session");
+    assert_eq!(site_document.bytes, b"site document");
+    let site_request = site
+        .requests_for("/doc")
+        .pop()
+        .expect("site document request recorded");
+    assert_eq!(site_request.cookie(), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -951,7 +1088,9 @@ async fn verification_timeout_keeps_the_previous_session_while_downloads_keep_th
         .verify_session(old, &verify_url)
         .await
         .expect("the fast old session verifies");
-    transport.install_session(verified);
+    transport
+        .install_session(verified)
+        .expect("verified session installs on its own origin");
 
     let candidate = session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA);
     let started = Instant::now();

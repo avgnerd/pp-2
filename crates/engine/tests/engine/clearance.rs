@@ -268,7 +268,10 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
         .verify_session(session, &article_url)
         .await
         .expect("the challenged URL accepts the verified session");
-    harness.transport.install_session(verified);
+    harness
+        .transport
+        .install_session(verified)
+        .expect("verified session installs on the site transport");
     let after_verification = harness.site.requests();
     let verification_requests = &after_verification[after_failure.len()..];
     assert!(
@@ -426,7 +429,10 @@ async fn a_failed_verification_keeps_the_previous_session() {
         .verify_session(good, &article_url)
         .await
         .expect("a session the site accepts must pass verification");
-    harness.transport.install_session(verified);
+    harness
+        .transport
+        .install_session(verified)
+        .expect("verified session installs on the site transport");
 
     // 아직 챌린지를 받는 세션은 거부되고, 거부된 세션의 쿠키와 User-Agent로
     // 확인 요청이 실제로 나갔는지 서버 기록으로 확인한다.
