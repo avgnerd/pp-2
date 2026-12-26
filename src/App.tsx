@@ -12,9 +12,9 @@ import { useWindowDrop } from './useWindowDrop'
 
 export function App({ backend }: { backend: BackendAdapter }) {
   const downloader = useDownloader(backend)
-  const intake = useIntake(downloader)
   const ready = downloader.phase === 'ready'
   const [inSettings, setInSettings] = useState(false)
+  const intake = useIntake(downloader, inSettings)
   const dragged = useWindowDrop({
     accepting: ready && !intake.pending && !inSettings,
     ownField: '#article-url-input',

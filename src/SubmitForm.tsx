@@ -165,7 +165,7 @@ function FeedbackSlot({
       <p
         key={feedback.id}
         id="article-url-error"
-        role="alert"
+        role={feedback.announced ? undefined : 'alert'}
         className="text-meta font-medium text-failed-text"
       >
         {feedback.message}

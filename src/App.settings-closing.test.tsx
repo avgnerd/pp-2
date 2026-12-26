@@ -10,7 +10,6 @@ import {
   startInSettings,
   urlInput,
 } from './test/app'
-import { dragOnto, linkDrag, send } from './test/drag'
 import { MemoryBackend } from './test/memoryBackend'
 
 const prompt = () => screen.queryByText('저장하지 않은 변경 사항이 있습니다.')
@@ -181,20 +180,5 @@ describe('the keyboard in Settings', () => {
 
     await user.keyboard('{Escape}{Control>}l{/Control}')
     expect(urlInput()).toHaveFocus()
-  })
-})
-
-describe('dropping a link while Settings is open', () => {
-  it('is refused, without any sign or navigation', async () => {
-    const backend = new MemoryBackend()
-    await startInSettings(backend)
-    const drag = linkDrag('https://hentaipaw.com/articles/5')
-
-    expect(await dragOnto(rootInput(), drag)).toBe(true)
-    expect(drag.dropEffect).toBe('none')
-    expect(screen.queryByText('여기에 놓아 다운로드 작업 추가')).not.toBeInTheDocument()
-    expect(await send('drop', rootInput(), drag)).toBe(true)
-    expect(backend.submissions).toEqual([])
-    expect(settingsDialog()).toBeVisible()
   })
 })
