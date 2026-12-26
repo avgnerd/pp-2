@@ -12,8 +12,10 @@
 //!   채널로 async 작업이 받아 온다.
 //! - 확인 작업은 하나만 산다. 새 확인·새 창·닫기·예상 밖 파괴가 이전 작업을
 //!   abort하고, 늦게 도착한 결과는 상태 기계가 확인 번호로 버린다.
-//! - 창은 만들기 전에 발급한 번호로 구분한다. 상태 잠금 안에서는 `hwnd()`처럼
-//!   메인 스레드의 응답을 기다리는 Tauri 창 함수를 부르지 않는다.
+//! - 창은 만들기 전에 번호를 등록해 구분한다. 표시 중 창이 닫히거나 파괴되면
+//!   `verifying`으로 가지 않고 `clearance_unavailable`로 거부한다. 상태 잠금
+//!   안에서는 `hwnd()`처럼 메인 스레드의 응답을 기다리는 Tauri 창 함수를 부르지
+//!   않는다.
 //! - 쿠키 이름·값과 세션은 로그·오류·상태 어디에도 내보내지 않는다.
 
 use std::path::{Path, PathBuf};
@@ -108,11 +110,22 @@ impl Runtime {
         }
     }
 
-    /// 새 창 번호를 하나 발급한다. 창을 만들기 전에 불러 페이지 로드·창 이벤트
-    /// 콜백에 싣는다.
-    fn allocate_window_id(&mut self) -> u64 {
+    /// 창을 만들기 전에 새 번호를 발급해 등록한다. 페이지 로드·창 이벤트 콜백은
+    /// 이 번호를 들고 다니며, 표시 중 도착하는 닫기·파괴 이벤트도 이 번호로
+    /// 현재 창을 알아본다.
+    fn register_window_for_open(&mut self) -> u64 {
         self.next_window_id += 1;
-        self.next_window_id
+        let window_id = self.next_window_id;
+        self.open_window_id = Some(window_id);
+        window_id
+    }
+
+    /// 이 번호의 창 등록을 지운다. 다른 창 번호면 건드리지 않는다.
+    fn clear_window_registration(&mut self, window_id: u64) {
+        if self.is_current_window(window_id) {
+            self.open_window_id = None;
+            self.open_window = None;
+        }
     }
 
     /// 이벤트 콜백이 들고 온 창 번호가 지금 기계가 아는 창인지.
@@ -122,32 +135,40 @@ impl Runtime {
 
     /// 창을 보여 준 결과를 받아 새 창 상태를 적용한다.
     ///
-    /// 표시에 성공했을 때만 `verifying`으로 전이하고 이전 확인을 취소한다. 표시에
-    /// 실패하면 상태·revision·진행 중 확인을 그대로 둔다(호출자가 만든 창을
-    /// 없애고 `clearance_unavailable`로 거부한다).
+    /// 표시에 성공했고 표시하는 동안 창이 닫히거나 파괴되지 않아 번호가 남아
+    /// 있을 때만 `verifying`으로 전이하고 이전 확인을 취소한다. 표시에 실패했거나
+    /// 번호가 사라졌으면 등록을 지우고 `clearance_unavailable` 오류를 돌려주며
+    /// 상태·revision·진행 중 확인은 그대로 둔다.
     fn apply_window_shown(
         &mut self,
         shown: Result<(), String>,
         window_id: u64,
         new_window: NewWindow,
-    ) -> Result<ClearanceStatus, String> {
-        shown?;
+    ) -> Result<ClearanceStatus, EngineError> {
+        if let Err(reason) = shown {
+            self.clear_window_registration(window_id);
+            return Err(window_show_error(&reason));
+        }
+        if !self.is_current_window(window_id) {
+            return Err(window_show_error(
+                "the clearance window closed before it could be shown",
+            ));
+        }
         let status = self.machine.window_opened(new_window);
         self.cancel_check();
-        self.open_window_id = Some(window_id);
         Ok(status)
     }
 
-    /// 닫기 요청을 상태 기계에 넘기고, 창을 닫기 시작했으면 진행 중인 확인을
-    /// 취소하고 창 상태를 정리한다.
+    /// 닫기 요청을 상태 기계에 넘기고 창 등록을 지운다. 창을 닫기 시작했으면
+    /// 진행 중인 확인을 취소한다.
     fn begin_close(&mut self) -> CloseRequest {
         let request = self.machine.close_requested();
         if matches!(request, CloseRequest::HideAndObserve { .. }) {
             self.closing = true;
             self.cancel_check();
-            self.open_window_id = None;
-            self.open_window = None;
         }
+        self.open_window_id = None;
+        self.open_window = None;
         request
     }
 }
@@ -238,8 +259,9 @@ impl ClearanceCoordinator {
     ///
     /// 데이터 폴더를 만들지 못하면 `io_error`(경로 포함), 창을 만들지 못하면
     /// `clearance_unavailable`, 그 밖의 내부 실패는 `internal_error`로 거부한다.
-    /// 거부할 때는 상태와 revision을 바꾸지 않는다. `verifying` 전환은 창 생성이
-    /// 성공한 뒤에만 일어나며, 진행 중이던 확인은 그때 취소된다.
+    /// 거부할 때는 상태와 revision을 바꾸지 않는다. `verifying` 전환은 창 생성과
+    /// 표시가 성공하고 그 창이 여전히 현재 창일 때만 일어나며, 진행 중이던 확인은
+    /// 그때 취소된다.
     pub async fn open_window(self: &Arc<Self>) -> Result<(), EngineError> {
         // 동시에 눌러도 창은 하나만 만든다.
         let _gate = self.window_gate.lock().await;
@@ -309,12 +331,16 @@ impl ClearanceCoordinator {
             return Err(data_dir_error(&self.data_dir, &reason));
         }
 
-        // 창 번호는 창을 만들기 전에 발급해 페이지 로드·창 이벤트 콜백이 들고
-        // 다니게 한다. 상태 잠금 안에서는 이 번호만 비교한다.
-        let window_id = self.lock_runtime().allocate_window_id();
+        // 창 번호는 창을 만들기 전에 등록한다. 페이지 로드·창 이벤트 콜백이 이
+        // 번호를 들고 다니며, 표시 중 닫기·파괴도 이 번호로 현재 창을 알아본다.
+        // 상태 잠금 안에서는 이 번호만 비교한다.
+        let window_id = self.lock_runtime().register_window_for_open();
         let window = match self.build_window(&app, &new_window.url, window_id) {
             Ok(window) => window,
-            Err(error) => return Err(window_build_error(&error)),
+            Err(error) => {
+                self.lock_runtime().clear_window_registration(window_id);
+                return Err(window_build_error(&error));
+            }
         };
 
         // 메인 창이 놓인 모니터 작업 영역 안, 메인 창 중앙에 둔다. 모니터 정보를
@@ -328,8 +354,9 @@ impl ClearanceCoordinator {
         }
 
         // 창을 보여 준 뒤에만 verifying으로 전이하고 진행 중이던 확인을 취소한다.
-        // 표시에 실패하면 만든 창을 없애고 clearance_unavailable로 거부하며 상태·
-        // revision·진행 중 확인은 그대로 둔다.
+        // 표시에 실패했거나 표시하는 동안 창이 닫히거나 파괴돼 등록이 사라졌으면
+        // 만든 창을 없애고 clearance_unavailable로 거부하며 상태·revision·진행 중
+        // 확인은 그대로 둔다.
         let shown = window.show().map_err(|error| error.to_string());
         let (before, shown_status) = {
             let mut runtime = self.lock_runtime();
@@ -339,15 +366,15 @@ impl ClearanceCoordinator {
                     runtime.open_window = Some(window.clone());
                     Ok(status)
                 }
-                Err(reason) => Err(reason),
+                Err(error) => Err(error),
             };
             (before, shown_status)
         };
         let status = match shown_status {
             Ok(status) => status,
-            Err(reason) => {
+            Err(error) => {
                 discard_unshown_window(&app, &window).await;
-                return Err(window_show_error(&reason));
+                return Err(error);
             }
         };
         self.publish_if_changed(before, &status);
@@ -934,6 +961,14 @@ mod tests {
         ))
     }
 
+    fn show_registered_window(runtime: &mut Runtime, plan: NewWindow) -> u64 {
+        let window_id = runtime.register_window_for_open();
+        runtime
+            .apply_window_shown(Ok(()), window_id, plan)
+            .expect("shown");
+        window_id
+    }
+
     #[tokio::test]
     async fn provider_reports_a_challenge_as_required_and_never_renews() {
         let coordinator = test_coordinator();
@@ -1023,7 +1058,7 @@ mod tests {
     #[test]
     fn a_stale_destroyed_event_does_not_touch_the_new_window() {
         let coordinator = test_coordinator();
-        {
+        let live_id = {
             let mut runtime = coordinator.lock_runtime();
             runtime
                 .machine
@@ -1032,17 +1067,18 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
-        }
+            show_registered_window(&mut runtime, plan)
+        };
+        let stale_id = live_id - 1;
 
-        // 새 창(번호 1)이 열린 뒤 옛 창(번호 0)의 Destroyed가 늦게 도착해도
-        // 새 창의 상태를 건드리지 않는다.
-        coordinator.on_destroyed(0);
-        assert!(coordinator.lock_runtime().is_current_window(1));
+        // 새 창이 열린 뒤 옛 창의 Destroyed가 늦게 도착해도 새 창의 상태를
+        // 건드리지 않는다.
+        coordinator.on_destroyed(stale_id);
+        assert!(coordinator.lock_runtime().is_current_window(live_id));
         assert_eq!(coordinator.status().state, ClearanceState::Verifying);
 
-        coordinator.on_destroyed(1);
-        assert!(!coordinator.lock_runtime().is_current_window(1));
+        coordinator.on_destroyed(live_id);
+        assert!(!coordinator.lock_runtime().is_current_window(live_id));
         assert_eq!(coordinator.status().state, ClearanceState::Required);
     }
 
@@ -1059,20 +1095,14 @@ mod tests {
             other => panic!("expected Create, got {other:?}"),
         };
 
-        let failed =
-            runtime.apply_window_shown(Err("simulated show failure".to_string()), 1, plan.clone());
-        assert!(failed.is_err());
-        assert_eq!(runtime.machine.status(), before);
-        assert!(!runtime.is_current_window(1));
-        assert!(runtime.open_window_id.is_none());
-
-        // 표시까지 성공했을 때만 verifying으로 전이한다.
-        let status = runtime.apply_window_shown(Ok(()), 2, plan).expect("shown");
-        assert_eq!(status.state, ClearanceState::Verifying);
-        assert_eq!(status.revision, before.revision + 1);
-        assert!(runtime.is_current_window(2));
-
-        let error = window_show_error("simulated show failure");
+        let failed_id = runtime.register_window_for_open();
+        let error = runtime
+            .apply_window_shown(
+                Err("simulated show failure".to_string()),
+                failed_id,
+                plan.clone(),
+            )
+            .expect_err("a show failure must be rejected");
         assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
         assert!(error.path.is_none());
         assert!(
@@ -1081,6 +1111,84 @@ mod tests {
                 .contains("Could not show the clearance window"),
             "{error:?}"
         );
+        assert_eq!(runtime.machine.status(), before);
+        assert!(!runtime.is_current_window(failed_id));
+        assert!(runtime.open_window_id.is_none());
+
+        // 창 만들기나 표시에 실패한 뒤에는 등록이 남지 않는다.
+        let abandoned_id = runtime.register_window_for_open();
+        runtime.clear_window_registration(abandoned_id);
+        assert!(!runtime.is_current_window(abandoned_id));
+        assert!(runtime.open_window_id.is_none());
+
+        // 표시까지 성공했을 때만 verifying으로 전이한다.
+        let shown_id = runtime.register_window_for_open();
+        let status = runtime
+            .apply_window_shown(Ok(()), shown_id, plan)
+            .expect("shown");
+        assert_eq!(status.state, ClearanceState::Verifying);
+        assert_eq!(status.revision, before.revision + 1);
+        assert!(runtime.is_current_window(shown_id));
+        assert!(shown_id > failed_id);
+    }
+
+    #[test]
+    fn a_window_closed_while_showing_is_rejected_and_registration_is_cleared() {
+        let mut runtime = Runtime::new(url("http://127.0.0.1:48777/"));
+        runtime
+            .machine
+            .challenge_received(url("http://127.0.0.1:48777/articles/42"));
+        let before = runtime.machine.status();
+        let plan = match runtime.machine.begin_open() {
+            OpenPlan::Create(window) => window,
+            other => panic!("expected Create, got {other:?}"),
+        };
+        let window_id = runtime.register_window_for_open();
+        assert!(runtime.is_current_window(window_id));
+
+        // 표시 중 닫기 요청은 그대로 허용하되 등록은 지운다.
+        assert_eq!(runtime.begin_close(), CloseRequest::Allow);
+        assert!(!runtime.is_current_window(window_id));
+        assert!(runtime.open_window_id.is_none());
+
+        // 표시가 성공으로 끝나도 번호가 남아 있지 않으면 verifying으로 가지
+        // 않고 clearance_unavailable로 거부한다.
+        let error = runtime
+            .apply_window_shown(Ok(()), window_id, plan)
+            .expect_err("a window closed while showing must not become verifying");
+        assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
+        assert_eq!(runtime.machine.status(), before);
+        assert!(!runtime.is_current_window(window_id));
+    }
+
+    #[test]
+    fn a_window_destroyed_while_showing_is_rejected_and_registration_is_cleared() {
+        let coordinator = test_coordinator();
+        let (window_id, plan, before) = {
+            let mut runtime = coordinator.lock_runtime();
+            runtime
+                .machine
+                .challenge_received(url("http://127.0.0.1:48777/articles/42"));
+            let before = runtime.machine.status();
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            let window_id = runtime.register_window_for_open();
+            (window_id, plan, before)
+        };
+
+        // 표시 중 창이 파괴되면 등록을 지우고 상태는 그대로 둔다.
+        coordinator.on_destroyed(window_id);
+        {
+            let mut runtime = coordinator.lock_runtime();
+            assert!(!runtime.is_current_window(window_id));
+            let error = runtime
+                .apply_window_shown(Ok(()), window_id, plan)
+                .expect_err("a window destroyed while showing must not become verifying");
+            assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
+            assert_eq!(runtime.machine.status(), before);
+        }
     }
 
     const CANCELLATION_UA: &str = "Mozilla/5.0 WebView2 Cancellation Test";
@@ -1275,7 +1383,8 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+            let window_id = show_registered_window(&mut runtime, plan);
+            assert_eq!(window_id, 1);
             coordinator.launch_check(
                 &mut runtime,
                 1,
@@ -1322,7 +1431,7 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+            let _ = show_registered_window(&mut runtime, plan);
             let _ = runtime.begin_close();
             let outcome = runtime.machine.finalize_close(Some(observation));
             runtime.closing = false;
@@ -1344,9 +1453,10 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            let status = runtime.apply_window_shown(Ok(()), 2, plan).expect("shown");
-            assert_eq!(status.state, ClearanceState::Verifying);
-            assert!(runtime.is_current_window(2));
+            let new_window_id = show_registered_window(&mut runtime, plan);
+            assert_eq!(runtime.machine.status().state, ClearanceState::Verifying);
+            assert!(runtime.is_current_window(new_window_id));
+            assert_eq!(new_window_id, 2);
         }
         wait_for_event(&server.probe, "cancelled", "old").await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1374,7 +1484,7 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            runtime.apply_window_shown(Ok(()), 1, plan).expect("shown");
+            let _ = show_registered_window(&mut runtime, plan);
             let _ = runtime.begin_close();
             let outcome = runtime.machine.finalize_close(Some(observation));
             runtime.closing = false;
@@ -1392,15 +1502,20 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            let shown =
-                runtime.apply_window_shown(Err("simulated show failure".to_string()), 2, next);
+            let failed_id = runtime.register_window_for_open();
+            let shown = runtime.apply_window_shown(
+                Err("simulated show failure".to_string()),
+                failed_id,
+                next,
+            );
             assert!(shown.is_err());
             assert_eq!(
                 runtime.machine.status(),
                 before,
                 "표시 실패는 상태와 revision을 바꾸지 않는다"
             );
-            assert!(!runtime.is_current_window(2));
+            assert!(!runtime.is_current_window(failed_id));
+            assert!(runtime.open_window_id.is_none());
             assert!(
                 runtime.check_task.is_some(),
                 "표시 실패는 진행 중 확인을 취소하지 않는다"
