@@ -1067,14 +1067,14 @@ pub(crate) fn persist_ending_with_fallback(
             } else {
                 true
             };
-            return EndingPersistence {
+            EndingPersistence {
                 ending,
                 outcome: if claims_committed {
                     EndingOutcome::EndingAndClaims
                 } else {
                     EndingOutcome::EndingOnly
                 },
-            };
+            }
         }
         Err(terminal_error) => {
             if is_busy_error(&terminal_error) {
@@ -1107,12 +1107,10 @@ pub(crate) fn persist_ending_with_fallback(
             ending.status = JobStatus::Failed;
             ending.error = Some(terminal_error);
             match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
-                Ok(()) => {
-                    return EndingPersistence {
-                        ending,
-                        outcome: EndingOutcome::FailedInsteadOfCompletedAndClaims,
-                    };
-                }
+                Ok(()) => EndingPersistence {
+                    ending,
+                    outcome: EndingOutcome::FailedInsteadOfCompletedAndClaims,
+                },
                 Err(failed_with_claims_error) => {
                     if is_busy_error(&failed_with_claims_error) {
                         eprintln!(
@@ -1130,20 +1128,20 @@ pub(crate) fn persist_ending_with_fallback(
                                 "HentaiPaw Downloader: saved the failed terminal state of {} but not its next job claims; continuing from memory: {failed_with_claims_error}",
                                 ending.id
                             );
-                            return EndingPersistence {
+                            EndingPersistence {
                                 ending,
                                 outcome: EndingOutcome::FailedInsteadOfCompletedOnly,
-                            };
+                            }
                         }
                         Err(failed_only_error) => {
                             eprintln!(
                                 "HentaiPaw Downloader: could not persist the terminal state of {}; releasing its slot from memory so the queue continues: {failed_only_error}",
                                 ending.id
                             );
-                            return EndingPersistence {
+                            EndingPersistence {
                                 ending,
                                 outcome: EndingOutcome::Nothing,
-                            };
+                            }
                         }
                     }
                 }
