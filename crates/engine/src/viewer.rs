@@ -3,15 +3,15 @@
 //!
 //! 단계는 네 가지다.
 //!
-//! 1. 문서 순서대로 `<script>` 를 보고, 공백을 뺀 시작이 Next.js Flight push
-//!    문법인 스크립트만 읽는다. 그 문법은
+//! 1. 문서 순서대로 `<script>` 를 본다. 실행되는 스크립트(`type` 이 없거나
+//!    비었거나 JavaScript MIME 또는 `module`) 안에 `__next_f` 가 있으면 전체가
+//!    정해진 push 문법과 맞아야 한다. 그 문법은
 //!    `self.__next_f.push(<JSON>)` 또는
 //!    `(self.__next_f=self.__next_f||[]).push(<JSON>)` 를 `;` 로 이은 것이고,
-//!    마지막 호출 뒤에는 공백과 선택적 `;` 하나가 붙을 수 있다.
-//!    다른 스크립트는 `__next_f` 라는 글이 들어 있어도 무시한다. 인자 하나는
-//!    `serde_json` 스트림 역직렬화로 값 하나를 읽고 그 바로 뒤의 `)` 를
-//!    확인한다. Flight 스크립트로 시작했는데 나머지가 이 문법에 맞지 않으면
-//!    조용히 버리지 않고 `SiteLayoutError` 로 끝낸다.
+//!    마지막 호출 뒤에는 공백과 선택적 `;` 하나가 붙을 수 있다. 맞지 않으면
+//!    조용히 버리지 않고 `SiteLayoutError` 로 끝낸다. 실행되지 않는 `type` 의
+//!    스크립트는 무시한다. 인자 하나는 `serde_json` 스트림 역직렬화로 값 하나를
+//!    읽고 그 바로 뒤의 `)` 를 확인한다.
 //! 2. 봉투 `1`(텍스트)은 UTF-8 바이트로, `3`(base64)은 원시 바이트로 **하나의
 //!    버퍼**에 이어 붙인다. `0`(시작)과 `2`(폼 상태)는 본문이 아니다.
 //! 3. 버퍼를 React 행 상태 기계로 나누고 참조를 푼다. 자세한 기준 버전은
@@ -46,6 +46,26 @@ use crate::error::SiteLayoutError;
 const DIRECT_PUSH_PREFIX: &str = "self.__next_f.push(";
 const BOOTSTRAP_PUSH_PREFIX: &str = "(self.__next_f=self.__next_f||[]).push(";
 
+/// HTML 명세가 JavaScript MIME 타입으로 분류하는 essence 목록.
+const JAVASCRIPT_MIME_TYPES: &[&str] = &[
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+];
+
 fn layout_error(detail: impl Into<String>) -> SiteLayoutError {
     SiteLayoutError::new(format!(
         "The Slide Sequence could not be decoded from the viewer Flight payload: {}",
@@ -71,7 +91,17 @@ fn extract_flight_payload(html: &str) -> Result<Option<Vec<u8>>, SiteLayoutError
     let script_selector = Selector::parse("script").expect("static script selector");
     let mut payload = None;
     for script in document.select(&script_selector) {
+        if !script
+            .value()
+            .attr("type")
+            .is_none_or(is_executable_script_type)
+        {
+            continue;
+        }
         let source = script.text().collect::<String>();
+        if !source.contains("__next_f") {
+            continue;
+        }
         for value in flight_push_values(&source)? {
             append_push_payload(value, &mut payload)?;
         }
@@ -79,19 +109,34 @@ fn extract_flight_payload(html: &str) -> Result<Option<Vec<u8>>, SiteLayoutError
     Ok(payload)
 }
 
+/// HTML 의 script type 이 실행되는 종류인지 판단한다.
+///
+/// `type` 이 없거나 비어 있거나 `module` 이면 실행된다. JavaScript MIME 은
+/// 파라미터(`; charset=...`)를 뗀 essence 로 대소문자 없이 비교한다.
+fn is_executable_script_type(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("module") {
+        return true;
+    }
+    let essence = trimmed
+        .split_once(';')
+        .map_or(trimmed, |(essence, _)| essence)
+        .trim();
+    JAVASCRIPT_MIME_TYPES
+        .iter()
+        .any(|mime| essence.eq_ignore_ascii_case(mime))
+}
+
 /// Next.js 가 만든 Flight 스크립트 하나에서 push 인자 JSON 값들을 읽는다.
 ///
-/// 공백을 뺀 시작이 직접 push 또는 bootstrap push 형태가 아니면 Flight
-/// 스크립트가 아니므로 빈 목록을 돌려준다. Flight 스크립트로 시작했으면 끝까지
-/// 같은 문법이어야 하며, 어긋나면 형식 오류다. 인자는 `serde_json` 스트림
+/// 호출자는 실행되는 스크립트 가운데 `__next_f` 가 든 것만 넘긴다. 따라서
+/// 공백을 뺀 시작부터 직접 push 또는 bootstrap push 형태여야 하고, 끝까지 같은
+/// 문법이어야 한다. 어긋나면 형식 오류다. 인자는 `serde_json` 스트림
 /// 역직렬화로 값 하나만 읽고 그 위치에서 `)` 를 확인하므로 괄호를 직접 세지
 /// 않는다. 호출 사이는 `;` 로 잇고 마지막 호출 뒤에는 공백과 선택적 `;`
 /// 하나를 허용한다. `;` 뒤에 다른 글이 오면 형식 오류다.
 fn flight_push_values(source: &str) -> Result<Vec<Value>, SiteLayoutError> {
     let mut remaining = source.trim();
-    if !remaining.starts_with(DIRECT_PUSH_PREFIX) && !remaining.starts_with(BOOTSTRAP_PUSH_PREFIX) {
-        return Ok(Vec::new());
-    }
 
     let mut values = Vec::new();
     loop {
@@ -101,7 +146,7 @@ fn flight_push_values(source: &str) -> Result<Vec<Value>, SiteLayoutError> {
             DIRECT_PUSH_PREFIX
         } else {
             return Err(layout_error(format!(
-                "expected another Next.js Flight push call, found {:?}",
+                "expected a Next.js Flight push call, found {:?}",
                 remaining.chars().take(40).collect::<String>()
             )));
         };
@@ -262,19 +307,127 @@ mod tests {
             .collect()
     }
 
+    /// Next.js `htmlEscapeJsonString` 처럼 JSON 문자열 리터럴을 HTML 스크립트에
+    /// 안전하게 넣고, 비ASCII 문자도 `\uXXXX` 로 적는다.
+    fn script_js_string(value: &str) -> String {
+        let serialized = serde_json::to_string(value).expect("JSON string literal");
+        let mut escaped = String::with_capacity(serialized.len());
+        for character in serialized.chars() {
+            match character {
+                '&' => escaped.push_str("\\u0026"),
+                '<' => escaped.push_str("\\u003c"),
+                '>' => escaped.push_str("\\u003e"),
+                '\u{2028}' => escaped.push_str("\\u2028"),
+                '\u{2029}' => escaped.push_str("\\u2029"),
+                character if character.is_ascii() => escaped.push(character),
+                character => {
+                    let mut units = [0u16; 2];
+                    for unit in character.encode_utf16(&mut units).iter() {
+                        escaped.push_str(&format!("\\u{unit:04x}"));
+                    }
+                }
+            }
+        }
+        escaped
+    }
+
+    /// 버퍼를 지정한 위치에서 글자 봉투(1)와 바이너리 봉투(3)로 나눈 문서.
+    ///
+    /// 글자 봉투는 UTF-8 문자열이어야 하므로, 자를 위치가 문자 경계가 아니면
+    /// 그 조각은 바이너리 봉투로 보낸다. 둘 다 글자로 표현할 수 없으면 바이너리
+    /// 봉투 하나로 전체를 보낸다.
+    fn mixed_envelope_document(buffer: &[u8], split: usize) -> String {
+        let mut html = String::from(concat!(
+            "<!DOCTYPE html><html><body><div id=\"viewer\"></div>",
+            "<script>(self.__next_f=self.__next_f||[]).push([0]);",
+            "self.__next_f.push([2,null])</script>",
+        ));
+        let prefix = std::str::from_utf8(&buffer[..split]).ok();
+        let suffix = std::str::from_utf8(&buffer[split..]).ok();
+        match (prefix, suffix) {
+            (Some(prefix), _) => {
+                let text = script_js_string(prefix);
+                html.push_str(&format!("<script>self.__next_f.push([1,{text}])</script>"));
+                let binary = base64::engine::general_purpose::STANDARD.encode(&buffer[split..]);
+                html.push_str(&format!(
+                    "<script>self.__next_f.push([3,\"{binary}\"])</script>"
+                ));
+            }
+            (None, Some(suffix)) => {
+                let binary = base64::engine::general_purpose::STANDARD.encode(&buffer[..split]);
+                html.push_str(&format!(
+                    "<script>self.__next_f.push([3,\"{binary}\"])</script>"
+                ));
+                let text = script_js_string(suffix);
+                html.push_str(&format!("<script>self.__next_f.push([1,{text}])</script>"));
+            }
+            (None, None) => {
+                let binary = base64::engine::general_purpose::STANDARD.encode(buffer);
+                html.push_str(&format!(
+                    "<script>self.__next_f.push([3,\"{binary}\"])</script>"
+                ));
+            }
+        }
+        html.push_str("</body></html>");
+        html
+    }
+
     #[test]
-    fn splits_the_sanitized_fixture_at_every_byte_position() {
+    fn splits_the_sanitized_fixture_between_text_and_binary_envelopes_at_every_byte_position() {
         let buffer = extract_flight_payload(FIXTURE)
             .expect("fixture Flight payload")
             .expect("fixture should contain a Flight body");
         assert_eq!(buffer.len(), 18_155, "fixture Flight buffer size");
         let expected = fixture_urls();
 
+        let total_splits = buffer.len() + 1;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(8);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for worker in 0..workers {
+                let start = worker * total_splits / workers;
+                let end = (worker + 1) * total_splits / workers;
+                let buffer = &buffer;
+                let expected = &expected;
+                handles.push(scope.spawn(move || {
+                    for split in start..end {
+                        let html = mixed_envelope_document(buffer, split);
+                        let actual = parse_slide_sequence(&html, FIXTURE_ARTICLE_ID)
+                            .unwrap_or_else(|error| {
+                                panic!("split at byte {split} failed: {error:?}")
+                            });
+                        assert_eq!(actual, *expected, "split at byte {split}");
+                    }
+                }));
+            }
+            for handle in handles {
+                if let Err(payload) = handle.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_envelopes_keep_a_referenced_first_row_at_every_split() {
+        let article_id = 9_000_028;
+        let leaf = "https://cdn.example/mixed-first-byte.webp";
+        // 첫 바이트 `a` 를 잃으면 아래 Article 의 `$a` 참조가 사라진다.
+        let text_row = format!("a:T{:x},{}", leaf.len(), leaf);
+        let article = serde_json::json!({
+            "articleId": article_id.to_string(),
+            "slides": [{"src": "$a"}],
+        });
+        // 선행 0 이 있는 빈 T 행도 React 처럼 받는다.
+        let empty_text_row = "000e:T00000000000000000000,";
+        let buffer = format!("{text_row}{empty_text_row}1:{article}\n");
+        let expected = vec![Url::parse(leaf).expect("leaf URL")];
+
         for split in 0..=buffer.len() {
-            let mut reassembled = Vec::with_capacity(buffer.len());
-            reassembled.extend_from_slice(&buffer[..split]);
-            reassembled.extend_from_slice(&buffer[split..]);
-            let actual = decode_flight_payload(Some(&reassembled), FIXTURE_ARTICLE_ID)
+            let html = mixed_envelope_document(buffer.as_bytes(), split);
+            let actual = parse_slide_sequence(&html, article_id)
                 .unwrap_or_else(|error| panic!("split at byte {split} failed: {error:?}"));
             assert_eq!(actual, expected, "split at byte {split}");
         }

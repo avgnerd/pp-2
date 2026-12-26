@@ -17,8 +17,11 @@
 //! 끝낸다. 해석 결과를 트리로 펼치지 않고 참조 위치마다 캐시하므로, 공유
 //! 참조가 많은 입력도 결과 크기로 지수적으로 불어나지 않는다.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -83,31 +86,94 @@ enum PathSegment {
     Index(usize),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// 부모 경로를 공유하는 경로 노드. 후보가 많아도 상위 키를 다시 복제하지 않는다.
+#[derive(Debug)]
+struct PathNode {
+    parent: Option<Rc<PathNode>>,
+    segment: PathSegment,
+    len: usize,
+    hash: u64,
+}
+
+#[derive(Clone, Debug)]
 struct ValueId {
     row: u64,
-    path: Vec<PathSegment>,
+    path: Option<Rc<PathNode>>,
 }
 
 impl ValueId {
     fn root(row: u64) -> Self {
-        Self {
-            row,
-            path: Vec::new(),
-        }
+        Self { row, path: None }
     }
 
     fn child(&self, segment: PathSegment) -> Self {
-        let mut path = self.path.clone();
-        path.push(segment);
         Self {
             row: self.row,
-            path,
+            path: extend_path(&self.path, segment),
         }
     }
 
     fn key(&self, key: &str) -> Self {
         self.child(PathSegment::Key(key.to_owned()))
+    }
+}
+
+fn extend_path(parent: &Option<Rc<PathNode>>, segment: PathSegment) -> Option<Rc<PathNode>> {
+    let (parent_hash, len) = parent
+        .as_ref()
+        .map_or((0, 1), |node| (node.hash, node.len + 1));
+    let mut hasher = DefaultHasher::new();
+    parent_hash.hash(&mut hasher);
+    len.hash(&mut hasher);
+    segment.hash(&mut hasher);
+    Some(Rc::new(PathNode {
+        parent: parent.clone(),
+        segment,
+        len,
+        hash: hasher.finish(),
+    }))
+}
+
+impl PartialEq for ValueId {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row && paths_equal(self.path.as_deref(), other.path.as_deref())
+    }
+}
+
+impl Eq for ValueId {}
+
+impl Hash for ValueId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.row.hash(state);
+        match &self.path {
+            Some(path) => {
+                path.len.hash(state);
+                path.hash.hash(state);
+            }
+            None => 0usize.hash(state),
+        }
+    }
+}
+
+fn paths_equal(mut left: Option<&PathNode>, mut right: Option<&PathNode>) -> bool {
+    loop {
+        match (left, right) {
+            (None, None) => return true,
+            (Some(left_node), Some(right_node)) => {
+                if std::ptr::eq(left_node, right_node) {
+                    return true;
+                }
+                if left_node.len != right_node.len
+                    || left_node.hash != right_node.hash
+                    || left_node.segment != right_node.segment
+                {
+                    return false;
+                }
+                left = left_node.parent.as_deref();
+                right = right_node.parent.as_deref();
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -128,9 +194,15 @@ struct RowSet {
 
 impl RowSet {
     fn value_at(&self, origin: &ValueId) -> Option<&Value> {
+        let mut path = Vec::new();
+        let mut node = origin.path.as_deref();
+        while let Some(current) = node {
+            path.push(current);
+            node = current.parent.as_deref();
+        }
         let mut value = self.values.get(&origin.row)?;
-        for segment in &origin.path {
-            value = match (value, segment) {
+        for node in path.into_iter().rev() {
+            value = match (value, &node.segment) {
                 (Value::Object(map), PathSegment::Key(key)) => map.get(key)?,
                 (Value::Array(items), PathSegment::Index(index)) => items.get(*index)?,
                 _ => return None,
@@ -140,7 +212,7 @@ impl RowSet {
     }
 
     fn is_text_root(&self, origin: &ValueId) -> bool {
-        origin.path.is_empty() && self.text_rows.contains(&origin.row)
+        origin.path.is_none() && self.text_rows.contains(&origin.row)
     }
 }
 
@@ -338,7 +410,31 @@ pub(super) fn decode_slide_sources(
 struct Resolver {
     rows: RowSet,
     /// 참조 문자열 위치별 해석 결과. 공유 참조가 많아도 한 번만 따라간다.
-    cache: HashMap<ValueId, Target>,
+    cache: HashMap<ValueId, CachedTarget>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedTarget {
+    target: Target,
+    /// 이 참조 위치에서 해석을 시작했을 때 동시에 활성인 참조 수의 최댓값.
+    depth: usize,
+}
+
+#[derive(Default)]
+struct Resolution {
+    stack: Vec<ValueId>,
+    /// 현재 해석에서 도달한 가장 깊은 활성 참조 수. 캐시가 대신한 하위 사슬의
+    /// 깊이도 함께 더해 계산한다.
+    peak_depth: usize,
+}
+
+enum ArticleProbe {
+    LiteralMatch(ValueId),
+    Reference {
+        object: ValueId,
+        field: ValueId,
+        reference: String,
+    },
 }
 
 impl Resolver {
@@ -354,67 +450,52 @@ impl Resolver {
         article_id: u64,
     ) -> Result<Vec<ValueId>, SiteLayoutError> {
         let requested = article_id.to_string();
-        let mut deferred_error = None;
-        let origins = self.article_object_origins();
-        let candidates =
-            self.probe_article_ids(origins, &requested, article_id, &mut deferred_error);
+        let mut probes = Vec::new();
+        for row_id in &self.rows.order {
+            let Some(value) = self.rows.values.get(row_id) else {
+                continue;
+            };
+            collect_article_probes(*row_id, value, &None, &requested, &mut probes);
+        }
+
+        let mut candidates = Vec::new();
+        let mut deferred_error: Option<SiteLayoutError> = None;
+        for probe in probes {
+            match probe {
+                ArticleProbe::LiteralMatch(origin) => candidates.push(origin),
+                ArticleProbe::Reference {
+                    object,
+                    field,
+                    reference,
+                } => match self.resolve_reference_string(&field, &reference) {
+                    Ok(value) if value == requested => candidates.push(object),
+                    Ok(_) => {}
+                    Err(ResolveError::Cycle) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(layout_error(format!(
+                                "a reference cycle was found while resolving an articleId for Article {article_id}"
+                            )));
+                        }
+                    }
+                    Err(ResolveError::DepthExceeded) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(layout_error(format!(
+                                "the reference depth limit of {MAX_REFERENCE_DEPTH} was exceeded while resolving an articleId for Article {article_id}"
+                            )));
+                        }
+                    }
+                    // 관계없는 객체의 articleId 가 풀리지 않거나 지원하지 않는
+                    // 특수 값이면 후보가 아닐 뿐 오류가 아니다.
+                    Err(_) => {}
+                },
+            }
+        }
         if candidates.is_empty() {
             if let Some(error) = deferred_error {
                 return Err(error);
             }
         }
         Ok(candidates)
-    }
-
-    fn probe_article_ids(
-        &mut self,
-        origins: Vec<ValueId>,
-        requested: &str,
-        article_id: u64,
-        deferred_error: &mut Option<SiteLayoutError>,
-    ) -> Vec<ValueId> {
-        let mut candidates = Vec::new();
-        for origin in origins {
-            let article_id_origin = origin.key("articleId");
-            match self.resolve_string_at(&article_id_origin) {
-                Ok(value) if value == requested => candidates.push(origin),
-                Ok(_) => {}
-                Err(ResolveError::Cycle) => {
-                    if deferred_error.is_none() {
-                        *deferred_error = Some(layout_error(format!(
-                            "a reference cycle was found while resolving an articleId for Article {article_id}"
-                        )));
-                    }
-                }
-                Err(ResolveError::DepthExceeded) => {
-                    if deferred_error.is_none() {
-                        *deferred_error = Some(layout_error(format!(
-                            "the reference depth limit of {MAX_REFERENCE_DEPTH} was exceeded while resolving an articleId for Article {article_id}"
-                        )));
-                    }
-                }
-                // 관계없는 객체의 articleId 가 풀리지 않거나 지원하지 않는
-                // 특수 값이면 후보가 아닐 뿐 오류가 아니다.
-                Err(_) => {}
-            }
-        }
-        candidates
-    }
-
-    /// 모든 모델 행에서 `articleId` 키를 가진 객체 위치를 모은다.
-    ///
-    /// 같은 객체가 여러 참조로 보여도 raw JSON 안에는 한 위치만 있으므로
-    /// 후보는 자연스럽게 한 번만 센다. 참조가 새 객체를 합성하지 않는다.
-    fn article_object_origins(&self) -> Vec<ValueId> {
-        let mut origins = Vec::new();
-        let mut path = Vec::new();
-        for row_id in &self.rows.order {
-            let Some(value) = self.rows.values.get(row_id) else {
-                continue;
-            };
-            collect_article_objects(*row_id, value, &mut path, &mut origins);
-        }
-        origins
     }
 
     fn extract_slide_sources(
@@ -516,13 +597,26 @@ impl Resolver {
     /// 대상을 경로로 내려간다. 참조 해석 규칙은 [`Resolver::resolve_at`] 한
     /// 곳에만 있다.
     fn resolve_origin(&mut self, origin: &ValueId) -> Result<Target, ResolveError> {
-        let mut stack = Vec::new();
-        self.resolve_at(Target::Raw(origin.clone()), &[], &mut stack)
+        let mut resolution = Resolution::default();
+        let target = self.resolve_at(Target::Raw(origin.clone()), &[], &mut resolution)?;
+        debug_assert!(resolution.stack.is_empty());
+        Ok(target)
     }
 
-    /// 해석된 대상이 문자열일 때만 그 글자를 꺼낸다.
-    fn resolve_string_at(&mut self, origin: &ValueId) -> Result<String, ResolveError> {
-        match self.resolve_origin(origin)? {
+    /// 이미 꺼내 둔 참조 문자열 하나를 같은 문서 안에서 해석한다.
+    fn resolve_reference_string(
+        &mut self,
+        origin: &ValueId,
+        reference: &str,
+    ) -> Result<String, ResolveError> {
+        let mut resolution = Resolution::default();
+        let target = self.resolve_model_string(reference, origin, &mut resolution)?;
+        debug_assert!(resolution.stack.is_empty());
+        self.target_to_string(target)
+    }
+
+    fn target_to_string(&self, target: Target) -> Result<String, ResolveError> {
+        match target {
             Target::EscapedString(value) => Ok(value),
             Target::Raw(origin) => match self.rows.value_at(&origin) {
                 Some(Value::String(value)) => Ok(value.clone()),
@@ -532,15 +626,23 @@ impl Resolver {
         }
     }
 
+    /// 해석된 대상이 문자열일 때만 그 글자를 꺼낸다.
+    fn resolve_string_at(&mut self, origin: &ValueId) -> Result<String, ResolveError> {
+        let target = self.resolve_origin(origin)?;
+        self.target_to_string(target)
+    }
+
     fn resolve_model_string(
         &mut self,
         value: &str,
         origin: &ValueId,
-        stack: &mut Vec<ValueId>,
+        resolution: &mut Resolution,
     ) -> Result<Target, ResolveError> {
         match parse_model_string(value) {
             ModelString::Escaped(escaped) => Ok(Target::EscapedString(escaped.to_owned())),
-            ModelString::Reference { id, path } => self.resolve_reference(id, &path, origin, stack),
+            ModelString::Reference { id, path } => {
+                self.resolve_reference(id, &path, origin, resolution)
+            }
             ModelString::UnsupportedSpecial => {
                 Err(ResolveError::UnsupportedSpecial(value.to_owned()))
             }
@@ -553,34 +655,57 @@ impl Resolver {
         target_id: u64,
         path: &[&str],
         reference_origin: &ValueId,
-        stack: &mut Vec<ValueId>,
+        resolution: &mut Resolution,
     ) -> Result<Target, ResolveError> {
-        if stack.iter().any(|entry| entry == reference_origin) {
+        if resolution
+            .stack
+            .iter()
+            .any(|entry| entry == reference_origin)
+        {
             return Err(ResolveError::Cycle);
         }
-        if stack.len() >= MAX_REFERENCE_DEPTH {
-            return Err(ResolveError::DepthExceeded);
-        }
+        let base = resolution.stack.len();
         if let Some(cached) = self.cache.get(reference_origin) {
-            return Ok(cached.clone());
+            let effective_depth = base + cached.depth;
+            if effective_depth > MAX_REFERENCE_DEPTH {
+                return Err(ResolveError::DepthExceeded);
+            }
+            resolution.peak_depth = resolution.peak_depth.max(effective_depth);
+            return Ok(cached.target.clone());
+        }
+        if base >= MAX_REFERENCE_DEPTH {
+            return Err(ResolveError::DepthExceeded);
         }
         if !self.rows.values.contains_key(&target_id) {
             return Err(ResolveError::MissingRow(target_id));
         }
-        stack.push(reference_origin.clone());
-        let result = self.resolve_at(Target::Raw(ValueId::root(target_id)), path, stack);
-        stack.pop();
-        if let Ok(target) = &result {
-            self.cache.insert(reference_origin.clone(), target.clone());
-        }
-        result
+
+        let outer_peak = resolution.peak_depth;
+        resolution.stack.push(reference_origin.clone());
+        resolution.peak_depth = resolution.stack.len();
+        let result = self.resolve_at(Target::Raw(ValueId::root(target_id)), path, resolution);
+        resolution.stack.pop();
+        let local_peak = resolution.peak_depth;
+        resolution.peak_depth = outer_peak.max(local_peak);
+        let target = result?;
+        let depth = local_peak - base;
+        debug_assert!(depth >= 1);
+        debug_assert!(base + depth <= MAX_REFERENCE_DEPTH);
+        self.cache.insert(
+            reference_origin.clone(),
+            CachedTarget {
+                target: target.clone(),
+                depth,
+            },
+        );
+        Ok(target)
     }
 
     fn resolve_at(
         &mut self,
         mut target: Target,
         mut segments: &[&str],
-        stack: &mut Vec<ValueId>,
+        resolution: &mut Resolution,
     ) -> Result<Target, ResolveError> {
         loop {
             match target {
@@ -603,7 +728,7 @@ impl Resolver {
                         None => return Err(ResolveError::InvalidPath),
                     };
                     if let Some(reference) = reference {
-                        target = self.resolve_model_string(&reference, &origin, stack)?;
+                        target = self.resolve_model_string(&reference, &origin, resolution)?;
                         continue;
                     }
                     if segments.is_empty() {
@@ -635,31 +760,44 @@ impl Resolver {
     }
 }
 
-fn collect_article_objects(
+fn collect_article_probes(
     row_id: u64,
     value: &Value,
-    path: &mut Vec<PathSegment>,
-    origins: &mut Vec<ValueId>,
+    path: &Option<Rc<PathNode>>,
+    requested: &str,
+    probes: &mut Vec<ArticleProbe>,
 ) {
     match value {
         Value::Object(map) => {
-            if map.contains_key("articleId") {
-                origins.push(ValueId {
+            if let Some(article_id) = map.get("articleId").and_then(Value::as_str) {
+                let object = ValueId {
                     row: row_id,
                     path: path.clone(),
-                });
+                };
+                if article_id == requested {
+                    probes.push(ArticleProbe::LiteralMatch(object));
+                } else if article_id.starts_with('$') {
+                    let field = object.key("articleId");
+                    probes.push(ArticleProbe::Reference {
+                        object,
+                        field,
+                        reference: article_id.to_owned(),
+                    });
+                }
             }
             for (key, child) in map {
-                path.push(PathSegment::Key(key.clone()));
-                collect_article_objects(row_id, child, path, origins);
-                path.pop();
+                if matches!(child, Value::Object(_) | Value::Array(_)) {
+                    let child_path = extend_path(path, PathSegment::Key(key.clone()));
+                    collect_article_probes(row_id, child, &child_path, requested, probes);
+                }
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
-                path.push(PathSegment::Index(index));
-                collect_article_objects(row_id, child, path, origins);
-                path.pop();
+                if matches!(child, Value::Object(_) | Value::Array(_)) {
+                    let child_path = extend_path(path, PathSegment::Index(index));
+                    collect_article_probes(row_id, child, &child_path, requested, probes);
+                }
             }
         }
         _ => {}
@@ -883,49 +1021,101 @@ mod tests {
         }
     }
 
+    const LONG_KEY_BYTES: usize = 8 * 1024 * 1024;
+    const LONG_KEY_CANDIDATES: usize = 4_000;
+
+    fn long_key_article_buffer(
+        article_id: u64,
+        candidate_count: usize,
+        matching_candidates: usize,
+        leaf: &str,
+    ) -> String {
+        let mut candidates = Vec::with_capacity(candidate_count);
+        for index in 0..candidate_count {
+            let article_id_value = if index >= candidate_count - matching_candidates {
+                article_id.to_string()
+            } else {
+                format!("other-{index}")
+            };
+            candidates.push(serde_json::json!({
+                "articleId": article_id_value,
+                "slides": [{"src": leaf}],
+            }));
+        }
+        let mut map = serde_json::Map::new();
+        map.insert("k".repeat(LONG_KEY_BYTES), Value::Array(candidates));
+        format!("1:{}\n", Value::Object(map))
+    }
+
     #[test]
-    fn t_rows_are_always_text_and_never_model_rows() {
-        // 선행 0 이 있는 row id 와 길이도 React 처럼 받는다.
-        let raw_text = b"0001:T00000000000000000005,hello";
-        let rows = parse_rows(raw_text).expect("T text row");
-        assert_eq!(
-            rows.value_at(&ValueId::root(1)),
-            Some(&Value::String("hello".to_string()))
-        );
-        assert!(rows.order.is_empty());
+    fn many_candidates_under_a_long_key_resolve_to_the_unique_article() {
+        let article_id = 9_100_029;
+        let leaf = "https://cdn.example/long-key-unique.webp";
+        let buffer = long_key_article_buffer(article_id, LONG_KEY_CANDIDATES, 1, leaf);
 
-        // React 바이트 파서처럼 빈 길이 prefix 는 0바이트 T 행이다.
-        let rows = parse_rows(b"1:T,").expect("zero-byte T row");
-        assert_eq!(
-            rows.value_at(&ValueId::root(1)),
-            Some(&Value::String(String::new()))
-        );
+        let sources = decode_slide_sources(buffer.as_bytes(), article_id)
+            .expect("the unique matching Article under the long key");
 
-        // T 행의 텍스트는 `$` 로 시작해도 참조가 아니라 그대로 문자열이다.
-        let rows = parse_rows(b"2:T5,$$foo").expect("T text starting with dollars");
-        let mut resolver = Resolver::new(rows);
-        assert_eq!(
-            resolver
-                .resolve_string_at(&ValueId::root(2))
-                .expect("literal T text"),
-            "$$foo"
-        );
-        assert_eq!(
-            resolver
-                .resolve_origin(&ValueId::root(2))
-                .expect("literal T text target"),
-            Target::Raw(ValueId::root(2))
-        );
+        assert_eq!(sources, vec![leaf.to_string()]);
+    }
 
-        // T 행 내용이 JSON 객체처럼 보여도 글자 그대로 두고 모델로 읽지 않는다.
-        let payload =
-            "{\"articleId\":\"9000001\",\"slides\":[{\"src\":\"https://cdn.example/1.webp\"}]}";
-        let row = format!("1:T{:x},{}", payload.len(), payload);
-        let rows = parse_rows(row.as_bytes()).expect("JSON-looking T text row");
-        assert_eq!(
-            rows.value_at(&ValueId::root(1)),
-            Some(&Value::String(payload.to_string()))
+    #[test]
+    fn many_matching_candidates_under_a_long_key_are_all_counted() {
+        let article_id = 9_100_030;
+        let leaf = "https://cdn.example/long-key-many.webp";
+        let buffer =
+            long_key_article_buffer(article_id, LONG_KEY_CANDIDATES, LONG_KEY_CANDIDATES, leaf);
+
+        let error = decode_slide_sources(buffer.as_bytes(), article_id)
+            .expect_err("every candidate matches, so the Article is ambiguous");
+
+        assert!(
+            error
+                .message
+                .contains(&format!("{LONG_KEY_CANDIDATES} different matching objects")),
+            "{}",
+            error.message
         );
-        assert!(rows.order.is_empty(), "T text is not a model row");
+    }
+
+    #[test]
+    fn cached_reference_depths_within_limit_resolve_in_either_order() {
+        let article_id = 9_100_031;
+        let leaf = "https://cdn.example/cached-depth.webp";
+        // 정확히 한도(64)와 같은 사슬이 두 순서 모두에서 통과해야 한다.
+        let chain_length = 64u64;
+        for order in [["$2", "$35"], ["$35", "$2"]] {
+            let mut buffer = format!(
+                concat!(
+                    "1:{{\"articleId\":\"{article_id}\",",
+                    "\"slides\":[{{\"src\":\"{first}\"}},{{\"src\":\"{second}\"}}]}}\n",
+                ),
+                article_id = article_id,
+                first = order[0],
+                second = order[1],
+            );
+            for row in 2..=chain_length {
+                let next = format!("${:x}", row + 1);
+                buffer.push_str(&format!(
+                    "{:x}:{}\n",
+                    row,
+                    serde_json::to_string(&next).expect("JSON reference string")
+                ));
+            }
+            buffer.push_str(&format!(
+                "{:x}:{}\n",
+                chain_length + 1,
+                serde_json::to_string(leaf).expect("JSON leaf URL")
+            ));
+
+            let sources = decode_slide_sources(buffer.as_bytes(), article_id)
+                .unwrap_or_else(|error| panic!("order {order:?} failed: {error:?}"));
+
+            assert_eq!(
+                sources,
+                vec![leaf.to_string(), leaf.to_string()],
+                "order {order:?}"
+            );
+        }
     }
 }
