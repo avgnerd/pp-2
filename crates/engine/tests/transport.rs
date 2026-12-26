@@ -922,9 +922,10 @@ async fn a_dns_failure_fails_immediately_without_retrying() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_timeouts_are_retried_in_order_until_the_budget_is_exhausted() {
     let server = stalling_tcp_server().await;
+    let budget = Duration::from_millis(450);
     let transport = https_transport(
         server.port,
-        Duration::from_millis(450),
+        budget,
         Duration::from_millis(20),
         Duration::from_millis(100),
     );
@@ -932,7 +933,7 @@ async fn connect_timeouts_are_retried_in_order_until_the_budget_is_exhausted() {
 
     let started = Instant::now();
     let error = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(5),
         transport.fetch(SiteRequest::document(url)),
     )
     .await
@@ -943,21 +944,60 @@ async fn connect_timeouts_are_retried_in_order_until_the_budget_is_exhausted() {
     assert_eq!(error, TransportError::ConnectionResetExhausted);
     let accepts = server.accepts.load(Ordering::SeqCst);
     assert!(
-        accepts >= 2,
+        accepts >= 3,
         "connect timeout should be retried; accepts={accepts}"
     );
     assert!(
-        elapsed >= Duration::from_millis(250) && elapsed <= Duration::from_millis(900),
-        "retry loop should end near the reduced budget, took {elapsed:?}"
+        elapsed >= budget && elapsed <= Duration::from_millis(2000),
+        "the last attempt may finish just past the {budget:?} budget, took {elapsed:?}"
+    );
+}
+
+/// 예산이 `interval + attempt_timeout`보다 짧아도 마감 전이면 다음 시도를
+/// 시작하고, 그 시도는 마감을 넘겨 끝날 수 있다. 예전 규칙은 두 번째 시도가
+/// 끝난 직후(약 420ms) 남은 시간이 `interval + attempt_timeout`보다 짧다며
+/// 포기했지만, 새 규칙은 세 번째 시도를 시작해 예산을 조금 넘겨 끝난다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_starts_before_the_deadline_even_when_it_will_finish_after_the_budget() {
+    let server = stalling_tcp_server().await;
+    let budget = Duration::from_millis(630);
+    let transport = https_transport(
+        server.port,
+        budget,
+        Duration::from_millis(20),
+        Duration::from_millis(200),
+    );
+    let url = transport_url(server.port);
+
+    let started = Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.fetch(SiteRequest::document(url)),
+    )
+    .await
+    .expect("the last attempt must still be bounded by attempt_timeout")
+    .expect_err("every attempt times out");
+    let elapsed = started.elapsed();
+
+    assert_eq!(error, TransportError::ConnectionResetExhausted);
+    let accepts = server.accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts >= 3,
+        "a third attempt must start while the deadline has not passed, accepts={accepts}"
+    );
+    assert!(
+        elapsed >= budget && elapsed <= Duration::from_millis(2000),
+        "the attempt that started before the deadline ends just past the {budget:?} budget, took {elapsed:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_handshake_eof_is_retried_until_the_budget_is_exhausted() {
     let server = failling_tcp_server(false).await;
+    let budget = Duration::from_millis(500);
     let transport = https_transport(
         server.port,
-        Duration::from_millis(500),
+        budget,
         Duration::from_millis(20),
         Duration::from_millis(200),
     );
@@ -972,19 +1012,20 @@ async fn tls_handshake_eof_is_retried_until_the_budget_is_exhausted() {
 
     assert_eq!(error, TransportError::ConnectionResetExhausted);
     let accepts = server.accepts.load(Ordering::SeqCst);
-    assert!(accepts >= 2, "TLS EOF should be retried; accepts={accepts}");
+    assert!(accepts >= 3, "TLS EOF should be retried; accepts={accepts}");
     assert!(
-        elapsed >= Duration::from_millis(200) && elapsed <= Duration::from_millis(1000),
-        "retry loop should stay within the reduced budget, took {elapsed:?}"
+        elapsed >= budget && elapsed <= Duration::from_millis(2500),
+        "retries must continue until the {budget:?} budget expires, took {elapsed:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_handshake_reset_is_retried_until_the_budget_is_exhausted() {
     let server = failling_tcp_server(true).await;
+    let budget = Duration::from_millis(500);
     let transport = https_transport(
         server.port,
-        Duration::from_millis(500),
+        budget,
         Duration::from_millis(20),
         Duration::from_millis(200),
     );
@@ -1000,12 +1041,12 @@ async fn tls_handshake_reset_is_retried_until_the_budget_is_exhausted() {
     assert_eq!(error, TransportError::ConnectionResetExhausted);
     let accepts = server.accepts.load(Ordering::SeqCst);
     assert!(
-        accepts >= 2,
+        accepts >= 3,
         "TLS reset should be retried; accepts={accepts}"
     );
     assert!(
-        elapsed >= Duration::from_millis(200) && elapsed <= Duration::from_millis(1000),
-        "retry loop should stay within the reduced budget, took {elapsed:?}"
+        elapsed >= budget && elapsed <= Duration::from_millis(2500),
+        "retries must continue until the {budget:?} budget expires, took {elapsed:?}"
     );
 }
 

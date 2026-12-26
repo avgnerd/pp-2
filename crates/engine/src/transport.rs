@@ -39,6 +39,13 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// 핸드셰이크 성공률이 낮고 한 요청이 28초·28회 재시도가 필요했음)을 반영해
 /// 기본 예산을 60초로 두고, 한 번의 시도는 예산보다 충분히 짧은 10초로 둔다.
 /// 테스트는 이 값을 줄여서 빠르게 검증한다.
+///
+/// 재시도 규칙은 "마감 전이면 새 시도를 시작한다"이다. 첫 시도는 즉시 시작하고,
+/// 재시도 가능한 연결 수립 실패 뒤에는 `budget`이 아직 지나지 않았으면
+/// `interval`만큼 쉰 뒤에도 마감 전일 때 다음 시도를 시작한다. 그래서 마지막
+/// 시도는 마감을 넘겨 끝날 수 있고, 실제 종료 시각은 예산을 최대 한 번의
+/// `attempt_timeout`까지 넘길 수 있다. 반대로 `interval`을 기다리는 동안 마감이
+/// 지나면 새 시도를 시작하지 않는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// 한 요청의 연결 수립에 쓰는 전체 예산.
@@ -141,13 +148,13 @@ pub struct ReqwestSiteTransport {
     site_origin: SiteOrigin,
     loopback_only: bool,
     retry: RetryPolicy,
-    /// `retry.attempt_timeout`을 `budget`보다 크지 않게 자른 실제 연결 제한.
-    attempt_timeout: Duration,
     session: RwLock<Option<ClearanceSession>>,
 }
 
 impl ReqwestSiteTransport {
-    /// 설정된 사이트 출처를 아는 전송을 만든다.
+    /// 설정된 사이트 출처를 아는 기본 전송을 만든다.
+    ///
+    /// 문서와 **Slide** 요청에 30초 읽기 제한과 기본 [`RetryPolicy`]를 쓴다.
     pub fn new(site_origin: SiteOrigin) -> Result<Self, TransportInitError> {
         Self::build(
             site_origin,
@@ -227,10 +234,9 @@ impl ReqwestSiteTransport {
                 "the connection attempt timeout must be greater than zero".to_string(),
             ));
         }
-        let attempt_timeout = retry.attempt_timeout.min(retry.budget);
         let mut builder = reqwest::Client::builder()
             .user_agent(APP_USER_AGENT)
-            .connect_timeout(attempt_timeout)
+            .connect_timeout(retry.attempt_timeout)
             .read_timeout(read_timeout)
             // 리다이렉트는 직접 따라가며 홉마다 출처를 다시 검사한다.
             .redirect(reqwest::redirect::Policy::none());
@@ -250,7 +256,6 @@ impl ReqwestSiteTransport {
             site_origin,
             loopback_only,
             retry,
-            attempt_timeout,
             session: RwLock::new(None),
         })
     }
@@ -453,8 +458,13 @@ impl ReqwestSiteTransport {
         }
     }
 
-    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 예산 안에서 순서대로 다시
+    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 마감 전까지 순서대로 다시
     /// 시도한다.
+    ///
+    /// 첫 시도는 즉시 시작한다. 재시도 가능한 연결 수립 실패 뒤 `deadline`이
+    /// 지났으면 포기하고, 아니면 `interval`만큼 쉰 뒤에도 아직 마감 전일 때 다음
+    /// 시도를 시작한다. 마지막 시도는 마감을 넘겨 끝날 수 있지만, 그 시도 자체의
+    /// 연결 제한은 `attempt_timeout` 그대로다.
     ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
     /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
@@ -466,28 +476,17 @@ impl ReqwestSiteTransport {
         session: Option<&ClearanceSession>,
     ) -> Result<reqwest::Response, TransportError> {
         let deadline = Instant::now() + self.retry.budget;
-        let mut attempts = 0usize;
         loop {
-            if attempts > 0 {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let needed = self.retry.interval.saturating_add(self.attempt_timeout);
-                if remaining < needed {
-                    return Err(TransportError::ConnectionResetExhausted);
-                }
-                if !self.retry.interval.is_zero() {
-                    tokio::time::sleep(self.retry.interval).await;
-                }
-                // 타이머 오차로 남은 시간이 조금 줄었을 수 있다. 한 번의 시도를
-                // 온전히 보낼 수 없으면 예산을 넘기지 않고 여기서 끝낸다.
-                if deadline.saturating_duration_since(Instant::now()) < self.attempt_timeout {
-                    return Err(TransportError::ConnectionResetExhausted);
-                }
-            }
-            attempts += 1;
             let request = self.build_request(url, kind, session)?;
             match request.send().await {
                 Ok(response) => return Ok(response),
                 Err(error) if is_retryable_connect_failure(&error) => {
+                    if Instant::now() >= deadline {
+                        return Err(TransportError::ConnectionResetExhausted);
+                    }
+                    if !self.retry.interval.is_zero() {
+                        tokio::time::sleep(self.retry.interval).await;
+                    }
                     if Instant::now() >= deadline {
                         return Err(TransportError::ConnectionResetExhausted);
                     }
