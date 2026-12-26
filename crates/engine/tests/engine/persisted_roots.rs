@@ -101,39 +101,60 @@ async fn rejects_damaged_persisted_job_download_roots_at_open() {
             requests_before,
             "a damaged persisted job root must be rejected before any work is scheduled"
         );
+
+        // 손상된 job root를 SQL로 고친 뒤 다시 열어 스냅샷으로 복구·완료를 확인한다.
+        {
+            let connection = Connection::open(harness.database_path()).expect("open database");
+            connection
+                .execute(
+                    "UPDATE jobs SET download_root = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        harness.default_download_root.to_string_lossy().into_owned(),
+                        job_id
+                    ],
+                )
+                .expect("repair the stored job download root");
+        }
+        harness.open().await;
+        let recovered = wait_for_terminal(harness.engine(), &job_id).await;
+        assert_eq!(
+            recovered.status,
+            JobStatus::Completed,
+            "{:?}",
+            recovered.error
+        );
+        let snapshot = harness.engine().snapshot();
+        assert_eq!(snapshot.jobs.len(), 1);
+        assert_eq!(snapshot.jobs[0].id, job_id);
+        assert_eq!(snapshot.jobs[0].article_id, article_id);
+        assert_eq!(snapshot.jobs[0].status, JobStatus::Completed);
+        assert_eq!(
+            snapshot.jobs[0].output_folder,
+            Some(harness.default_download_root.join(article_id.to_string()))
+        );
+        harness.close().await;
     }
 }
 
 #[tokio::test]
 async fn rejects_damaged_persisted_settings_download_roots_at_open() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.open().await;
-    let article_id = 9_720_010u64;
-    publish_one_slide(&harness, article_id);
-    let article_path = format!("/articles/{article_id}");
-    let gate = harness.site.hold_response(&article_path);
-    let submitted = harness
-        .engine()
-        .submit_text(&harness.site.url(&article_path))
-        .await
-        .expect("submit one Article");
-    let job_id = submitted.added[0].job_id.clone();
-    wait_for_site_request(&harness, &article_path).await;
-    harness.close().await;
-    gate.release();
+    for (index, bad_root) in ["relative-corrupt", ""].into_iter().enumerate() {
+        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        harness.open().await;
+        let article_id = 9_720_010 + index as u64;
+        publish_one_slide(&harness, article_id);
+        let article_path = format!("/articles/{article_id}");
+        let gate = harness.site.hold_response(&article_path);
+        let submitted = harness
+            .engine()
+            .submit_text(&harness.site.url(&article_path))
+            .await
+            .expect("submit one Article");
+        let job_id = submitted.added[0].job_id.clone();
+        wait_for_site_request(&harness, &article_path).await;
+        harness.close().await;
+        gate.release();
 
-    let status_before: String = {
-        let connection = Connection::open(harness.database_path()).expect("open database");
-        connection
-            .query_row(
-                "SELECT status FROM jobs WHERE id = ?1",
-                [job_id.as_str()],
-                |row| row.get(0),
-            )
-            .expect("read job status before open")
-    };
-    let requests_before = harness.site.request_paths().len();
-    for bad_root in ["relative-corrupt", ""] {
         {
             let connection = Connection::open(harness.database_path()).expect("open database");
             connection
@@ -144,6 +165,7 @@ async fn rejects_damaged_persisted_settings_download_roots_at_open() {
                 )
                 .expect("damage the stored Settings download root");
         }
+        let requests_before = harness.site.request_paths().len();
         let error = match harness.try_open().await {
             Ok(engine) => {
                 let _ = engine.settings();
@@ -157,22 +179,32 @@ async fn rejects_damaged_persisted_settings_download_roots_at_open() {
             requests_before,
             "a damaged Settings root must be rejected before any work is scheduled"
         );
-        let status_after: String = {
+
+        // 손상된 Settings root를 SQL로 고친 뒤 다시 열어 스냅샷으로 복구·완료를 확인한다.
+        {
             let connection = Connection::open(harness.database_path()).expect("open database");
             connection
-                .query_row(
-                    "SELECT status FROM jobs WHERE id = ?1",
-                    [job_id.as_str()],
-                    |row| row.get(0),
+                .execute(
+                    "UPDATE settings SET download_root = ?1 WHERE id = 1",
+                    [harness.default_download_root.to_string_lossy().into_owned()],
                 )
-                .expect("read job status after refused open")
-        };
+                .expect("repair the stored Settings download root");
+        }
+        harness.open().await;
+        let recovered = wait_for_terminal(harness.engine(), &job_id).await;
         assert_eq!(
-            status_after, status_before,
-            "Settings validation must reject before recovery mutates the job rows"
+            recovered.status,
+            JobStatus::Completed,
+            "{:?}",
+            recovered.error
         );
+        let snapshot = harness.engine().snapshot();
+        assert_eq!(snapshot.jobs.len(), 1);
+        assert_eq!(snapshot.jobs[0].id, job_id);
+        assert_eq!(snapshot.jobs[0].article_id, article_id);
+        assert_eq!(snapshot.jobs[0].status, JobStatus::Completed);
+        harness.close().await;
     }
-    harness.close().await;
 }
 
 #[tokio::test]

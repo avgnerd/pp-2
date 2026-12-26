@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -547,4 +549,116 @@ async fn cancelling_a_blocked_submission_still_starts_its_committed_jobs() {
         vec![first, second, third]
     );
     harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_panic() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let first = 9_710_040u64;
+    let second = 9_710_041u64;
+    for article_id in [first, second] {
+        publish_article(&harness, article_id, 1);
+    }
+    let engine = harness
+        .try_open()
+        .await
+        .expect("open the engine whose last handle will be dropped");
+    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold SQLite writer lock");
+    let input = format!(
+        "{} {}",
+        article_url(&harness, first),
+        article_url(&harness, second)
+    );
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(150), engine.submit_text(&input)).await;
+    assert!(
+        cancelled.is_err(),
+        "the two-Article submission must be waiting on the writer lock when its future is dropped"
+    );
+
+    // Drop 경로의 begin_shutdown은 lifecycle write를 기다리지 않는다. 그래서
+    // blocking closure 안의 spawn_job이 false를 정상적으로 돌려줄 수 있다.
+    // blocking thread의 debug_assert panic은 caller로 전파되지 않으므로,
+    // 이 테스트 동안만 panic hook으로 기록해 “panic 없음”을 확인한다.
+    let previous_hook = Arc::new(std::panic::take_hook());
+    let previous_hook_for_hook = Arc::clone(&previous_hook);
+    let debug_panic = Arc::new(AtomicBool::new(false));
+    let debug_panic_for_hook = Arc::clone(&debug_panic);
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        if message.is_some_and(|message| message.contains("holds the lifecycle read gate")) {
+            debug_panic_for_hook.store(true, Ordering::SeqCst);
+        }
+        previous_hook_for_hook(info);
+    }));
+
+    drop(engine);
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release SQLite writer lock");
+    drop(blocker);
+
+    // 취소한 제출의 blocking closure가 커밋을 마쳤는지 공개 DB 상태로
+    // 동기화한 뒤 재오픈한다. SQL assertion이 아니라 setup 관찰용이다.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let committed: i64 = {
+            let connection =
+                Connection::open(harness.database_path()).expect("open observer connection");
+            connection
+                .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+                .expect("count committed Download Jobs")
+        };
+        if committed == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the cancelled submission's commit, got {committed} rows"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    harness.open().await;
+    let final_snapshot = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_until_all_terminal(
+            harness.engine(),
+            2,
+            "jobs recovered after dropping the last handle",
+        ),
+    )
+    .await
+    .expect("committed jobs must be recovered and finish after the last handle is dropped");
+    harness.close().await;
+
+    let _ = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| previous_hook(info)));
+    assert!(
+        !debug_panic.load(Ordering::SeqCst),
+        "spawn_job returning false after Drop must be a normal stop, not a debug assertion"
+    );
+    assert!(
+        final_snapshot
+            .jobs
+            .iter()
+            .all(|job| job.status == JobStatus::Completed),
+        "{:?}",
+        final_snapshot.jobs
+    );
+    assert_eq!(
+        final_snapshot
+            .jobs
+            .iter()
+            .map(|job| job.article_id)
+            .collect::<Vec<_>>(),
+        vec![first, second]
+    );
 }

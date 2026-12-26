@@ -14,6 +14,7 @@ mod persisted_roots;
 mod persistence;
 mod proxy;
 mod responsiveness;
+mod runtime_handoff;
 mod serialization_contract;
 mod settings;
 mod submission_queue;

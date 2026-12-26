@@ -86,6 +86,11 @@ impl EngineConfig {
         if download_root.as_os_str().is_empty() {
             return Err(ConfigError("download root must not be empty".to_string()));
         }
+        if !download_root.is_absolute() {
+            return Err(ConfigError(
+                "download root must be an absolute path".to_string(),
+            ));
+        }
         Ok(Self {
             site_base_url,
             download_root,
@@ -142,9 +147,6 @@ struct Inner {
     /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
     /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
     lifecycle: Arc<tokio::sync::RwLock<()>>,
-    /// 호출자 future가 취소되어도 블로킹 closure 안에서 worker를 스폰할 수 있게
-    /// 엔진을 연 Tokio 런타임 핸들을 보관한다.
-    runtime: tokio::runtime::Handle,
     /// Tracks blocking database closures so shutdown can wait for work that
     /// was queued on the blocking pool but not yet started when a task was
     /// aborted.
@@ -296,7 +298,6 @@ impl DownloaderEngine {
             snapshot_tx,
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
-            runtime: tokio::runtime::Handle::current(),
             db_ops: ActiveDbOps::new(),
             handles: AtomicUsize::new(1),
             shutdown_requested: AtomicBool::new(false),
@@ -339,8 +340,15 @@ impl DownloaderEngine {
     /// untouched; a database failure leaves both the persisted and active
     /// setting untouched.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(shutting_down_error());
+        }
         let _lifecycle = self.inner.lifecycle.read().await;
-        if self.inner.shutting_down.load(Ordering::SeqCst) {
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
             return Err(shutting_down_error());
         }
         self.inner.update_settings(settings).await
@@ -368,6 +376,11 @@ impl DownloaderEngine {
     /// without changing state or publishing a snapshot. Must be called from
     /// within a Tokio runtime.
     pub async fn submit_text(&self, input: &str) -> Result<SubmissionResult, EngineError> {
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(shutting_down_error());
+        }
         let intake = extract_intake(input, self.inner.config.site_base_url());
         let mut occurrences = Vec::with_capacity(intake.articles.len());
         for &article_id in &intake.articles {
@@ -378,7 +391,9 @@ impl DownloaderEngine {
             occurrences.push((article_id, source_url));
         }
         let lifecycle = Arc::clone(&self.inner.lifecycle).read_owned().await;
-        if self.inner.shutting_down.load(Ordering::SeqCst) {
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
             return Err(shutting_down_error());
         }
         let inner = Arc::clone(&self.inner);
@@ -387,18 +402,27 @@ impl DownloaderEngine {
                 let _lifecycle = lifecycle;
                 let (result, claimed_ids) =
                     inner.add_submission_blocking(intake.listings, occurrences)?;
+                // Drop은 lifecycle write를 기다리지 않고 shutdown 상태를 먼저
+                // 세팅한다. 그래서 spawn_job이 false를 돌려줄 수 있으며, 이때
+                // 커밋된 작업은 다음 open의 복구가 이어받는다.
                 for job_id in claimed_ids {
-                    let spawned = inner.spawn_job(job_id);
-                    debug_assert!(spawned, "submission holds the lifecycle read gate");
+                    if !inner.spawn_job(job_id) {
+                        break;
+                    }
                 }
                 Ok(result)
             })
             .await
     }
 
-    /// Stop background Download Job workers and wait for database work they
-    /// already started to finish. Dropping the last engine handle aborts the
-    /// workers without waiting.
+    /// 백그라운드 Download Job worker를 멈추고 이미 시작한 데이터베이스 작업이
+    /// 끝날 때까지 기다린다. 마지막 engine handle을 떨구면 기다리지 않고 worker만
+    /// 중단한다.
+    ///
+    /// 한 번 시작한 shutdown은 되돌릴 수 없다. `shutdown_requested`가 설정되는
+    /// 즉시 새 제출과 Settings 변경은 기존의 shutting-down 오류로 거부된다.
+    /// 이 future가 완료되기 전에 호출자가 취소(drop)해도 그 요청은 남으므로
+    /// 엔진이 계속 새 작업을 받게 할 수는 없다.
     pub async fn shutdown(&self) {
         // Stop scheduler-driven claims and launches as soon as a running
         // job-ending or recovery pass can observe the request. In-flight
@@ -707,8 +731,9 @@ impl Inner {
                     {
                         break;
                     }
-                    let spawned = inner.spawn_job(job_id);
-                    debug_assert!(spawned, "finishing holds the lifecycle read gate");
+                    if !inner.spawn_job(job_id) {
+                        break;
+                    }
                 }
                 Ok(())
             })
@@ -962,7 +987,7 @@ impl Inner {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let handle = self.runtime.spawn(run_job(Arc::clone(self), job_id));
+        let handle = tokio::runtime::Handle::current().spawn(run_job(Arc::clone(self), job_id));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
         true
@@ -978,7 +1003,8 @@ impl Inner {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let handle = self.runtime.spawn(start_recovered_jobs(Arc::clone(self)));
+        let handle =
+            tokio::runtime::Handle::current().spawn(start_recovered_jobs(Arc::clone(self)));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
         true
@@ -1054,8 +1080,9 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
                 {
                     break;
                 }
-                let spawned = inner.spawn_job(job_id);
-                debug_assert!(spawned, "recovery holds the lifecycle read gate");
+                if !inner.spawn_job(job_id) {
+                    break;
+                }
             }
             Ok(())
         })

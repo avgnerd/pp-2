@@ -47,6 +47,15 @@ fn local_admin_share_temp_dir() -> Option<PathBuf> {
     Some(PathBuf::from(format!(r"\\localhost\{drive}$\{rest}")))
 }
 
+/// 네트워크 경로를 만들 수 없으면 개발 환경에서는 skip하되, CI에서는 DELETE
+/// journal mode 검증을 생략하지 않도록 명확한 메시지로 실패한다.
+fn skip_or_fail_network_test(reason: &str) {
+    if std::env::var_os("CI").is_some() {
+        panic!("network journal-mode test requires a reachable local administrative share in CI: {reason}");
+    }
+    eprintln!("SKIP: network journal-mode test skipped: {reason}");
+}
+
 #[tokio::test]
 async fn opening_the_engine_on_a_local_path_uses_wal_journal_mode() {
     let temp = tempfile::tempdir().expect("create local temp root");
@@ -65,9 +74,7 @@ async fn opening_the_engine_on_a_local_path_uses_wal_journal_mode() {
 #[tokio::test]
 async fn opening_the_engine_on_a_reachable_network_path_uses_delete_journal_mode() {
     let Some(share_temp) = local_admin_share_temp_dir() else {
-        eprintln!(
-            "SKIP: network journal-mode test skipped: temp directory is not on a local drive letter"
-        );
+        skip_or_fail_network_test("temp directory is not on a local drive letter");
         return;
     };
     let temp = match tempfile::Builder::new()
@@ -76,10 +83,10 @@ async fn opening_the_engine_on_a_reachable_network_path_uses_delete_journal_mode
     {
         Ok(temp) => temp,
         Err(error) => {
-            eprintln!(
-                "SKIP: network journal-mode test skipped: could not create a directory under {} ({error})",
+            skip_or_fail_network_test(&format!(
+                "could not create a directory under {} ({error})",
                 share_temp.display()
-            );
+            ));
             return;
         }
     };

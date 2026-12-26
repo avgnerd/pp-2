@@ -1,4 +1,5 @@
 use std::fs;
+use std::future::Future;
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -776,5 +777,119 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
         harness.engine().snapshot().jobs.is_empty(),
         "the rejected submission must not leave a persisted Download Job"
     );
+    harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let blocked_article = 9_300_060u64;
+    let rejected_article = 9_300_061u64;
+    publish_one_slide(
+        &harness,
+        blocked_article,
+        "Blocked Submission Before Cancelled Shutdown",
+    );
+    publish_one_slide(
+        &harness,
+        rejected_article,
+        "Rejected After Cancelled Shutdown",
+    );
+    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold SQLite writer lock");
+    let engine = harness.engine().clone();
+    let blocked_url = harness.site.url(&format!("/articles/{blocked_article}"));
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(150), engine.submit_text(&blocked_url)).await;
+    assert!(
+        cancelled.is_err(),
+        "the first submission must still be waiting on the writer lock when its future is dropped; its blocking closure holds the lifecycle read guard"
+    );
+
+    // shutdown을 한 번 poll하면 shutdown_requested만 설정되고, 위 제출의
+    // lifecycle read를 기다리느라 아직 완료되지 않는다. 이 중간 상태에서도
+    // 새 제출과 Settings 변경은 즉시 거부되어야 한다.
+    let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_engine = engine.clone();
+    let shutdown_task = tokio::spawn(async move {
+        let shutdown = shutdown_engine.shutdown();
+        tokio::pin!(shutdown);
+        let mut signal_once = Some(shutdown_started_tx);
+        std::future::poll_fn(|cx| {
+            let state = shutdown.as_mut().poll(cx);
+            if let Some(tx) = signal_once.take() {
+                let _ = tx.send(());
+            }
+            state
+        })
+        .await;
+    });
+    shutdown_started_rx
+        .await
+        .expect("shutdown future should have been polled once");
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown must wait for the blocked submission's lifecycle read guard"
+    );
+
+    let rejected_url = harness.site.url(&format!("/articles/{rejected_article}"));
+    let submission_error =
+        tokio::time::timeout(Duration::from_secs(2), engine.submit_text(&rejected_url))
+            .await
+            .expect("submit_text must reject as soon as shutdown_requested is set")
+            .expect_err("submit_text must reject after shutdown is requested");
+    assert_eq!(submission_error.code, ErrorCode::InternalError);
+    assert!(
+        submission_error
+            .message
+            .to_lowercase()
+            .contains("shutting down"),
+        "{}",
+        submission_error.message
+    );
+
+    let rejected_root = harness
+        .default_download_root
+        .parent()
+        .expect("download root under temp")
+        .join("rejected-settings-root");
+    let settings_error = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.update_settings(Settings {
+            download_root: rejected_root.clone(),
+        }),
+    )
+    .await
+    .expect("update_settings must reject as soon as shutdown_requested is set")
+    .expect_err("update_settings must reject after shutdown is requested");
+    assert_eq!(settings_error.code, ErrorCode::InternalError);
+    assert!(
+        settings_error
+            .message
+            .to_lowercase()
+            .contains("shutting down"),
+        "{}",
+        settings_error.message
+    );
+    assert_eq!(
+        engine.settings().download_root,
+        harness.default_download_root
+    );
+    assert!(
+        !rejected_root.exists(),
+        "a rejected Settings update must not run the folder probe"
+    );
+
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release SQLite writer lock");
+    drop(blocker);
+    tokio::time::timeout(Duration::from_secs(10), shutdown_task)
+        .await
+        .expect("shutdown timed out")
+        .expect("join shutdown");
     harness.close().await;
 }
