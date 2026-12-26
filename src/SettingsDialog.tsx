@@ -92,7 +92,7 @@ export function SettingsDialog({
             </svg>
           </button>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4 [scrollbar-gutter:stable]">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
           {phase === 'loading' ? (
             <p aria-busy="true" className="py-6 text-center text-muted">
               {text['settings.loading']}
