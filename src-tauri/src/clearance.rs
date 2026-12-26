@@ -1459,4 +1459,91 @@ mod tests {
             "늦은 통과 결과(new)는 세션을 바꾸지 않았다"
         );
     }
+
+    #[tokio::test]
+    async fn a_chained_check_does_not_install_the_first_success_before_the_recorded_url_passes() {
+        let server = start_cancellation_server().await;
+        let coordinator = cancellation_coordinator(&server.origin);
+        let challenge_url = server.origin.join("articles/42").expect("challenge URL");
+        let observation = ObservedSession::from_cookies(
+            &[("cf_clearance".to_string(), "old".to_string())],
+            CANCELLATION_UA,
+        )
+        .expect("observation");
+
+        let (first_id, session) = {
+            let mut runtime = coordinator.lock_runtime();
+            let plan = match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            };
+            let _ = runtime.machine.window_opened(plan);
+            let outcome = runtime.machine.page_load_observed(observation);
+            let (check_id, session, verify_url) = match outcome.instruction {
+                Some(Instruction::StartCheck {
+                    check_id,
+                    session,
+                    verify_url,
+                }) => (check_id, session, verify_url),
+                other => panic!("expected StartCheck, got {other:?}"),
+            };
+            assert_eq!(verify_url, server.origin);
+            let before = runtime.machine.status();
+            assert_eq!(
+                runtime.machine.challenge_received(challenge_url.clone()),
+                before
+            );
+            assert_eq!(before.state, ClearanceState::Checking);
+            (check_id, session)
+        };
+
+        // 앞 확인은 성공하지만 기록한 URL이 달라 이어서 확인한다. 첫 성공으로는
+        // 세션을 설치하지 않으므로 그 사이 다운로드 요청에는 쿠키가 없다.
+        {
+            let mut runtime = coordinator.lock_runtime();
+            coordinator.launch_check(&mut runtime, first_id, session, server.origin.clone());
+        }
+        wait_for_event(&server.probe, "answered", "old").await;
+        assert_eq!(coordinator.status().state, ClearanceState::Checking);
+        let document = coordinator
+            .transport
+            .fetch(SiteRequest::document(
+                server.origin.join("doc").expect("doc URL"),
+            ))
+            .await
+            .expect("document fetch before the chained check passes");
+        assert_eq!(document.bytes, b"ok");
+        assert_eq!(
+            server.probe.count("started", "other"),
+            1,
+            "이어지는 확인 전에는 세션이 설치되지 않는다: {:?}",
+            server.probe.snapshot()
+        );
+
+        // 이어지는 확인이 성공하면 그때 세션을 설치하고 ready가 된다.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while coordinator.status().state != ClearanceState::Ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the chained check must finish: {:?}",
+                server.probe.snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let after = coordinator
+            .transport
+            .fetch(SiteRequest::document(
+                server.origin.join("doc").expect("doc URL"),
+            ))
+            .await
+            .expect("document fetch after the chained check passes");
+        assert_eq!(after.bytes, b"ok");
+        assert_eq!(
+            server.probe.count("started", "old"),
+            3,
+            "이어지는 확인 성공 뒤 다운로드 요청은 세션을 쓴다: {:?}",
+            server.probe.snapshot()
+        );
+        assert_eq!(server.probe.count("started", "other"), 1);
+    }
 }
