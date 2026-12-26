@@ -9,6 +9,7 @@ mod clearance;
 mod config;
 mod download_job;
 mod durable_queue;
+mod flight;
 mod history;
 mod journal_mode;
 mod persisted_roots;

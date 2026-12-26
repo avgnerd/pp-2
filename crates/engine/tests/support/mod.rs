@@ -145,10 +145,12 @@ fn viewer_payload(article_id: u64, slide_urls: &[String]) -> String {
         .join(",");
     let text =
         format!("{{\"articleId\":\"{article_id}\",\"slides\":[{slides}],\"startingPage\":0}}");
-    format!("15:T{:x},{text}", text.len())
+    // 실제 viewer 처럼 Article JSON 은 LF 로 끝나는 모델 행에 둔다.
+    // T 행은 언제나 글자이므로 Article 을 그 안에 넣지 않는다.
+    format!("15:{text}\n")
 }
 
-/// A synthetic, single-text-chunk Next.js Flight viewer document.
+/// A synthetic Next.js Flight viewer document carrying the given model row(s).
 pub fn viewer_html_with_payload(payload: &str) -> String {
     let script_payload = serde_json::to_string(payload).expect("JSON string");
     format!(
@@ -165,34 +167,6 @@ pub fn viewer_html_with_payload(payload: &str) -> String {
 
 pub fn viewer_html_for(article_id: u64, slide_urls: &[String]) -> String {
     viewer_html_with_payload(&viewer_payload(article_id, slide_urls))
-}
-
-#[test]
-fn viewer_fixture_declares_the_flight_text_utf8_byte_length_in_hex() {
-    let mut article = TestArticle::new(9_000_001);
-    article.slide_urls = vec!["http://127.0.0.1:48777/cdn/9000001/1.webp".to_string()];
-    let html = article.viewer_html();
-    let marker = "self.__next_f.push([1,";
-    let start = html.find(marker).expect("Flight text push") + marker.len();
-    let rest = &html[start..];
-    let end = rest.find("])</script>").expect("end of Flight text push");
-    let payload: String =
-        serde_json::from_str(&rest[..end]).expect("JSON-encoded Flight payload string");
-    let (declared_hex, text) = payload
-        .strip_prefix("15:T")
-        .expect("Flight text row")
-        .split_once(',')
-        .expect("T-row length separator");
-    let declared = u64::from_str_radix(declared_hex, 16).expect("hex UTF-8 byte length");
-    assert_eq!(
-        declared,
-        text.len() as u64,
-        "the rendered viewer fixture's declared T-row length must match its UTF-8 byte length"
-    );
-    assert!(
-        text.contains("\"slides\""),
-        "the extracted T-row text should be the viewer payload: {text}"
-    );
 }
 
 #[derive(Clone)]

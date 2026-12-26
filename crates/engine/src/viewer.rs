@@ -1,265 +1,317 @@
-//! Simple viewer Flight parser for the walking skeleton.
+//! viewer 문서의 Next.js Flight 스트림에서 요청한 **Article** 의
+//! **Slide Sequence** 를 읽는다.
 //!
-//! It extracts inline `self.__next_f.push(...)` text chunks in DOM order,
-//! concatenates them, and locates the requested **Article**'s
-//! `{"articleId":"<id>","slides":[{"src":"..."}]}` object. The full staged
-//! Flight decoder (reference resolution, T-row boundaries, ambiguity rules)
-//! belongs to a later ticket; this parser fails explicitly when the
-//! **Slide Sequence** cannot be found.
+//! 단계는 네 가지다.
+//!
+//! 1. 문서 순서대로 `<script>` 를 보고, 공백을 뺀 시작이 Next.js Flight push
+//!    문법인 스크립트만 읽는다. 그 문법은
+//!    `self.__next_f.push(<JSON>)` 또는
+//!    `(self.__next_f=self.__next_f||[]).push(<JSON>)` 를 `;` 로 이은 것이고,
+//!    마지막 호출 뒤에는 공백과 선택적 `;` 하나가 붙을 수 있다.
+//!    다른 스크립트는 `__next_f` 라는 글이 들어 있어도 무시한다. 인자 하나는
+//!    `serde_json` 스트림 역직렬화로 값 하나를 읽고 그 바로 뒤의 `)` 를
+//!    확인한다. Flight 스크립트로 시작했는데 나머지가 이 문법에 맞지 않으면
+//!    조용히 버리지 않고 `SiteLayoutError` 로 끝낸다.
+//! 2. 봉투 `1`(텍스트)은 UTF-8 바이트로, `3`(base64)은 원시 바이트로 **하나의
+//!    버퍼**에 이어 붙인다. `0`(시작)과 `2`(폼 상태)는 본문이 아니다.
+//! 3. 버퍼를 React 행 상태 기계로 나누고 참조를 푼다. 자세한 기준 버전은
+//!    [`flight`] 모듈이 설명한다.
+//! 4. `articleId` 가 요청한 값인 객체의 `slides` 를 찾아 절대 `http(s)` URL 로
+//!    검증한다. 같은 객체를 가리키는 참조가 여러 개여도 한 번만 세고, 서로
+//!    다른 객체가 둘 이상이면 모호하다.
+//!
+//! 봉투 형식은 Next.js canary `d026d93fbaab6b54ac344f7a87219233194f5bd7`
+//! (`v16.6.0-canary.36`)의 `packages/next/src/server/app-render/use-flight-response.tsx`
+//! 에서 확인했다. 그 파일의 `FlightSegment` 는 `0..=3` 네 종류만 정의한다.
+//! 모르는 종류(4 이상 등)는 조용히 건너뛰지 않고 `SiteLayoutError` 로 거절한다.
+//! 그런 봉투가 앞으로 본문 조각을 나를 수도 있는데, 모르는 조각을 버리고
+//! 성공하면 **Slide Sequence** 의 일부만 읽고 성공으로 끝나는 결과가 되기
+//! 때문이다. 알려진 봉투의 payload 형식이 틀리거나 base64 가 깨져도 같은
+//! 이유로 실패한다.
+//!
+//! React 행 프레이밍 기준은 `ReactFlightClient.js` v19.3.1 (commit
+//! `61aa00df822d0eb76d0362eb8b6fdd3527693efe`)이다. `T` 행 길이는 문자 수가
+//! 아니라 UTF-8 바이트 수이며, `T`·바이너리 태그 행 뒤에는 줄바꿈이 없다.
+//! `T` 행은 언제나 UTF-8 글자이며 JSON 모델로 재해석하지 않는다.
 
+mod flight;
+
+use base64::Engine as _;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use url::Url;
 
 use crate::error::SiteLayoutError;
 
+const DIRECT_PUSH_PREFIX: &str = "self.__next_f.push(";
+const BOOTSTRAP_PUSH_PREFIX: &str = "(self.__next_f=self.__next_f||[]).push(";
+
+fn layout_error(detail: impl Into<String>) -> SiteLayoutError {
+    SiteLayoutError::new(format!(
+        "The Slide Sequence could not be decoded from the viewer Flight payload: {}",
+        detail.into()
+    ))
+}
+
 pub(crate) fn parse_slide_sequence(
     html: &str,
     article_id: u64,
 ) -> Result<Vec<Url>, SiteLayoutError> {
+    let payload = extract_flight_payload(html)?;
+    decode_flight_payload(payload.as_deref(), article_id)
+}
+
+/// viewer 문서의 Flight 본문 바이트를 문서 순서대로 한 버퍼에 모은다.
+///
+/// 본문 봉투(`1`·`3`)가 하나도 없으면 `None`, 하나 이상 있으면 `Some` 이다.
+/// 본문 봉투가 빈 문자열이어도 `Some(Vec::new())` 로 남겨, 본문 봉투 자체가
+/// 없던 문서와 빈 본문을 구분한다.
+fn extract_flight_payload(html: &str) -> Result<Option<Vec<u8>>, SiteLayoutError> {
     let document = Html::parse_document(html);
     let script_selector = Selector::parse("script").expect("static script selector");
-    let mut flight_text = String::new();
-    let mut saw_next_f = false;
-
+    let mut payload = None;
     for script in document.select(&script_selector) {
         let source = script.text().collect::<String>();
-        if !source.contains("__next_f") {
-            continue;
-        }
-        saw_next_f = true;
-        for argument in top_level_push_arguments(&source)? {
-            let parsed: Value = serde_json::from_str(&argument).map_err(|error| {
-                SiteLayoutError::new(format!(
-                    "Could not decode a Next.js Flight push call: {error}"
-                ))
-            })?;
-            let Some(items) = parsed.as_array() else {
-                continue;
-            };
-            if items.first().and_then(Value::as_u64) != Some(1) {
-                continue;
-            }
-            let payload = items.get(1).and_then(Value::as_str).ok_or_else(|| {
-                SiteLayoutError::new("A Next.js Flight text chunk did not carry a string payload")
-            })?;
-            flight_text.push_str(payload);
+        for value in flight_push_values(&source)? {
+            append_push_payload(value, &mut payload)?;
         }
     }
-
-    if !saw_next_f || flight_text.is_empty() {
-        return Err(SiteLayoutError::new(
-            "Viewer document did not contain a Flight payload, so the Slide Sequence could not be found"
-        ));
-    }
-
-    find_slide_sequence(&flight_text, article_id)
+    Ok(payload)
 }
 
-/// Returns the arguments of `.push(...)` calls that appear at the top level of
-/// a script (string literals are skipped).
-fn top_level_push_arguments(source: &str) -> Result<Vec<String>, SiteLayoutError> {
-    const NEEDLE: &[u8] = b".push(";
-    let bytes = source.as_bytes();
-    let mut arguments = Vec::new();
-    let mut index = 0usize;
-    let mut quote: Option<u8> = None;
-
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(active) = quote {
-            if byte == b'\\' {
-                index += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        if matches!(byte, b'"' | b'\'' | b'`') {
-            quote = Some(byte);
-            index += 1;
-            continue;
-        }
-        if bytes[index..].starts_with(NEEDLE) {
-            let argument_start = index + NEEDLE.len();
-            let argument_end = find_matching_paren(bytes, argument_start)
-                .ok_or_else(|| SiteLayoutError::new("Unterminated Next.js Flight push call"))?;
-            arguments.push(source[argument_start..argument_end].to_string());
-            index = argument_end + 1;
-            continue;
-        }
-        index += 1;
+/// Next.js 가 만든 Flight 스크립트 하나에서 push 인자 JSON 값들을 읽는다.
+///
+/// 공백을 뺀 시작이 직접 push 또는 bootstrap push 형태가 아니면 Flight
+/// 스크립트가 아니므로 빈 목록을 돌려준다. Flight 스크립트로 시작했으면 끝까지
+/// 같은 문법이어야 하며, 어긋나면 형식 오류다. 인자는 `serde_json` 스트림
+/// 역직렬화로 값 하나만 읽고 그 위치에서 `)` 를 확인하므로 괄호를 직접 세지
+/// 않는다. 호출 사이는 `;` 로 잇고 마지막 호출 뒤에는 공백과 선택적 `;`
+/// 하나를 허용한다. `;` 뒤에 다른 글이 오면 형식 오류다.
+fn flight_push_values(source: &str) -> Result<Vec<Value>, SiteLayoutError> {
+    let mut remaining = source.trim();
+    if !remaining.starts_with(DIRECT_PUSH_PREFIX) && !remaining.starts_with(BOOTSTRAP_PUSH_PREFIX) {
+        return Ok(Vec::new());
     }
 
-    Ok(arguments)
-}
+    let mut values = Vec::new();
+    loop {
+        let prefix = if remaining.starts_with(BOOTSTRAP_PUSH_PREFIX) {
+            BOOTSTRAP_PUSH_PREFIX
+        } else if remaining.starts_with(DIRECT_PUSH_PREFIX) {
+            DIRECT_PUSH_PREFIX
+        } else {
+            return Err(layout_error(format!(
+                "expected another Next.js Flight push call, found {:?}",
+                remaining.chars().take(40).collect::<String>()
+            )));
+        };
+        let after_open = &remaining[prefix.len()..];
+        let mut stream = serde_json::Deserializer::from_str(after_open).into_iter::<Value>();
+        let Some(result) = stream.next() else {
+            return Err(layout_error(
+                "a Next.js Flight push call did not contain a JSON argument",
+            ));
+        };
+        let value = result.map_err(|error| {
+            layout_error(format!(
+                "a Next.js Flight push argument was not valid JSON: {error}"
+            ))
+        })?;
+        let consumed = stream.byte_offset();
+        let after_value = after_open[consumed..].trim_start();
+        let Some(after_close) = after_value.strip_prefix(')') else {
+            return Err(layout_error(
+                "a Next.js Flight push JSON argument was not followed by ')'",
+            ));
+        };
+        values.push(value);
 
-fn find_matching_paren(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut quote: Option<u8> = None;
-    let mut index = start;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(active) = quote {
-            if byte == b'\\' {
-                index += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            index += 1;
-            continue;
+        let after_call = after_close.trim_start();
+        if after_call.is_empty() {
+            break;
         }
-        match byte {
-            b'"' | b'\'' | b'`' => quote = Some(byte),
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-fn find_slide_sequence(flight_text: &str, article_id: u64) -> Result<Vec<Url>, SiteLayoutError> {
-    const KEY: &str = "\"articleId\"";
-    let requested_id = article_id.to_string();
-    let mut candidates: Vec<(usize, serde_json::Map<String, Value>)> = Vec::new();
-    let mut search_from = 0usize;
-
-    while let Some(offset) = flight_text[search_from..].find(KEY) {
-        let key_start = search_from + offset;
-        search_from = key_start + KEY.len();
-        if is_escaped(flight_text, key_start) {
-            continue;
-        }
-
-        let bytes = flight_text.as_bytes();
-        let mut cursor = key_start + KEY.len();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() || bytes[cursor] != b':' {
-            continue;
-        }
-        cursor += 1;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        let value = next_json_value(flight_text, cursor);
-        if !matches!(value, Some(Value::String(ref value)) if *value == requested_id) {
-            continue;
-        }
-
-        for start in brace_candidates_before(flight_text, key_start) {
-            let Some(object) = parse_object_at(flight_text, start) else {
-                continue;
-            };
-            if object.get("articleId").and_then(Value::as_str) != Some(requested_id.as_str()) {
-                continue;
-            }
-            if !candidates.iter().any(|(existing, _)| *existing == start) {
-                candidates.push((start, object));
-            }
+        let Some(after_separator) = after_call.strip_prefix(';') else {
+            return Err(layout_error(
+                "a Next.js Flight script had a tail outside the push grammar",
+            ));
+        };
+        remaining = after_separator.trim_start();
+        if remaining.is_empty() {
             break;
         }
     }
+    Ok(values)
+}
 
-    let Some((_, candidate)) = candidates.first() else {
-        return Err(SiteLayoutError::new(format!(
-            "The Slide Sequence for Article {article_id} was not found in the viewer Flight payload"
-        )));
+/// 하나의 Next.js Flight push 인자 값을 해석해 본문 바이트를 `payload` 에
+/// 바로 이어 붙인다.
+///
+/// `0`·`2` 는 본문이 아니므로 `payload` 를 건드리지 않는다. `1` 은 텍스트를
+/// UTF-8 바이트로, `3` 은 base64 를 디코딩한 원시 바이트로 붙인다.
+fn append_push_payload(value: Value, payload: &mut Option<Vec<u8>>) -> Result<(), SiteLayoutError> {
+    let Some(items) = value.as_array() else {
+        return Err(layout_error(
+            "a Next.js Flight push argument was not an array",
+        ));
     };
-    if candidates.len() > 1 {
-        return Err(SiteLayoutError::new(format!(
-            "The viewer Flight payload contains more than one Slide Sequence for Article {article_id}"
-        )));
+    let Some(kind) = items.first().and_then(Value::as_u64) else {
+        return Err(layout_error(
+            "a Next.js Flight push argument did not start with an integer envelope kind",
+        ));
+    };
+    match kind {
+        0 | 2 => Ok(()),
+        1 => {
+            let Some(text) = items.get(1).and_then(Value::as_str) else {
+                return Err(layout_error(
+                    "a Next.js Flight text envelope did not carry a string payload",
+                ));
+            };
+            payload
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        3 => {
+            let Some(encoded) = items.get(1).and_then(Value::as_str) else {
+                return Err(layout_error(
+                    "a Next.js Flight binary envelope did not carry a base64 string payload",
+                ));
+            };
+            let buffer = payload.get_or_insert_with(Vec::new);
+            base64::engine::general_purpose::STANDARD
+                .decode_vec(encoded, buffer)
+                .map_err(|error| {
+                    layout_error(format!(
+                        "a Next.js Flight binary envelope was not valid base64: {error}"
+                    ))
+                })
+        }
+        other => Err(layout_error(format!(
+            "unknown Next.js Flight envelope kind {other}; refusing to skip a chunk that might carry part of the Slide Sequence"
+        ))),
     }
+}
 
-    let slides_value = candidate.get("slides").ok_or_else(|| {
-        SiteLayoutError::new(format!(
-            "The Slide Sequence for Article {article_id} has no \"slides\" array"
-        ))
-    })?;
-    let slides = slides_value.as_array().ok_or_else(|| {
-        SiteLayoutError::new(format!(
-            "The Slide Sequence for Article {article_id} has a non-array \"slides\" value"
-        ))
-    })?;
-    if slides.is_empty() {
-        return Err(SiteLayoutError::new(format!(
-            "The Slide Sequence for Article {article_id} is empty"
-        )));
+fn decode_flight_payload(
+    payload: Option<&[u8]>,
+    article_id: u64,
+) -> Result<Vec<Url>, SiteLayoutError> {
+    let Some(buffer) = payload else {
+        return Err(SiteLayoutError::new(
+            "Viewer document did not contain a Flight payload, so the Slide Sequence could not be found",
+        ));
+    };
+    if buffer.is_empty() {
+        return Err(SiteLayoutError::new(
+            "The viewer Flight payload was empty, so the Slide Sequence could not be found",
+        ));
     }
+    let sources = flight::decode_slide_sources(buffer, article_id)?;
+    slide_urls_from_sources(&sources, article_id)
+}
 
-    let mut urls = Vec::with_capacity(slides.len());
-    for (index, slide) in slides.iter().enumerate() {
+fn slide_urls_from_sources(
+    sources: &[String],
+    article_id: u64,
+) -> Result<Vec<Url>, SiteLayoutError> {
+    let mut urls = Vec::with_capacity(sources.len());
+    for (index, src) in sources.iter().enumerate() {
         let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        let src = slide.get("src").and_then(Value::as_str).ok_or_else(|| {
+        let url = Url::parse(src).map_err(|error| {
             SiteLayoutError::for_slide(
                 position,
                 format!(
-                "Slide Sequence entry {position} for Article {article_id} has no string \"src\""
-            ),
+                    "Slide Sequence entry {position} for Article {article_id} is not an absolute URL ({src:?}): {error}"
+                ),
             )
         })?;
-        let url = Url::parse(src).map_err(|error| {
-            SiteLayoutError::for_slide(position, format!(
-                "Slide Sequence entry {position} for Article {article_id} is not an absolute URL ({src:?}): {error}"
-            ))
-        })?;
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(SiteLayoutError::for_slide(position, format!(
-                "Slide Sequence entry {position} for Article {article_id} uses an unsupported URL scheme: {src:?}"
-            )));
+            return Err(SiteLayoutError::for_slide(
+                position,
+                format!(
+                    "Slide Sequence entry {position} for Article {article_id} uses an unsupported URL scheme: {src:?}"
+                ),
+            ));
         }
         urls.push(url);
     }
     Ok(urls)
 }
 
-fn is_escaped(text: &str, index: usize) -> bool {
-    text.as_bytes()[..index]
-        .iter()
-        .rev()
-        .take_while(|byte| **byte == b'\\')
-        .count()
-        % 2
-        == 1
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn next_json_value(text: &str, start: usize) -> Option<Value> {
-    let mut stream = serde_json::Deserializer::from_str(text.get(start..)?).into_iter::<Value>();
-    stream.next()?.ok()
-}
+    const FIXTURE: &str = include_str!("../../../fixtures/hentaipaw/viewer.html");
+    const FIXTURE_ARTICLE_ID: u64 = 9_000_001;
+    const FIXTURE_SLIDES: [&str; 7] = [
+        "https://cdn.imagedeliveries.com/9000001/a74a9fe051a5531d93fb5e9c44f0592466ea88cc/1.webp",
+        "https://cdn.imagedeliveries.com/9000001/0da474d6ab1adda2fffa629db0b933475a41d8e3/2.webp",
+        "https://cdn.imagedeliveries.com/9000001/4e02f0e25b7a0636f89fda3077feb90fdfa191a4/3.webp",
+        "https://cdn.imagedeliveries.com/9000001/15c1501264347fbc446c07d6fdc70ba5e528e558/4.webp",
+        "https://cdn.imagedeliveries.com/9000001/f104c7d2f6344f17c5df40c3511de5b332a5baee/5.webp",
+        "https://cdn.imagedeliveries.com/9000001/7f7d5b9825360b13377b7f7be183e1d3f9b141f3/6.webp",
+        "https://cdn.imagedeliveries.com/9000001/5607a0d63a6a194296dea02735f0c353856a3207/7.webp",
+    ];
 
-fn parse_object_at(text: &str, start: usize) -> Option<serde_json::Map<String, Value>> {
-    let mut stream = serde_json::Deserializer::from_str(text.get(start..)?).into_iter::<Value>();
-    match stream.next()? {
-        Ok(Value::Object(object)) => Some(object),
-        _ => None,
+    fn fixture_urls() -> Vec<Url> {
+        FIXTURE_SLIDES
+            .iter()
+            .map(|url| Url::parse(url).expect("fixture Slide URL"))
+            .collect()
     }
-}
 
-fn brace_candidates_before(text: &str, key_start: usize) -> Vec<usize> {
-    let bytes = text.as_bytes();
-    let lower = key_start.saturating_sub(4096);
-    let mut candidates = Vec::new();
-    let mut index = key_start;
-    while index > lower {
-        index -= 1;
-        if bytes[index] == b'{' {
-            candidates.push(index);
+    #[test]
+    fn splits_the_sanitized_fixture_at_every_byte_position() {
+        let buffer = extract_flight_payload(FIXTURE)
+            .expect("fixture Flight payload")
+            .expect("fixture should contain a Flight body");
+        assert_eq!(buffer.len(), 18_155, "fixture Flight buffer size");
+        let expected = fixture_urls();
+
+        for split in 0..=buffer.len() {
+            let mut reassembled = Vec::with_capacity(buffer.len());
+            reassembled.extend_from_slice(&buffer[..split]);
+            reassembled.extend_from_slice(&buffer[split..]);
+            let actual = decode_flight_payload(Some(&reassembled), FIXTURE_ARTICLE_ID)
+                .unwrap_or_else(|error| panic!("split at byte {split} failed: {error:?}"));
+            assert_eq!(actual, expected, "split at byte {split}");
         }
     }
-    candidates
+
+    #[test]
+    fn keeps_no_payload_and_empty_payload_errors_distinct() {
+        let no_flight = parse_slide_sequence("<html><body>nothing</body></html>", 1)
+            .expect_err("no Flight script")
+            .message;
+        assert!(
+            no_flight.contains("did not contain a Flight payload"),
+            "{no_flight}"
+        );
+
+        let bootstrap_only = parse_slide_sequence(
+            r#"<script>(self.__next_f=self.__next_f||[]).push([0])</script>"#,
+            1,
+        )
+        .expect_err("bootstrap only")
+        .message;
+        assert!(
+            bootstrap_only.contains("did not contain a Flight payload"),
+            "{bootstrap_only}"
+        );
+
+        for body in [
+            r#"self.__next_f.push([1,""])"#,
+            r#"self.__next_f.push([3,""])"#,
+        ] {
+            let empty_payload = parse_slide_sequence(&format!("<script>{body}</script>"), 1)
+                .expect_err("empty Flight payload")
+                .message;
+            assert!(
+                empty_payload.contains("Flight payload was empty"),
+                "{empty_payload}"
+            );
+        }
+    }
 }
