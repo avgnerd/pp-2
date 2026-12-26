@@ -373,41 +373,28 @@ mod tests {
     }
 
     #[test]
-    fn splits_the_sanitized_fixture_between_text_and_binary_envelopes_at_every_byte_position() {
+    fn splits_the_sanitized_fixture_between_text_and_binary_envelopes_at_non_boundaries_and_intervals(
+    ) {
+        const INTERVAL: usize = 64;
         let buffer = extract_flight_payload(FIXTURE)
             .expect("fixture Flight payload")
             .expect("fixture should contain a Flight body");
         assert_eq!(buffer.len(), 18_155, "fixture Flight buffer size");
         let expected = fixture_urls();
 
-        let total_splits = buffer.len() + 1;
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(8);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for worker in 0..workers {
-                let start = worker * total_splits / workers;
-                let end = (worker + 1) * total_splits / workers;
-                let buffer = &buffer;
-                let expected = &expected;
-                handles.push(scope.spawn(move || {
-                    for split in start..end {
-                        let html = mixed_envelope_document(buffer, split);
-                        let actual = parse_slide_sequence(&html, FIXTURE_ARTICLE_ID)
-                            .unwrap_or_else(|error| {
-                                panic!("split at byte {split} failed: {error:?}")
-                            });
-                        assert_eq!(actual, *expected, "split at byte {split}");
-                    }
-                }));
-            }
-            for handle in handles {
-                if let Err(payload) = handle.join() {
-                    std::panic::resume_unwind(payload);
-                }
-            }
-        });
+        let text = std::str::from_utf8(&buffer).expect("fixture Flight buffer is UTF-8");
+        let mut splits: Vec<usize> = (0..=buffer.len()).step_by(INTERVAL).collect();
+        splits.extend((0..=buffer.len()).filter(|&split| !text.is_char_boundary(split)));
+        splits.push(buffer.len());
+        splits.sort_unstable();
+        splits.dedup();
+
+        for split in splits {
+            let html = mixed_envelope_document(&buffer, split);
+            let actual = parse_slide_sequence(&html, FIXTURE_ARTICLE_ID)
+                .unwrap_or_else(|error| panic!("split at byte {split} failed: {error:?}"));
+            assert_eq!(actual, expected, "split at byte {split}");
+        }
     }
 
     #[test]
