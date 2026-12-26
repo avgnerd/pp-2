@@ -183,11 +183,16 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// WAL 사이드카에만 커밋된 schema version을 검사한다. WAL 파일이 없거나 비어
+/// 있을 때만 "검사할 WAL 없음"으로 보고, 그 밖의 메타데이터 오류는 저장소
+/// 오류로 전파한다.
 fn schema_version_from_pending_wal(path: &Path) -> Result<Option<i32>, EngineError> {
     let wal_path = sidecar_path(path, "-wal");
     match fs::metadata(&wal_path) {
         Ok(metadata) if metadata.len() > 0 => {}
-        _ => return Ok(None),
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(path_error(path, "inspect the pending WAL of", error)),
     }
     let temp = tempfile::Builder::new()
         .prefix("hentaipaw-wal-check-")
@@ -1688,5 +1693,25 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .expect("journal mode");
         assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn pending_wal_metadata_errors_other_than_not_found_are_reported() {
+        let temp = tempdir().expect("tempdir");
+        let missing = temp.path().join(DATABASE_FILE_NAME);
+        assert_eq!(
+            schema_version_from_pending_wal(&missing).expect("missing WAL is not an error"),
+            None
+        );
+        fs::write(sidecar_path(&missing, "-wal"), b"").expect("write an empty WAL");
+        assert_eq!(
+            schema_version_from_pending_wal(&missing).expect("empty WAL is not an error"),
+            None
+        );
+
+        let invalid = PathBuf::from("bad\0wal-path").join(DATABASE_FILE_NAME);
+        let error = schema_version_from_pending_wal(&invalid)
+            .expect_err("metadata errors other than NotFound must not look like no WAL");
+        assert_eq!(error.code, ErrorCode::StorageError);
     }
 }
