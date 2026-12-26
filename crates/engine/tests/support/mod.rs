@@ -623,9 +623,9 @@ impl DurableHarness {
 }
 
 pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
-    let (job, _) = collect_states_until_terminal(engine.subscribe(), job_id).await;
-    engine.wait_for_worker_to_stop(&job.id).await;
-    job
+    collect_states_until_terminal(engine.subscribe(), job_id)
+        .await
+        .0
 }
 
 /// Submits text through the public intake and returns the one added Download

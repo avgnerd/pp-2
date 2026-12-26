@@ -248,6 +248,7 @@ async fn settings_default_to_the_configured_download_root() {
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -298,6 +299,7 @@ async fn a_saved_download_root_survives_restart_and_wins_over_the_default() {
         !different_default.exists(),
         "the superseded default must not be used for new jobs"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -319,6 +321,7 @@ async fn saving_an_existing_folder_probes_without_disturbing_its_files() {
         std::fs::read(root.join("keep.txt")).expect("read file"),
         b"keep me"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -395,6 +398,7 @@ async fn rejects_unusable_download_roots_and_keeps_the_previous_setting() {
         "the previous setting must still be persisted after rejected saves"
     );
     assert!(list_dir_sorted(&previous).is_empty());
+    harness.close().await;
 }
 
 #[cfg(windows)]
@@ -440,6 +444,7 @@ async fn rejects_an_existing_folder_that_cannot_be_written() {
         .update_settings(settings_for(&locked))
         .await
         .expect("the same folder is accepted once it is writable again");
+    harness.close().await;
 }
 
 #[cfg(windows)]
@@ -486,6 +491,7 @@ async fn rejects_an_existing_folder_that_cannot_create_subdirectories() {
         .await
         .expect("the same folder is accepted once subdirectories can be created again");
     assert!(list_dir_sorted(&locked).is_empty());
+    harness.close().await;
 }
 
 #[cfg(windows)]
@@ -527,6 +533,7 @@ async fn a_probe_that_cannot_create_its_file_removes_the_subdirectory() {
         .await
         .expect("the same folder is accepted once files can be created again");
     assert!(list_dir_sorted(&locked).is_empty());
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -575,6 +582,7 @@ async fn an_unavailable_saved_download_root_does_not_stop_startup() {
         .await
         .expect("saving a usable root recovers the engine");
     assert_eq!(saved.download_root, repair);
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -667,6 +675,7 @@ async fn settings_are_not_published_when_the_database_write_fails() {
 
     harness.reopen().await;
     assert_eq!(harness.engine().settings().download_root, saved_root);
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -728,6 +737,7 @@ async fn a_busy_database_times_out_after_five_seconds_without_blocking_the_runti
         saved.download_root,
         temp_root(&harness).join("busy-new-root")
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -786,6 +796,7 @@ async fn changing_the_download_root_only_affects_new_jobs() {
     );
     assert!(!new_root.join(first_id.to_string()).exists());
     assert!(!old_root.join(second_id.to_string()).exists());
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -889,4 +900,5 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
         new_root,
         "the changed setting persists across another restart"
     );
+    harness.close().await;
 }

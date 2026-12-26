@@ -47,6 +47,7 @@ async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
     );
     let job = wait_for_terminal(&harness.engine, &added.job_id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -81,6 +82,7 @@ async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
         harness.site.request_paths().is_empty(),
         "text without usable URLs must not touch the network"
     );
+    harness.engine.shutdown().await;
 }
 
 fn render_case(template: &str, site: &TestSite, first_id: u64) -> String {
@@ -199,6 +201,7 @@ async fn treats_article_and_viewer_url_forms_as_the_same_article() {
         );
         wait_for_all_added(&harness, &result).await;
     }
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -328,6 +331,7 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
             "{label}: input {input:?}"
         );
     }
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -376,6 +380,7 @@ async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
             harness.site.url("/?page=2&sort=asc"),
         ]
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -414,6 +419,7 @@ async fn reports_listings_together_with_added_articles() {
         "listings keep their order of appearance alongside Article URLs"
     );
     wait_for_all_added(&harness, &result).await;
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -495,6 +501,7 @@ async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() 
         2,
         "repeated URLs must never create extra Download Jobs"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -585,6 +592,7 @@ async fn reports_already_active_once_and_still_adds_a_new_article() {
         1,
         "the active Article never gets a second Download Job"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -643,6 +651,7 @@ async fn rejects_resubmitting_an_article_while_its_job_is_downloading() {
     let job = wait_for_terminal(&harness.engine, &first.added[0].job_id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     assert_eq!(harness.engine.snapshot().jobs.len(), 1);
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -729,6 +738,7 @@ async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
         2,
         "a failed job does not block a new Download Job for the same Article"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -802,6 +812,7 @@ async fn ignores_look_alike_origins_and_unroutable_site_paths() {
         "ignored URLs must never touch the network: {:?}",
         harness.site.request_paths()
     );
+    harness.engine.shutdown().await;
 }
 
 struct ProductionHarness {
@@ -861,6 +872,7 @@ async fn ignores_look_alikes_of_the_production_origin() {
     assert!(result.duplicates.is_empty());
     assert!(result.listings.is_empty());
     assert!(result.snapshot.jobs.is_empty());
+    harness.engine.shutdown().await;
 }
 
 #[derive(Clone, Copy)]
@@ -992,6 +1004,7 @@ async fn assert_boundary_case(label: &str, input: &str, expected: Expected) {
             );
         }
     }
+    harness.engine.shutdown().await;
 }
 
 /// Every row of the contract's Examples and Known limits tables, plus rows for
@@ -1201,6 +1214,7 @@ async fn listing_paths_need_a_non_empty_identifier_segment() {
             url: harness.site.url("/tags/identifier")
         }]
     );
+    harness.engine.shutdown().await;
 }
 
 fn next_random(state: &mut u64) -> u64 {
@@ -1356,6 +1370,7 @@ async fn nothing_lost_property_with_fixed_seed() {
     assert!(kept > 0 && lost > 0, "kept {kept}, lost {lost}");
     assert_eq!(harness.engine.snapshot().jobs.len(), kept);
     assert_generated_coverage(&corpus);
+    harness.engine.shutdown().await;
 }
 
 /// Property: text without the exact site origin followed by `/` or `?` yields
@@ -1404,6 +1419,7 @@ async fn nothing_invented_property_with_fixed_seed() {
 
     assert_generated_coverage(&corpus);
     assert!(harness.engine.snapshot().jobs.is_empty());
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1428,6 +1444,7 @@ async fn accepts_an_article_on_the_exact_production_origin_without_live_access()
         "the refusal must come from the loopback-only transport, not the live site: {}",
         error.message
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1466,6 +1483,7 @@ async fn normalizes_production_listing_urls_without_touching_the_network() {
         ],
         "host/scheme case and the default HTTPS port normalize; query order and duplicate URLs do not"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1594,4 +1612,5 @@ async fn hostile_inputs_stay_linear_time() {
             }
         }
     }
+    harness.engine.shutdown().await;
 }

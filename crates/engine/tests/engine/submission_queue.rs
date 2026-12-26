@@ -337,6 +337,7 @@ async fn keeps_at_most_two_jobs_active_and_starts_queued_jobs_in_order() {
         first_started(2) <= first_started(3),
         "job C starts before job D"
     );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -443,4 +444,5 @@ async fn simultaneous_submissions_of_the_same_article_create_one_job() {
         1,
         "a completed/failed duplicate check must not have created a second job"
     );
+    harness.engine.shutdown().await;
 }

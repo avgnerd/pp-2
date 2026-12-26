@@ -117,6 +117,7 @@ async fn completing_a_job_writes_history_with_article_fields_and_utc_completion_
         foreign_keys.is_empty(),
         "Completed History must have no foreign key to jobs: {foreign_keys:?}"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -190,6 +191,7 @@ async fn completed_history_remains_after_files_are_moved_or_deleted_and_jobs_are
         vec![record],
         "Completed History must survive removal of the visible job list"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -269,6 +271,7 @@ async fn a_later_completion_replaces_the_articles_history_record() {
             .expect("read history after restart"),
         vec![updated.clone()]
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -294,10 +297,6 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
     )
     .await;
     let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
-    harness
-        .engine()
-        .wait_for_worker_to_stop(&submitted.id)
-        .await;
 
     assert_eq!(
         job.status,
@@ -338,6 +337,9 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
         "the Slide files already saved remain on disk"
     );
 
+    // terminal 스냅샷과 그 결과를 확인했다. shutdown이 worker와 데이터베이스
+    // 작업을 기다린 뒤 같은 data root를 다시 연다.
+    harness.engine().shutdown().await;
     harness.reopen().await;
     let restored = harness.engine().snapshot();
     assert_eq!(restored.jobs.len(), 1);
@@ -356,6 +358,7 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
         .await
         .expect("read history after restart")
         .is_empty());
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -391,10 +394,6 @@ async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_wit
     )
     .await;
     let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
-    harness
-        .engine()
-        .wait_for_worker_to_stop(&submitted.id)
-        .await;
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(
         job.error.as_ref().map(|error| error.code),
@@ -422,6 +421,9 @@ async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_wit
             .expect("remove the closing-write triggers");
     }
     let requests_before_reopen = harness.site.request_paths().len();
+    // terminal 스냅샷과 그 결과를 확인했다. shutdown이 worker와 데이터베이스
+    // 작업을 기다린 뒤 트리거를 제거한 상태로 다시 연다.
+    harness.engine().shutdown().await;
     harness.reopen().await;
     let recovered = wait_for_terminal(harness.engine(), &submitted.id).await;
     assert_eq!(

@@ -15,7 +15,7 @@ use crate::model::{
     AddedJob, CompletedHistoryRecord, DownloadJob, DuplicateArticle, DuplicateReason,
     EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
 };
-use crate::storage::{self, Database, LoadedJob};
+use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
 
@@ -139,10 +139,6 @@ struct Inner {
     state: Mutex<State>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// 작업별 worker가 완전히 반환했는지 테스트가 관찰할 수 있도록 job id별
-    /// 완료 신호를 보관한다. terminal 스냅샷만 보고 임시 디렉터리를 지우면
-    /// 아직 엔진을 들고 있는 worker와 경합할 수 있기 때문이다.
-    worker_done: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
     /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -299,7 +295,6 @@ impl DownloaderEngine {
             }),
             snapshot_tx,
             tasks: Mutex::new(Vec::new()),
-            worker_done: Mutex::new(HashMap::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             runtime: tokio::runtime::Handle::current(),
             db_ops: ActiveDbOps::new(),
@@ -323,27 +318,6 @@ impl DownloaderEngine {
     /// larger `revision` than the previous one.
     pub fn subscribe(&self) -> watch::Receiver<EngineSnapshot> {
         self.inner.snapshot_tx.subscribe()
-    }
-
-    /// 지정한 Download Job을 실행한 worker가 완전히 반환할 때까지 기다린다.
-    /// terminal 스냅샷 뒤 worker가 엔진 참조를 놓쳤음을 확인해 테스트가 임시
-    /// 디렉터리를 안전하게 정리할 수 있게 한다.
-    pub async fn wait_for_worker_to_stop(&self, job_id: &str) {
-        let mut completed = self
-            .inner
-            .worker_done
-            .lock()
-            .expect("engine worker completion mutex poisoned")
-            .get(job_id)
-            .cloned();
-        let Some(receiver) = completed.as_mut() else {
-            return;
-        };
-        while !*receiver.borrow() {
-            if receiver.changed().await.is_err() {
-                break;
-            }
-        }
     }
 
     /// Current Settings: the saved download root, or the configured default
@@ -819,8 +793,32 @@ impl Inner {
             &claimed,
             completed_at,
         );
-        let _outcome = persistence.outcome;
-        let final_ending = persistence.ending;
+        let EndingPersistence {
+            ending: final_ending,
+            outcome,
+            fallback_error,
+        } = persistence;
+        if let Some(error) = &fallback_error {
+            let job_id = &final_ending.id;
+            let message = match outcome {
+                EndingOutcome::EndingAndClaims => format!(
+                    "saved Download Job {job_id} and its next job claims after a persistence retry: {error}"
+                ),
+                EndingOutcome::EndingOnly => format!(
+                    "saved the terminal state of {job_id} but not its next job claims; continuing from memory: {error}"
+                ),
+                EndingOutcome::FailedInsteadOfCompletedAndClaims => format!(
+                    "could not save the requested completion of {job_id}; saved it as failed(storage_error) with its next job claims: {error}"
+                ),
+                EndingOutcome::FailedInsteadOfCompletedOnly => format!(
+                    "could not save the requested completion of {job_id} with its next job claims; saved failed(storage_error) without claims and continuing from memory: {error}"
+                ),
+                EndingOutcome::Nothing => format!(
+                    "could not persist the terminal state of {job_id}; releasing its slot from memory so the queue continues: {error}"
+                ),
+            };
+            eprintln!("HentaiPaw Downloader: {message}");
+        }
 
         // 다른 writer를 기다리는 동안 보고된 진행률을 보존하도록 현재 항목에
         // 작업 id별로 적용한다. 종료와 클레임에 대한 스냅샷은 이 한 번뿐이다.
@@ -964,14 +962,7 @@ impl Inner {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let (done_tx, done_rx) = watch::channel(false);
-        self.worker_done
-            .lock()
-            .expect("engine worker completion mutex poisoned")
-            .insert(job_id.clone(), done_rx);
-        let handle = self
-            .runtime
-            .spawn(run_job_tracked(Arc::clone(self), job_id, done_tx));
+        let handle = self.runtime.spawn(run_job(Arc::clone(self), job_id));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
         true
@@ -1080,30 +1071,6 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
 async fn run_job(inner: Arc<Inner>, job_id: String) {
     let error = execute_job(&inner, &job_id).await.err();
     inner.finish_job(job_id, error).await;
-}
-
-struct WorkerDone(Option<watch::Sender<bool>>);
-
-impl WorkerDone {
-    fn signal(mut self) {
-        if let Some(sender) = self.0.take() {
-            let _ = sender.send(true);
-        }
-    }
-}
-
-impl Drop for WorkerDone {
-    fn drop(&mut self) {
-        if let Some(sender) = self.0.take() {
-            let _ = sender.send(true);
-        }
-    }
-}
-
-async fn run_job_tracked(inner: Arc<Inner>, job_id: String, done: watch::Sender<bool>) {
-    let completion = WorkerDone(Some(done));
-    run_job(inner, job_id).await;
-    completion.signal();
 }
 
 async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError> {

@@ -207,6 +207,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
             "title",
         ]
     );
+    harness.engine.shutdown().await;
 }
 
 #[test]
@@ -380,6 +381,7 @@ async fn serializes_the_submission_result_contract() {
     assert_eq!(listing_keys, vec!["kind", "url"]);
 
     wait_for_terminal(&harness.engine, &job_id).await;
+    harness.engine.shutdown().await;
 }
 
 #[test]

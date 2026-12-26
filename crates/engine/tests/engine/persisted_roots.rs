@@ -172,6 +172,7 @@ async fn rejects_damaged_persisted_settings_download_roots_at_open() {
             "Settings validation must reject before recovery mutates the job rows"
         );
     }
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -229,6 +230,7 @@ async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
     assert!(!disconnected.exists());
     engine.shutdown().await;
     drop(engine);
+    harness.close().await;
 }
 
 #[tokio::test]

@@ -186,6 +186,7 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
         .expect("completed output folder");
     assert!(folder.join("001.webp").is_file());
     assert!(folder.join("002.webp").is_file());
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -285,6 +286,7 @@ async fn a_queued_job_survives_restart_and_starts_automatically() {
         let job = wait_for_terminal(harness.engine(), &added.job_id).await;
         assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
     }
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -338,6 +340,7 @@ async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_autom
         2,
         "a resolving job must resolve again after the restart"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -448,6 +451,7 @@ async fn a_downloading_job_returns_to_queued_with_zero_progress_and_restarts_aut
         1,
         "restarting must not duplicate the Download Job"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -511,6 +515,7 @@ async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
         wait_for_terminal(harness.engine(), &third.id).await.status,
         JobStatus::Completed
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -576,6 +581,7 @@ async fn a_job_is_not_published_when_the_database_insert_fails() {
     harness.reopen().await;
     assert_eq!(harness.engine().snapshot().jobs.len(), 1);
     assert_eq!(harness.engine().snapshot().jobs[0].id, submitted.id);
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -635,6 +641,7 @@ async fn reopening_a_newer_database_is_refused_without_modifying_it() {
     assert_eq!(restored.jobs.len(), 1);
     assert_eq!(restored.jobs[0].id, submitted.id);
     assert_eq!(restored.jobs[0].status, JobStatus::Completed);
+    harness.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -718,6 +725,7 @@ async fn concurrent_submissions_are_persisted_in_snapshot_order() {
         before.jobs,
         "the persisted list order and content match the last snapshot"
     );
+    harness.close().await;
 }
 
 #[tokio::test]
@@ -768,4 +776,5 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
         harness.engine().snapshot().jobs.is_empty(),
         "the rejected submission must not leave a persisted Download Job"
     );
+    harness.close().await;
 }

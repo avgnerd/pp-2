@@ -483,6 +483,7 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
         elapsed < Duration::from_secs(8),
         "a busy ending must stop after one 5 s busy timeout, not multiply it; elapsed {elapsed:?}"
     );
+    harness.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

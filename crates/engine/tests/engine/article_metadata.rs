@@ -63,6 +63,7 @@ async fn maps_native_and_english_language_names_to_bcp47_codes() {
             "language label {label:?} should map to BCP 47 {expected_code}"
         );
     }
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -119,6 +120,7 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     assert_eq!(job.metadata.expect("metadata").language, Language::Missing);
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -166,4 +168,5 @@ async fn fails_explicitly_when_article_metadata_layout_is_missing() {
         vec![format!("/articles/{article_id}")],
         "the viewer document must not be fetched when Article metadata cannot be parsed"
     );
+    harness.engine.shutdown().await;
 }
