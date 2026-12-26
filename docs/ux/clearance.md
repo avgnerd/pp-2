@@ -241,7 +241,7 @@ WCAG 2.5.3(이름에 레이블 포함)을 지키기 위해 모든 상태에서 �
 1. **시각 상태:** 설정 모달 뒤의 헤더 배지 상태(`ClearanceStatus`)는 백그라운드 이벤트(`clearance-changed`)대로 최신 `revision`을 반영해 둔다. 모달이 닫히면 최신 배지가 바로 보인다.
 2. **팝오버:** 설정을 열 때 팝오버를 닫으며, 설정이 열린 동안 `ready`·`failed` 전환이나 `open_clearance_window` 거부가 도착해도 **모달 뒤에 팝오버를 자동으로 열지 않는다.** 설정이 닫힐 때는 [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements)대로 초점이 `설정` 버튼으로 돌아가며, 바로 왼쪽에 갱신된 보안 인증 배지가 보인다.
 3. **지연 알림과 중복 합치기:** 설정이 열린 동안(`pauseJobNews()` 활성) 도착한 보안 인증 알림(`sr.clearanceReady`, `sr.clearanceFailed`, `sr.clearanceIncomplete`, 또는 모달이 열린 뒤 도착한 `sr.clearanceOpenFailed`)은 즉시 발화하지 않고 설정 모달의 지연 큐에 넣는다.
-   - 설정이 열린 동안 보안 인증 상태가 여러 번 바뀌면(예: `failed` → `verifying` → `ready`) **가장 마지막 보안 인증 알림 1건만 남긴다.** 설정이 닫히는 시점에 상태가 `idle`이나 `verifying`으로 돌아가 있으면 지연된 보안 인증 상태 알림은 버린다(단 `sr.clearanceOpenFailed`는 유지).
+   - 설정이 열린 동안 보안 인증 상태가 여러 번 바뀌면(예: `failed` → `verifying` → `ready`) **가장 마지막 보안 인증 알림 1건만 남긴다.** 설정이 닫히는 시점의 상태가 그 알림을 만든 상태(`ready`, `failed`, `required`)와 다르면 이미 지난 소식이므로 버린다(단 `sr.clearanceOpenFailed`는 유지).
    - 설정이 저장되어 닫히면 `설정이 저장되었습니다.`(`sr.settingsSaved`) → 지연된 보안 인증 알림 → 지연된 작업 종료 알림 순으로 `' '`로 이어 한 번에 읽는다. 취소·버리기로 닫히면 지연된 보안 인증 알림과 작업 종료 알림을 이어 읽는다.
 
 ### Windows 고대비(`forced-colors: active`)와 모션 감소(`prefers-reduced-motion: reduce`)
@@ -512,7 +512,7 @@ export interface ClearanceStatus {
 - [ ] `verifying` 배지의 접근 가능한 이름이 `보안 인증: 인증 창 열림`이고, 모든 상태에서 화면 문구가 접근 가능한 이름에 포함된다.
 - [ ] DOM 전체에 `role="status"`는 단일 공유 영역 하나만 존재한다. 초기 로드, `*` → `idle`, `idle`/`ready`/`failed` → `required`, `*` → `verifying`, `*` → `checking`에서는 보안 인증 알림을 읽지 않는다.
 - [ ] `*` → `ready`, `*` → `failed`(한국어 문구만, 팝오버 `.callout`에는 `role="alert"` 없음), `verifying`·`checking` → `required`는 공유 `role="status"`로 1회만 읽으며, 3초 진행률 정숙 구간(`QUIET_WINDOW`)을 적용하고 같은 틱의 작업 종료·제출 요약과 `' '`로 이어 읽는다.
-- [ ] 설정 대화상자가 열린 동안 `clearance-changed`가 도착하면 모달 뒤에 팝오버를 열지 않고 헤더 배지만 갱신하며, 보안 인증 알림은 지연 큐에서 최신 1건만 유지하다 설정이 닫힐 때 `설정이 저장되었습니다.` 뒤로 이어 한 번에 읽는다(닫힐 때 `idle`·`verifying`이면 상태 알림 폐기). 설정이 열린 동안 `open_clearance_window()`가 거부되면 `sr.clearanceOpenFailed`를 지연 큐에 넣는다.
+- [ ] 설정 대화상자가 열린 동안 `clearance-changed`가 도착하면 모달 뒤에 팝오버를 열지 않고 헤더 배지만 갱신하며, 보안 인증 알림은 지연 큐에서 최신 1건만 유지하다 설정이 닫힐 때 `설정이 저장되었습니다.` 뒤로 이어 한 번에 읽는다(닫힐 때 상태가 알림을 만든 상태와 다르면 폐기). 설정이 열린 동안 `open_clearance_window()`가 거부되면 `sr.clearanceOpenFailed`를 지연 큐에 넣는다.
 
 ### 수정된 **Download Job** 오류 문구
 - [ ] 실패한 **Download Job**의 `clearance_unavailable`, `challenge_required`, `connection_reset_exhausted`가 6절(및 [main-window.md](./main-window.md))의 새 한국어 문구로 표시되며, 구 문구("이 환경에서는 보안 인증을 진행할 수 없습니다.", "프록시 설정")가 더 이상 나타나지 않는다.
