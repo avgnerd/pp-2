@@ -53,18 +53,26 @@ describe.each(['draft', 'drop'] as const)('a pending %s when Settings opens', (w
     expect(rows()).toHaveLength(1)
   })
 
-  it('fails audibly, once, without taking the focus out of the dialog', async () => {
-    const { user, release, heard } = await submitThenOpenSettings(way, 'IPC error: no answer')
+  it.each([
+    ['the backend does not answer', 'IPC error: no answer', unavailable],
+    [
+      'the engine fails',
+      { code: 'brand_new_code', message: 'raw detail' },
+      '알 수 없는 오류로 URL을 추가하지 못했습니다.',
+    ],
+  ])('says once that it failed when %s, and leaves the focus alone', async (_, reason, message) => {
+    const { user, release, heard } = await submitThenOpenSettings(way, reason)
     await user.tab()
     await settle(release)
 
     expect(button('찾아보기...')).toHaveFocus()
-    expect(heard).toEqual([unavailable])
+    // Says what failed: inside Settings, the message alone could be about a setting.
+    expect(heard).toEqual([`URL 추가 실패: ${message}`])
 
     // An alert that comes into view with the main window would be read again.
     await user.keyboard('{Escape}')
     expect(settingsButton()).toHaveFocus()
-    expect(screen.getByText(unavailable, { ignore: '[role=status] *' })).toBeVisible()
+    expect(screen.getByText(message)).toBeVisible()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(heard).toHaveLength(1)
   })

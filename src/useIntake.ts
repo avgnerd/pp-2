@@ -57,7 +57,7 @@ export function useIntake(
       failureCount.current += 1
       const failure = explain(reason, (error) => errorText(error, text['error.submit.unknown']))
       const announced = isCovered.current
-      if (announced) tell(failure.message)
+      if (announced) tell(text['sr.submitFailed'](failure.message))
       setFeedback({ kind: 'error', ofDraft, id: failureCount.current, announced, ...failure })
     } finally {
       setPending(false)
