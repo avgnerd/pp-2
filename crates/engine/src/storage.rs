@@ -1,5 +1,6 @@
 //! SQLite persistence for Download Jobs, Settings and Completed History.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -471,13 +472,18 @@ fn corrupt_job_error(db_path: &Path, job_id: &str, detail: impl std::fmt::Displa
     .with_path(db_path.to_string_lossy())
 }
 
-/// Load every Download Job in submission order and reset jobs that were not
-/// terminal to `queued` with zero progress.
+/// 모든 Download Job을 제출 순서대로 불러오고, Article마다 가장 최신 행만
+/// `queued`로 되돌려 재시작한다.
 ///
-/// The reset is committed in one transaction before the caller can publish the
-/// startup snapshot. Metadata and the captured output folder are retained so
-/// the restored list still shows what was in flight; Slide progress is not
-/// durable.
+/// 같은 Article에 더 새로운 행이 있으면 이전 미완료 행은 새 시도가 시작되기
+/// 전에 끝났던 작업이다. 그런 오래된 행은 `failed(storage_error)`로 기록하고
+/// 실행하지 않는다. 사용자는 이미 그 시도를 실패로 보았고, 최신 행의 결과가
+/// Completed History를 덮어쓰지 않게 하기 위해서다.
+///
+/// 재시작할 최신 행은 진행률을 0으로 되돌리고 error를 지운다. 메타데이터와
+/// 캡처한 output folder는 남아 있어 복원된 목록에서 무엇이 진행 중이었는지
+/// 보여 준다. Slide 진행률은 내구성이 없다. 초기화는 호출자가 시작 스냅샷을
+/// 발행하기 전에 한 트랜잭션으로 커밋한다.
 pub(crate) fn load_and_recover_jobs(
     conn: &mut Connection,
     db_path: &Path,
@@ -486,18 +492,35 @@ pub(crate) fn load_and_recover_jobs(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| path_error(db_path, "begin recovering Download Jobs in", error))?;
     let mut loaded = load_jobs(&transaction, db_path)?;
-    for loaded_job in &mut loaded {
-        if !loaded_job.job.status.is_terminal() {
+    let mut newest_by_article: HashMap<u64, usize> = HashMap::new();
+    for (index, loaded_job) in loaded.iter().enumerate() {
+        newest_by_article.insert(loaded_job.job.article_id, index);
+    }
+    for (index, loaded_job) in loaded.iter_mut().enumerate() {
+        if loaded_job.job.status.is_terminal() {
+            continue;
+        }
+        if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
             loaded_job.job.status = JobStatus::Queued;
             loaded_job.job.progress = JobProgress::default();
             loaded_job.job.error = None;
-            update_job_row(&transaction, db_path, &loaded_job.job)?;
+        } else {
+            loaded_job.job.status = JobStatus::Failed;
+            loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
         }
+        update_job_row(&transaction, db_path, &loaded_job.job)?;
     }
     transaction
         .commit()
         .map_err(|error| path_error(db_path, "commit recovery of", error))?;
     Ok(loaded)
+}
+
+fn superseded_recovery_error(db_path: &Path, job_id: &str) -> EngineError {
+    storage_error(format!(
+        "Download Job {job_id} was left unfinished when its terminal state could not be saved. A newer Download Job for the same Article replaced it, so this older attempt is marked failed during recovery."
+    ))
+    .with_path(db_path.to_string_lossy())
 }
 
 pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJob>, EngineError> {

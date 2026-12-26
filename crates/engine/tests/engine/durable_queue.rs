@@ -1236,8 +1236,8 @@ async fn recovery_does_not_run_two_unfinished_rows_for_one_article_together() {
     let gated_job = wait_for_terminal(harness.engine(), &result.added[1].job_id).await;
     assert_eq!(gated_job.status, JobStatus::Completed);
 
-    // The failed row is memory-only, so a new submission for the same Article
-    // is accepted. Gate its viewer request so it stays unfinished at shutdown.
+    // 실패 상태가 메모리에만 남아 있으므로 같은 Article을 다시 제출할 수 있다.
+    // viewer 요청을 잠가 두어 종료 시점까지 새 작업을 미완료로 유지한다.
     let viewer_path = format!("/viewer?articleId={first}&page=1");
     let old_viewer_gate = harness.site.hold_response(&viewer_path);
     let resubmitted = submit(&harness, &article_url(&harness, first)).await;
@@ -1252,41 +1252,177 @@ async fn recovery_does_not_run_two_unfinished_rows_for_one_article_together() {
     harness.close().await;
     drop_trigger(&harness, "refuse_job1_terminal");
 
-    // SQLite now holds two unfinished rows for the same Article: job-1 (its
-    // Failed state never persisted) and job-4 (blocked at the viewer). Plus a
-    // second job for the Article, so a fresh recovery must not claim both.
+    // SQLite에는 같은 Article의 미완료 행이 둘 남아 있다. job-1은 Failed 상태가
+    // 저장되지 못한 오래된 시도이고 job-4는 viewer에서 막힌 최신 시도다.
+    // 복구는 오래된 행을 failed(storage_error)로 기록하고 최신 행만 실행해야 한다.
+    let viewer_before_recovery = request_count(&harness.site, &viewer_path);
+    assert_eq!(
+        viewer_before_recovery, 1,
+        "the first attempt should have reached the viewer once before shutdown"
+    );
     let new_viewer_gate = harness.site.hold_response(&viewer_path);
     harness.open().await;
-    wait_for_request_count(&harness.site, &viewer_path, 2).await;
-    let active_after_recovery = wait_for_snapshot(
+    // 첫 시도는 기준값에 포함하므로 복구 후 새 요청 한 건만 더 기다린다.
+    wait_for_request_count(&harness.site, &viewer_path, viewer_before_recovery + 1).await;
+    let after_recovery = wait_for_snapshot(
         harness.engine(),
-        "the first duplicate row to stay active while the newer row waits",
+        "the older duplicate row to be failed while the newest row runs",
         |snapshot| {
             snapshot.jobs.len() == 4
-                && snapshot.jobs[0].status == JobStatus::Resolving
+                && snapshot.jobs[0].status == JobStatus::Failed
+                && snapshot.jobs[0].error.as_ref().map(|error| error.code)
+                    == Some(ErrorCode::StorageError)
                 && snapshot.jobs[1].status == JobStatus::Completed
                 && snapshot.jobs[2].status == JobStatus::Completed
-                && snapshot.jobs[3].status == JobStatus::Queued
+                && snapshot.jobs[3].status == JobStatus::Resolving
         },
     )
     .await;
-    assert_eq!(active_count(&active_after_recovery), 1);
+    assert_eq!(active_count(&after_recovery), 1);
+    assert_eq!(
+        request_count(&harness.site, &viewer_path),
+        viewer_before_recovery + 1,
+        "the older unfinished row must not run again"
+    );
     new_viewer_gate.release();
 
     let final_snapshot = wait_until_all_terminal(
         harness.engine(),
         4,
-        "both recovered rows for one Article after waiting their turn",
+        "the newest recovered row to finish while the older row stays failed",
     )
     .await;
     assert_eq!(
         statuses(&final_snapshot),
         vec![
-            JobStatus::Completed,
+            JobStatus::Failed,
             JobStatus::Completed,
             JobStatus::Completed,
             JobStatus::Completed
         ]
+    );
+    assert_eq!(
+        request_count(&harness.site, &viewer_path),
+        viewer_before_recovery + 1,
+        "only the newest recovered row may have reached the viewer"
+    );
+
+    // 다시 열어도 오래된 행은 Failed로 남아 있고 새로 실행되지 않는다.
+    harness.reopen().await;
+    let reopened = harness.engine().snapshot();
+    assert_eq!(
+        statuses(&reopened),
+        vec![
+            JobStatus::Failed,
+            JobStatus::Completed,
+            JobStatus::Completed,
+            JobStatus::Completed
+        ]
+    );
+    assert_eq!(
+        request_count(&harness.site, &viewer_path),
+        viewer_before_recovery + 1,
+        "reopening again must not rerun the superseded row"
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_700_100u64;
+    publish_article(&harness, article_id, 1);
+    install_trigger(
+        &harness,
+        "CREATE TRIGGER refuse_job1_terminal BEFORE UPDATE ON jobs
+         WHEN OLD.id = 'job-1' AND NEW.status IN ('completed', 'failed')
+         BEGIN SELECT RAISE(ABORT, 'final state blocked'); END;",
+    );
+    let old_root = harness.default_download_root.clone();
+    let newer_root = harness
+        .data_root
+        .parent()
+        .expect("data root under temp")
+        .join("newer-downloads");
+    let first = submit(&harness, &article_url(&harness, article_id)).await;
+    assert_eq!(first.added.len(), 1);
+    let first_failed = wait_for_snapshot(
+        harness.engine(),
+        "the first attempt to fail in memory with its closing write blocked",
+        |snapshot| {
+            snapshot.jobs.len() == 1
+                && snapshot.jobs[0].status == JobStatus::Failed
+                && snapshot.jobs[0].error.as_ref().map(|error| error.code)
+                    == Some(ErrorCode::StorageError)
+                && snapshot.jobs[0].output_folder == Some(old_root.join(article_id.to_string()))
+        },
+    )
+    .await;
+    assert_eq!(first_failed.jobs.len(), 1);
+
+    // 같은 Article을 새 다운로드 루트로 다시 제출한다. 사용자는 이미 첫 시도를
+    // 실패로 보았고, 이번 시도는 새 루트와 새 Completed History를 만든다.
+    harness
+        .engine()
+        .update_settings(hentaipaw_engine::Settings {
+            download_root: newer_root.clone(),
+        })
+        .await
+        .expect("save the newer download root");
+    let second = submit(&harness, &article_url(&harness, article_id)).await;
+    assert_eq!(second.added.len(), 1);
+    let second_job = wait_for_terminal(harness.engine(), &second.added[0].job_id).await;
+    assert_eq!(
+        second_job.status,
+        JobStatus::Completed,
+        "{:?}",
+        second_job.error
+    );
+    assert_eq!(
+        second_job.output_folder,
+        Some(newer_root.join(article_id.to_string()))
+    );
+    let expected_history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(expected_history.len(), 1);
+    assert_eq!(
+        expected_history[0].output_folder,
+        newer_root.join(article_id.to_string())
+    );
+
+    drop_trigger(&harness, "refuse_job1_terminal");
+    let requests_before_restart = harness.site.request_paths().len();
+    harness.close().await;
+    harness.open().await;
+    let restored = harness.engine().snapshot();
+    assert_eq!(restored.jobs.len(), 2);
+    assert_eq!(restored.jobs[0].status, JobStatus::Failed);
+    assert_eq!(
+        restored.jobs[0].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::StorageError)
+    );
+    assert_eq!(restored.jobs[1].status, JobStatus::Completed);
+    assert_eq!(
+        restored.jobs[1].output_folder,
+        Some(newer_root.join(article_id.to_string()))
+    );
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read Completed History after restart"),
+        expected_history,
+        "the older attempt must not rerun and overwrite the newer Completed History"
+    );
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_restart,
+        "recovery must not send any request for the superseded attempt"
     );
     harness.close().await;
 }
