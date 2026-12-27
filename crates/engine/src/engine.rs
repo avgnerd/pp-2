@@ -105,28 +105,30 @@ fn plan_claims(state: &State, ending: Option<(usize, ClaimCandidate)>) -> Vec<Do
 
 /// 한 작업 시도. 상태와 worker가 같은 `Arc`를 공유한다.
 ///
-/// 일시정지·취소는 `cancelled`를 켠다. worker는 `worker_done`의 수신자를
-/// 쥐고 있으므로 worker가 끝나거나 abort되어도 `finished.closed()`를 기다리는
-/// 쪽이 깨어난다.
+/// 일시정지·취소는 `cancelled`를 켠다. 시도를 등록할 때 돌려준 완료 신호
+/// 수신자를 worker가 끝까지 쥐므로, worker가 끝나거나 abort되어도
+/// `finished.closed()`를 기다리는 쪽이 깨어난다. 시작하지 못한 시도의 수신자는
+/// 목록이 버려질 때 함께 닫힌다.
 struct Attempt {
     job_id: String,
     cancelled: watch::Sender<bool>,
     finished: watch::Sender<()>,
-    worker_done: Mutex<Option<watch::Receiver<()>>>,
     publishing: AtomicBool,
 }
 
 impl Attempt {
-    fn new(job_id: &str) -> Arc<Self> {
+    fn new(job_id: &str) -> (Arc<Self>, watch::Receiver<()>) {
         let (cancelled, _) = watch::channel(false);
         let (finished, worker_done) = watch::channel(());
-        Arc::new(Self {
-            job_id: job_id.to_string(),
-            cancelled,
-            finished,
-            worker_done: Mutex::new(Some(worker_done)),
-            publishing: AtomicBool::new(false),
-        })
+        (
+            Arc::new(Self {
+                job_id: job_id.to_string(),
+                cancelled,
+                finished,
+                publishing: AtomicBool::new(false),
+            }),
+            worker_done,
+        )
     }
 
     fn cancel(&self) {
@@ -146,30 +148,17 @@ impl Attempt {
         }
     }
 
-    /// worker가 이 시도의 완료 신호를 쥐고 시작할 때 수신자를 가져간다.
-    fn take_worker_done(&self) -> Option<watch::Receiver<()>> {
-        self.worker_done
-            .lock()
-            .expect("attempt worker signal mutex poisoned")
-            .take()
-    }
-
     fn is_publishing(&self) -> bool {
         self.publishing.load(Ordering::SeqCst)
-    }
-
-    fn begin_publishing(&self) -> bool {
-        if self.is_cancelled() {
-            return false;
-        }
-        self.publishing.store(true, Ordering::SeqCst);
-        true
     }
 
     async fn wait_finished(&self) {
         self.finished.closed().await;
     }
 }
+
+/// 새 시도와 worker가 끝까지 쥘 완료 신호 수신자.
+type StartedAttempt = (Arc<Attempt>, watch::Receiver<()>);
 
 /// worker가 멈추라고 요청받았거나 오류로 끝났다.
 enum JobError {
@@ -239,7 +228,7 @@ impl JobCommand {
 /// 통하는 제어 명령이 남긴 뒤처리. 새 시도 시작 → 멈출 시도 기다림 →
 /// 정리할 임시 폴더 정리 순서로 한 흐름에서 처리한다.
 struct ControlPlan {
-    started: Vec<Arc<Attempt>>,
+    started: Vec<StartedAttempt>,
     wait_for: Option<Arc<Attempt>>,
     cleanup: Option<storage::StagingCleanupPlan>,
 }
@@ -449,7 +438,8 @@ struct State {
     /// 여기서만 추적한다.
     job_settings: HashMap<String, Settings>,
     settings: Settings,
-    /// 이전 시도가 아직 완전히 멈추지 않은 작업. worker가 등록하고 종료할 때 지운다.
+    /// 이전 시도가 아직 완전히 멈추지 않은 작업. 시도를 등록할 때 넣고,
+    /// worker가 끝나 종료를 기록할 때 지운다.
     running: HashMap<String, Arc<Attempt>>,
 }
 
@@ -819,7 +809,7 @@ impl Inner {
         &self,
         listings: Vec<Listing>,
         occurrences: Vec<(u64, Url)>,
-    ) -> Result<(SubmissionResult, Vec<Arc<Attempt>>), EngineError> {
+    ) -> Result<(SubmissionResult, Vec<StartedAttempt>), EngineError> {
         let mut connection = self.db.lock();
         let plan = {
             let state = self.state.lock().expect("engine state mutex poisoned");
@@ -979,7 +969,7 @@ impl Inner {
     /// 호출자의 첫 조회가 모두 `queued`인 revision 0이거나 이 패스가 클레임을
     /// 발행한 더 뒤의 스냅샷일 수 있다. 어느 경우에도 활성 슬롯과 Article당
     /// 하나 제한을 지키며 제출 순서대로 최대 두 개만 클레임한다.
-    fn claim_recovered_blocking(&self) -> Vec<Arc<Attempt>> {
+    fn claim_recovered_blocking(&self) -> Vec<StartedAttempt> {
         let mut connection = self.db.lock();
         if self.shutdown_requested.load(Ordering::SeqCst)
             || self.shutting_down.load(Ordering::SeqCst)
@@ -995,7 +985,7 @@ impl Inner {
 
     /// 대기 작업을 상태에 `resolving`으로 반영하고 시도를 등록한다.
     /// 호출자는 상태 잠금을 쥐고 있어야 한다.
-    fn apply_claims_locked(state: &mut State, claimed: &[DownloadJob]) -> Vec<Arc<Attempt>> {
+    fn apply_claims_locked(state: &mut State, claimed: &[DownloadJob]) -> Vec<StartedAttempt> {
         for claimed_job in claimed {
             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == claimed_job.id) {
                 job.status = JobStatus::Resolving;
@@ -1014,7 +1004,7 @@ impl Inner {
         &self,
         connection: &mut Connection,
         claimed: &[DownloadJob],
-    ) -> Vec<Arc<Attempt>> {
+    ) -> Vec<StartedAttempt> {
         if claimed.is_empty() {
             return Vec::new();
         }
@@ -1064,17 +1054,13 @@ impl Inner {
 
     /// 폴더를 옮기기 직전에 "취소되지 않았으면 공개 시작"을 한 번에 정한다.
     ///
-    /// 일시정지·취소 전이와 같은 DB 연결 잠금 아래에서 상태 잠금을 잡아
-    /// 취소 깃발을 확인하고 공개 여부를 세운다. `false`면 취소가 먼저였다.
-    async fn begin_publishing(
-        self: &Arc<Self>,
-        attempt: &Arc<Attempt>,
-    ) -> Result<bool, EngineError> {
-        let attempt = Arc::clone(attempt);
-        self.run_db_op(move |inner| {
-            let _connection = inner.db.lock();
-            let _state = inner.state.lock().expect("engine state mutex poisoned");
-            Ok(attempt.begin_publishing())
+    /// 일시정지·취소 전이와 같은 DB 연결 잠금 아래에서 취소 깃발을 확인하므로
+    /// 취소가 먼저였으면 [`JobError::Stopped`]이고, 아니면 `publishing`을 켠다.
+    async fn begin_publishing(self: &Arc<Self>, attempt: &Arc<Attempt>) -> Result<(), JobError> {
+        let attempt_for_publish = Arc::clone(attempt);
+        self.run_db_for_attempt(attempt, move |_, _| {
+            attempt_for_publish.publishing.store(true, Ordering::SeqCst);
+            Ok(())
         })
         .await
     }
@@ -1175,95 +1161,77 @@ impl Inner {
     /// 영속화 폴백은 [`storage::persist_ending_with_fallback`]에 맡기며, 그
     /// 반환값은 실제로 무엇이 커밋되었는지 알려 준다. 반환된 종료 상태는
     /// SQLite가 바쁘거나 최종 쓰기를 거부해도 슬롯을 비우도록 항상 메모리에
-    /// 적용된다. 반환된 시도는 터미널 스냅샷을 한 번 발행한 뒤 시작한다.
+    /// 적용된다. 반환된 시도와 완료 신호는 터미널 스냅샷을 한 번 발행한 뒤
+    /// 시작한다.
     fn finish_job_blocking(
         &self,
         attempt: &Arc<Attempt>,
         ending: Option<JobEnding>,
-    ) -> Vec<Arc<Attempt>> {
+    ) -> Vec<StartedAttempt> {
         let job_id = attempt.job_id.as_str();
         let mut connection = self.db.lock();
         let allow_claims = !self.shutdown_requested.load(Ordering::SeqCst)
             && !self.shutting_down.load(Ordering::SeqCst);
 
-        struct FinishPlan {
-            requested: Option<DownloadJob>,
-            claimed: Vec<DownloadJob>,
-        }
-
-        let plan = {
+        let (requested, claimed) = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
-            // 이 작업의 시도는 하나뿐이라 id 비교 없이 등록을 지운다.
-            if state.running.remove(job_id).is_none() {
-                None
-            } else {
-                let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
-                    return Vec::new();
-                };
-                let active = matches!(
-                    state.jobs[index].status,
-                    JobStatus::Resolving | JobStatus::Downloading
-                );
-                match (ending, active) {
-                    (Some(ending), true) => {
-                        let mut requested = state.jobs[index].clone();
-                        match ending {
-                            JobEnding::Completed(output_folder) => {
-                                let total = requested
-                                    .progress
-                                    .total
-                                    .unwrap_or(requested.progress.completed);
-                                requested.status = JobStatus::Completed;
-                                requested.progress.completed = total;
-                                requested.progress.total = Some(total);
-                                requested.error = None;
-                                requested.output_folder = Some(output_folder);
-                            }
-                            JobEnding::Failed(error) => {
-                                requested.status = JobStatus::Failed;
-                                requested.error = Some(error);
-                                requested.output_folder = None;
-                            }
+            // `finish_job`은 시도마다 한 번만 불리므로 등록은 항상 남아 있다.
+            state
+                .running
+                .remove(job_id)
+                .expect("finished attempt was registered");
+            let Some(index) = state.jobs.iter().position(|job| job.id == job_id) else {
+                return Vec::new();
+            };
+            let active = matches!(
+                state.jobs[index].status,
+                JobStatus::Resolving | JobStatus::Downloading
+            );
+            let requested = match (ending, active) {
+                (Some(ending), true) => {
+                    let mut requested = state.jobs[index].clone();
+                    match ending {
+                        JobEnding::Completed(output_folder) => {
+                            let total = requested
+                                .progress
+                                .total
+                                .unwrap_or(requested.progress.completed);
+                            requested.status = JobStatus::Completed;
+                            requested.progress.completed = total;
+                            requested.progress.total = Some(total);
+                            requested.error = None;
+                            requested.output_folder = Some(output_folder);
                         }
-                        let claimed = if allow_claims {
-                            plan_claims(
-                                &state,
-                                Some((
-                                    index,
-                                    ClaimCandidate {
-                                        status: requested.status,
-                                        article_id: requested.article_id,
-                                        running: false,
-                                    },
-                                )),
-                            )
-                        } else {
-                            Vec::new()
-                        };
-                        Some(FinishPlan {
-                            requested: Some(requested),
-                            claimed,
-                        })
+                        JobEnding::Failed(error) => {
+                            requested.status = JobStatus::Failed;
+                            requested.error = Some(error);
+                            requested.output_folder = None;
+                        }
                     }
-                    _ => {
-                        // 종료 기록 없이 멈췄거나, 일시정지·취소가 먼저 상태를 바꿨다.
-                        let claimed = if allow_claims {
-                            plan_claims(&state, None)
-                        } else {
-                            Vec::new()
-                        };
-                        Some(FinishPlan {
-                            requested: None,
-                            claimed,
-                        })
-                    }
+                    Some(requested)
                 }
-            }
+                // 종료 기록 없이 멈췄거나, 일시정지·취소가 먼저 상태를 바꿨다.
+                _ => None,
+            };
+            let claimed = if allow_claims {
+                plan_claims(
+                    &state,
+                    requested.as_ref().map(|requested| {
+                        (
+                            index,
+                            ClaimCandidate {
+                                status: requested.status,
+                                article_id: requested.article_id,
+                                running: false,
+                            },
+                        )
+                    }),
+                )
+            } else {
+                Vec::new()
+            };
+            (requested, claimed)
         };
-        let Some(plan) = plan else {
-            return Vec::new();
-        };
-        let FinishPlan { requested, claimed } = plan;
         let Some(requested) = requested else {
             return self.persist_and_apply_claims(&mut connection, &claimed);
         };
@@ -1333,7 +1301,8 @@ impl Inner {
     /// 제어 명령 하나의 전이를 계획하고, 한 Immediate 트랜잭션으로 저장한 뒤
     /// 상태와 스냅샷에 적용한다. 통하지 않는 상태이거나 없는 작업이면 아무것도
     /// 바꾸지 않는다. 공개가 시작된 작업에 온 일시정지·취소는 상태를 바꾸지 않고
-    /// 그 시도가 끝나기를 기다리기만 한다.
+    /// 그 시도가 끝나기를 기다리기만 한다. DB 연결 잠금을 함수 끝까지 쥐므로
+    /// 정리 계획을 읽는 동안 공개가 시작될 수 없다.
     fn control_job_blocking(
         &self,
         job_id: &str,
@@ -1377,16 +1346,6 @@ impl Inner {
 
         let (target, claimed_jobs, old_running) = {
             let state = self.state.lock().expect("engine state mutex poisoned");
-            // 정리 계획을 읽는 동안 공개가 시작될 수 있으므로 다시 확인한다.
-            if command.stops_attempt() {
-                if let Some(attempt) = state
-                    .running
-                    .get(job_id)
-                    .filter(|attempt| attempt.is_publishing())
-                {
-                    return Ok(Some(ControlPlan::wait_for(Arc::clone(attempt))));
-                }
-            }
             let target_index = state
                 .jobs
                 .iter()
@@ -1594,27 +1553,27 @@ impl Inner {
             })
     }
 
-    /// 상태 잠금을 쥔 채 새 시도를 등록한다. 반환된 값을 worker로 넘긴다.
-    fn register_attempt_locked(state: &mut State, job_id: &str) -> Arc<Attempt> {
-        let attempt = Attempt::new(job_id);
+    /// 상태 잠금을 쥔 채 새 시도와 완료 신호 수신자를 등록한다. 반환된 값은
+    /// worker로 넘긴다.
+    fn register_attempt_locked(state: &mut State, job_id: &str) -> StartedAttempt {
+        let (attempt, worker_done) = Attempt::new(job_id);
         state
             .running
             .insert(job_id.to_string(), Arc::clone(&attempt));
-        attempt
+        (attempt, worker_done)
     }
 
-    fn spawn_attempt(self: &Arc<Self>, attempt: Arc<Attempt>) -> bool {
+    fn spawn_attempt(
+        self: &Arc<Self>,
+        attempt: Arc<Attempt>,
+        worker_done: watch::Receiver<()>,
+    ) -> bool {
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
-        let worker_done = attempt.take_worker_done();
         if self.shutdown_requested.load(Ordering::SeqCst)
             || self.shutting_down.load(Ordering::SeqCst)
         {
-            drop(worker_done);
             return false;
         }
-        let Some(worker_done) = worker_done else {
-            return false;
-        };
         let handle = tokio::runtime::Handle::current().spawn(run_job(
             Arc::clone(self),
             attempt,
@@ -1627,14 +1586,10 @@ impl Inner {
 
     /// `spawn_attempt`가 이미 종료 중이면 `false`를 돌려주므로, 시작을 한
     /// 곳에서 끊고 반복문마다 종료 깃발을 다시 확인하지 않는다. 시작하지 못한
-    /// 나머지 시도의 완료 신호도 닫아 기다리는 쪽이 남지 않게 한다.
-    fn spawn_attempts(self: &Arc<Self>, attempts: impl IntoIterator<Item = Arc<Attempt>>) {
-        let mut attempts = attempts.into_iter();
-        while let Some(attempt) = attempts.next() {
-            if !self.spawn_attempt(attempt) {
-                for remaining in attempts {
-                    drop(remaining.take_worker_done());
-                }
+    /// 시도의 완료 신호 수신자는 시도 목록을 버릴 때 함께 닫힌다.
+    fn spawn_attempts(self: &Arc<Self>, attempts: impl IntoIterator<Item = StartedAttempt>) {
+        for (attempt, worker_done) in attempts {
+            if !self.spawn_attempt(attempt, worker_done) {
                 break;
             }
         }
@@ -1816,8 +1771,8 @@ enum PreparedDownload {
 }
 
 /// 요청 대기와 DB 쓰기의 취소 확인은 각 도우미가 맡고, 폴더를 옮기기 직전의
-/// 공개 시작 판단만 여기서 따로 확인한다. 그 밖의 파일 작업 중 취소되면
-/// 다음 도우미나 공개 시작 판단에서 `Stopped`가 되고, worker가 끝난 뒤 정리된다.
+/// 공개 시작만 여기서 따로 확인한다. 그 밖의 파일 작업 중 취소되면 다음
+/// 도우미나 공개 시작 확인에서 `Stopped`가 되고, worker가 끝난 뒤 정리된다.
 async fn execute_job(
     inner: &Arc<Inner>,
     attempt: &Arc<Attempt>,
@@ -1873,9 +1828,7 @@ async fn execute_job(
             output_folder,
             staging_folder,
         } => {
-            if !inner.begin_publishing(attempt).await? {
-                return Err(JobError::Stopped);
-            }
+            inner.begin_publishing(attempt).await?;
             return Ok(CompletedDownload {
                 output_folder: output_folder.path().to_path_buf(),
                 staging_folder,
@@ -2017,12 +1970,10 @@ async fn execute_job(
                 continue;
             }
         }
-        // 폴더를 옮기기 직전에 상태 잠금 안에서 "취소되지 않았으면 공개 시작"을
-        // 한 번에 정한다. 공개가 시작된 뒤의 일시정지·취소는 상태를 바꾸지 않고
+        // 폴더를 옮기기 직전에 DB 연결 잠금 안에서 취소되지 않았음을 확인하고
+        // 공개를 시작한다. 공개가 시작된 뒤의 일시정지·취소는 상태를 바꾸지 않고
         // 이 시도가 끝나기를 기다린다.
-        if !inner.begin_publishing(attempt).await? {
-            return Err(JobError::Stopped);
-        }
+        inner.begin_publishing(attempt).await?;
         let staging_for_move = staging_folder.clone();
         let target_for_move = candidate.clone();
         let slides_for_move = slides.clone();
@@ -2269,40 +2220,6 @@ async fn prepare_fresh_download(
     })
 }
 
-/// **Slide Sequence**가 저장된 **Slide**와 같은지 비교한다.
-///
-/// 개수와 순서, 각 **Slide** URL의 경로만 본다. 출처·쿼리·조각은 보지 않는다.
-fn slide_sequence_matches(saved: &[SlideRecord], fresh: &[Url]) -> bool {
-    saved.len() == fresh.len()
-        && saved
-            .iter()
-            .zip(fresh)
-            .all(|(saved, fresh)| saved.url.path() == fresh.path())
-}
-
-fn article_changed_error(saved: &[SlideRecord], fresh: &[Url]) -> EngineError {
-    let detail = if saved.len() != fresh.len() {
-        format!(
-            "{} Slides were saved but the viewer now lists {}",
-            saved.len(),
-            fresh.len()
-        )
-    } else {
-        let position = saved
-            .iter()
-            .zip(fresh)
-            .position(|(saved, fresh)| saved.url.path() != fresh.path())
-            .unwrap_or(0);
-        format!("Slide {} is no longer at the saved position", position + 1)
-    };
-    EngineError::new(
-        ErrorCode::ArticleChanged,
-        format!(
-            "The Article's Slide Sequence changed since this download started: {detail}. Choose Start over to download the current revision."
-        ),
-    )
-}
-
 async fn fetch_viewer_slide_sequence(
     inner: &Arc<Inner>,
     article_id: u64,
@@ -2321,6 +2238,42 @@ async fn fetch_viewer_slide_sequence(
     let slide_urls =
         parse_slide_sequence(&viewer_html, article_id).map_err(site_layout_job_error)?;
     Ok(slide_urls)
+}
+
+/// viewer를 다시 읽어 저장된 **Slide Sequence**와 비교하고 새 URL 목록을 돌려준다.
+///
+/// 개수와 순서, 각 **Slide** URL의 경로만 본다. 출처·쿼리·조각은 보지 않는다.
+/// 다르면 어느 부분이 달라졌는지 계산해 `article_changed`로 끝난다.
+async fn reread_saved_slide_sequence(
+    inner: &Arc<Inner>,
+    article_id: u64,
+    saved: &[SlideRecord],
+    attempt: &Arc<Attempt>,
+) -> Result<Vec<Url>, JobError> {
+    let fresh = fetch_viewer_slide_sequence(inner, article_id, attempt).await?;
+    let mismatch = if saved.len() != fresh.len() {
+        Some(format!(
+            "{} Slides were saved but the viewer now lists {}",
+            saved.len(),
+            fresh.len()
+        ))
+    } else {
+        saved
+            .iter()
+            .zip(&fresh)
+            .position(|(saved, fresh)| saved.url.path() != fresh.path())
+            .map(|position| format!("Slide {} is no longer at the saved position", position + 1))
+    };
+    let Some(detail) = mismatch else {
+        return Ok(fresh);
+    };
+    Err(EngineError::new(
+        ErrorCode::ArticleChanged,
+        format!(
+            "The Article's Slide Sequence changed since this download started: {detail}. Choose Start over to download the current revision."
+        ),
+    )
+    .into())
 }
 
 /// 저장된 **Slide Sequence**가 있는 작업의 복구 표를 적용한다.
@@ -2371,10 +2324,8 @@ async fn prepare_resumed_download(
         // [그 밖에 staging이 없는 경우] 받을 Slide가 남아 있으므로 viewer를 다시
         // 읽어 저장된 Slide Sequence와 비교한다. 기록은 비교가 끝나기 전까지
         // 바꾸지 않는다.
-        let fresh_urls = fetch_viewer_slide_sequence(inner, article_id, attempt).await?;
-        if !slide_sequence_matches(&stored_slides, &fresh_urls) {
-            return Err(article_changed_error(&stored_slides, &fresh_urls).into());
-        }
+        let fresh_urls =
+            reread_saved_slide_sequence(inner, article_id, &stored_slides, attempt).await?;
         let new_staging = staging::allocate_staging_folder(download_root, job_id);
         reset_for_new_staging_and_progress(inner, job_id, new_staging.path(), attempt).await?;
         let staging_for_create = new_staging.clone();
@@ -2416,11 +2367,7 @@ async fn prepare_resumed_download(
         None
     } else {
         // 받을 Slide가 남아 있으면 먼저 viewer를 다시 읽어 Slide Sequence를 비교한다.
-        let urls = fetch_viewer_slide_sequence(inner, article_id, attempt).await?;
-        if !slide_sequence_matches(&stored_slides, &urls) {
-            return Err(article_changed_error(&stored_slides, &urls).into());
-        }
-        Some(urls)
+        Some(reread_saved_slide_sequence(inner, article_id, &stored_slides, attempt).await?)
     };
     let verified_count = if validation.rejected.is_empty() {
         u32::try_from(verified.len()).unwrap_or(u32::MAX)
@@ -2462,17 +2409,7 @@ async fn prepare_resumed_download(
     })
 }
 
-/// 요청 하나를 수행하고, 챌린지를 받으면 설정된 사이트 출처일 때만
-/// [`ClearanceProvider`]에 묻는다.
-///
-/// 챌린지를 받은 URL(리다이렉트 홉이면 그 홉)이 설정된 사이트 출처 밖이면 인증
-/// 창으로 풀 수 없으므로 provider를 부르지 않고 바로
-/// [`ErrorCode::ChallengeRequired`]로 실패시킨다. 같은 출처의 챌린지에
-/// `Renewed`를 받으면 정확히 한 번 다시 시도하며, 그 재시도가 어느 출처에서든
-/// 다시 챌린지를 받으면 provider를 다시 부르지 않고 `ChallengeRequired`로 끝낸다.
-///
-/// 응답 대기·인증 대기·재시도 대기 중에 일시정지·취소가 받아들여지면 그
-/// 요청을 즉시 버리고 [`JobError::Stopped`]로 끝난다.
+/// 이 시도가 취소되면 기다리던 `future`를 버리고 [`JobError::Stopped`]로 끝난다.
 async fn wait_unless_cancelled<F, T>(attempt: &Attempt, future: F) -> Result<T, JobError>
 where
     F: std::future::Future<Output = T>,
@@ -2484,6 +2421,17 @@ where
     }
 }
 
+/// 요청 하나를 수행하고, 챌린지를 받으면 설정된 사이트 출처일 때만
+/// [`ClearanceProvider`]에 묻는다.
+///
+/// 챌린지를 받은 URL(리다이렉트 홉이면 그 홉)이 설정된 사이트 출처 밖이면 인증
+/// 창으로 풀 수 없으므로 provider를 부르지 않고 바로
+/// [`ErrorCode::ChallengeRequired`]로 실패시킨다. 같은 출처의 챌린지에
+/// `Renewed`를 받으면 정확히 한 번 다시 시도하며, 그 재시도가 어느 출처에서든
+/// 다시 챌린지를 받으면 provider를 다시 부르지 않고 `ChallengeRequired`로 끝낸다.
+///
+/// 응답 대기·인증 대기·재시도 대기 중에 일시정지·취소가 받아들여지면 그
+/// 요청을 즉시 버리고 [`JobError::Stopped`]로 끝난다.
 async fn fetch_with_clearance(
     inner: &Inner,
     request: SiteRequest,

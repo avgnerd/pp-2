@@ -641,9 +641,7 @@ impl ReqwestSiteTransport {
                     let Some(delay) = self.response_retry_delay(retry_index, &error) else {
                         return Err(error);
                     };
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
+                    tokio::time::sleep(delay).await;
                     retry_index += 1;
                 }
             }
@@ -691,15 +689,12 @@ impl SiteTransport for ReqwestSiteTransport {
 
 /// 응답 실패 자동 재시도의 대기 시간을 무작위로 조금씩 흔든다.
 ///
-/// `retry_index`는 0부터 시작하는 재시도 순번이다. 기준값은 첫 지연에서 두 배씩
-/// 늘어나고, 매번 80~100% 사이의 무작위 배율을 곱한다. 그래서 앞 재시도보다
-/// 항상 더 오래 기다리고, 같은 순번에서도 값이 조금씩 달라진다.
+/// `retry_index`는 0부터 시작하는 재시도 순번이며 최대 3번의 재시도라 0~2다.
+/// 기준값은 첫 지연에서 두 배씩 늘어나고, 매번 80~100% 사이의 무작위 배율을
+/// 곱한다. 그래서 앞 재시도보다 항상 더 오래 기다리고, 같은 순번에서도 값이
+/// 조금씩 달라진다.
 fn jittered_response_retry_delay(initial: Duration, retry_index: usize, random: u64) -> Duration {
-    if initial.is_zero() {
-        return Duration::ZERO;
-    }
-    let exponent = u32::try_from(retry_index.min(30)).unwrap_or(30);
-    let base = initial.saturating_mul(1u32 << exponent);
+    let base = initial.saturating_mul(1u32 << retry_index);
     // 80%에서 100% 사이.
     let percent = 80 + (random % 21) as u32;
     base.mul_f64(f64::from(percent) / 100.0)
