@@ -94,7 +94,7 @@ describe('opening Settings', () => {
 
     const alert = screen.getByRole('alert')
     expect(alert).toHaveTextContent(
-      /^설정을 읽거나 저장하지 못했습니다\. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다\.$/,
+      /^설정을 읽거나 저장하지 못했습니다\. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요\.$/,
     )
     expect(settingsDialog()).toHaveTextContent(`문제 경로: ${path}`)
     expect(screen.getByText('storage_error · database is locked')).toHaveAttribute('lang', 'en')

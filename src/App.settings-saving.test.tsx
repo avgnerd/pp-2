@@ -88,15 +88,15 @@ describe('saving', () => {
     ],
     [
       'download_root_unavailable',
-      '지정한 저장 폴더에 접근할 수 없습니다. 드라이브가 연결되어 있지 않거나 경로를 사용할 수 없습니다.',
+      '지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.',
     ],
     [
       'download_root_not_writable',
-      '지정한 저장 폴더에 쓰기 권한이 없어 저장할 수 없습니다.',
+      '지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.',
     ],
     [
       'storage_error',
-      '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+      '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
     ],
     ['brand_new_code', '알 수 없는 오류로 설정을 저장하지 못했습니다.'],
   ])('explains %s and lets the user correct the path', async (code, message) => {
@@ -196,7 +196,7 @@ describe('choosing a folder', () => {
 
     await user.click(browse())
     expect(screen.getByRole('alert').textContent).toBe(
-      '폴더 선택 창을 열지 못했습니다. 경로를 직접 입력할 수 있습니다.',
+      '폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.',
     )
     expect(screen.getByText('no window handle')).toHaveAttribute('lang', 'en')
     expect(rootInput()).toHaveValue(saved)

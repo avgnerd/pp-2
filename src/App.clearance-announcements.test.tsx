@@ -16,11 +16,11 @@ import {
 import { MemoryBackend } from './test/memoryBackend'
 
 const completed =
-  '보안 인증이 완료되었습니다. 실패한 작품이 있으면 URL을 다시 추가할 수 있습니다.'
+  '보안 인증이 완료되었습니다. 실패한 작품이 있으면 URL을 다시 추가해 주세요.'
 const incomplete =
-  '보안 인증이 완료되지 않았습니다. 보안 인증 필요 버튼에서 인증 창을 다시 열 수 있습니다.'
+  "보안 인증이 완료되지 않았습니다. '보안 인증 필요' 버튼에서 인증 창을 다시 열어 주세요."
 const checkFailed =
-  '보안 인증 확인 실패: 네트워크 연결 또는 시간 초과로 보안 인증을 확인하지 못했습니다.'
+  '보안 인증 확인 실패: 네트워크 연결 문제나 시간 초과로 보안 인증을 확인하지 못했습니다.'
 const openFailed = '인증 창 열기 실패: 앱 내부 오류로 인증 창을 열지 못했습니다.'
 const jobDone = '다운로드 완료: Placeholder Title, 이미지 3장 저장됨.'
 const settingsSaved = '설정이 저장되었습니다.'
@@ -111,7 +111,7 @@ describe('보안 인증 알림', () => {
       })
     })
     expect(heard).toEqual([
-      "다운로드 실패: Placeholder Title. 보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가할 수 있습니다.",
+      "다운로드 실패: Placeholder Title. 보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.",
     ])
   })
 

@@ -104,7 +104,7 @@ describe('dropping text on the window', () => {
     await dragOnto(heading(), drag)
     await send('drop', heading(), drag)
 
-    expect(screen.getByRole('alert')).toHaveTextContent('앱 내부 오류가 발생하여')
+    expect(screen.getByRole('alert')).toHaveTextContent('앱 내부 오류로 다운로드 작업을')
     expect(screen.getByText('internal_error · worker is gone')).toHaveAttribute('lang', 'en')
     expect(urlInput()).toBeValid()
     expect(urlInput()).toHaveValue('my draft')
@@ -152,7 +152,7 @@ describe('refused drags', () => {
     expect(await dragOnto(heading(), drag)).toBe(true)
     expect(drag.dropEffect).toBe('none')
     expect(refusal()).toBeVisible()
-    expect(screen.getByText('브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.')).toBeVisible()
+    expect(screen.getByText('브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.')).toBeVisible()
 
     expect(await send('drop', heading(), drag)).toBe(true)
     expect(refusal()).toBeNull()
