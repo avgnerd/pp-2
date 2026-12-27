@@ -411,6 +411,27 @@ impl OwnedStagingFolder {
         }
         Ok(())
     }
+
+    /// 기록된 **Slide** 파일, 남은 `.part`, **Metadata Sidecar**와 빈 staging
+    /// 폴더를 지운다.
+    ///
+    /// 이 작업이 기록한 파일 이름과 엔진이 만든 Sidecar 이름만 다룬다. 그 밖의
+    /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 취소와 처음부터
+    /// 다시 받기에서만 쓴다.
+    pub(crate) fn remove_owned_files(&self, slide_filenames: &[String]) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        for filename in slide_filenames {
+            remove_cleanup_file(&self.path.join(filename))?;
+            remove_cleanup_file(&self.path.join(format!("{filename}.part")))?;
+        }
+        remove_cleanup_file(&self.path.join(sidecar::COMIC_INFO_XML))?;
+        remove_cleanup_file(&self.path.join(sidecar::INFO_JSON))?;
+        let _ = fs::remove_dir(&self.path);
+        if !self.path.exists() {
+            self.remove_parent_if_empty()?;
+        }
+        Ok(())
+    }
 }
 
 fn remove_file_if_present(path: &Path, slide_index: u32) -> Result<(), EngineError> {
@@ -425,6 +446,18 @@ fn remove_file_if_present(path: &Path, slide_index: u32) -> Result<(), EngineErr
                 path.display()
             ),
         )),
+    }
+}
+
+fn remove_cleanup_file(path: &Path) -> Result<(), EngineError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(format!(
+            "Could not remove the temporary file {}: {error}",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy())),
     }
 }
 
@@ -806,6 +839,54 @@ impl OwnedStagingFolder {
             RenameOutcome::Failed(error) => {
                 FolderMove::Failed(publish_error(&self.path, target.path(), &error))
             }
+        }
+    }
+
+    /// 최종 폴더로 옮긴 것을 staging으로 되돌린다.
+    ///
+    /// 공개 뒤에 일시정지·취소가 받아들여졌을 때 최종 폴더가 남지 않게 한다.
+    /// 기존 대상을 덮어쓰지 않으며, 공유 위반이면 3초까지 재시도한다.
+    pub(crate) fn unpublish(&self, published: &OwnedFinalFolder) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        ensure_not_link(published.path(), "final folder")?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                io_error(format!(
+                    "Could not recreate the staging parent folder {}: {error}",
+                    parent.display()
+                ))
+                .with_path(parent.to_string_lossy())
+            })?;
+        }
+        self.ensure_not_link()?;
+        let outcome = rename_with_retry::<std::convert::Infallible>(
+            published.path(),
+            &self.path,
+            false,
+            || Ok(None),
+            rename_once,
+        );
+        match outcome {
+            RenameOutcome::Moved => Ok(()),
+            RenameOutcome::TargetExists => Err(io_error(format!(
+                "Could not move the final folder {} back to staging because the staging path {} already exists.",
+                published.path().display(),
+                self.path.display()
+            ))
+            .with_path(self.path.to_string_lossy())),
+            RenameOutcome::SharingExhausted(error) => Err(io_error(format!(
+                "Could not move the final folder {} back to staging after retrying Windows sharing violations for {} seconds: {error}",
+                published.path().display(),
+                SHARING_RETRY_BUDGET.as_secs()
+            ))
+            .with_path(published.path().to_string_lossy())),
+            RenameOutcome::Failed(error) => Err(io_error(format!(
+                "Could not move the final folder {} back to staging: {error}",
+                published.path().display()
+            ))
+            .with_path(published.path().to_string_lossy())),
+            RenameOutcome::CheckFailed(error) => Err(error),
+            RenameOutcome::Rejected(never) => match never {},
         }
     }
 

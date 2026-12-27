@@ -326,6 +326,10 @@ async fn a_jobs_output_template_is_captured_and_survives_restart() {
                 }
     })
     .await;
+    wait_for_condition("first Slide 2 request arrives before close", || {
+        request_count(&harness.site, &first_paths[1]) >= 1
+    })
+    .await;
     harness.close().await;
     first_gate.release();
 

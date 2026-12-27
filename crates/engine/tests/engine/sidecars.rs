@@ -502,7 +502,11 @@ async fn resumed_job_rewrites_both_sidecars_from_scratch() {
         request_count(&harness.site, &format!("/articles/{article_id}")),
         1
     );
-    assert_eq!(request_count(&harness.site, &viewer_path(article_id)), 1);
+    assert_eq!(
+        request_count(&harness.site, &viewer_path(article_id)),
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
+    );
     assert_eq!(request_count(&harness.site, &paused.paths[0]), 1);
     assert_eq!(request_count(&harness.site, &paused.paths[1]), 2);
     harness.close().await;
@@ -720,8 +724,11 @@ async fn opening_a_schema_two_database_enables_sidecars_and_resumes_existing_job
 
     assert_eq!(
         harness.site.request_paths(),
-        vec![slide_paths[1].clone()],
-        "the stored metadata and the verified Slide 1 are reused without new site requests"
+        vec![
+            format!("/viewer?articleId={article_id}&page=1"),
+            slide_paths[1].clone()
+        ],
+        "the stored metadata and verified Slide 1 are reused and the viewer checks the saved sequence"
     );
     harness.close().await;
     {

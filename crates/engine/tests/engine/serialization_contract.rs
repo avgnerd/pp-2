@@ -213,8 +213,10 @@ fn serializes_every_status_and_language_variant_in_the_ui_contract() {
         (JobStatus::Queued, "queued"),
         (JobStatus::Resolving, "resolving"),
         (JobStatus::Downloading, "downloading"),
+        (JobStatus::Paused, "paused"),
         (JobStatus::Completed, "completed"),
         (JobStatus::Failed, "failed"),
+        (JobStatus::Cancelled, "cancelled"),
     ] {
         assert_eq!(
             serde_json::to_value(status).expect("serialize status"),
@@ -260,6 +262,7 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
         ),
         (ErrorCode::UnexpectedContent, "unexpected_content"),
         (ErrorCode::SiteLayoutChanged, "site_layout_changed"),
+        (ErrorCode::ArticleChanged, "article_changed"),
         (ErrorCode::IoError, "io_error"),
         (ErrorCode::ConfigurationError, "configuration_error"),
         (

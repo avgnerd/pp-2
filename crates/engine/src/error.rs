@@ -93,6 +93,8 @@ pub enum ErrorCode {
     /// The site layout did not match: missing metadata, missing/empty/ambiguous Slide Sequence,
     /// malformed Slide entry, or a Slide without a usable source extension.
     SiteLayoutChanged,
+    /// 이어받기 전에 다시 읽은 viewer의 **Slide Sequence**가 저장된 기록과 다르다.
+    ArticleChanged,
     /// A file-system operation failed. Carries `path`; Slide writes also carry `slideIndex`.
     IoError,
     /// The engine could not build a document URL from the configured site base URL.

@@ -554,8 +554,8 @@ async fn resumes_from_the_recorded_sequence_and_keeps_verified_slides() {
             &harness.site,
             &format!("/viewer?articleId={article_id}&page=1")
         ),
-        1,
-        "저장된 Slide Sequence가 있으면 viewer 문서를 다시 요청하지 않는다"
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
     );
     assert_eq!(request_count(&harness.site, &paths[0]), 1);
     assert_eq!(request_count(&harness.site, &paths[2]), 0);
@@ -915,8 +915,8 @@ async fn missing_staging_clears_verification_and_redownloads_into_a_new_staging(
             &harness.site,
             &format!("/viewer?articleId={article_id}&page=1")
         ),
-        1,
-        "저장된 Slide Sequence로 다시 받으므로 문서를 다시 요청하지 않는다"
+        2,
+        "staging이 없어도 viewer를 다시 읽어 Slide Sequence를 비교한 뒤 다시 받는다"
     );
     gate.release();
     let completed = wait_for_terminal(harness.engine(), "job-1").await;
@@ -1028,7 +1028,8 @@ async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_und
             &harness.site,
             &format!("/viewer?articleId={article_id}&page=1")
         ),
-        1
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 요청한다"
     );
     for path in &paths {
         assert_eq!(request_count(&harness.site, path), 2);
