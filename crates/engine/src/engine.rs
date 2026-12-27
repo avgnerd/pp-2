@@ -1626,10 +1626,15 @@ impl Inner {
     }
 
     /// `spawn_attempt`가 이미 종료 중이면 `false`를 돌려주므로, 시작을 한
-    /// 곳에서 끊고 반복문마다 종료 깃발을 다시 확인하지 않는다.
+    /// 곳에서 끊고 반복문마다 종료 깃발을 다시 확인하지 않는다. 시작하지 못한
+    /// 나머지 시도의 완료 신호도 닫아 기다리는 쪽이 남지 않게 한다.
     fn spawn_attempts(self: &Arc<Self>, attempts: impl IntoIterator<Item = Arc<Attempt>>) {
-        for attempt in attempts {
+        let mut attempts = attempts.into_iter();
+        while let Some(attempt) = attempts.next() {
             if !self.spawn_attempt(attempt) {
+                for remaining in attempts {
+                    drop(remaining.take_worker_done());
+                }
                 break;
             }
         }
