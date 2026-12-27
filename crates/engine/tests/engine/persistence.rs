@@ -414,6 +414,9 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
     assert_eq!(partial_facts[0].crc32, Some(0xe2b4_8d03));
     assert_eq!(partial_facts[1].byte_count, None);
     assert_eq!(partial_facts[2].byte_count, None);
+    // 진행률만 보고 닫지 않는다. 붙잡아 둔 다음 Slide 요청이 실제로 도착한
+    // 뒤에 엔진을 닫는다.
+    wait_for_site_request(&harness, &slide_paths[1]).await;
 
     harness.close().await;
     gate.release();

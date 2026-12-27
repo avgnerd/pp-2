@@ -843,3 +843,95 @@ async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
     drop(handle);
     harness.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_an_in_progress_folder_move() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_600_505u64;
+    let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
+    let gate = harness.site.hold_response(&paths[1]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed: 1,
+                    total: Some(2),
+                }
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    wait_for_condition("최종 경로 기록", || {
+        stored_paths(&harness.database_path(), &submitted.id)
+            .1
+            .is_some()
+    })
+    .await;
+    let final_folder = stored_paths(&harness.database_path(), &submitted.id)
+        .1
+        .expect("recorded final folder");
+    // 이동 재시도가 공유 위반으로 막혀 있는 동안 shutdown을 시작한다.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!final_folder.exists());
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(handle);
+    });
+
+    harness.engine().shutdown().await;
+
+    assert!(
+        final_folder.is_dir(),
+        "shutdown은 진행 중인 폴더 이동이 끝난 뒤에 반환되어야 한다"
+    );
+    assert_eq!(list_dir_sorted(&final_folder), vec!["001.webp", "002.webp"]);
+    assert!(!staging.exists());
+    release.await.expect("release handle");
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_download_root_that_is_a_junction_is_allowed() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let target = harness
+        .default_download_root
+        .with_file_name("root-junction-target");
+    std::fs::create_dir_all(&target).expect("create root junction target");
+    create_directory_junction(&harness.default_download_root, &target);
+    harness.open().await;
+
+    let article_id = 9_600_506u64;
+    publish_slides(&harness, article_id, &[VALID_WEBP]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    wait_for_condition("완료 기록 뒤 빈 staging 부모 정리", || {
+        !target.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(list_dir_sorted(&target), vec![article_id.to_string()]);
+    assert_eq!(
+        list_dir_sorted(&target.join(article_id.to_string())),
+        vec!["001.webp"]
+    );
+    assert!(
+        std::fs::symlink_metadata(&harness.default_download_root)
+            .expect("inspect root junction")
+            .file_type()
+            .is_symlink(),
+        "사용자가 고른 download root 자체인 junction은 유지한다"
+    );
+
+    std::fs::remove_dir(&harness.default_download_root)
+        .expect("remove root junction before cleanup");
+    harness.close().await;
+}

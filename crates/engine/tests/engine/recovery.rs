@@ -697,8 +697,7 @@ async fn missing_staging_clears_verification_and_redownloads_into_a_new_staging(
 }
 
 #[tokio::test]
-async fn an_invalid_final_folder_without_staging_is_left_untouched_and_republished_under_the_next_name(
-) {
+async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_under_the_next_name() {
     let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
     harness.open().await;
     let article_id = 9_610_106u64;
@@ -706,7 +705,17 @@ async fn an_invalid_final_folder_without_staging_is_left_untouched_and_republish
     let old_folder = final_folder(&harness, article_id);
     std::fs::write(old_folder.join("keep.txt"), b"old final unrelated file")
         .expect("write old final unrelated file");
-    std::fs::write(old_folder.join("001.webp"), b"broken").expect("break old final Slide");
+    let mut corrupted =
+        std::fs::read(old_folder.join("001.webp")).expect("read final Slide to corrupt");
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xff;
+    assert_eq!(
+        corrupted.len(),
+        VALID_WEBP.len(),
+        "크기는 같고 CRC-32만 다르게 훼손한다"
+    );
+    std::fs::write(old_folder.join("001.webp"), &corrupted)
+        .expect("corrupt old final Slide with the same size");
     harness.close().await;
 
     harness.open().await;
@@ -728,7 +737,7 @@ async fn an_invalid_final_folder_without_staging_is_left_untouched_and_republish
     );
     assert_eq!(
         std::fs::read(old_folder.join("001.webp")).expect("read old final Slide"),
-        b"broken"
+        corrupted
     );
     assert_eq!(
         std::fs::read(old_folder.join("keep.txt")).expect("read old final unrelated file"),
@@ -1404,6 +1413,58 @@ async fn a_failed_completion_record_keeps_the_staging_parent_until_completion_su
     assert_eq!(
         list_dir_sorted(&harness.default_download_root),
         vec![article_id.to_string()]
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn recovery_removes_unverified_staging_files_before_downloading_the_next_slide() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_610_280u64;
+    let (_, paths) = stop_with_verified_slides(&mut harness, article_id, 3, 2).await;
+    let staging = staging_folder(&harness.database_path(), "job-1");
+    std::fs::write(staging.join("003.webp"), b"unverified slide junk")
+        .expect("write unverified Slide");
+    std::fs::write(staging.join("002.webp.part"), b"stale part").expect("write stale part");
+    std::fs::write(staging.join("notes.txt"), b"unknown file stays").expect("write unknown file");
+    let gate = harness.site.hold_response(&paths[2]);
+    harness.open().await;
+    // 다음 Slide 응답을 붙잡아 둔 상태에서 정리 결과를 본다.
+    wait_for_condition("복구 뒤 다음 Slide 요청 도착", || {
+        request_count(&harness.site, &paths[2]) >= 2
+    })
+    .await;
+
+    assert_eq!(
+        list_dir_sorted(&staging),
+        vec!["001.webp", "002.webp", "notes.txt"],
+        "검증되지 않은 003.webp와 남은 .part는 다음 Slide를 받기 전에 지워야 한다"
+    );
+    assert!(!staging.join("003.webp").exists());
+    assert!(!staging.join("002.webp.part").exists());
+    assert!(staging.join("001.webp").is_file());
+    assert!(staging.join("002.webp").is_file());
+    assert_eq!(
+        std::fs::read(staging.join("notes.txt")).expect("read unknown file"),
+        b"unknown file stays"
+    );
+
+    gate.release();
+    let completed = wait_for_terminal(harness.engine(), "job-1").await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(request_count(&harness.site, &paths[0]), 1);
+    assert_eq!(request_count(&harness.site, &paths[1]), 1);
+    assert_eq!(request_count(&harness.site, &paths[2]), 2);
+    let folder = completed.output_folder.expect("output folder");
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.webp", "002.webp", "003.webp", "notes.txt"]
     );
     harness.close().await;
 }

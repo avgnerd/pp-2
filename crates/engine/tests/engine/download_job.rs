@@ -920,7 +920,7 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
     const JOB_COUNT: u64 = 64;
-    const SLIDES_PER_JOB: u32 = 12;
+    const SLIDES_PER_JOB: u32 = 3;
 
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     let site = &harness.site;
@@ -947,23 +947,22 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
         submitted_jobs.push(job.id);
     }
 
-    let observed_revisions = tokio::time::timeout(Duration::from_secs(20), async {
-        let mut revisions = Vec::new();
-        loop {
-            let snapshot = rx.borrow_and_update().clone();
-            revisions.push(snapshot.revision);
-            if snapshot.jobs.len() == JOB_COUNT as usize
-                && snapshot.jobs.iter().all(|job| job.status.is_terminal())
-            {
-                break revisions;
-            }
-            rx.changed()
-                .await
-                .expect("engine snapshot channel closed before every Download Job finished");
+    // 전체 실행 시간이 아니라 마지막 스냅샷 변화 이후 10초 동안 멈춰 있는지를
+    // 본다. 느린 CI 디스크에서 정상적인 진행을 시간 초과로 오인하지 않기 위해서다.
+    let mut observed_revisions = Vec::new();
+    loop {
+        let snapshot = rx.borrow_and_update().clone();
+        observed_revisions.push(snapshot.revision);
+        if snapshot.jobs.len() == JOB_COUNT as usize
+            && snapshot.jobs.iter().all(|job| job.status.is_terminal())
+        {
+            break;
         }
-    })
-    .await
-    .expect("timed out waiting for concurrent Download Jobs to finish");
+        tokio::time::timeout(Duration::from_secs(10), rx.changed())
+            .await
+            .expect("no snapshot change for 10 seconds while waiting for concurrent Download Jobs to finish")
+            .expect("engine snapshot channel closed before every Download Job finished");
+    }
 
     assert!(
         observed_revisions

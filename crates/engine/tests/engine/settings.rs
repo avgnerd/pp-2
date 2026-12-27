@@ -869,6 +869,9 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
         .update_settings(settings_for(&new_root))
         .await
         .expect("change the setting before closing the app");
+    // 진행률만 보고 닫지 않는다. 붙잡아 둔 다음 Slide 요청이 실제로 도착한
+    // 뒤에 엔진을 닫는다.
+    wait_for_site_request(&harness, &slide_paths[1]).await;
     harness.close().await;
     gate.release();
 
