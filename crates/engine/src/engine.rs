@@ -311,14 +311,18 @@ impl EngineConfig {
 /// ## Tokio 런타임 계약
 ///
 /// worker는 그 작업에 슬롯을 준 호출의 Tokio 런타임에서 실행된다. 슬롯은
-/// 다음 세 곳에서 주며, 모두 가장 먼저 추가된 대기 작업부터 고른다.
+/// 다음 네 곳에서 주며, 모두 가장 먼저 추가된 대기 작업부터 고른다.
 ///
 /// - [`DownloaderEngine::open`]이 예약하는 복구 패스
 /// - [`DownloaderEngine::submit_text`]. 새 작업뿐 아니라 복구된 작업을 포함한
 ///   기존 대기 작업도 시작할 수 있으며, 추가할 URL이 없는 호출도 마찬가지다.
+/// - 제어 명령([`DownloaderEngine::pause_job`], [`DownloaderEngine::resume_job`],
+///   [`DownloaderEngine::cancel_job`], [`DownloaderEngine::retry_job`],
+///   [`DownloaderEngine::start_over_job`]). 빈 슬롯이나 재개·재시도한 작업을
+///   이 호출의 런타임에서 시작할 수 있다.
 /// - 작업의 종료. 다음 대기 작업은 끝난 worker의 런타임에서 이어진다.
 ///
-/// 따라서 `open`이나 `submit_text`를 호출한 런타임은 모두
+/// 따라서 `open`, `submit_text`, 제어 명령을 호출한 런타임은 모두
 /// [`DownloaderEngine::shutdown`]이 반환되거나 마지막 engine handle이 떨어질
 /// 때까지 살아 있고 계속 구동되어야 한다. 런타임이 먼저 끝나면 그 런타임의
 /// 작업은 메모리에서 active로 남아 큐를 막으며, 다음 `open` 때 복구된다.
@@ -453,8 +457,9 @@ struct SubmissionPlan {
 
 impl DownloaderEngine {
     /// `data_root` 아래의 내구성 저장소를 열고(필요하면 만들고), 저장된 상태를
-    /// 복원하며, 앱이 마지막으로 닫힐 때 terminal이 아니었던 Download Job을
-    /// 시작한다.
+    /// 복원하며, 앱이 마지막으로 닫힐 때 terminal이 아니고 일시정지되지도 않은
+    /// Download Job을 시작한다. 일시정지한 작업은 그대로 `paused`로 남고 받은
+    /// **Slide** 수를 보존하며, 자동 복구 패스도 시작하지 않는다.
     ///
     /// 복구 트랜잭션은 Article마다 가장 최신 행이 미완료일 때만 그 행을
     /// `queued`로 되돌리고, 더 새로운 행이 있는 오래된 미완료 행은
@@ -1378,16 +1383,11 @@ impl Inner {
             }
             (target, claimed_jobs, old_running)
         };
-        let claimed_others = claimed_jobs
-            .iter()
-            .filter(|job| job.id != job_id)
-            .cloned()
-            .collect::<Vec<_>>();
         storage::persist_job_transition(
             &mut connection,
             self.db.path(),
             &target,
-            &claimed_others,
+            &claimed_jobs,
             command == JobCommand::StartOver,
         )?;
 

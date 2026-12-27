@@ -1355,13 +1355,11 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
         );
     }
     for (index, id) in ids.iter().enumerate() {
-        let job_id = &job_ids[index];
         assert_eq!(request_count(site, &format!("/articles/{id}")), 1);
         let expected_viewer = if index < 2 { 2 } else { 1 };
         assert_eq!(request_count(site, &viewer_path(*id)), expected_viewer);
         let slide_count = if index < 2 { 2 } else { 1 };
         assert_eq!(request_count(site, &paths[index][0]), slide_count);
-        let _ = job_id;
     }
     harness.engine.shutdown().await;
 }
@@ -1467,14 +1465,17 @@ async fn transition_storage_failure_keeps_the_original_state_and_a_later_attempt
     harness.engine.shutdown().await;
 }
 
+const RETRY_WAIT_INITIAL_DELAY: Duration = Duration::from_millis(750);
+const RETRY_WAIT_MARGIN: Duration = Duration::from_millis(1000);
+
 fn retry_wait_policy() -> RetryPolicy {
     RetryPolicy {
-        response_retry_initial_delay: Duration::from_secs(3),
+        response_retry_initial_delay: RETRY_WAIT_INITIAL_DELAY,
         ..RetryPolicy::default()
     }
 }
 
-async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, DownloadJob) {
+async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, DownloadJob, Instant) {
     let harness = EngineHarness::start_with_policy(
         ClearanceOutcome::Unavailable,
         Duration::from_secs(5),
@@ -1493,12 +1494,24 @@ async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, DownloadJob)
         request_count(&harness.site, &format!("/articles/{article_id}")) == 1
     })
     .await;
+    let first_request_at = Instant::now();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    (harness, submitted)
+    (harness, submitted, first_request_at)
 }
 
-async fn assert_no_retry(site: &TestSite, article_id: u64, message: &str) {
-    tokio::time::sleep(Duration::from_millis(250)).await;
+/// 첫 재시도 예정 시각(최대 `RETRY_WAIT_INITIAL_DELAY`)이 지난 뒤에도 요청이
+/// 없어야 한다. 느린 환경에서 예정 시각 전에 확인하지 않도록 여유를 둔다.
+async fn assert_no_retry(
+    site: &TestSite,
+    article_id: u64,
+    first_request_at: Instant,
+    message: &str,
+) {
+    let retry_due = first_request_at + RETRY_WAIT_INITIAL_DELAY + RETRY_WAIT_MARGIN;
+    let remaining = retry_due.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
     assert_eq!(
         request_count(site, &format!("/articles/{article_id}")),
         1,
@@ -1510,7 +1523,7 @@ async fn assert_no_retry(site: &TestSite, article_id: u64, message: &str) {
 async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
     // 일시정지 뒤 재개.
     let article_id = 9_802_301u64;
-    let (harness, submitted) = start_waiting_on_retry(article_id).await;
+    let (harness, submitted, first_request_at) = start_waiting_on_retry(article_id).await;
     let site = &harness.site;
     let engine = &harness.engine;
     let started = Instant::now();
@@ -1521,7 +1534,13 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
         "재시도 대기 중 일시정지는 바로 통한다: {:?}",
         started.elapsed()
     );
-    assert_no_retry(site, article_id, "일시정지 뒤 자동 재시도를 보내지 않는다").await;
+    assert_no_retry(
+        site,
+        article_id,
+        first_request_at,
+        "일시정지 뒤 자동 재시도를 보내지 않는다",
+    )
+    .await;
     engine.resume_job(&submitted.id).await.unwrap();
     let completed = wait_for_terminal(engine, &submitted.id).await;
     assert_eq!(
@@ -1534,7 +1553,7 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
     engine.shutdown().await;
 
     // 취소.
-    let (harness, submitted) = start_waiting_on_retry(9_802_302u64).await;
+    let (harness, submitted, first_request_at) = start_waiting_on_retry(9_802_302u64).await;
     let site = &harness.site;
     let engine = &harness.engine;
     let started = Instant::now();
@@ -1545,7 +1564,13 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
         "재시도 대기 중 취소는 바로 통한다: {:?}",
         started.elapsed()
     );
-    assert_no_retry(site, 9_802_302, "취소 뒤 자동 재시도를 보내지 않는다").await;
+    assert_no_retry(
+        site,
+        9_802_302,
+        first_request_at,
+        "취소 뒤 자동 재시도를 보내지 않는다",
+    )
+    .await;
     assert_eq!(
         status_of(&engine.snapshot(), &submitted.id),
         JobStatus::Cancelled
@@ -1553,7 +1578,7 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
     engine.shutdown().await;
 
     // 앱 종료.
-    let (harness, _submitted) = start_waiting_on_retry(9_802_303u64).await;
+    let (harness, _submitted, first_request_at) = start_waiting_on_retry(9_802_303u64).await;
     let site = &harness.site;
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(1), harness.engine.shutdown())
@@ -1564,5 +1589,11 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
         "shutdown waited for the retry backoff: {:?}",
         started.elapsed()
     );
-    assert_no_retry(site, 9_802_303, "종료 뒤 자동 재시도를 보내지 않는다").await;
+    assert_no_retry(
+        site,
+        9_802_303,
+        first_request_at,
+        "종료 뒤 자동 재시도를 보내지 않는다",
+    )
+    .await;
 }

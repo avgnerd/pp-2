@@ -68,24 +68,6 @@ async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
         2,
         "응답 시간 초과 뒤 다시 시도해 성공한다"
     );
-
-    // 최대 3번 더 시도한 뒤에는 실패한다.
-    let failing_id = 9_802_002u64;
-    site.serve(
-        &format!("/articles/{failing_id}"),
-        TestResponse::status(503),
-    );
-    let failing = submit_one_article(&harness.engine, &article_url(site, failing_id)).await;
-    let failed = wait_for_terminal(&harness.engine, &failing.id).await;
-    assert_eq!(failed.status, JobStatus::Failed);
-    let error = failed.error.expect("explicit job failure");
-    assert_eq!(error.code, ErrorCode::HttpError);
-    assert_eq!(error.status, Some(503));
-    assert_eq!(
-        request_count(site, &format!("/articles/{failing_id}")),
-        4,
-        "처음 1번 뒤 최대 3번 더 시도한다"
-    );
     harness.engine.shutdown().await;
 }
 
@@ -214,7 +196,14 @@ async fn response_retry_backoff_grows_and_exhausts_after_four_attempts() {
     let failed = wait_for_terminal(&harness.engine, &submitted.id).await;
     let elapsed = started.elapsed();
     assert_eq!(failed.status, JobStatus::Failed);
-    assert_eq!(request_count(site, &format!("/articles/{article_id}")), 4);
+    let error = failed.error.expect("explicit job failure");
+    assert_eq!(error.code, ErrorCode::HttpError);
+    assert_eq!(error.status, Some(503));
+    assert_eq!(
+        request_count(site, &format!("/articles/{article_id}")),
+        4,
+        "처음 1번 뒤 최대 3번 더 시도한다"
+    );
     // 80ms의 80~100% + 160ms의 80~100% + 320ms의 80~100% = 최소 448ms.
     // 기본값(1초 시작)을 쓰면 5.6초 이상이므로, 부하가 있어도 4초 안에 끝나야 한다.
     assert!(

@@ -19,6 +19,8 @@ use reqwest::header::{
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc2822;
+use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
@@ -469,8 +471,10 @@ impl ReqwestSiteTransport {
     /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
     /// 리다이렉트를 따르지 않는다.
     ///
-    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 응답 본문 읽기 실패와
-    /// 리다이렉트 처리 실패는 여기서 바로 끝나고 다시 시도하지 않는다.
+    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 응답 본문을 다 읽기 전
+    /// 연결이 끊긴 경우와 리다이렉트 처리 실패는 여기서 바로 끝나고 다시
+    /// 시도하지 않는다. 본문 읽기 시간 초과는
+    /// [`TransportError::ResponseTimeout`]으로 돌려 자동 재시도 대상이 된다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
@@ -569,12 +573,15 @@ impl ReqwestSiteTransport {
                 .map_err(|error| {
                     let timed_out = error.is_timeout();
                     let error = error.without_url();
-                    let detail = if timed_out {
-                        "timed out while reading the response body"
+                    if timed_out {
+                        TransportError::ResponseTimeout(format!(
+                            "timed out while reading the response body: {error}"
+                        ))
                     } else {
-                        "could not read response body"
-                    };
-                    TransportError::RequestFailed(format!("{detail}: {error}"))
+                        TransportError::RequestFailed(format!(
+                            "could not read response body: {error}"
+                        ))
+                    }
                 })?
                 .to_vec();
             return Ok(SiteResponse { bytes, final_url });
@@ -728,11 +735,16 @@ fn is_challenge(headers: &HeaderMap) -> bool {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+    let now = OffsetDateTime::now_utc();
+    if retry_at <= now {
+        return Some(Duration::ZERO);
+    }
+    Some((retry_at - now).unsigned_abs())
 }
 
 /// 원인 사슬에서 `std::io::Error`의 종류와 OS 오류 코드를 재귀적으로 모은다.

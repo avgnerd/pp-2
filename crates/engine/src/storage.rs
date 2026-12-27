@@ -1548,7 +1548,8 @@ pub(crate) fn staging_cleanup_plan(
 ///
 /// `discard_stored_progress`가 참이면 저장된 **Slide Sequence**, staging·최종
 /// 경로 기록과 진행률을 함께 버린다. 이 경우 호출자는 이미 `changed`의 진행률과
-/// 작품 정보를 비운 상태를 넘긴다.
+/// 작품 정보를 비운 상태를 넘긴다. `claimed`에 `changed`와 같은 작업이 들어
+/// 있어도 그 작업은 한 번만 저장한다.
 pub(crate) fn persist_job_transition(
     conn: &mut Connection,
     db_path: &Path,
@@ -1572,7 +1573,9 @@ pub(crate) fn persist_job_transition(
             .map_err(|error| path_error(db_path, "discard the staging paths of", error))?;
     }
     for job in claimed {
-        update_job_row(&transaction, db_path, job)?;
+        if job.id != changed.id {
+            update_job_row(&transaction, db_path, job)?;
+        }
     }
     transaction
         .commit()

@@ -683,7 +683,6 @@ pub struct DurableHarness {
     clearance: Arc<TestClearanceProvider>,
     engine: Option<DownloaderEngine>,
     pending_output_template: Option<String>,
-    retry_policy: RetryPolicy,
     _temp: TempDir,
 }
 
@@ -719,7 +718,6 @@ impl DurableHarness {
             default_download_root,
             clearance: TestClearanceProvider::new(outcome),
             pending_output_template: pending_output_template.map(str::to_string),
-            retry_policy: fast_response_retry_policy(),
             _temp: temp,
             engine: None,
         }
@@ -757,7 +755,7 @@ impl DurableHarness {
             ReqwestSiteTransport::with_policy(
                 SiteOrigin::from_url(self.site.base_url()).expect("TestSite URL is an http origin"),
                 Duration::from_secs(30),
-                self.retry_policy,
+                fast_response_retry_policy(),
             )
             .expect("build reqwest transport"),
         );
