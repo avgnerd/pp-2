@@ -927,9 +927,10 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
     // 바꾸기를 공유 위반(오류 5)으로 막는다. 핸들이 없으므로 폴더는 옮길 수 있다.
     let stale_target = staging.join("001.webp");
     std::fs::write(&stale_target, b"stale unverified target").expect("write stale target");
-    let mut permissions = std::fs::metadata(&stale_target)
+    let original_permissions = std::fs::metadata(&stale_target)
         .expect("inspect stale target")
         .permissions();
+    let mut permissions = original_permissions.clone();
     permissions.set_readonly(true);
     std::fs::set_permissions(&stale_target, permissions).expect("make stale target read-only");
 
@@ -999,22 +1000,8 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
         .join(article_id.to_string())
         .exists());
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-
-        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
-
-        let path: Vec<u16> = moved
-            .join("001.webp")
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `path`는 NUL로 끝나는 UTF-16이며 호출 동안 살아 있다.
-        let changed = unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
-        assert!(changed != 0, "make moved target writable for cleanup");
-    }
+    std::fs::set_permissions(moved.join("001.webp"), original_permissions)
+        .expect("restore the original permissions for cleanup");
     std::fs::remove_dir(&staging).expect("remove junction before cleanup");
     harness.close().await;
 }

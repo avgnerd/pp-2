@@ -1349,7 +1349,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
         }
         storage::StoredRecord::Invalid(error) => return Err(error),
     };
-    let (staging_folder, mut slides, mut verified, mut recorded_final) = match prepared {
+    let (staging_folder, mut slides, verified, mut recorded_final) = match prepared {
         PreparedDownload::AlreadyPublished {
             output_folder,
             staging_folder,
@@ -1410,7 +1410,6 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
         // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
         slides[position].byte_count = Some(written.byte_count);
         slides[position].crc32 = Some(written.crc32);
-        verified.insert(index);
         // 이 DB 기록이 커밋된 **Slide**만 진행률에 센다.
         inner.update_progress(job_id, verified_count);
     }

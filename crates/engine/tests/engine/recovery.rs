@@ -1625,7 +1625,7 @@ fn damage_record(
             connection
                 .execute(
                     "UPDATE job_slides SET filename = ?1 WHERE job_id = ?2 AND slide_index = 2",
-                    rusqlite::params![format!("../{DAMAGED_ARTICLE}"), bad_job],
+                    rusqlite::params![format!("../../{DAMAGED_ARTICLE}"), bad_job],
                 )
                 .expect("write a traversal filename");
         }
