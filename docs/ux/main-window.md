@@ -1,12 +1,12 @@
 # Main window UX specification
 
-- **Target ticket:** Issue #3 (Walking Skeleton)
+- **Target ticket:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**
 - **Parent spec:** Issue #1
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다. 제목 표시줄과 헤더의 앱 이름 `HentaiPaw Downloader`는 번역하지 않는다.
 - **Domain vocabulary:** Code and this document use the English canonical terms from `GLOSSARY.md` (**Article**, **Slide**, **Slide Sequence**, **Listing**, **Listing Candidate**, **Download Job**, **Completed History**, **Clearance Session**, **Output Mode**, **Metadata Sidecar**). All on-screen Korean text follows the Glossary-to-Korean display term table below.
 
-This document is the shared baseline for the main window (originally built for Issue #3). Companion specifications extend or supersede specific regions:
+This document is the shared baseline for the main window (originally built for Issue #3 and extended in Issue #7 for per-job controls, `paused`·`cancelled` states, and `article_changed`). Companion specifications extend or supersede specific regions:
 - [settings.md](./settings.md) — **Issue #4**, **Issue #9**, **Issue #10** (헤더 `설정` 버튼, 설정 모달, `저장 폴더`, `저장 경로 이름 규칙`·경로 미리보기, `메타데이터 파일 저장`, `storage_error` 처리).
 - [clearance.md](./clearance.md) — **Issue #5** (헤더 `보안 인증` 배지, 상태 팝오버, 인증 창 규격, `clearance_unavailable`·`challenge_required`·`connection_reset_exhausted` 오류 문구 갱신).
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
@@ -97,28 +97,89 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
 | **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
 | **Empty queue** (`empty`) | Initial load succeeded and `EngineSnapshot.jobs` contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` Do not display a default download root here (see Section 9). | Paste an **Article** URL or text and press `Enter` or select `다운로드`, or drop a browser link onto the window. |
-| **Populated queue** (`populated`) | `EngineSnapshot.jobs` contains 1 or more **Download Jobs**. | Header bar and enabled Input bar. Inside the Main queue region: a `32px` section header strip showing `다운로드 작업` (`<h2>`) plus total count (such as `6`) on the left and non-zero status counts joined by `, ` on the right (`진행 중 {count}건` for `queued`, `resolving`, and `downloading` combined; `완료 {count}건`; `실패 {count}건`), directly above a rounded card container (`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) holding `<ul role="list">` of **Download Job** rows separated by `1px solid var(--border-subtle)`, keyed by `job.id` and ordered newest first. | Watch progress, copy saved folder paths from completed rows, scroll the list, or submit another **Article** URL. |
+| **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar. Main queue 영역 안에는 상단 요약 줄(`min-height: 32px`, `display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-bottom: 8px;`)을 둔다. 왼쪽에는 `다운로드 작업` (`<h2>`)과 전체 건수(예: `6`), 오른쪽(`margin-left: auto`)에는 `0`보다 큰 상태 건수만 `, `로 이어 표시한다: `진행 중 {count}건`(`queued`, `resolving`, `downloading`만 합산 — `paused` 제외), `일시정지 {count}건`, `완료 {count}건`, `실패 {count}건`, `취소 {count}건`. 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 완료 경로 복사, 목록 스크롤, 새 **Article** URL 추가. |
 
 #### Download Job row layout and metadata selection
 
-Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) with `padding: 12px 16px` and three compact vertical rows:
+각 **Download Job**은 `<li role="listitem" tabIndex={-1}>`(React key: `job.id`, `padding: 12px 16px`, 가로 플렉스 컨테이너 — 향후 #14 썸네일이 왼쪽 형제로 붙음)로 렌더링하며, 내부 텍스트 열(`flex: 1; min-width: 0`)은 세 줄과 선택적 인라인 보조 영역으로 구성한다.
 
-1. **Row 1 (Title and status):** Left side holds the **Article** title (`text-row-title`, `flex: 1`, `min-width: 0`). Title priority is: (1) trimmed `metadata.title` shown verbatim as received from the site when `metadata` is present and non-empty, (2) `작품 #{articleId}` (`row.articleIdFallback`, with `sourceUrl` in the HTML `title` tooltip). Because `articleId` is always present on `DownloadJob`, no other title fallback exists. Right side holds the explicit Korean status badge (`text-badge`, `flex-shrink: 0`, `white-space: nowrap`).
-2. **Row 2 (Secondary metadata):** Horizontal wrapping strip (`gap: 6px 8px`, `margin-top: 4px`, `text-meta`) showing artist text (each `TagRef.name` verbatim from `metadata.artists` or `metadata.groups`), a middot separator (`·`, `aria-hidden="true"`), the compact language pill (`mapped`, `unrecognized`, or `missing`), and the numeric **Article** ID (`#{articleId}`, tabular numerals).
-   - **Displayed metadata:** Show `title`, `artists` (falling back to `groups`), and `language`.
-   - **Omitted metadata:** Do not show `parodies`, `characters`, `tags`, `category`, `coverUrl`, or `groups` (when `artists` is non-empty) inside queue rows. Issue #3 parses those fields for naming templates, thumbnails, and **Metadata Sidecars** in later issues; omitting them from queue rows keeps rows dense and scannable.
-3. **Row 3 (Progress or outcome):** Full-width strip (`margin-top: 8px`) tailored to the job status.
+1. **Row 1 (제목과 상태 배지 — 동작 버튼을 넣지 않음):** 왼쪽은 **Article** 제목(`text-row-title`, `flex: 1`, `min-width: 0`, `cancelled`일 때만 `--text-secondary`로 차분하게 구분). 제목 우선순위는 (1) `metadata.title`이 비어 있지 않으면 사이트 원문 그대로, (2) `작품 #{articleId}`(`row.articleIdFallback`, `title` 툴팁에 `sourceUrl`). 오른쪽은 명시적 한국어 상태 배지(`text-badge`, `flex-shrink: 0`, `white-space: nowrap`)만 둔다. 동작 버튼을 Row 1에 넣지 않아 최소 창 너비(`560px`)와 향후 #14 썸네일(`48px`)이 들어와도 제목과 배지가 절대 밀리지 않는다.
+2. **Row 2 (보조 메타데이터 + 행 동작 자리):** 가로 줄바꿈 플렉스(`display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 4px;`).
+   - **왼쪽 메타데이터(`flex: 1 1 auto; min-width: 0`, `text-meta`):** `metadata`가 있으면 작가(`metadata.artists`, 없으면 `metadata.groups`의 `TagRef.name` 원문), 가운뎃점(`·`, `aria-hidden="true"`), 언어 배지(`mapped`, `unrecognized`, `missing`), 작품 번호(`#{articleId}`, 고정폭 숫자)를 `flex-wrap: wrap`으로 표시한다. `metadata`가 없으면 `queued`는 `작품 정보 확인 대기 중`, `resolving`은 `작품 정보와 이미지 구성을 확인하는 중...`, `paused`·`failed`·`cancelled`는 `sourceUrl`을 고정폭(`--text-muted`, `word-break: break-all`)으로 표시한다.
+   - **표시·생략 규칙:** `title`, `artists`(없으면 `groups`), `language`만 표시하고 `parodies`, `characters`, `tags`, `category`, `coverUrl`, `groups`(`artists`가 있을 때)는 생략한다.
+   - **오른쪽 행 동작 슬롯(`margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0;`):** 상태에 맞는 동작 버튼이 있을 때만 렌더링한다(3-1절 참조). 기본 창(`860px`)에서는 메타데이터 오른쪽 빈 공간에 같은 줄로 놓여 행 높이가 늘어나지 않고, 폭이 좁은 창(`560px`)에서 메타데이터나 동작 버튼이 길어지면 자연스럽게 다음 줄 오른쪽 정렬로 내려가 가로 넘침을 막는다.
+3. **Row 3 (진행률 또는 결과):** 작업 상태에 맞춘 전체 너비 줄(`margin-top: 8px`).
+4. **Row 4 (선택적 인라인 확인·오류 자리, 평소에는 렌더링하지 않음):** 받아 둔 이미지가 있는 작업의 취소 확인 막대(`.cancel-confirm`)나 작업 제어 명령 거부 오류 상자(`.callout`)가 열렸을 때만 Row 3 바로 아래(`margin-top: 8px`)에 표시한다.
 
-#### All five Download Job row states
+#### 전체 일곱 가지 Download Job 행 상태
 
-| Status | Status badge (colors) | Row 1 (Title) | Row 2 (Metadata) | Row 3 (Progress or outcome) | What the user can do next |
+| 상태 | 상태 배지 (색상) | Row 1 (제목) | Row 2 (메타데이터 · 오른쪽 동작) | Row 3 (진행률 또는 결과) | 다음 행동 |
 | --- | --- | --- | --- | --- | --- |
-| **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Resolved metadata if present; otherwise `작품 정보 확인 대기 중` (`--text-muted`). | Empty `4px` progress track (`--progress-track`, 0% fill) paired with right-aligned text `대기 중` (`--text-muted`). | Wait for the job to start, or submit another URL. |
-| **`resolving`** | `확인 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Resolved metadata if present; otherwise `작품 정보와 이미지 구성을 확인하는 중...` (`--text-secondary`). | `4px` indeterminate progress bar (sliding `--progress-fill` on `--progress-track`; static stripe under reduced motion) paired with right-aligned text `작품 확인 중...`. | Wait while metadata and the **Slide Sequence** resolve, or submit another URL. |
-| **`downloading` (total unknown)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Artist, language pill, and `#{articleId}`. | Applies when `progress.total` is `null` or `<= 0`. `4px` indeterminate progress bar paired with right-aligned tabular text: `다운로드 시작 중...` when 0 **Slides** completed, or `이미지 {completed}장 다운로드됨` when 1 or more. Never show `0 / 0`, `0%`, or `NaN%`. | Watch **Slides** increment, or submit another URL. |
-| **`downloading` (total known)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Artist, language pill, and `#{articleId}`. | Applies when `progress.total > 0`. `4px` determinate progress bar (`width: {percent}%`, `--progress-fill` on `--progress-track`) paired with right-aligned tabular text (`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. Clamp `completed` to `[0, total]` and compute `percent = Math.floor((completed / total) * 100)` so `99 / 100` never displays `100%` prematurely. | Watch live progress toward completion, or submit another URL. |
-| **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Artist, language pill, and `#{articleId}`. | Replace the progress bar with a two-part outcome strip. When `outputFolder` is non-null, left side (`flex: 1`, `min-width: 0`) shows `저장 위치:` (`--text-secondary`) plus the unmodified `outputFolder` path inside `<code class="saved-path">` (`--bg-subtle`, `padding: 2px 6px`, `--radius-sm`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) so one click selects the exact path. If `outputFolder` is `null`, omit the `저장 위치:` element. Right side (`flex-shrink: 0`, `white-space: nowrap`): `이미지 {count}장`, tabular numerals, `--text-secondary`. | Click the path and press `Ctrl+C` to copy it to the clipboard, then paste it into File Explorer's address bar, or submit another URL. |
-| **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | `metadata.title` verbatim if present; otherwise `작품 #{articleId}`. | Resolved metadata if `metadata` is present; otherwise `sourceUrl` in muted monospace (`--text-muted`, `word-break: break-all`). | Inline callout box (`background: var(--status-failed-bg)`, `padding: 8px 10px`, `--radius-sm`, straight `3px` left accent bar in `--status-failed-border` rendered via inset box-shadow or clipped left strip so corners do not curve inward, falling back to `border-left` in `forced-colors` mode): (1) primary Korean message looked up from `error.code` in Section 7 (using `retryAfterSeconds` on `rate_limited` and `status` on `http_error`, falling back to `error.job.unknown` for unrecognized future codes) in `--status-failed-text` (`text-meta`, weight `500`), (2) optional Korean context lines in `--text-secondary` (`text-meta`): `오류 위치: 이미지 #{slideIndex}` when `error.slideIndex` is present, joined with ` · ` to partial progress (`이미지 {total}장 중 {completed}장 저장 후 중단됨` or `이미지 {completed}장 저장 후 중단됨`) when `progress.completed > 0`; a `저장 위치:` line with `<code class="saved-path">` (`--bg-card`, `padding: 1px 5px`, `--radius-sm`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) showing `outputFolder` verbatim only when `progress.completed > 0` and `outputFolder` is non-null (omit when `progress.completed === 0` so users are not pointed at an empty folder); and a separate `문제 경로:` line with `<code>` (`user-select: all`, `word-break: break-all`) when `error.path` is present, and (3) secondary technical detail line in `text-tech` (`11px`, `--font-mono`, `--text-muted`, `lang="en"`, `overflow-wrap: anywhere`) displaying `{code} · {message}`. | Read the failure reason and submit the URL again later if the cause is transient. (No Retry or Remove buttons in Part 1.) |
+| **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보 확인 대기 중` (`--text-muted`). 동작: `일시정지`, `취소`. | 빈 `4px` 진행 막대(`--progress-track`, 0% 채움) + 오른쪽 `대기 중` (`--text-muted`). | 차례를 기다리거나 `일시정지`·`취소`. |
+| **`resolving`** | `확인 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보와 이미지 구성을 확인하는 중...` (`--text-secondary`). 동작: `일시정지`, `취소`. | `4px` 미확정 진행 막대(흐르는 `--progress-fill`, 모션 감소 시 정지 대각선 줄무늬) + 오른쪽 `작품 확인 중...`. | 확인 완료를 기다리거나 `일시정지`·`취소`. |
+| **`downloading` (전체 수량 미정)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total`이 `null` 또는 `<= 0`일 때. `4px` 미확정 진행 막대 + 오른쪽 고정폭 숫자 문구: `completed === 0`이면 `다운로드 시작 중...`, `>= 1`이면 `이미지 {completed}장 다운로드됨`. `0 / 0`, `0%`, `NaN%` 금지. | 진행 확인 또는 `일시정지`·`취소`. |
+| **`downloading` (전체 수량 있음)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total > 0`일 때. `4px` 확정 진행 막대(`width: {percent}%`, `--progress-fill`) + 오른쪽 고정폭 숫자(`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. `completed`를 `[0, total]`로 제한하고 `Math.floor((completed / total) * 100)`으로 계산. | 진행 확인 또는 `일시정지`·`취소`. |
+| **`paused`** | `일시정지` (`--status-warn-bg` / `--status-warn-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `재개`, `취소`. | **움직이지 않는 정지 상태** `4px` 진행 막대(채움 색 `--status-warn-border`, 고대비 `ButtonText`).<br>• **전체 수량 있음(`total > 0`):** `{percent}%` 확정 채움 + 오른쪽 `이미지 {completed} / {total} · {percent}%` (`--text-secondary`).<br>• **전체 수량 미정 + `completed > 0`:** 정지된 `45deg` 대각선 줄무늬(`--status-warn-border` / `--progress-track`, 애니메이션 없음) + 오른쪽 `이미지 {completed}장 다운로드됨` (`--text-secondary`).<br>• **전체 수량 미정 + `completed === 0`:** 빈 `0%` 트랙 + 오른쪽 `일시정지됨` (`--text-muted`).<br>앱을 다시 켜도 `paused` 상태와 받아 둔 이미지 수가 그대로 유지된다. | `재개`로 이어받거나 `취소`. |
+| **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: 없음(#7 범위). | 진행 막대 제거. `outputFolder`가 있으면 왼쪽(`flex: 1; min-width: 0`)에 `저장 위치:` + `<code class="path">` 원문 경로(클릭 시 전체 선택), 없으면 생략. 오른쪽(`flex-shrink: 0`): `이미지 {count}장` (`--text-secondary`). | 경로를 클릭해 `Ctrl+C`로 복사. |
+| **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `error?.code === 'article_changed'`이면 **`처음부터 다시 받기`**, 그 외에는 **`재시도`**. | 인라인 오류 상자(`.callout`, `--status-failed-bg`, 왼쪽 직선 `3px` `--status-failed-border`): (1) 7절 표에서 `error.code`로 찾은 한국어 문구(`--status-failed-text`, weight `500`), (2) 선택적 한국어 맥락 줄(`--text-secondary`): `error.slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `progress.completed > 0`이면 ` · `로 이어 부분 진행(`이미지 {total}장 중 {completed}장 저장 후 중단됨` 또는 `이미지 {completed}장 저장 후 중단됨`), `progress.completed > 0`이고 `outputFolder`가 있으면 `저장 위치:` 줄(`article_changed` 등 공개 전 실패는 `outputFolder === null`이므로 생략), `error.path`가 있으면 `문제 경로:` 줄, (3) 보조 영문 기술 상세(`text-tech`, `--font-mono`, `--text-muted`, `lang="en"`): `{code} · {message}`. | 오류를 확인한 뒤 `재시도`(이어받기) 또는 `article_changed`일 때 `처음부터 다시 받기`. |
+| **`cancelled`** | `취소` (`--bg-subtle` / `--text-muted`, `1px solid var(--border-subtle)`) | `metadata.title` 원문 또는 `작품 #{articleId}` (`--text-secondary`). | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: 없음(#7 범위). | 진행 막대와 받은 이미지 수를 표시하지 않는다(임시 파일이 삭제됨). 차분한 1줄 안내(`--text-muted`): `취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.` | 필요하면 상단 입력란에 같은 작품 URL을 다시 추가. |
+
+### 3-1. 작업별 제어 동작 (Issue #7)
+
+이슈 #7은 개별 **Download Job**의 `일시정지`, `재개`, `취소`, `재시도`, `처음부터 다시 받기`만 제공한다. 모두 일시정지(#20), 대기열 보류(#8), 목록에서 제거·폴더 열기·URL 복사(#14), 다중 선택, 순서 바꾸기는 이 티켓 범위가 아니므로 넣지 않는다.
+
+#### 행 동작의 상태별 표시와 순서
+
+| `job.status` (조건) | 표시 동작 (왼쪽 → 오른쪽) | Tauri 명령 | 비고 |
+| --- | --- | --- | --- |
+| `queued`, `resolving`, `downloading` | `일시정지`, `취소` | `pause_job`, `cancel_job` | 제어 동작을 왼쪽, 중단 동작(`취소`)을 오른쪽에 둔다. |
+| `paused` | `재개`, `취소` | `resume_job`, `cancel_job` | `일시정지` 자리가 그대로 `재개`로 바뀐다. |
+| `failed` (`error?.code !== 'article_changed'`) | `재시도` | `retry_job` | 검증된 **Slide**는 유지하고 누락분만 이어받는다. `취소`는 표시하지 않는다. |
+| `failed` (`error?.code === 'article_changed'`) | `처음부터 다시 받기` | `start_over_job` | `재시도` 대신 표시한다. 저장된 진행과 임시 파일을 버리고 새로 받는다. |
+| `completed`, `cancelled` | 없음 | — | #7에서는 동작 슬롯을 렌더링하지 않는다. |
+
+- **버튼 모양과 크기:** 모든 기본 행 동작 버튼은 `height: 28px`, `padding: 0 10px`, `text-meta` (`12px`, `font-weight: 500`), `--radius-md` (`6px`), `white-space: nowrap`의 보조 버튼 스타일(`--bg-card`, `--text-primary`, `1px solid var(--border-control)`, 호버 `--bg-hover`, 비활성 `--disabled-bg`·`--disabled-text`·`--border-subtle`)을 쓴다. 아이콘 전용 대신 명시적 한국어 글자를 써서 `취소`와 후속 #14 `작업 제거`, `재시도`와 `처음부터 다시 받기`가 시각적으로 혼동되지 않게 하고, 목록 안에서 강한 파란색·빨간색 채움이 과도하게 반복되지 않게 한다.
+- **최소 창 너비(`560 × 440`)와 #14 확장 여지 검증:**
+  - `560px` 창에서 스크롤바 여백(`~17px`), 외부 패딩(`32px`), 카드 테두리(`2px`), 행 패딩(`32px`)을 뺀 행 내부 가용 폭은 **`477px`**이다(#14에서 왼쪽 `48px` 썸네일과 `12px` 간격이 붙으면 **`417px`**).
+  - Row 1에는 제목과 상태 배지(`최대 ~76px`)만 두므로, 제목은 `560px` 창에서 `~389px`(썸네일 포함 시 `~329px`)을 온전히 쓰고 배지가 밀리지 않는다.
+  - Row 2의 버튼 묶음 폭은 `일시정지` + `취소` 약 `116px`, `재개` + `취소` 약 `94px`, `재시도` 약 `56px`, `처음부터 다시 받기` 약 `122px`이다. 기본 창(`860px`, 행 폭 `~777px`)에서는 메타데이터 오른쪽 같은 줄에 여유 있게 들어가며, `560px` 창에서 메타데이터가 길거나 125% 확대 시에는 Row 2의 `flex-wrap: wrap`과 동작 그룹의 `margin-left: auto`로 다음 줄 오른쪽 정렬로 자연스럽게 내려간다.
+  - **#14 확장 규칙(지금은 만들지 않음):** 후속 #14에서 추가되는 `폴더 열기`와 `URL 복사`는 같은 Row 2 오른쪽 동작 슬롯에서 #7 제어 버튼의 **왼쪽**에(완료·취소 행에서는 슬롯에 단독으로), `작업 제거`는 맨 **오른쪽**에 붙인다. 같은 `flex-wrap: wrap` 동작 슬롯을 공유하므로 행 구조를 고치지 않고 확장된다.
+
+#### 취소 확인 (`progress.completed > 0`)
+
+- **확인 방식 선택 이유:** 받아 둔 이미지가 있는 작업을 취소하면 임시 파일이 지워지고 되돌릴 수 없지만, 별도 모달 대화상자나 OS `confirm()`을 띄우면 다른 작업의 실시간 진행이 가려지거나 이벤트 루프가 멈추고 설정 모달과 중첩 문제가 생긴다. 따라서 [settings.md](./settings.md#unsaved-changes-when-closing)의 `confirmingDiscard`와 같은 **행 내부 인라인 경고 확인 막대(`.cancel-confirm`)**를 쓴다. 창을 잠그지 않고 해당 작업의 제목·실시간 진행률 바로 아래에서 맥락을 보며 한 번 더 확인받을 수 있는 가장 가벼운 방식이다.
+- **분기 조건:**
+  - **`job.progress.completed === 0`:** 확인 없이 즉시 `cancel_job({ jobId })`를 호출한다.
+  - **`job.progress.completed > 0`:** 즉시 취소하지 않고 해당 행의 `confirmingCancel` 상태를 연다(작업을 임의로 일시정지하지 않는다). 화면 전체에서 `confirmingCancel`은 한 번에 최대 한 행만 연다(다른 행의 `취소`를 누르면 이전 행의 확인 막대는 닫힌다).
+- **모양과 배치:** 해당 행의 Row 3 바로 아래(`margin-top: 8px`)에 인라인 경고 막대(`.cancel-confirm`, `background: var(--status-warn-bg)`, `border: 1px solid var(--status-warn-border)`, `border-radius: var(--radius-sm)`, `padding: 8px 10px`, `display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px`)를 표시한다.
+  - **왼쪽 경고 문구:** `<p role="alert" class="text-meta font-medium text-warn-text">취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수 없습니다.</p>`
+    - 진행 중인 작업은 확인 막대가 열린 동안에도 초당 여러 번 `progress.completed`가 증가한다. 경고 문구에 실시간 수치를 넣으면 매 틱마다 `role="alert"`가 반복 낭독되므로 수치를 넣지 않는다(정확한 실시간 이미지 수는 바로 위 Row 3에서 보인다).
+  - **오른쪽 버튼 묶음(`display: flex; gap: 8px; flex-shrink: 0; margin-left: auto;`):**
+    1. 보조 버튼 **`작업 유지`** (`height: 28px`, `padding: 0 10px`, `--bg-card`, `--text-primary`, `1px solid var(--border-control)`) — 확인 막대가 열리면 즉시 이 버튼으로 초점을 옮긴다(안전 기본값).
+    2. 위험 버튼 **`이미지 지우고 취소`** (`height: 28px`, `padding: 0 10px`, `--status-failed-bg`, `--status-failed-text`, `1px solid var(--status-failed-border)`, 호버 `--danger-hover-bg`, `text-meta`, `font-weight: 500`).
+  - **좁은 `560px` 창:** 문구와 두 버튼(합계 약 `204px`)이 한 줄에 안 들어가면 문구가 1줄, 오른쪽 정렬된 두 버튼이 2줄로 깔끔하게 접힌다.
+- **확인 막대 닫힘 조건:**
+  1. `작업 유지` 클릭 또는 `Escape`(대기 중이 아니고 IME 비조합, 설정·보안 인증 팝오버 닫힘) → 닫는다. 초점이 확인 막대 안에 있었으면 그 행의 `취소` 버튼으로 되돌린다.
+  2. 해당 행의 `취소` 버튼(`aria-expanded="true"`)을 다시 클릭 → 닫고 초점을 `취소` 버튼에 유지한다.
+  3. 해당 행에서 `일시정지` 또는 `재개`를 실행하거나, 다른 행의 취소 확인을 열거나, 설정 모달을 열거나, `Ctrl+L`을 누를 때 → 닫는다.
+  4. **확인하는 동안 작업 상태가 `completed`, `failed`, `cancelled`로 바뀐 경우:** 실시간 스냅샷은 확인 중에도 계속 반영된다. `cancel_job`이 더 이상 통하지 않는 상태(`completed`, `failed`, `cancelled`)가 도착하는 즉시 확인 막대를 자동으로 닫는다. 이때 초점이 확인 막대 안에 있었으면 `failed`는 새 동작 버튼(`재시도` 또는 `처음부터 다시 받기`)으로, `completed`·`cancelled`는 해당 행의 `<li tabIndex={-1}>`로 옮겨 초점이 `<body>`로 떨어지지 않게 한다(초점이 다른 곳에 있었으면 뺏지 않는다). 화면 낭독기에는 기존 `완료`/`실패` 알림이 자연스럽게 읽히므로 확인 닫힘을 따로 중복 알림하지 않는다.
+  5. **`이미지 지우고 취소`를 누른 순간 완료와 경합한 경우(계약 10):** `cancel_job` 응답 스냅샷의 최종 상태를 진실로 따른다. 최종 상태가 `completed`이면 취소 알림을 내지 않고 완료 결과를 그대로 표시한다.
+
+#### 응답 대기 중 버튼 상태와 동작 실패 처리
+
+- **행별 독립 대기 상태 (`pendingAction`):** 명령 응답 대기 상태는 전체 목록이 아니라 **`job.id` 단위**로 관리한다. 한 행의 명령이 진행 중이어도 다른 행의 버튼, 입력란, 헤더 버튼은 그대로 쓸 수 있다.
+  - **누른 버튼:** `12px` `.spinner`(`aria-hidden="true"`, 모션 감소 시 정지)와 대기 문구(`일시정지 중...`, `재개 중...`, `취소 중...`, `재시도 중...`, `다시 시작 중...`)로 바꾸고, HTML `disabled` 대신 **`aria-disabled="true"`와 `aria-busy="true"`**를 설정해 초점이 유실되지 않게 하며 중복 클릭·키 입력을 무시한다.
+  - **같은 행의 나머지 버튼:** `일시정지` 대기 중 `취소` 버튼, 또는 확인 막대에서 `이미지 지우고 취소` 대기 중 `작업 유지`·Row 2 버튼들은 HTML `disabled`로 비활성화해 같은 작업에 상충하는 명령이 겹치지 않게 한다. 확인 막대에서 `cancel_job` 응답을 기다리는 동안에는 `Escape`도 무시한다.
+- **명령 거부 시(`storage_error`, 알 수 없는 `ErrorCode`, 프런트엔드 IPC 오류):**
+  - 작업은 원래 상태로 남는다(계약 4). 해당 행의 맨 아래(Row 3 또는 `Failure` 상자 아래, `margin-top: 8px`)에 표준 `.callout` 인라인 오류 상자를 표시한다.
+  - **내부 구성:** 오른쪽 위에 닫기 아이콘 버튼(`×`, `width: 24px`, `height: 24px`, `aria-label="오류 닫기: {title}"`, `title="오류 닫기"`)을 둔다.
+    - 한국어 문구 `<p key={actionErrorId} role="alert" class="font-medium text-failed-text">` — 거부될 때마다 `key`를 증가시켜 같은 오류가 반복돼도 다시 읽히게 한다. 단, 설정 모달이 열려 메인 창이 `inert`인 동안 도착한 거부는 `role="alert"`를 생략하고 공유 `role="status"` 지연 큐에 `sr.jobActionFailed`를 넣는다.
+      - `storage_error` → `작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` (`error.jobAction.storage`)
+      - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 요청을 처리하지 못했습니다.` (`error.jobAction.unknown`)
+      - 프런트엔드 IPC 오류(`EngineError` 아님) → `다운로더 서비스가 응답하지 않습니다.` (`error.ipc.unavailable`)
+    - `role="alert"` 바깥: `error.path`가 있으면 `문제 경로:`(`failed.pathLabel`) + `<code class="path">`, 그리고 영문 기술 상세 `{code} · {message}`(또는 원시 IPC 메시지, `lang="en"`, `text-tech`, `--text-muted`).
+  - **초점 처리:** 확인 막대에서 `cancel_job`이 거부되면 확인 막대를 닫고 오류 상자를 띄운 뒤 해당 행의 `취소` 버튼으로 초점을 되돌린다. 그 밖의 버튼은 상태가 그대로 남아 있으므로 눌렀던 버튼에 초점을 유지한다.
+  - **오류 해제 시점:** (1) `오류 닫기`(`×`) 클릭(초점을 해당 행의 첫 동작 버튼으로, 없으면 `<li tabIndex={-1}>`로 이동), (2) 해당 행에서 새 동작 실행, (3) 이후 스냅샷에서 해당 작업의 `status`가 바뀔 때. 같은 상태 안의 진행률 숫자 갱신만으로는 오류를 지우지 않는다.
 
 ---
 
@@ -150,38 +211,66 @@ Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) 
 #### Semantic structure and focus order
 
 - Set `<html lang="ko">`. Use one `<header>` (`<h1>`), one `<main>`, one `<section aria-label="작품 URL 입력">` containing the submission `<form>`, and one `<section aria-labelledby="queue-heading">` (`<h2 id="queue-heading">`). When the window is in `booting`, `startup_error`, or `empty` states, keep `<h2 id="queue-heading" class="sr-only">다운로드 작업</h2>` in the DOM so heading levels never skip from `h1` to `h3`.
-- **Tab sequence in `empty` and `populated` states (Settings closed):**
-  1. Header `보안 인증` badge button ([clearance.md](./clearance.md), skipped when disabled; when its non-modal popover is open, popover controls follow immediately in Tab order)
-  2. Header `설정` button ([settings.md](./settings.md), skipped when disabled)
-  3. `#article-url-input` (labeled by visible `<label htmlFor="article-url-input">작품 URL</label>`; receives initial focus on app ready)
-  4. `다운로드` button (automatically skipped when disabled)
-  5. Summary `결과 닫기` (`×`) button (present only when a submission summary is visible; see [url-intake.md](./url-intake.md))
-  6. Main queue scroll container (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, present only in `populated` state so keyboard users can scroll long lists with arrow keys, `PageUp`, and `PageDown`)
+- **`empty`·`populated` 상태의 `Tab` 순서 (설정·팝오버 닫힘):**
+  1. 헤더 `보안 인증` 배지 버튼 ([clearance.md](./clearance.md), 비활성일 때 건너뜀; 비모달 팝오버가 열리면 팝오버 컨트롤이 바로 이어짐)
+  2. 헤더 `설정` 버튼 ([settings.md](./settings.md), 비활성일 때 건너뜀)
+  3. `#article-url-input` (보이는 `<label htmlFor="article-url-input">작품 URL</label>` 연결; 앱 준비 시 초기 초점 유지)
+  4. `다운로드` 버튼 (비활성일 때 자동 건너뜀)
+  5. 제출 요약 `결과 닫기` (`×`) 버튼 (요약이 보일 때만; [url-intake.md](./url-intake.md))
+  6. 메인 작업 목록 스크롤 영역 (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, `populated` 상태에서만 존재)
+  7. **작업 행 안의 동작 버튼들 (최신순, DOM 순):** 각 행마다 Row 2 동작 버튼(왼쪽 → 오른쪽: `일시정지` → `취소`, `재개` → `취소`, `재시도`, `처음부터 다시 받기`) → 열린 취소 확인 막대(`작업 유지` → `이미지 지우고 취소`) → 열린 행 동작 오류(`오류 닫기`). 동작이 없는 `completed`·`cancelled` 행과 `<li tabIndex={-1}>`는 `Tab` 순서에 정류장을 만들지 않는다.
 - **Tab sequence in `startup_error` state:**
   1. `다시 연결` button
-- **Focus indicator:** Never suppress focus outlines. Apply `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }` on inputs and buttons. On the full-bleed Main queue scroll container, draw the focus ring inside its box (`outline-offset: -2px`) so all four edges stay visible inside the viewport.
+- **Focus indicator:** Never suppress focus outlines. Apply `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }` on inputs and buttons. On the full-bleed Main queue scroll container and programmatically focused `<li tabIndex={-1}>` job rows, draw the focus ring inside the box (`outline-offset: -2px`) so all four edges stay visible inside the viewport and card border.
+- **버튼이 사라질 때의 초점 복구 (Issue #7):** 상태 전환으로 행 안의 버튼이나 확인 막대가 DOM에서 사라질 때 **초점이 그 행 안에 있었으면** 아래 순서로 초점을 옮겨 `<body>`로 떨어지지 않게 한다(초점이 입력란이나 다른 행 등 **바깥에 있었으면 절대 뺏지 않는다**):
+  1. `일시정지` → `paused`: 같은 행의 `재개` 버튼.
+  2. `재개`·`재시도`·`처음부터 다시 받기` → `queued`·`resolving`·`downloading`: 같은 행의 `일시정지` 버튼.
+  3. `failed`로 바뀜(확인 중·실행 중 실패 포함): 같은 행의 `재시도` 또는 `처음부터 다시 받기` 버튼.
+  4. `cancelled` 또는 `completed`로 바뀜(행에 남은 동작 버튼이 없음): 같은 행의 `<li tabIndex={-1}>`. 이 상태에서 `Tab`을 누르면 다음 행의 첫 동작 버튼으로, `Shift+Tab`을 누르면 이전 행의 마지막 동작 버튼으로 자연스럽게 이어진다.
+  5. 취소 확인 막대 열림 → `작업 유지`; `작업 유지` 또는 확인 막대 안에서 `Escape` → 그 행의 `취소` 버튼.
+  6. 행 동작 오류 `오류 닫기`(`×`) 클릭 → 그 행의 첫 동작 버튼(없으면 `<li tabIndex={-1}>`).
+- **최소 키보드 규칙 (Issue #7):**
+  - 모든 행 동작 버튼은 기본 `Enter`·`Space`로 실행한다.
+  - **`Escape`** (설정·보안 인증 팝오버 닫힘, 한국어 IME 비조합, 취소 명령 대기 중이 아닐 때): 열린 취소 확인 막대를 닫는다. 초점이 확인 막대 안에 있었으면 그 행의 `취소` 버튼으로 되돌리고, 바깥에 있었으면 현재 초점을 유지한다.
+  - **`Ctrl+L`** (기존 유지, 설정 닫힘): 열린 취소 확인 막대가 있으면 닫고 `#article-url-input`으로 초점을 옮겨 전체 선택한다.
+  - **전역 단일 키 행 단축키(`P`, `R`, `Delete` 등)는 넣지 않는다:** #7에는 행 선택 모델이 없으므로 전역 단축키 대상이 모호하고, 입력 및 향후 #14 검색·선택 기능과 충돌할 위험이 있다.
 
 #### ARIA labels and live announcements
 
 - Link `#article-url-input` via `aria-describedby` to the helper caption id when valid, or to `#article-url-error` (the Korean message `<p role="alert">` alone, excluding the English detail line) when invalid, toggling `aria-invalid="true"` on rejection.
-- On every progress bar (`queued`, `resolving`, `downloading`), set `role="progressbar"` and `aria-label="다운로드 진행률: <title or fallback>"`:
-  - **Determinate (`queued` and known-total `downloading`):** set `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, and `aria-valuetext` (`대기 중` when queued; `이미지 {total}장 중 {completed}장 완료, {percent}%` when downloading).
-  - **Indeterminate (`resolving` and unknown-total `downloading`):** omit `aria-valuenow`, `aria-valuemin`, and `aria-valuemax`, and set `aria-valuetext` (`작품 확인 중` when resolving; `이미지 {completed}장 다운로드됨, 전체 수량 미정` when downloading with unknown total).
-- **Live region throttling and sharing:** Never put `aria-live` on the **Download Job** list or on visible progress numbers, because `4` to `10 Hz` snapshot updates would flood NVDA and Windows Narrator. Use **one visually hidden polite live region** (`role="status"`, `aria-live="polite"`, `aria-atomic="true"`), mounted outside the `inert` main-window shell so it is shared cleanly with [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa), and [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region):
-  1. **Immediate (never throttled):** Submission summary and empty-drop notice ([url-intake.md](./url-intake.md)), covered in-flight submission failure (`sr.submitFailed`: `URL 추가 실패: {message}`, when `submit_text` rejects while a modal covers the `inert` main window), Settings saved (`sr.settingsSaved`), job enters `completed` (`sr.completedCount` or `sr.completedNoCount`), job enters `failed` (`sr.failed`, reading the Korean error message only, never the raw English detail).
-  2. **Throttled known-total progress:** Announce per job only when crossing `25%`, `50%`, or `75%` AND at least `10 seconds` have elapsed since the previous progress announcement for that job (`sr.progressKnown`), suppressed for `3 seconds` after any user-triggered announcement.
-  3. **Throttled unknown-total progress:** Announce per job at most once every `15 seconds` when `completed` has increased since the last announcement (`sr.progressUnknown`), suppressed for `3 seconds` after any user-triggered announcement.
-  4. **Restart baseline, modal deferral & silent micro-transitions:** Jobs already `completed` or `failed` in the initial `list_jobs` snapshot (persisted from earlier sessions in Issue #4) are never announced on startup or on later snapshots where their status does not change; unfinished jobs restored on startup begin again from `0` without announcing transitions between `queued`, `resolving`, and `downloading` at 0%. While Settings is open, drop throttled progress ticks and defer terminal job endings until the modal closes.
-- Keep `role="alert"` exclusively for immediate error or confirmation events: submission backend/IPC failures, startup backend-unreachable card, and Settings load/save/picker errors and discard prompt.
+- **행 동작 버튼의 접근 가능한 이름(WCAG 2.5.3):** 목록에 같은 이름의 버튼이 여러 행에 반복되므로 모든 행 동작 버튼·취소 확인 버튼·오류 닫기 버튼에 `aria-label="{화면 버튼 문구}: {title}"` (`action.ariaLabel`, 대기 중에는 대기 문구 사용, 예: `일시정지: 작품 #123`, `일시정지 중...: 작품 #123`, `오류 닫기: 작품 #123`)을 설정한다. 화면 글자를 앞에 두어 음성 제어 기준(Label in Name)을 지키고, 콜론을 써서 제목 뒤 조사를 피한다. 취소 확인 막대가 열린 행의 `취소` 버튼에는 `aria-expanded="true"`를 설정한다(`progress.completed > 0`으로 확인 막대를 여는 버튼일 때 닫힘은 `aria-expanded="false"`, 즉시 취소하는 `completed === 0`일 때는 `aria-expanded`를 생략).
+- 모든 진행 막대(`queued`, `resolving`, `downloading`, `paused`)에 `role="progressbar"`와 `aria-label="다운로드 진행률: <title or fallback>"`을 설정한다:
+  - **확정 (`queued`, 전체 수량 있음 `downloading`, 전체 수량 있음 `paused`, 그리고 전체 수량 미정 + `completed === 0` `paused`):** `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, `aria-valuetext`(`queued`: `대기 중`, `downloading`: `이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 있음: `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 미정 `0`장: `일시정지됨`).
+  - **미확정 (`resolving`, 전체 수량 미정 `downloading`, 전체 수량 미정 + `completed > 0` `paused`):** `aria-valuenow`, `aria-valuemin`, `aria-valuemax`를 생략하고 `aria-valuetext`만 설정한다(`resolving`: `작품 확인 중`, `downloading`: `이미지 {completed}장 다운로드됨, 전체 수량 미정`, `paused`: `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정`).
+- **단일 공유 알림 영역과 사용자 동작 vs 자동 변화 구분:** 작업 목록이나 진행 숫자에는 절대 `aria-live`를 붙이지 않는다. `inert` 메인 창 바깥의 **단일 숨김 polite 영역**(`<div role="status" aria-live="polite" aria-atomic="true" class="sr-only">`) 하나만 유지하며 [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region)와 공유한다.
+  1. **사용자가 직접 누른 동작의 결과 (즉시 발화, `3초` 진행률 정숙 구간 `QUIET_WINDOW` 활성화):**
+     - 제출 요약·빈 드롭 안내([url-intake.md](./url-intake.md)), 설정 닫힘 뒤 지연된 제출·보안 인증·작업 제어 오류(`sr.submitFailed`, `sr.clearanceOpenFailed`, `sr.jobActionFailed`), 설정 저장(`sr.settingsSaved`), 그리고 아래 **5개 작업 제어 성공 결과**:
+       - `pause_job` 성공(클릭 전 상태가 `paused`가 아니었고 응답 스냅샷에서 `paused`가 된 경우) → `sr.jobPaused` (`일시정지됨: {title}.`)
+       - `resume_job` 성공(클릭 전 `paused`였고 응답 스냅샷에서 `queued`·`resolving`·`downloading`이 된 경우) → `sr.jobResumed` (`재개됨: {title}.`)
+       - `cancel_job` 성공(클릭 전 `cancelled`가 아니었고 응답 스냅샷에서 `cancelled`가 된 경우) → `sr.jobCancelled` (`취소됨: {title}.`)
+       - `retry_job` 성공(클릭 전 `failed`였고 응답 스냅샷에서 `queued`·`resolving`·`downloading`이 된 경우) → `sr.jobRetried` (`재시도 시작: {title}.`)
+       - `start_over_job` 성공(클릭 전 `failed`였고 응답 스냅샷에서 `queued`·`resolving`·`downloading`이 된 경우) → `sr.jobStartedOver` (`처음부터 다시 시작: {title}.`)
+     - **경합·중복 방지 규칙:** 백그라운드 `jobs-changed` 이벤트가 명령 응답보다 먼저 도착할 수 있으므로, 현재 상태가 아니라 **버튼을 누른 시점의 상태(`statusBeforeClick`)와 명령 응답 스냅샷의 최종 상태**를 비교해 판정한다. 누른 사이 작업이 이미 `completed`나 `failed`로 끝났거나(예: 완료와 경합한 일시정지·취소, 남은 이미지 0장으로 즉시 완료된 재개) 아무 변화가 없으면 위 동작 알림을 생략해 기존 `다운로드 완료`·`다운로드 실패` 알림과 절대 겹치지 않게 한다.
+  2. **저절로 바뀐 상태 (`announceChanges`):**
+     - 기존대로 **작업 완료**(`sr.completedCount` / `sr.completedNoCount`), **작업 실패**(`sr.failed`, 한국어 오류 문구만 낭독 — `article_changed` 문구 포함, 영문 기술 상세 제외), 그리고 **억제된 `downloading` 진행률**(수량 있음: `25%`/`50%`/`75%` 통과 + 직전 발화 후 `>= 10초`; 수량 미정: `completed` 증가 + `>= 15초`; 사용자 동작 알림 뒤 `3초` 억제)만 읽는다.
+     - `announceChanges`는 `paused`, `cancelled`, `queued`, `resolving` 전환을 읽지 않으므로 사용자 동작 알림과 겹치지 않는다.
+     - 작업이 `paused`, `cancelled`, `completed`, `failed`에 들어가거나 `start_over_job`으로 진행이 `0`으로 초기화되면 해당 작업의 진행률 기록(`progressLog`)을 비워, 재개·처음부터 다시 받기 뒤 `25%`/`50%`/`75%` 알림이 정상 발화되게 한다.
+  3. **초기 기준선과 설정 모달 지연:** 앱 시작 시 초기 `list_jobs`에 이미 있던 `completed`, `failed`, `paused`, `cancelled` 작업은 시작 시점이나 이후 상태가 변하지 않는 스냅샷에서 읽지 않는다. 설정 모달이 열린 동안에는 진행률 틱을 버리고, 완료·실패 및 대기 중이던 작업 제어 결과·거부 알림을 지연 큐에 모았다가 [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa) 순서(`설정이 저장되었습니다.` → 지연된 보안 인증 알림 → 지연된 작업 알림)대로 `' '`로 이어 한 번에 읽는다.
+- **`role="alert"` 전용 대상(공유 `role="status"`와 중복 발화 금지):** 제출 백엔드/IPC 오류, 시작 연결 실패 카드, 설정 불러오기·저장·폴더 선택 오류와 미저장 확인 막대, **취소 확인 경고 문구(`.cancel-confirm`)**, **행 동작 거부 오류(`.callout`, 설정 닫힘 시)**.
 
 #### High contrast and reduced motion
 
-- **Non-color state cues:** Every status uses an explicit Korean word badge (`대기 중`, `확인 중`, `다운로드 중`, `완료`, `실패`); `failed` rows add a `3px` left border and dedicated error callout box; `completed` rows show the saved location text.
-- **Windows Forced Colors (`@media (forced-colors: active)`):** Preserve `1px solid ButtonText` on inputs, buttons, badges, and progress tracks, and paint the progress fill and `:focus-visible` outline with `Highlight`.
-- **Reduced motion (`@media (prefers-reduced-motion: reduce)`):**
-  - Set `--duration-fast: 0ms` and `--duration-normal: 0ms`.
-  - Stop spinner rotation on `추가 중...` (text remains visible).
-  - Replace the animated indeterminate progress bar with a static `45deg` diagonal stripe pattern (`repeating-linear-gradient(45deg, var(--progress-fill) 0 6px, var(--progress-track) 6px 12px)`) so indeterminate state remains visually distinct from 0% and 100% with zero motion.
+- **색 외 구분 수단:** 모든 7개 상태는 명시적 한국어 배지(`대기 중`, `확인 중`, `다운로드 중`, `일시정지`, `완료`, `실패`, `취소`)를 쓰고, `failed`는 왼쪽 `3px` 강조선과 오류 상자, `completed`는 저장 위치 문구, `cancelled`는 취소 안내 문구를 함께 둔다.
+- **Windows 고대비 (`@media (forced-colors: active)`):**
+  - 입력란, 버튼, 배지(`.pill`), 진행 막대 트랙(`.progress`)에 `1px solid ButtonText`를 유지하고 `:focus-visible` 외곽선과 진행 중 채움(`downloading`·`resolving`)은 `Highlight`로 그린다.
+  - **`paused` 진행 막대:** 채움을 `ButtonText`(`forced-color-adjust: none`)로 그려 활성 `Highlight` 채움과 구분하고, 전체 수량 미정 + `completed > 0`일 때는 `ButtonText`와 `Canvas`의 정지된 `45deg` 대각선 줄무늬를 쓴다.
+  - **취소 확인 막대(`.cancel-confirm`):** `border: 2px solid CanvasText; background: Canvas; color: CanvasText;`.
+  - **대기·비활성 버튼(`button:disabled`, `button[aria-disabled='true']`):** `border-color: GrayText; color: GrayText;`로 비활성 상태를 뚜렷하게 구분한다.
+  - **초점 받은 작업 행(`<li tabIndex={-1}>:focus-visible`):** `outline: 2px solid Highlight; outline-offset: -2px;`.
+- **모션 감소 (`@media (prefers-reduced-motion: reduce)`):**
+  - `--duration-fast: 0ms`, `--duration-normal: 0ms`.
+  - `추가 중...` 및 행 동작 대기 버튼(`일시정지 중...`, `재개 중...`, `취소 중...`, `재시도 중...`, `다시 시작 중...`)의 `.spinner` 회전을 멈춘다(문구는 그대로 표시).
+  - 미확정 진행 막대 애니메이션을 정지된 `45deg` 대각선 줄무늬로 바꾼다(`paused` 막대는 평소에도 애니메이션이 없다).
 
 ---
 
@@ -252,7 +341,14 @@ Every normal text pair meets `>= 4.5:1` and every UI boundary, focus ring, and p
 | `--disabled-bg` | `#E5E7EB` | `#2B303A` | Disabled button fill | Disabled primary button background |
 | `--disabled-text` | `#5B6472` | `#949EAE` | On `--disabled-bg`: `4.83:1` / `4.89:1` | Disabled primary button label |
 
-*(Warning tokens used by [settings.md](./settings.md#5-visual-tokens-delta-from-main-windowmd), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region), and future Part 2 hold banners: `--status-warn-bg` `#FEF4E2` / `#382914` and `--status-warn-text` `#8A4B00` / `#FCD34D`, contrast `6.24:1` / `9.74:1`. See those companion specs for modal backdrop and drop-scrim delta tokens.)*
+*(Warning tokens used by [settings.md](./settings.md#5-visual-tokens-delta-from-main-windowmd), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region), and future Part 2 hold banners: `--status-warn-bg` `#FEF4E2` / `#382914`, `--status-warn-text` `#8A4B00` / `#FCD34D`, `--status-warn-border` `#B56200` / `#F59E0B`, and `--danger-hover-bg` `#FAD8D8` / `#4C2226`.)*
+
+**이슈 #7 상태·확인 막대 색 재사용과 검증된 WCAG 대비율 (새 색 토큰 추가 없음):**
+- `일시정지` 배지 (`--status-warn-text` / `--status-warn-bg`): 밝음 `6.24:1` / 어두움 `9.74:1`
+- `일시정지` 진행 막대 채움 (`--status-warn-border` / `--progress-track`): 밝음 `3.49:1` / 어두움 `5.24:1` (`--bg-card` 대비 `4.46:1` / `7.32:1`)
+- `취소` 배지 (`--text-muted` / `--bg-subtle` + `1px solid var(--border-subtle)`): 밝음 `5.79:1` / 어두움 `5.24:1`
+- `취소` 행 제목 (`--text-secondary` / `--bg-card`): 밝음 `7.56:1` / 어두움 `8.57:1`
+- 취소 확인 막대(`.cancel-confirm`: `--status-warn-bg`, `--status-warn-text`, `--status-warn-border`)와 `이미지 지우고 취소` 호버(`--status-failed-text` / `--danger-hover-bg`): 밝음 `4.97:1` / 어두움 `7.07:1`
 
 ---
 
@@ -331,6 +427,42 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `lang.it` | `이탈리아어` | Core BCP 47 language label (`it`) |
 | `lang.de` | `독일어` | Core BCP 47 language label (`de`) |
 
+#### 작업별 제어 신규 문구 (Issue #7, 사용자 확인 대기)
+
+| Key | Korean text | 나오는 때 |
+| --- | --- | --- |
+| `queue.summaryPaused` | `일시정지 {count}건` | 대기열 요약 줄(`paused > 0`일 때) |
+| `queue.summaryCancelled` | `취소 {count}건` | 대기열 요약 줄(`cancelled > 0`일 때) |
+| `status.paused` | `일시정지` | `paused` 상태 배지 |
+| `status.cancelled` | `취소` | `cancelled` 상태 배지 |
+| `progress.paused` | `일시정지됨` | `paused`이면서 전체 수량 미정·`completed === 0`일 때 Row 3 문구와 `aria-valuetext` |
+| `progress.ariaPausedKnown` | `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%` | `paused`이면서 전체 수량 있음일 때 진행 막대 `aria-valuetext` |
+| `progress.ariaPausedUnknown` | `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정` | `paused`이면서 전체 수량 미정·`completed > 0`일 때 진행 막대 `aria-valuetext` |
+| `cancelled.note` | `취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.` | `cancelled` 행 Row 3 안내 문구 |
+| `action.ariaLabel` | `{label}: {title}` | 모든 행 동작 버튼·취소 확인 버튼·오류 닫기 버튼의 `aria-label` (대기 중에도 현재 버튼 문구로 조합) |
+| `action.pause` | `일시정지` | `queued`·`resolving`·`downloading` 행의 일시정지 버튼 |
+| `action.pausing` | `일시정지 중...` | `pause_job` 응답 대기 중 버튼 |
+| `action.resume` | `재개` | `paused` 행의 재개 버튼 |
+| `action.resuming` | `재개 중...` | `resume_job` 응답 대기 중 버튼 |
+| `action.cancel` | `취소` | `queued`·`resolving`·`downloading`·`paused` 행의 취소 버튼 |
+| `action.cancelling` | `취소 중...` | `cancel_job` 응답 대기 중 버튼(즉시 취소 및 확인 막대 확인 버튼 공통) |
+| `action.retry` | `재시도` | 일반 `failed` 행의 재시도 버튼 |
+| `action.retrying` | `재시도 중...` | `retry_job` 응답 대기 중 버튼 |
+| `action.startOver` | `처음부터 다시 받기` | `article_changed` `failed` 행의 처음부터 다시 받기 버튼 |
+| `action.startingOver` | `다시 시작 중...` | `start_over_job` 응답 대기 중 버튼 |
+| `action.cancelConfirm.prompt` | `취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수 없습니다.` | `progress.completed > 0`인 작업에서 `취소`를 눌렀을 때 인라인 확인 막대 경고 문구 (`role="alert"`) |
+| `action.cancelConfirm.keep` | `작업 유지` | 취소 확인 막대의 안전 기본 버튼(초점 받음) |
+| `action.cancelConfirm.confirm` | `이미지 지우고 취소` | 취소 확인 막대의 파괴적 확인 버튼 |
+| `action.errorDismissAria` | `오류 닫기` | 행 동작 거부 오류 상자의 `×` 버튼 `title` 및 `action.ariaLabel`의 `{label}` |
+| `sr.jobPaused` | `일시정지됨: {title}.` | `pause_job`으로 `paused`가 되었을 때 공유 `role="status"` |
+| `sr.jobResumed` | `재개됨: {title}.` | `resume_job`으로 `queued`·`resolving`·`downloading`이 되었을 때 공유 `role="status"` |
+| `sr.jobCancelled` | `취소됨: {title}.` | `cancel_job`으로 `cancelled`가 되었을 때 공유 `role="status"` |
+| `sr.jobRetried` | `재시도 시작: {title}.` | `retry_job`으로 `queued`·`resolving`·`downloading`이 되었을 때 공유 `role="status"` |
+| `sr.jobStartedOver` | `처음부터 다시 시작: {title}.` | `start_over_job`으로 `queued`·`resolving`·`downloading`이 되었을 때 공유 `role="status"` |
+| `sr.jobActionFailed` | `작업 제어 실패: {title}. {message}` | 설정 모달이 열려 메인 창이 `inert`인 동안 행 동작 명령이 거부되었을 때 공유 `role="status"` 지연 알림 |
+| `error.jobAction.storage` | `작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | 행 동작 명령이 `storage_error`로 거부되었을 때 행 하단 `.callout` |
+| `error.jobAction.unknown` | `알 수 없는 오류로 요청을 처리하지 못했습니다.` | 행 동작 명령이 알 수 없는 미래 `ErrorCode`로 거부되었을 때 행 하단 `.callout` |
+
 #### Backend `ErrorCode` strings (shared job codes plus unknown fallbacks)
 
 Translate exclusively from `EngineError.code` (serialized `snake_case`), never by parsing `EngineError.message`. Show `{code} · {message}` only as secondary technical detail (`text-tech`, `--text-muted`, `lang="en"`). Settings-specific download-root error codes (`download_root_*`) and Settings overrides for `storage_error` live in [settings.md Section 6](./settings.md#6-centralized-interface-wording-table). `invalid_article_url` was removed in Issue #13.
@@ -350,6 +482,7 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 | `connection_reset_exhausted` | `서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.` | Repeated connection-establishment resets or timeouts exhausted |
 | `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
 | `site_layout_changed` | `작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` | Site HTML or Flight layout did not match expected structure |
+| `article_changed` *(Issue #7 신규, 확인 대기)* | `사이트에서 작품의 이미지 구성이 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 버리고 새로 받습니다.` | 이어받기 전 비교에서 **Slide Sequence**가 달라져 중단됨 (`처음부터 다시 받기` 안내) |
 | `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.` | File-system write or access failure |
 | `storage_error` | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data persistence failure on a **Download Job** |
 | `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 사이트에 접속할 수 없습니다.` | Engine could not build a request URL from configured site base URL |
@@ -371,7 +504,7 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | Key | Korean text | English gloss |
 | --- | --- | --- |
 | `boot.error.title` / `boot.error.body` | `다운로더에 연결할 수 없습니다` / `시작할 때 백그라운드 서비스가 응답하지 않았습니다.` | Initial `list_jobs` IPC failure at startup |
-| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, `update_settings`, `get_clearance_status`, or `open_clearance_window` IPC failure after startup |
+| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, `update_settings`, `get_clearance_status`, `open_clearance_window`, 또는 작업 제어 명령(`pause_job`·`resume_job`·`cancel_job`·`retry_job`·`start_over_job`)의 IPC 실패 |
 
 #### 셸 시작 실패 대화상자 문구 (`src-tauri/src/lib.rs`)
 
@@ -463,6 +596,59 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +----------------------------------------------------------------------------+
 ```
 
+#### 작업별 제어·새 상태·취소 확인·좁은 창 와이어프레임 (Issue #7)
+
+**기본 창(`860px`) — `downloading`, `paused`, 취소 확인 막대, `article_changed`, 행 동작 오류, `cancelled`:**
+
+```text
+| 다운로드 작업  5        진행 중 1건, 일시정지 1건, 실패 2건, 취소 1건    |
+| +----------------------------------------------------------------------+ |
+| | 봄날의 스케치북 (Korean Title Verbatim)                [ 다운로드 중 ] | |
+| | 작가 미상 · [한국어] · #984188                    [ 일시정지 ] [ 취소 ] | |
+| | [##################........................]  이미지 18 / 45 · 40%    | |
+| | +------------------------------------------------------------------+ | |
+| | | 취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수         | | |
+| | | 없습니다.                      [ 작업 유지 ] [ 이미지 지우고 취소 ] | | |
+| | +------------------------------------------------------------------+ | |
+| +----------------------------------------------------------------------+ |
+| | 夜のスケッチ集 (Japanese Title Verbatim)                  [ 일시정지 ] | |
+| | Artist A, Artist B 외 3명 · [일본어] · #984195       [ 재개 ] [ 취소 ] | |
+| | [############..............................]  이미지 12 / 45 · 26%    | |
+| | |! 작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나   [X] | |
+| | |  디스크 공간을 확인해 주세요.                                      | |
+| | |  storage_error · failed to persist job status                      | |
+| +----------------------------------------------------------------------+ |
+| | Revised Sketchbook                                          [ 실패 ] | |
+| | Artist D · [일본어] · #984050                 [ 처음부터 다시 받기 ] | |
+| | |! 사이트에서 작품의 이미지 구성이 바뀌어 이어받을 수 없습니다.      | |
+| | |  '처음부터 다시 받기'를 누르면 받아 둔 이미지를 버리고 새로 받습니다.| |
+| | |  이미지 45장 중 12장 저장 후 중단됨                                | |
+| | |  article_changed · slide sequence changed                          | |
+| +----------------------------------------------------------------------+ |
+| | Broken Mirror Anthology                                     [ 실패 ] | |
+| | Artist C · [알 수 없음] · #984077                         [ 재시도 ] | |
+| | |! 작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 | |
+| | |  있습니다.                                                         | |
+| | |  not_found · the requested resource was not found (HTTP 404)       | |
+| +----------------------------------------------------------------------+ |
+| | Cancelled Sketchbook                                        [ 취소 ] | |
+| | Artist E · [영어] · #984010                                          | |
+| | 취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.| |
+| +----------------------------------------------------------------------+ |
+```
+
+**최소 창 너비(`560px`) — 제목·배지 고정, Row 2 동작만 자연스럽게 줄바꿈:**
+
+```text
++------------------------------------------------------+
+| 아주 긴 일본어 작품 제목이 두 줄까지 표시되어도      [ 다운로드 중 ] |
+| 오른쪽 상태 배지가 전혀 밀리지 않습니다                              |
+| Artist A, Artist B 외 3명 · [일본어] · #984195                       |
+|                                            [ 일시정지 ] [ 취소 ]     |
+| [##############................]  이미지 18 / 45 · 40%               |
++------------------------------------------------------+
+```
+
 #### Backend unreachable at start
 
 ```text
@@ -507,6 +693,7 @@ The committed Tauri and engine contract (`commands.rs`, `model.rs`, `error.rs`) 
 - **Structured errors (`EngineError`):** Both command rejections and `DownloadJob.error` always provide a `snake_case` `ErrorCode` (`code`) plus English `message` and optional `status`, `path`, `retryAfterSeconds`, and `slideIndex` fields.
 - **Tagged language (`ArticleMetadata.language`):** Tagged by `kind` (`mapped`, `unrecognized`, `missing`), with `TagRef { id, name }` entries for `artists` and `groups`.
 - **Empty window download root (dropped):** The empty window does not show the default download root in Issue #3. Because users cannot change the save directory until Settings arrives in Issue #4 and completed or partially saved jobs already show `outputFolder`, displaying a read-only default root on the empty screen adds non-actionable clutter.
+- **작업별 제어 명령 (Issue #7):** `pause_job`, `resume_job`, `cancel_job`, `retry_job`, `start_over_job`은 각각 `{ jobId }`를 받아 최신 `EngineSnapshot`을 돌려준다(메인 창 전용). 호출하는 사이 작업 상태가 바뀌었거나 없는 작업이면 오류 대신 아무것도 바꾸지 않은 최신 스냅샷을 돌려주며, 상태 저장에 실패하면 `storage_error`로 거부하고 작업은 원래 상태로 남는다. `article_changed` 실패는 `outputFolder: null`이고 받아 둔 `progress.completed`는 유지된다. `paused` 작업은 앱을 다시 켜도 `paused` 상태와 받아 둔 `progress`를 유지한다.
 
 ---
 
@@ -536,7 +723,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] While `resolving` or `downloading` with `progress.total === null` or `progress.total <= 0`, renders an indeterminate `role="progressbar"` with no `aria-valuenow` and displays `작품 확인 중...`, `다운로드 시작 중...`, or `이미지 {completed}장 다운로드됨` (never `0 / 0`, `0%`, or `NaN%`).
 - [ ] While `downloading` with numeric `progress.total`, renders a determinate `role="progressbar"` with `aria-valuenow` and `aria-valuemax`, computes percentage with `Math.floor` (so `99 / 100` shows `99%`), and displays `이미지 {completed} / {total} · {percent}%`.
 - [ ] On `completed`, removes the progress bar, displays `이미지 {count}장`, and renders `저장 위치:` with the unmodified selectable `outputFolder` path (or omits `저장 위치:` when `outputFolder` is `null`).
-- [ ] On `failed`, maps every `ErrorCode` variant to its distinct Korean message (falling back to `알 수 없는 오류로 다운로드에 실패했습니다.` for an unrecognized code), interpolates `retryAfterSeconds` on `rate_limited` and `(HTTP {status})` on `http_error`, shows `오류 위치: 이미지 #{slideIndex}` when `slideIndex` is set, shows `문제 경로: {path}` when `path` is set, shows partial progress and `저장 위치:` with selectable `outputFolder` when `progress.completed > 0` and `outputFolder` is non-null (omitting `저장 위치:` when `progress.completed === 0`), displays `{code} · {message}` only as secondary technical detail (`lang="en"`), and renders no Retry or Remove buttons.
+- [ ] `failed` 행은 모든 `ErrorCode` 변형을 각 한국어 문구(알 수 없는 코드는 `알 수 없는 오류로 다운로드에 실패했습니다.`)로 표시하고, `rate_limited`의 `retryAfterSeconds`와 `http_error`의 `(HTTP {status})`를 치환하며, `slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `path`가 있으면 `문제 경로: {path}`, `progress.completed > 0`이고 `outputFolder`가 있으면 부분 진행과 선택 가능한 `저장 위치:`를 표시한다(`progress.completed === 0`이거나 `outputFolder`가 `null`이면 `저장 위치:` 생략). `{code} · {message}`는 보조 영문 기술 상세(`lang="en"`)로만 표시하며, `error.code`에 따라 `재시도` 또는 `처음부터 다시 받기`를 표시하고 `작업 제거` 버튼은 표시하지 않는다.
 
 #### Content edge cases and accessibility
 - [ ] Reads `.name` from `TagRef` items in `metadata.artists` and `metadata.groups` verbatim without translation; joins up to 2 artists with `, `, formats more than 2 as `{first}, {second} 외 {remaining}명`, falls back to `groups` when `artists` is empty, and shows `작가 미상` when both are empty.
@@ -544,6 +731,15 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] Applies `word-break: keep-all` to Korean UI text and Korean titles, switches `:lang(ja)` and `:lang(zh)` titles to Japanese and Chinese Windows fonts, and exposes the complete untruncated title in the `title` attribute.
 - [ ] Rapid `4` to `10 Hz` progress snapshots update visible numbers immediately without emitting per-tick screen-reader announcements, announcing only on submit, throttled milestones (`25%`, `50%`, `75%` with `>= 10s` spacing or `>= 15s` when unknown), completion, and failure (never reading English technical error details in live announcements).
 - [ ] In `populated` state, the scrollable queue container exposes `role="group"`, `tabIndex={0}`, and `aria-label="다운로드 작업 영역"`, is reachable via `Tab`, and draws its focus ring inside its box (`outline-offset: -2px`).
+
+#### 작업별 제어 (Issue #7)
+- [ ] 상태에 맞는 동작만 표시한다: `queued`·`resolving`·`downloading`은 `일시정지`·`취소`, `paused`는 `재개`·`취소`, 일반 `failed`는 `재시도`, `article_changed` `failed`는 `처음부터 다시 받기`, `completed`·`cancelled`는 동작 버튼 없음. 모든 행 버튼의 `aria-label`이 `{버튼 문구}: {title}` 형식이다.
+- [ ] `paused` 행은 `일시정지` 배지와 움직이지 않는 진행 막대(수량 있음 `이미지 {completed} / {total} · {percent}%`, 수량 미정 `completed > 0` `이미지 {completed}장 다운로드됨`, 수량 미정 `0`장 `일시정지됨`)를 표시하고, `cancelled` 행은 `취소` 배지와 `취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.`만 표시하며 진행 막대와 이미지 수를 숨긴다. 대기열 요약 줄은 `진행 중`(`paused` 제외), `일시정지`, `완료`, `실패`, `취소` 건수 중 `0`보다 큰 항목만 `, `로 이어 표시한다.
+- [ ] `progress.completed === 0`인 작업에서 `취소`를 누르면 확인 없이 즉시 `cancel_job`을 호출하고, `progress.completed > 0`이면 인라인 확인 막대(`취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수 없습니다.`, `작업 유지`, `이미지 지우고 취소`)를 열어 `작업 유지`로 초점을 옮긴다. 확인 막대가 열린 동안 작업이 `completed`·`failed`·`cancelled`로 바뀌면 즉시 확인 막대를 닫고 초점을 잃지 않게 복구한다.
+- [ ] `article_changed` 실패는 `사이트에서 작품의 이미지 구성이 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 버리고 새로 받습니다.`를 표시하고 `재시도` 대신 `처음부터 다시 받기`로 `start_over_job`을 호출한다.
+- [ ] 명령 응답을 기다리는 동안 누른 버튼은 대기 문구와 `aria-disabled="true"`·`aria-busy="true"`로 바뀌고 같은 행의 다른 버튼은 `disabled`되지만, 다른 행의 버튼은 계속 사용할 수 있다. `storage_error`나 IPC 오류로 거부되면 해당 행 아래 `.callout`(`role="alert"`, `오류 닫기`)에 이유를 표시하고 초점을 유지·복구한다.
+- [ ] 버튼 실행으로 상태가 바뀌어 누른 버튼이 사라지면 초점을 대체 버튼(`일시정지`↔`재개`, `재시도`/`처음부터 다시 받기`→`일시정지`) 또는 남은 버튼이 없을 때 해당 행 `<li tabIndex={-1}>`로 옮긴다. `Escape`는 열린 취소 확인 막대를 닫고 초점이 안에 있었으면 `취소` 버튼으로 되돌린다.
+- [ ] 사용자가 누른 동작 결과(`일시정지됨`, `재개됨`, `취소됨`, `재시도 시작`, `처음부터 다시 시작`)는 공유 `role="status"`로 1회 알리고 3초간 진행률 알림을 억제한다. 누르는 사이 `completed`·`failed`로 끝난 경합이나 초기 `list_jobs`에 이미 있던 `paused`·`cancelled` 작업에서는 중복 알림을 내지 않는다.
 
 ---
 
@@ -584,6 +780,6 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
 | **Queue-level banners** | #8 | Dedicated non-scrolling banner stack directly between the Input bar and the Main queue region (shows `보안 인증 필요` and `네트워크 차단됨` holds). | Keep Input bar and Main queue region as separate flex siblings so banners insert cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
-| **Row actions (and thumbnails)** | #7, #14 | Compact horizontal icon-button slot at the right end of Row 1 beside the status badge (`폴더 열기`, `URL 복사`, `일시정지`/`재개`, `재시도`/`처음부터 다시`, `취소`, `작업 제거`). A `48 x 68px` local cover thumbnail inserts on the far left of the row flex container in Issue #14. | Structure each `<li>` as a horizontal flex container wrapping the 3-line text column (`flex: 1; min-width: 0`) so left thumbnails and right action buttons attach without rewriting row internals. |
+| **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #14 | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작(`일시정지`/`재개`, `재시도`/`처음부터 다시 받기`, `취소`)을 넣고, #14는 같은 슬롯의 왼쪽에 `폴더 열기`·`URL 복사`를, 맨 오른쪽에 `작업 제거`를 더한다. #14의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다. | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 썸네일과 #14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
 | **Settings** | #4, #9, #10 *([settings.md](./settings.md)에 명세)*; 후속 항목 #11, #12, #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `메타데이터 파일 저장`(#10)을 두며, 후속 티켓에서 `저장 형식`(#11), `완료 기록 초기화`(#12), 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
 | **Listing selection window** | #16, #17, #18 | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `강제 재다운로드` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |
