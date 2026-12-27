@@ -130,8 +130,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use hentaipaw_engine::{preview_example_article, DEFAULT_OUTPUT_TEMPLATE};
-
     #[test]
     fn cancel_is_the_only_null_picker_result() {
         assert_eq!(
@@ -214,15 +212,11 @@ mod tests {
         let settings = Settings {
             download_root: root.clone(),
             metadata_sidecars: true,
-            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            output_template: "[{artist}] {title} ({id})".to_string(),
         };
         let preview = preview_output_path(settings).expect("the example preview resolves");
-        let example = preview_example_article();
         let expected = root
-            .join(format!(
-                "[{}, {} 외 1명] {} ({})",
-                example.artists[0].name, example.artists[1].name, example.title, example.article_id
-            ))
+            .join("[아오이, 사쿠라 외 1명] 별빛 아래의 약속 (984195)")
             .to_string_lossy()
             .into_owned();
         assert_eq!(preview, expected);

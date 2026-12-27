@@ -203,28 +203,21 @@ pub(crate) fn recover_staging_folder(
 
 /// 기록된 최종 경로가 이 작업 소유인지 확인한다.
 ///
-/// 이 작업의 템플릿과 저장된 작품 정보로 나올 수 있는 기본 이름, ` ({id})`
-/// 접미사, ` (2)`·` (3)`… 접미사 중 하나와 정확히 같아야 한다. 저장 폴더
-/// 밖이나 다른 작품의 이름은 받아들이지 않는다.
+/// 이 작업의 템플릿과 저장된 작품 정보로 나올 수 있는 충돌 이름 중 하나와
+/// 정확히 같아야 한다. 저장 폴더 밖이나 다른 작품의 이름은 받아들이지 않는다.
 pub(crate) fn recover_final_folder(
     download_root: &Path,
     template: &str,
-    article_id: u64,
-    metadata: Option<&ArticleMetadata>,
+    metadata: &ArticleMetadata,
     recorded: &Path,
 ) -> Result<OwnedFinalFolder, String> {
-    let owned = naming::recorded_final_folder_is_owned(
-        download_root,
-        template,
-        article_id,
-        metadata,
-        recorded,
-    )
-    .map_err(|error| error.message)?;
+    let owned = naming::recorded_final_folder_is_owned(download_root, template, metadata, recorded)
+        .map_err(|error| error.message)?;
     if !owned {
         return Err(format!(
-            "The recorded final folder {} is not an owned folder name for Article {article_id}.",
-            recorded.display()
+            "The recorded final folder {} is not an owned folder name for Article {}.",
+            recorded.display(),
+            metadata.article_id
         ));
     }
     Ok(OwnedFinalFolder {
@@ -740,50 +733,35 @@ impl OwnedStagingFolder {
 pub(crate) fn next_free_final_folder(
     download_root: &Path,
     template: &str,
-    article_id: u64,
-    metadata: Option<&ArticleMetadata>,
+    metadata: &ArticleMetadata,
     reserved: &HashSet<String>,
 ) -> Result<OwnedFinalFolder, EngineError> {
-    let mut candidates =
-        naming::final_folder_candidates(download_root, template, article_id, metadata)?;
+    let mut attempt = 0u64;
     loop {
-        let Some(candidate) = candidates.next_candidate()? else {
-            return Err(io_error(format!(
-                "Could not find a free output folder name for Article {article_id}."
-            )));
-        };
-        if reserved.contains(&naming::path_key(&candidate)) {
-            continue;
-        }
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => {}
-            Err(error) if is_missing_path(&error) => {
-                return Ok(OwnedFinalFolder { path: candidate });
-            }
-            Err(error) => {
-                return Err(io_error(format!(
-                    "Could not inspect the output folder candidate {}: {error}",
-                    candidate.display()
-                ))
-                .with_path(candidate.to_string_lossy()));
+        let candidate =
+            naming::resolve_output_folder_attempt(download_root, template, metadata, attempt)?;
+        if !reserved.contains(&naming::path_key(&candidate)) {
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(OwnedFinalFolder { path: candidate });
+                }
+                Err(error) => {
+                    return Err(io_error(format!(
+                        "Could not inspect the output folder candidate {}: {error}",
+                        candidate.display()
+                    ))
+                    .with_path(candidate.to_string_lossy()));
+                }
             }
         }
+        attempt = attempt.checked_add(1).ok_or_else(|| {
+            io_error(format!(
+                "Could not find a free output folder name for Article {}.",
+                metadata.article_id
+            ))
+        })?;
     }
-}
-
-/// 없는 경로(또는 중간 부모가 없는 경로)를 "이미 있음"과 구분한다.
-fn is_missing_path(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::NotFound {
-        return true;
-    }
-    #[cfg(windows)]
-    if let Some(code) = error.raw_os_error() {
-        // ERROR_PATH_NOT_FOUND, ERROR_DIRECTORY: 없는 부모 아래 후보를 조회한 경우.
-        if code == 3 || code == 267 {
-            return true;
-        }
-    }
-    false
 }
 
 impl OwnedStagingFolder {
@@ -798,16 +776,14 @@ impl OwnedStagingFolder {
         // 하위 폴더는 최종 폴더로 옮기기 직전에 만든다. 여기서 실패하면 staging은
         // 그대로 남고 호출자가 `io_error`(`path` 포함)로 작업을 끝낸다.
         if let Some(parent) = target.path().parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(error) = fs::create_dir_all(parent) {
-                    return FolderMove::Failed(
-                        io_error(format!(
-                            "Could not create the output parent folder {}: {error}",
-                            parent.display()
-                        ))
-                        .with_path(parent.to_string_lossy()),
-                    );
-                }
+            if let Err(error) = fs::create_dir_all(parent) {
+                return FolderMove::Failed(
+                    io_error(format!(
+                        "Could not create the output parent folder {}: {error}",
+                        parent.display()
+                    ))
+                    .with_path(parent.to_string_lossy()),
+                );
             }
         }
         let outcome = rename_with_retry(
@@ -1309,8 +1285,9 @@ mod tests {
         let recorded = parent.join("job-1-junction");
         create_junction(&recorded, &target_dir);
         let staging = owned_staging(root.path(), "job-1", "job-1-junction");
+        let example = naming::preview_example_article();
         let final_folder = OwnedFinalFolder {
-            path: naming::resolve_output_folder(root.path(), "{id}", 123, None)
+            path: naming::resolve_output_folder(root.path(), "{id}", &example)
                 .expect("final candidate"),
         };
 

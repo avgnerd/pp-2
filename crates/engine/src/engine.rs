@@ -375,16 +375,9 @@ impl DownloaderEngine {
     /// 경로 예산 검사, 이름 계산을 쓴다. 디스크를 읽거나 쓰지 않으며 거부할
     /// 때는 설정 저장과 같은 오류 코드를 돌려준다.
     pub fn preview_output_path(settings: &Settings) -> Result<PathBuf, EngineError> {
-        naming::validate_output_template(&settings.output_template)?;
-        crate::settings::validate_download_root_absolute(&settings.download_root)?;
-        naming::validate_output_path_budget(&settings.download_root, &settings.output_template)?;
+        crate::settings::validate_output_settings(settings)?;
         let example = naming::preview_example_article();
-        naming::resolve_output_folder(
-            &settings.download_root,
-            &settings.output_template,
-            example.article_id,
-            Some(&example),
-        )
+        naming::resolve_output_folder(&settings.download_root, &settings.output_template, &example)
     }
 
     /// Validate and save Settings.
@@ -1014,9 +1007,7 @@ impl Inner {
     }
 
     fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
-        naming::validate_output_template(&settings.output_template)?;
-        crate::settings::validate_download_root_absolute(&settings.download_root)?;
-        naming::validate_output_path_budget(&settings.download_root, &settings.output_template)?;
+        crate::settings::validate_output_settings(&settings)?;
         crate::settings::validate_download_root(&settings.download_root)?;
         let connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
@@ -1328,7 +1319,6 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
                     inner.db.path(),
                     &job_id,
                     &root,
-                    article_id,
                     &template,
                     metadata.as_ref(),
                 )
@@ -1481,8 +1471,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
                 staging::next_free_final_folder(
                     &root_for_choice,
                     &template_for_choice,
-                    article_id,
-                    Some(&metadata_for_choice),
+                    &metadata_for_choice,
                     &reserved,
                 )
             })

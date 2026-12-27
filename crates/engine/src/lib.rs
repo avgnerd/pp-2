@@ -34,7 +34,6 @@ pub use model::{
     DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, Settings, SubmissionResult,
     TagRef,
 };
-pub use naming::{preview_example_article, DEFAULT_OUTPUT_TEMPLATE};
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,

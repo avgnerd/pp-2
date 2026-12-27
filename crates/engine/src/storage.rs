@@ -622,7 +622,6 @@ pub(crate) fn load_and_recover_jobs(
             db_path,
             &loaded_job.job.id,
             &loaded_job.settings.download_root,
-            loaded_job.job.article_id,
             &loaded_job.settings.output_template,
             loaded_job.job.metadata.as_ref(),
         )?;
@@ -839,7 +838,6 @@ pub(crate) fn load_stored_record(
     db_path: &Path,
     job_id: &str,
     download_root: &Path,
-    article_id: u64,
     template: &str,
     metadata: Option<&ArticleMetadata>,
 ) -> Result<StoredRecord, EngineError> {
@@ -870,7 +868,6 @@ pub(crate) fn load_stored_record(
     }
     let context = StoredJobContext {
         job_id,
-        article_id,
         template,
         metadata,
     };
@@ -923,14 +920,13 @@ fn read_slide_rows(
         .collect()
 }
 
-/// 저장된 경로와 **Slide Sequence**가 이 작업의 복구에 쓸 만한지 검사한다.
 struct StoredJobContext<'a> {
     job_id: &'a str,
-    article_id: u64,
     template: &'a str,
     metadata: Option<&'a ArticleMetadata>,
 }
 
+/// 저장된 경로와 **Slide Sequence**가 이 작업의 복구에 쓸 만한지 검사한다.
 fn validate_sequence(
     download_root: &Path,
     job: &StoredJobContext<'_>,
@@ -939,6 +935,9 @@ fn validate_sequence(
     recorded_total: Option<i64>,
     rows: Vec<StoredSlideRow>,
 ) -> Result<ValidSequence, String> {
+    let metadata = job
+        .metadata
+        .ok_or_else(|| "the stored Slide Sequence has no Article metadata".to_string())?;
     let total = recorded_total
         .and_then(|total| u32::try_from(total).ok())
         .ok_or_else(|| "the recorded Slide total is missing or invalid".to_string())?;
@@ -948,13 +947,7 @@ fn validate_sequence(
         staging::recover_staging_folder(download_root, job.job_id, Path::new(staging_raw))?;
     let final_folder = final_raw
         .map(|raw| {
-            staging::recover_final_folder(
-                download_root,
-                job.template,
-                job.article_id,
-                job.metadata,
-                Path::new(raw),
-            )
+            staging::recover_final_folder(download_root, job.template, metadata, Path::new(raw))
         })
         .transpose()?;
     let row_count = u32::try_from(rows.len())

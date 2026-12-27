@@ -14,7 +14,7 @@ use crate::error::{EngineError, ErrorCode};
 use crate::model::{ArticleMetadata, Language, TagRef};
 
 /// 기본 저장 경로 이름 규칙.
-pub const DEFAULT_OUTPUT_TEMPLATE: &str = "[{artist}] {title} ({id})";
+pub(crate) const DEFAULT_OUTPUT_TEMPLATE: &str = "[{artist}] {title} ({id})";
 
 /// **Slide** staging 폴더를 담는 download root 아래 이름.
 pub(crate) const STAGING_PARENT_NAME: &str = ".hentaipaw-staging";
@@ -108,50 +108,35 @@ struct TokenValues {
 }
 
 impl TokenValues {
-    fn from_article(article_id: u64, metadata: Option<&ArticleMetadata>) -> Self {
+    fn from_metadata(metadata: &ArticleMetadata) -> Self {
         let mut values: [String; 8] = std::array::from_fn(|_| String::new());
-        values[Token::Id.index()] = article_id.to_string();
-        if let Some(metadata) = metadata {
-            values[Token::Title.index()] = sanitize_value(&metadata.title);
-            let artist_names = if metadata.artists.is_empty() {
-                &metadata.groups
-            } else {
-                &metadata.artists
-            };
-            values[Token::Artist.index()] = sanitize_value(&format_names(artist_names, "명"));
-            values[Token::Group.index()] = sanitize_value(&format_names(&metadata.groups, "명"));
-            values[Token::Parody.index()] = sanitize_value(&format_names(&metadata.parodies, "개"));
-            values[Token::Character.index()] =
-                sanitize_value(&format_names(&metadata.characters, "명"));
-            values[Token::Language.index()] = sanitize_value(language_name(&metadata.language));
-            values[Token::Category.index()] = sanitize_value(
-                metadata
-                    .category
-                    .as_ref()
-                    .map_or("Unknown", |category| category.name.as_str()),
-            );
+        values[Token::Id.index()] = metadata.article_id.to_string();
+        values[Token::Title.index()] = sanitize_value(&metadata.title);
+        let artist_names = if metadata.artists.is_empty() {
+            &metadata.groups
         } else {
-            for token in [
-                Token::Artist,
-                Token::Group,
-                Token::Parody,
-                Token::Character,
-                Token::Language,
-                Token::Category,
-            ] {
-                values[token.index()] = "Unknown".to_string();
-            }
-        }
+            &metadata.artists
+        };
+        values[Token::Artist.index()] = sanitize_value(&format_names(artist_names, "명"));
+        values[Token::Group.index()] = sanitize_value(&format_names(&metadata.groups, "명"));
+        values[Token::Parody.index()] = sanitize_value(&format_names(&metadata.parodies, "개"));
+        values[Token::Character.index()] =
+            sanitize_value(&format_names(&metadata.characters, "명"));
+        values[Token::Language.index()] = sanitize_value(language_name(&metadata.language));
+        values[Token::Category.index()] = sanitize_value(
+            metadata
+                .category
+                .as_ref()
+                .map_or("Unknown", |category| category.name.as_str()),
+        );
         Self { values }
     }
 
     /// 모든 줄일 수 있는 값을 0으로 두고 `{id}`만 실제 값으로 남긴다.
     fn minimal_for_id(article_id: u64) -> Self {
-        let mut values = Self::from_article(article_id, None);
-        for token in Token::TRUNCATABLE {
-            values.values[token.index()].clear();
-        }
-        values
+        let mut values: [String; 8] = std::array::from_fn(|_| String::new());
+        values[Token::Id.index()] = article_id.to_string();
+        Self { values }
     }
 
     fn get(&self, token: Token) -> &str {
@@ -319,11 +304,7 @@ fn is_reserved_device_name(lowercase: &str) -> bool {
     })
 }
 
-fn build_segments(
-    parsed: &ParsedTemplate,
-    values: &TokenValues,
-    suffix: Option<&str>,
-) -> Vec<String> {
+fn build_segments(parsed: &ParsedTemplate, values: &TokenValues, suffix: &str) -> Vec<String> {
     let last = parsed.segments.len() - 1;
     parsed
         .segments
@@ -339,9 +320,7 @@ fn build_segments(
             }
             let mut segment = normalize_segment(&raw);
             if index == last {
-                if let Some(suffix) = suffix {
-                    segment.push_str(suffix);
-                }
+                segment.push_str(suffix);
             }
             segment
         })
@@ -413,7 +392,7 @@ fn resolve_with_values(
     download_root: &Path,
     parsed: &ParsedTemplate,
     article_id: u64,
-    suffix: Option<&str>,
+    suffix: &str,
     values: &TokenValues,
 ) -> Result<PathBuf, EngineError> {
     if !staging_path_fits(download_root) {
@@ -463,105 +442,63 @@ pub(crate) fn validate_output_path_budget(
     let largest_id = i64::MAX as u64;
     let minimal = TokenValues::minimal_for_id(largest_id);
     let suffix = if parsed.uses(Token::Id) {
-        " (9999)".to_string()
+        // ` (2)`…` (9999)` 중 가장 긴 것: 번호 9999는 attempt 9998이다.
+        suffix_for_attempt(true, largest_id, 9998)
     } else {
-        format!(" ({largest_id})")
+        // ` ({id})`…` ({id}) (9999)` 중 가장 긴 것.
+        suffix_for_attempt(false, largest_id, 9999)
     };
     if !staging_path_fits(download_root)
-        || !path_fits(
-            download_root,
-            &build_segments(&parsed, &minimal, Some(&suffix)),
-        )
+        || !path_fits(download_root, &build_segments(&parsed, &minimal, &suffix))
     {
         return Err(output_path_too_long_error());
     }
     Ok(())
 }
 
+/// `attempt`번째(0부터) 시도에 마지막 구간에 붙일 접미사.
+///
+/// 템플릿에 `{id}`가 있으면 `""`, ` (2)`, ` (3)`…, 없으면 `""`, ` ({id})`,
+/// ` ({id}) (2)`, ` ({id}) (3)`…이다.
+fn suffix_for_attempt(template_uses_id: bool, article_id: u64, attempt: u64) -> String {
+    if attempt == 0 {
+        return String::new();
+    }
+    if template_uses_id {
+        format!(" ({})", attempt.saturating_add(1))
+    } else if attempt == 1 {
+        format!(" ({article_id})")
+    } else {
+        format!(" ({article_id}) ({attempt})")
+    }
+}
+
 /// 충돌 접미사 없이 실제 공개와 같은 계산으로 최종 폴더 경로를 구한다.
 pub(crate) fn resolve_output_folder(
     download_root: &Path,
     template: &str,
-    article_id: u64,
-    metadata: Option<&ArticleMetadata>,
+    metadata: &ArticleMetadata,
 ) -> Result<PathBuf, EngineError> {
-    let parsed = parse_template(template)?;
-    let values = TokenValues::from_article(article_id, metadata);
-    resolve_with_values(download_root, &parsed, article_id, None, &values)
+    resolve_output_folder_attempt(download_root, template, metadata, 0)
 }
 
-/// 충돌한 이름을 피하기 위해 고를 수 있는 경로를 순서대로 만든다.
-///
-/// 템플릿에 `{id}`가 있으면 `기본 → (2) → (3) …`, 없으면
-/// `기본 → ({id}) → (2) → (3) …` 순서다. 접미사는 마지막 구간에만 붙고
-/// 길이 예산에도 포함한다.
-pub(crate) struct FinalFolderCandidates {
-    download_root: PathBuf,
-    parsed: ParsedTemplate,
-    article_id: u64,
-    values: TokenValues,
-    state: CandidateState,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum CandidateState {
-    Base,
-    IdSuffix,
-    Numbered(u64),
-    Exhausted,
-}
-
-impl FinalFolderCandidates {
-    pub(crate) fn next_candidate(&mut self) -> Result<Option<PathBuf>, EngineError> {
-        let (suffix, next_state) = match self.state {
-            CandidateState::Exhausted => return Ok(None),
-            CandidateState::Base => {
-                let next = if self.parsed.uses(Token::Id) {
-                    CandidateState::Numbered(2)
-                } else {
-                    CandidateState::IdSuffix
-                };
-                (None, next)
-            }
-            CandidateState::IdSuffix => (
-                Some(format!(" ({})", self.article_id)),
-                CandidateState::Numbered(2),
-            ),
-            CandidateState::Numbered(number) => {
-                let next = match number.checked_add(1) {
-                    Some(next) => CandidateState::Numbered(next),
-                    None => CandidateState::Exhausted,
-                };
-                (Some(format!(" ({number})")), next)
-            }
-        };
-        let candidate = resolve_with_values(
-            &self.download_root,
-            &self.parsed,
-            self.article_id,
-            suffix.as_deref(),
-            &self.values,
-        )?;
-        self.state = next_state;
-        Ok(Some(candidate))
-    }
-}
-
-pub(crate) fn final_folder_candidates(
+/// `attempt`번째(0부터) 충돌 후보를 실제 공개와 같은 계산으로 구한다.
+pub(crate) fn resolve_output_folder_attempt(
     download_root: &Path,
     template: &str,
-    article_id: u64,
-    metadata: Option<&ArticleMetadata>,
-) -> Result<FinalFolderCandidates, EngineError> {
+    metadata: &ArticleMetadata,
+    attempt: u64,
+) -> Result<PathBuf, EngineError> {
     let parsed = parse_template(template)?;
-    let values = TokenValues::from_article(article_id, metadata);
-    Ok(FinalFolderCandidates {
-        download_root: download_root.to_path_buf(),
-        parsed,
-        article_id,
-        values,
-        state: CandidateState::Base,
-    })
+    let values = TokenValues::from_metadata(metadata);
+    let suffix = suffix_for_attempt(parsed.uses(Token::Id), metadata.article_id, attempt);
+    resolve_with_values(
+        download_root,
+        &parsed,
+        metadata.article_id,
+        &suffix,
+        &values,
+    )
 }
 
 /// 대소문자를 무시한 경로 비교용 키.
@@ -574,35 +511,38 @@ pub(crate) fn path_key(path: &Path) -> String {
 
 /// 기록된 최종 경로가 이 작업의 템플릿과 작품 정보로 나올 수 있는 이름인지 본다.
 ///
-/// 기본 이름, 템플릿에 `{id}`가 없을 때의 ` ({id})`, 마지막 구간의
-/// ` (2)`·` (3)`… 접미사까지 실제 계산 결과와 정확히 같은지 확인한다.
+/// 마지막 구간에 붙을 수 있는 충돌 접미사를 같은 [`suffix_for_attempt`] 규칙으로
+/// 확인한다.
 pub(crate) fn recorded_final_folder_is_owned(
     download_root: &Path,
     template: &str,
-    article_id: u64,
-    metadata: Option<&ArticleMetadata>,
+    metadata: &ArticleMetadata,
     recorded: &Path,
 ) -> Result<bool, EngineError> {
     let parsed = parse_template(template)?;
-    let values = TokenValues::from_article(article_id, metadata);
-    let matches = |suffix: Option<&str>| -> Result<bool, EngineError> {
-        match resolve_with_values(download_root, &parsed, article_id, suffix, &values) {
-            Ok(candidate) => Ok(candidate == recorded),
-            Err(error) if error.code == ErrorCode::OutputPathTooLong => Ok(false),
-            Err(error) => Err(error),
+    let values = TokenValues::from_metadata(metadata);
+    let uses_id = parsed.uses(Token::Id);
+    let article_id = metadata.article_id;
+    let mut attempts = vec![0u64, 1];
+    if let Some(number) = recorded
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(trailing_numbered_suffix)
+    {
+        attempts.push(number);
+        if let Some(previous) = number.checked_sub(1) {
+            attempts.push(previous);
         }
-    };
-    if matches(None)? {
-        return Ok(true);
     }
-    if !parsed.uses(Token::Id) && matches(Some(&format!(" ({article_id})")))? {
-        return Ok(true);
-    }
-    if let Some(name) = recorded.file_name().and_then(|name| name.to_str()) {
-        if let Some(number) = trailing_numbered_suffix(name) {
-            if matches(Some(&format!(" ({number})")))? {
-                return Ok(true);
-            }
+    attempts.sort_unstable();
+    attempts.dedup();
+    for attempt in attempts {
+        let suffix = suffix_for_attempt(uses_id, article_id, attempt);
+        match resolve_with_values(download_root, &parsed, article_id, &suffix, &values) {
+            Ok(candidate) if candidate == recorded => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.code == ErrorCode::OutputPathTooLong => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(false)
@@ -622,7 +562,7 @@ fn trailing_numbered_suffix(name: &str) -> Option<u64> {
 /// 미리보기 명령이 저장 검증·실제 공개와 같은 계산을 쓰도록 제공하는 예시 작품.
 ///
 /// 작가를 3명 두어 ` 외 1명`이 드러나게 하고, 한국어 제목과 숫자 id를 쓴다.
-pub fn preview_example_article() -> ArticleMetadata {
+pub(crate) fn preview_example_article() -> ArticleMetadata {
     let tag = |id, name: &str| TagRef {
         id,
         name: name.to_string(),
@@ -792,8 +732,7 @@ mod tests {
         });
         let template = "{artist} ~ {group} ~ {parody} ~ {character} ~ {language} ~ {category} ~ {id} ~ {title}";
         let root = absolute_root(20);
-        let path = resolve_output_folder(&root, template, article.article_id, Some(&article))
-            .expect("values fit");
+        let path = resolve_output_folder(&root, template, &article).expect("values fit");
         let leaf = path.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(
             leaf,
@@ -804,7 +743,7 @@ mod tests {
             (names(1, "제목", &[], &["G1", "G2"]), "G1, G2"),
             (names(1, "제목", &[], &[]), "Unknown"),
         ] {
-            let path = resolve_output_folder(&absolute_root(20), "{artist}", 1, Some(&article))
+            let path = resolve_output_folder(&absolute_root(20), "{artist}", &article)
                 .expect("fallback resolves");
             assert_eq!(path.file_name().unwrap().to_string_lossy(), expected);
         }
@@ -816,8 +755,7 @@ mod tests {
         let path = resolve_output_folder(
             &absolute_root(20),
             "{artist} ~ {group} ~ {character} ~ {language} ~ {category} ~ {parody}",
-            1,
-            Some(&article),
+            &article,
         )
         .expect("missing values resolve");
         let leaf = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -835,18 +773,18 @@ mod tests {
             name: "CON".to_string(),
         }];
         let root = absolute_root(20);
-        let path = resolve_output_folder(&root, "{title}", 7, Some(&article)).expect("sanitized");
+        let path = resolve_output_folder(&root, "{title}", &article).expect("sanitized");
         assert_eq!(
             path.file_name().unwrap().to_string_lossy(),
             "A_________제목"
         );
 
-        let path = resolve_output_folder(&root, "{artist}", 7, Some(&article)).expect("reserved");
+        let path = resolve_output_folder(&root, "{artist}", &article).expect("reserved");
         assert_eq!(path.file_name().unwrap().to_string_lossy(), "_CON");
 
         // 값 안의 /는 하위 폴더가 아니라 문자로 바뀐다.
-        let path =
-            resolve_output_folder(&root, "{title}", 7, Some(&metadata(7, "A/B"))).expect("value");
+        let slash_title = metadata(7, "A/B");
+        let path = resolve_output_folder(&root, "{title}", &slash_title).expect("value");
         assert_eq!(path.parent(), Some(root.as_path()));
         assert_eq!(path.file_name().unwrap().to_string_lossy(), "A_B");
 
@@ -864,7 +802,8 @@ mod tests {
             ("auxiliary", "auxiliary"),
         ] {
             let root = absolute_root(20);
-            let path = resolve_output_folder(&root, template, 1, Some(&metadata(1, "x")))
+            let inline = metadata(1, "x");
+            let path = resolve_output_folder(&root, template, &inline)
                 .unwrap_or_else(|error| panic!("{template}: {error:?}"));
             let relative = path
                 .strip_prefix(&root)
@@ -880,13 +819,8 @@ mod tests {
         let root = absolute_root(80);
         let title = format!("{}가", "e\u{301}".repeat(200));
         let article = metadata(123456, &title);
-        let path = resolve_output_folder(
-            &root,
-            "[{artist}] {title} ({id})",
-            article.article_id,
-            Some(&article),
-        )
-        .expect("long title truncates");
+        let path = resolve_output_folder(&root, "[{artist}] {title} ({id})", &article)
+            .expect("long title truncates");
         let leaf = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(leaf.ends_with(" (123456)"), "{leaf}");
         assert!(units(&path.join(LONGEST_FINAL_FILE_NAME)) <= MAX_ABSOLUTE_PATH_UTF16);
@@ -925,8 +859,8 @@ mod tests {
             name: "a".repeat(20),
         };
         let template = "LITERAL/{artist}/{title}/{language}";
-        let path = resolve_output_folder(&root, template, 42, Some(&article))
-            .expect("other values are truncated");
+        let path =
+            resolve_output_folder(&root, template, &article).expect("other values are truncated");
         let relative = path
             .strip_prefix(&root)
             .unwrap()
@@ -943,13 +877,10 @@ mod tests {
         assert_eq!(language.encode_utf16().count(), 20, "{relative}");
 
         // `{id}`와 직접 쓴 글자는 줄지 않는다.
-        let path_with_id = resolve_output_folder(
-            &root,
-            "LITERAL/{id}/{title}",
-            i64::MAX as u64,
-            Some(&article),
-        )
-        .expect("id and literals stay");
+        let mut big_id = article.clone();
+        big_id.article_id = i64::MAX as u64;
+        let path_with_id = resolve_output_folder(&root, "LITERAL/{id}/{title}", &big_id)
+            .expect("id and literals stay");
         let leaf_with_id = path_with_id
             .strip_prefix(&root)
             .unwrap()
@@ -978,38 +909,62 @@ mod tests {
             .expect_err("staging path is too long");
         assert_eq!(error.code, ErrorCode::OutputPathTooLong);
 
+        // `{id}` 없는 템플릿은 ` ({id}) (9999)` 접미사 자리까지 예약한다.
+        let with_id_free_space = format!("{} {{title}}", "x".repeat(140));
+        let error = validate_output_path_budget(&root, &with_id_free_space)
+            .expect_err("no-id suffix reserve pushes over the budget");
+        assert_eq!(error.code, ErrorCode::OutputPathTooLong);
+
         // 값이 아주 길어도 저장해 둔 규칙이면 실제 계산은 줄여서 성공한다.
         let mut article = default_metadata(123456);
         article.title = "가".repeat(3000);
-        let path = resolve_output_folder(&root, DEFAULT_OUTPUT_TEMPLATE, 123456, Some(&article))
+        let path = resolve_output_folder(&root, DEFAULT_OUTPUT_TEMPLATE, &article)
             .expect("accepted rule must always resolve");
         assert!(units(&path.join(LONGEST_FINAL_FILE_NAME)) <= MAX_ABSOLUTE_PATH_UTF16);
     }
 
     #[test]
-    fn candidates_use_id_collision_suffix_then_numbered_suffixes_only_on_last_segment() {
+    fn suffixes_follow_attempt_number_and_apply_only_to_last_segment() {
         let root = absolute_root(50);
         let article = default_metadata(99);
         let template = "{artist}/{title}";
-        let mut candidates =
-            final_folder_candidates(&root, template, 99, Some(&article)).expect("valid template");
-        let base = candidates.next_candidate().unwrap().unwrap();
-        let id_suffix = candidates.next_candidate().unwrap().unwrap();
-        let two = candidates.next_candidate().unwrap().unwrap();
-        let three = candidates.next_candidate().unwrap().unwrap();
-        assert_eq!(base, root.join("작가").join("제목"));
-        assert_eq!(id_suffix, root.join("작가").join("제목 (99)"));
-        assert_eq!(two, root.join("작가").join("제목 (2)"));
-        assert_eq!(three, root.join("작가").join("제목 (3)"));
+        let no_id_names = (0..=3)
+            .map(|attempt| {
+                resolve_output_folder_attempt(&root, template, &article, attempt)
+                    .expect("valid template")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            no_id_names,
+            vec![
+                root.join("작가").join("제목"),
+                root.join("작가").join("제목 (99)"),
+                root.join("작가").join("제목 (99) (2)"),
+                root.join("작가").join("제목 (99) (3)"),
+            ]
+        );
+        for path in &no_id_names {
+            assert_eq!(path.parent(), Some(root.join("작가").as_path()));
+        }
 
         let template_with_id = "{artist}/{title} ({id})";
-        let mut candidates = final_folder_candidates(&root, template_with_id, 99, Some(&article))
-            .expect("valid template");
-        let base = candidates.next_candidate().unwrap().unwrap();
-        let two = candidates.next_candidate().unwrap().unwrap();
-        assert_eq!(base, root.join("작가").join("제목 (99)"));
-        assert_eq!(two, root.join("작가").join("제목 (99) (2)"));
-        assert!(!two.parent().unwrap().to_string_lossy().contains("(2)"));
+        let with_id_names = (0..=2)
+            .map(|attempt| {
+                resolve_output_folder_attempt(&root, template_with_id, &article, attempt)
+                    .expect("valid template")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            with_id_names,
+            vec![
+                root.join("작가").join("제목 (99)"),
+                root.join("작가").join("제목 (99) (2)"),
+                root.join("작가").join("제목 (99) (3)"),
+            ]
+        );
+        for path in &with_id_names {
+            assert_eq!(path.parent(), Some(root.join("작가").as_path()));
+        }
     }
 
     #[test]
@@ -1018,11 +973,11 @@ mod tests {
         let mut article = default_metadata(123456);
         article.title = "한글제목".repeat(80);
         let template = "{title}";
-        let mut candidates =
-            final_folder_candidates(&root, template, 123456, Some(&article)).expect("valid");
-        let base = candidates.next_candidate().unwrap().unwrap();
-        let id_suffix = candidates.next_candidate().unwrap().unwrap();
-        let two = candidates.next_candidate().unwrap().unwrap();
+        let base = resolve_output_folder(&root, template, &article).expect("base fits");
+        let id_suffix =
+            resolve_output_folder_attempt(&root, template, &article, 1).expect("id suffix fits");
+        let two = resolve_output_folder_attempt(&root, template, &article, 2)
+            .expect("numbered suffix fits");
         for path in [&base, &id_suffix, &two] {
             assert!(units(&path.join(LONGEST_FINAL_FILE_NAME)) <= MAX_ABSOLUTE_PATH_UTF16);
             assert!(units(&archive_part_path(path)) <= MAX_ABSOLUTE_PATH_UTF16);
@@ -1032,12 +987,15 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .ends_with(" (123456)"));
-        assert!(two.file_name().unwrap().to_string_lossy().ends_with(" (2)"));
+        assert!(two
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(" (123456) (2)"));
         assert!(base != id_suffix && id_suffix != two);
         for recorded in [&base, &id_suffix, &two] {
             assert!(
-                recorded_final_folder_is_owned(&root, template, 123456, Some(&article), recorded)
-                    .unwrap(),
+                recorded_final_folder_is_owned(&root, template, &article, recorded).unwrap(),
                 "{} must be owned after re-truncating for the suffix",
                 recorded.display()
             );
@@ -1049,42 +1007,34 @@ mod tests {
         let root = absolute_root(50);
         let article = default_metadata(77);
         let template = "{artist}/{title}";
-        let mut candidates =
-            final_folder_candidates(&root, template, 77, Some(&article)).expect("valid");
-        let base = candidates.next_candidate().unwrap().unwrap();
-        let id_suffix = candidates.next_candidate().unwrap().unwrap();
-        let two = candidates.next_candidate().unwrap().unwrap();
+        let base = resolve_output_folder(&root, template, &article).expect("base resolves");
+        let id_suffix = resolve_output_folder_attempt(&root, template, &article, 1)
+            .expect("id suffix resolves");
+        let two = resolve_output_folder_attempt(&root, template, &article, 2)
+            .expect("numbered suffix resolves");
         for owned in [&base, &id_suffix, &two] {
-            assert!(
-                recorded_final_folder_is_owned(&root, template, 77, Some(&article), owned).unwrap()
-            );
+            assert!(recorded_final_folder_is_owned(&root, template, &article, owned).unwrap());
         }
         let mut other_metadata = default_metadata(78);
         other_metadata.title = "다른 제목".to_string();
-        let other_path = resolve_output_folder(&root, template, 78, Some(&other_metadata)).unwrap();
-        assert!(
-            !recorded_final_folder_is_owned(&root, template, 77, Some(&article), &other_path)
-                .unwrap()
-        );
-        assert!(!recorded_final_folder_is_owned(&root, "{id}", 77, Some(&article), &base).unwrap());
-        assert!(!recorded_final_folder_is_owned(
-            &root,
-            template,
-            77,
-            Some(&article),
-            &root.join("작가").join("제목 (1)")
-        )
-        .unwrap());
+        let other_path = resolve_output_folder(&root, template, &other_metadata).unwrap();
+        assert!(!recorded_final_folder_is_owned(&root, template, &article, &other_path).unwrap());
+        assert!(!recorded_final_folder_is_owned(&root, "{id}", &article, &base).unwrap());
         for rejected in [
+            root.join("작가").join("제목 (1)"),
+            root.join("작가").join("제목 (2)"),
             root.join("작가").join("제목 (0)"),
             root.join("작가").join("제목 (02)"),
             root.join("작가").join("제목 (2) extra"),
+            root.join("작가").join("제목 (77) (0)"),
+            root.join("작가").join("제목 (77) (1)"),
+            root.join("작가").join("제목 (77) (02)"),
+            root.join("작가").join("제목 (77) (2) extra"),
             root.join("작가").join("제목 "),
             root.join("다른 작가").join("제목"),
         ] {
             assert!(
-                !recorded_final_folder_is_owned(&root, template, 77, Some(&article), &rejected)
-                    .unwrap(),
+                !recorded_final_folder_is_owned(&root, template, &article, &rejected).unwrap(),
                 "{} must not be owned",
                 rejected.display()
             );
@@ -1092,50 +1042,36 @@ mod tests {
         assert!(!recorded_final_folder_is_owned(
             &root,
             template,
-            77,
-            Some(&article),
+            &article,
             &root.with_file_name("outside").join("작가").join("제목")
         )
         .unwrap());
 
         let with_id = "{title} ({id})";
-        let base_with_id = resolve_output_folder(&root, with_id, 77, Some(&article)).unwrap();
-        let mut candidates = final_folder_candidates(&root, with_id, 77, Some(&article)).unwrap();
-        let _ = candidates.next_candidate().unwrap();
-        let numbered = candidates.next_candidate().unwrap().unwrap();
-        assert!(
-            recorded_final_folder_is_owned(&root, with_id, 77, Some(&article), &base_with_id)
-                .unwrap()
-        );
-        assert!(
-            recorded_final_folder_is_owned(&root, with_id, 77, Some(&article), &numbered).unwrap()
-        );
+        let base_with_id = resolve_output_folder(&root, with_id, &article).unwrap();
+        let numbered = resolve_output_folder_attempt(&root, with_id, &article, 1).unwrap();
+        assert!(recorded_final_folder_is_owned(&root, with_id, &article, &base_with_id).unwrap());
+        assert!(recorded_final_folder_is_owned(&root, with_id, &article, &numbered).unwrap());
         assert!(!recorded_final_folder_is_owned(
             &root,
             with_id,
-            77,
-            Some(&article),
+            &article,
             &root.join(format!("{} (77) (1)", article.title))
+        )
+        .unwrap());
+        assert!(!recorded_final_folder_is_owned(
+            &root,
+            with_id,
+            &article,
+            &root.join(format!("{} (2)", article.title))
         )
         .unwrap());
 
         let id_article = default_metadata(123);
-        assert!(recorded_final_folder_is_owned(
-            &root,
-            "{id}",
-            123,
-            Some(&id_article),
-            &root.join("123")
-        )
-        .unwrap());
-        assert!(recorded_final_folder_is_owned(
-            &root,
-            "{id}",
-            123,
-            Some(&id_article),
-            &root.join("123 (10)")
-        )
-        .unwrap());
+        let id_base = resolve_output_folder(&root, "{id}", &id_article).unwrap();
+        let id_ten = resolve_output_folder_attempt(&root, "{id}", &id_article, 9).unwrap();
+        assert!(recorded_final_folder_is_owned(&root, "{id}", &id_article, &id_base).unwrap());
+        assert!(recorded_final_folder_is_owned(&root, "{id}", &id_article, &id_ten).unwrap());
         for rejected in [
             "123 (1)",
             "123 (0)",
@@ -1145,14 +1081,8 @@ mod tests {
             "x123",
         ] {
             assert!(
-                !recorded_final_folder_is_owned(
-                    &root,
-                    "{id}",
-                    123,
-                    Some(&id_article),
-                    &root.join(rejected)
-                )
-                .unwrap(),
+                !recorded_final_folder_is_owned(&root, "{id}", &id_article, &root.join(rejected))
+                    .unwrap(),
                 "{rejected} must not be owned"
             );
         }
@@ -1165,13 +1095,8 @@ mod tests {
         assert_eq!(example.title, "별빛 아래의 약속");
         assert!(example.article_id > 0);
         let root = PathBuf::from(r"C:\Downloads\HentaiPaw Downloader");
-        let path = resolve_output_folder(
-            &root,
-            DEFAULT_OUTPUT_TEMPLATE,
-            example.article_id,
-            Some(&example),
-        )
-        .expect("example resolves");
+        let path = resolve_output_folder(&root, DEFAULT_OUTPUT_TEMPLATE, &example)
+            .expect("example resolves");
         assert_eq!(
             path,
             root.join("[아오이, 사쿠라 외 1명] 별빛 아래의 약속 (984195)")

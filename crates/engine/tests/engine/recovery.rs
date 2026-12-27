@@ -1501,6 +1501,7 @@ enum DamagedRecord {
     FilenameEndsWithPart,
     HalfVerificationRecord,
     InvalidUrl,
+    MissingMetadata,
 }
 
 fn write_tampered_folder(folder: &Path, files: &[(&str, &[u8])]) {
@@ -1668,6 +1669,14 @@ fn damage_record(
                 )
                 .expect("write an invalid Slide URL");
         }
+        DamagedRecord::MissingMetadata => {
+            connection
+                .execute(
+                    "UPDATE jobs SET metadata_json = NULL WHERE id = ?1",
+                    [bad_job],
+                )
+                .expect("remove the stored Article metadata");
+        }
     }
 }
 
@@ -1691,6 +1700,7 @@ async fn recovery_fails_only_the_damaged_job_for_each_invalid_stored_record() {
         DamagedRecord::FilenameEndsWithPart,
         DamagedRecord::HalfVerificationRecord,
         DamagedRecord::InvalidUrl,
+        DamagedRecord::MissingMetadata,
     ];
     for kind in cases {
         let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
