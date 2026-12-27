@@ -700,7 +700,7 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     harness.site.serve(
         "/articles/9999997",
-        TestResponse::status(429).with_header("retry-after", "7"),
+        TestResponse::status(429).with_header("retry-after", "61"),
     );
     let submitted =
         submit_one_article(&harness.engine, &harness.site.url("/articles/9999997")).await;
@@ -710,7 +710,7 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
     let error = job.error.expect("explicit job failure");
     assert_eq!(error.code, ErrorCode::RateLimited);
     assert_eq!(error.status, Some(429));
-    assert_eq!(error.retry_after_seconds, Some(7));
+    assert_eq!(error.retry_after_seconds, Some(61));
     assert_eq!(error.slide_index, None);
     assert_eq!(error.path, None);
     assert!(error.message.contains("429"), "{}", error.message);
@@ -720,14 +720,14 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
             "code": "rate_limited",
             "message": error.message.clone(),
             "status": 429,
-            "retryAfterSeconds": 7
+            "retryAfterSeconds": 61
         }),
         "HTTP details must be structured fields, not only message text"
     );
     assert_eq!(
         harness.site.request_paths(),
         vec!["/articles/9999997".to_string()],
-        "this walking skeleton does not retry a rate-limited request"
+        "60초를 넘는 Retry-After는 기다리지 않고 rate_limited로 끝낸다"
     );
     harness.engine.shutdown().await;
 }

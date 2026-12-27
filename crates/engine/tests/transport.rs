@@ -1085,7 +1085,16 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
         })
         .await
     };
-    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let transport = ReqwestSiteTransport::with_policy(
+        site.origin(),
+        Duration::from_secs(30),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::ZERO,
+            response_retry_max_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        },
+    )
+    .expect("build transport");
     let candidate = session(
         &[("cf_clearance", OLD_SECRET), ("__cf_bm", BAD_SECRET)],
         WEBVIEW_UA,
@@ -1893,7 +1902,7 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         }
         "/denied" => HttpReply::text(403, "denied"),
         "/missing" => HttpReply::text(404, "missing"),
-        "/limited" => HttpReply::text(429, "slow down").with_header("retry-after", "7"),
+        "/limited" => HttpReply::text(429, "slow down").with_header("retry-after", "61"),
         "/limited-without-header" => HttpReply::text(429, "slow down"),
         "/server-error" => HttpReply::text(500, "boom"),
         "/no-content" => HttpReply::text(204, ""),
@@ -1901,7 +1910,16 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         _ => HttpReply::text(404, "missing"),
     })
     .await;
-    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(30),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::ZERO,
+            response_retry_max_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        },
+    )
+    .expect("build transport");
 
     let challenge_url = server.url("/challenge");
     assert_eq!(
@@ -1944,7 +1962,7 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
             .fetch(SiteRequest::document(server.url("/limited")))
             .await,
         Err(TransportError::RateLimited {
-            retry_after: Some(Duration::from_secs(7))
+            retry_after: Some(Duration::from_secs(61))
         })
     );
     assert_eq!(
@@ -2282,7 +2300,7 @@ async fn dropping_the_fetch_future_stops_the_retries_immediately() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failures_after_the_request_is_sent_are_not_retried() {
+async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_times() {
     let server = TestServer::start(|request| match request.path.as_str() {
         "/broken" => HttpReply::text(200, "short")
             .with_declared_length(100)
@@ -2294,11 +2312,15 @@ async fn failures_after_the_request_is_sent_are_not_retried() {
     let transport = ReqwestSiteTransport::with_policy(
         server.origin(),
         Duration::from_millis(150),
-        RetryPolicy::new(
-            Duration::from_millis(900),
-            Duration::from_millis(20),
-            Duration::from_millis(250),
-        ),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::from_millis(10),
+            response_retry_max_delay: Duration::from_millis(20),
+            ..RetryPolicy::new(
+                Duration::from_millis(900),
+                Duration::from_millis(20),
+                Duration::from_millis(250),
+            )
+        },
     )
     .expect("build transport");
 
@@ -2326,13 +2348,14 @@ async fn failures_after_the_request_is_sent_are_not_retried() {
         "response timeout must be RequestFailed, got {slow:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "a response timeout must not restart the connect retry loop"
+        started.elapsed() < Duration::from_secs(3),
+        "the response retries must use the shortened response delays, not the connect budget; took {:?}",
+        started.elapsed()
     );
     assert_eq!(
         server.requests_for("/slow").len(),
-        1,
-        "a timeout after the request was sent must not be retried"
+        4,
+        "a response timeout gets the initial attempt plus three retries"
     );
 }
 

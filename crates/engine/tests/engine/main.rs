@@ -18,6 +18,7 @@ mod persisted_roots;
 mod persistence;
 mod proxy;
 mod recovery;
+mod request_retries;
 mod responsiveness;
 mod runtime_handoff;
 mod serialization_contract;
