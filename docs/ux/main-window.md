@@ -115,7 +115,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 | 상태 | 상태 배지 (색상) | Row 1 (제목) | Row 2 (메타데이터 · 오른쪽 동작) | Row 3 (진행률 또는 결과) | 다음 행동 |
 | --- | --- | --- | --- | --- | --- |
-| **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보 확인 대기 중` (`--text-muted`). 동작: `일시정지`, `취소`. | 빈 `4px` 진행 막대(`--progress-track`, 0% 채움) + 오른쪽 `대기 중` (`--text-muted`). | 차례를 기다리거나 `일시정지`·`취소`. |
+| **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보 확인 대기 중` (`--text-muted`). 동작: `일시정지`, `취소`. | 전체 수량 있음(`total > 0`)이고 `completed > 0`이면 `downloading`과 같은 `4px` 확정 진행 막대(`width: {percent}%`, `--progress-fill`) + 오른쪽 `이미지 {completed} / {total} · {percent}%` (`--text-secondary`, 대기 상태는 배지로 구분). 그 밖의 `queued`는 빈 `4px` 진행 막대(`--progress-track`, 0% 채움) + 오른쪽 `대기 중` (`--text-muted`). | 차례를 기다리거나 `일시정지`·`취소`. |
 | **`resolving`** | `확인 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보와 이미지 구성을 확인하는 중...` (`--text-secondary`). 동작: `일시정지`, `취소`. | `4px` 미확정 진행 막대(흐르는 `--progress-fill`, 모션 감소 시 정지 대각선 줄무늬) + 오른쪽 `작품 확인 중...`. | 확인 완료를 기다리거나 `일시정지`·`취소`. |
 | **`downloading` (전체 수량 미정)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total`이 `null` 또는 `<= 0`일 때. `4px` 미확정 진행 막대 + 오른쪽 고정폭 숫자 문구: `completed === 0`이면 `다운로드 시작 중...`, `>= 1`이면 `이미지 {completed}장 다운로드됨`. `0 / 0`, `0%`, `NaN%` 금지. | 진행 확인 또는 `일시정지`·`취소`. |
 | **`downloading` (전체 수량 있음)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total > 0`일 때. `4px` 확정 진행 막대(`width: {percent}%`, `--progress-fill`) + 오른쪽 고정폭 숫자(`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. `completed`를 `[0, total]`로 제한하고 `Math.floor((completed / total) * 100)`으로 계산. | 진행 확인 또는 `일시정지`·`취소`. |
@@ -240,17 +240,17 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 - Link `#article-url-input` via `aria-describedby` to the helper caption id when valid, or to `#article-url-error` (the Korean message `<p role="alert">` alone, excluding the English detail line) when invalid, toggling `aria-invalid="true"` on rejection.
 - **행 동작 버튼의 접근 가능한 이름(WCAG 2.5.3):** 목록에 같은 이름의 버튼이 여러 행에 반복되므로 모든 행 동작 버튼·취소 확인 버튼·오류 닫기 버튼에 `aria-label="{화면 버튼 문구}: {title}"` (`action.ariaLabel`, 대기 중에는 대기 문구 사용, 예: `일시정지: 작품 #123`, `일시정지 중...: 작품 #123`, `오류 닫기: 작품 #123`)을 설정한다. 화면 글자를 앞에 두어 음성 제어 기준(Label in Name)을 지키고, 콜론을 써서 제목 뒤 조사를 피한다. 취소 확인 막대가 열린 행의 `취소` 버튼에는 `aria-expanded="true"`를 설정한다(`progress.completed > 0`으로 확인 막대를 여는 버튼일 때 닫힘은 `aria-expanded="false"`, 즉시 취소하는 `completed === 0`일 때는 `aria-expanded`를 생략).
 - 모든 진행 막대(`queued`, `resolving`, `downloading`, `paused`)에 `role="progressbar"`와 `aria-label="다운로드 진행률: <title or fallback>"`을 설정한다:
-  - **확정 (`queued`, 전체 수량 있음 `downloading`, 전체 수량 있음 `paused`, 그리고 전체 수량 미정 + `completed === 0` `paused`):** `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, `aria-valuetext`(`queued`: `대기 중`, `downloading`: `이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 있음: `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 미정 `0`장: `일시정지됨`).
+  - **확정 (`queued`, 전체 수량 있음 `downloading`, 전체 수량 있음 `paused`, 그리고 전체 수량 미정 + `completed === 0` `paused`):** `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, `aria-valuetext`(`queued`이면서 전체 수량 있음 + `completed > 0`: `이미지 {total}장 중 {completed}장 완료, {percent}%`, 그 밖의 `queued`: `대기 중`, `downloading`: `이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 있음: `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 미정 `0`장: `일시정지됨`).
   - **미확정 (`resolving`, 전체 수량 미정 `downloading`, 전체 수량 미정 + `completed > 0` `paused`):** `aria-valuenow`, `aria-valuemin`, `aria-valuemax`를 생략하고 `aria-valuetext`만 설정한다(`resolving`: `작품 확인 중`, `downloading`: `이미지 {completed}장 다운로드됨, 전체 수량 미정`, `paused`: `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정`).
 - **단일 공유 알림 영역과 사용자 동작 vs 자동 변화 구분:** 작업 목록이나 진행 숫자에는 절대 `aria-live`를 붙이지 않는다. `inert` 메인 창 바깥의 **단일 숨김 polite 영역**(`<div role="status" aria-live="polite" aria-atomic="true" class="sr-only">`) 하나만 유지하며 [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region)와 공유한다.
   1. **사용자가 직접 누른 동작의 결과 (즉시 발화, `3초` 진행률 정숙 구간 `QUIET_WINDOW` 활성화):**
      - 제출 요약·빈 드롭 안내([url-intake.md](./url-intake.md)), 설정 닫힘 뒤 지연된 제출·보안 인증·작업 제어 오류(`sr.submitFailed`, `sr.clearanceOpenFailed`, `sr.jobActionFailed`), 설정 저장(`sr.settingsSaved`), 그리고 아래 **5개 작업 제어 성공 결과**:
-       - `pause_job` 성공(클릭 전 상태가 `paused`가 아니었고 응답 스냅샷에서 `paused`가 된 경우) → `sr.jobPaused` (`일시정지됨: {title}.`)
-       - `resume_job` 성공(클릭 전 `paused`였고 응답 스냅샷에서 `queued`·`resolving`·`downloading`이 된 경우) → `sr.jobResumed` (`재개됨: {title}.`)
-       - `cancel_job` 성공(클릭 전 `cancelled`가 아니었고 응답 스냅샷에서 `cancelled`가 된 경우) → `sr.jobCancelled` (`취소됨: {title}.`)
-       - `retry_job` 성공(클릭 전 `failed`였고 응답 스냅샷에서 `queued`·`resolving`·`downloading`이 된 경우) → `sr.jobRetried` (`재시도 시작: {title}.`)
-       - `start_over_job` 성공(클릭 전 `failed`였고 응답 스냅샷에서 `queued`·`resolving`·`downloading`이 된 경우) → `sr.jobStartedOver` (`처음부터 다시 시작: {title}.`)
-     - **경합·중복 방지 규칙:** 백그라운드 `jobs-changed` 이벤트가 명령 응답보다 먼저 도착할 수 있으므로, 현재 상태가 아니라 **버튼을 누른 시점의 상태(`statusBeforeClick`)와 명령 응답 스냅샷의 최종 상태**를 비교해 판정한다. 누른 사이 작업이 이미 `completed`나 `failed`로 끝났거나(예: 완료와 경합한 일시정지·취소, 남은 이미지 0장으로 즉시 완료된 재개) 아무 변화가 없으면 위 동작 알림을 생략해 기존 `다운로드 완료`·`다운로드 실패` 알림과 절대 겹치지 않게 한다.
+       - `pause_job` 성공(기대 상태 `paused`) → `sr.jobPaused` (`일시정지됨: {title}.`)
+       - `resume_job` 성공(기대 상태 `queued`·`resolving`·`downloading`) → `sr.jobResumed` (`재개됨: {title}.`)
+       - `cancel_job` 성공(기대 상태 `cancelled`) → `sr.jobCancelled` (`취소됨: {title}.`)
+       - `retry_job` 성공(기대 상태 `queued`·`resolving`·`downloading`) → `sr.jobRetried` (`재시도 시작: {title}.`)
+       - `start_over_job` 성공(기대 상태 `queued`·`resolving`·`downloading`) → `sr.jobStartedOver` (`처음부터 다시 시작: {title}.`)
+     - **판정과 경합·중복 방지 규칙:** 명령 응답 스냅샷과 이미 받은 `jobs-changed` 스냅샷 중 **`revision`이 더 새로운 쪽에서 해당 작업이 위 기대 상태이면** 동작 알림을 읽는다. 버튼은 맞는 상태에서만 표시되므로 누르기 전 상태는 비교하지 않는다. 예를 들어 `재시도` 명령 응답이 도착하기 전에 작업이 이미 실패로 끝난 더 새로운 `revision` 스냅샷을 받았다면 `재시도 시작`을 읽지 않아 `다운로드 실패` 뒤에 `재시도 시작`이 겹쳐 읽히지 않는다. 일시정지·취소가 완료와 경합해 `completed`가 되었거나 재개가 즉시 `completed`·`failed`로 끝난 경우에도 위 기대 상태가 아니므로 동작 알림을 생략해 기존 `다운로드 완료`·`다운로드 실패` 알림과 겹치지 않게 한다.
   2. **저절로 바뀐 상태 (`announceChanges`):**
      - 기존대로 **작업 완료**(`sr.completedCount` / `sr.completedNoCount`), **작업 실패**(`sr.failed`, 한국어 오류 문구만 낭독 — `article_changed` 문구 포함, 영문 기술 상세 제외), 그리고 **억제된 `downloading` 진행률**(수량 있음: `25%`/`50%`/`75%` 통과 + 직전 발화 후 `>= 10초`; 수량 미정: `completed` 증가 + `>= 15초`; 사용자 동작 알림 뒤 `3초` 억제)만 읽는다.
      - `announceChanges`는 `paused`, `cancelled`, `queued`, `resolving` 전환을 읽지 않으므로 사용자 동작 알림과 겹치지 않는다.
@@ -394,13 +394,13 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `row.languageMissingAria` | `언어: 알 수 없음` | `aria-label` for `missing` language pill |
 | `row.languageUnrecognizedAria` | `언어: {name}` | `aria-label` for `unrecognized` language pill |
 | `progress.ariaLabel` | `다운로드 진행률: {title}` | Progress bar `aria-label` |
-| `progress.queued` | `대기 중` | Row 3 text and `aria-valuetext` when `queued` |
+| `progress.queued` | `대기 중` | 전체 수량이 없거나 `completed === 0`인 `queued` 행의 Row 3 문구와 `aria-valuetext` |
 | `progress.resolving` | `작품 확인 중...` | Row 3 text when `resolving` |
 | `progress.ariaResolving` | `작품 확인 중` | Progress bar `aria-valuetext` when `resolving` |
 | `progress.starting` | `다운로드 시작 중...` | Row 3 text when `downloading`, total unknown, 0 Slides |
 | `progress.unknownCount` | `이미지 {completed}장 다운로드됨` | Row 3 text when `downloading`, total unknown, >= 1 Slide |
-| `progress.knownCount` | `이미지 {completed} / {total} · {percent}%` | Row 3 text when `downloading`, total known |
-| `progress.ariaKnown` | `이미지 {total}장 중 {completed}장 완료, {percent}%` | Progress bar `aria-valuetext` when total known |
+| `progress.knownCount` | `이미지 {completed} / {total} · {percent}%` | 전체 수량 있음인 `downloading`·`paused` 행, 그리고 전체 수량 있음 + `completed > 0`인 `queued` 행의 Row 3 문구 |
+| `progress.ariaKnown` | `이미지 {total}장 중 {completed}장 완료, {percent}%` | 전체 수량 있음인 `downloading` 행과 전체 수량 있음 + `completed > 0`인 `queued` 행의 진행 막대 `aria-valuetext` |
 | `progress.ariaUnknown` | `이미지 {completed}장 다운로드됨, 전체 수량 미정` | Progress bar `aria-valuetext` when total unknown |
 | `completed.savedLabel` | `저장 위치:` | Row 3 prefix on `completed` rows (when `outputFolder` is non-null) and on `failed` rows (when `progress.completed > 0` and `outputFolder` is non-null) |
 | `completed.slideCount` | `이미지 {count}장` | Row 3 Slide count on `completed` row |
@@ -734,12 +734,12 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 #### 작업별 제어 (Issue #7)
 - [ ] 상태에 맞는 동작만 표시한다: `queued`·`resolving`·`downloading`은 `일시정지`·`취소`, `paused`는 `재개`·`취소`, 일반 `failed`는 `재시도`, `article_changed` `failed`는 `처음부터 다시 받기`, `completed`·`cancelled`는 동작 버튼 없음. 모든 행 버튼의 `aria-label`이 `{버튼 문구}: {title}` 형식이다.
-- [ ] `paused` 행은 `일시정지` 배지와 움직이지 않는 진행 막대(수량 있음 `이미지 {completed} / {total} · {percent}%`, 수량 미정 `completed > 0` `이미지 {completed}장 다운로드됨`, 수량 미정 `0`장 `일시정지됨`)를 표시하고, `cancelled` 행은 `취소` 배지와 `취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.`만 표시하며 진행 막대와 이미지 수를 숨긴다. 대기열 요약 줄은 `진행 중`(`paused` 제외), `일시정지`, `완료`, `실패`, `취소` 건수 중 `0`보다 큰 항목만 `, `로 이어 표시한다.
+- [ ] `paused` 행은 `일시정지` 배지와 움직이지 않는 진행 막대(수량 있음 `이미지 {completed} / {total} · {percent}%`, 수량 미정 `completed > 0` `이미지 {completed}장 다운로드됨`, 수량 미정 `0`장 `일시정지됨`)를 표시하고, `cancelled` 행은 `취소` 배지와 `취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.`만 표시하며 진행 막대와 이미지 수를 숨긴다. 전체 수량을 알고 `completed > 0`인 `queued` 행(재개·재시도 대기 등)은 `downloading`과 같은 확정 진행 막대, `이미지 {completed} / {total} · {percent}%`, `progress.ariaKnown` `aria-valuetext`를 표시하고, 그 밖의 `queued` 행은 빈 막대와 `대기 중`을 유지한다. 대기열 요약 줄은 `진행 중`(`paused` 제외), `일시정지`, `완료`, `실패`, `취소` 건수 중 `0`보다 큰 항목만 `, `로 이어 표시한다.
 - [ ] `progress.completed === 0`인 작업에서 `취소`를 누르면 확인 없이 즉시 `cancel_job`을 호출하고, `progress.completed > 0`이면 인라인 확인 막대(`취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.`, `작업 유지`, `이미지 지우고 취소`)를 열어 `작업 유지`로 초점을 옮긴다. 확인 막대가 열린 동안 작업이 `completed`·`failed`·`cancelled`로 바뀌면 즉시 확인 막대를 닫고 초점을 잃지 않게 복구한다.
 - [ ] `article_changed` 실패는 `사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.`를 표시하고 `재시도` 대신 `처음부터 다시 받기`로 `start_over_job`을 호출한다.
 - [ ] 명령 응답을 기다리는 동안 누른 버튼은 대기 문구와 `aria-disabled="true"`·`aria-busy="true"`로 바뀌고 같은 행의 다른 버튼은 `disabled`되지만, 다른 행의 버튼은 계속 사용할 수 있다. `storage_error`나 IPC 오류로 거부되면 해당 행 아래 `.callout`(`role="alert"`, `오류 닫기`)에 이유를 표시하고 초점을 유지·복구한다.
 - [ ] 버튼 실행으로 상태가 바뀌어 누른 버튼이 사라지면 초점을 대체 버튼(`일시정지`↔`재개`, `재시도`/`처음부터 다시 받기`→`일시정지`) 또는 남은 버튼이 없을 때 해당 행 `<li tabIndex={-1}>`로 옮긴다. `Escape`는 열린 취소 확인 막대를 닫고 초점이 안에 있었으면 `취소` 버튼으로 되돌린다.
-- [ ] 사용자가 누른 동작 결과(`일시정지됨`, `재개됨`, `취소됨`, `재시도 시작`, `처음부터 다시 시작`)는 공유 `role="status"`로 1회 알리고 3초간 진행률 알림을 억제한다. 누르는 사이 `completed`·`failed`로 끝난 경합이나 초기 `list_jobs`에 이미 있던 `paused`·`cancelled` 작업에서는 중복 알림을 내지 않는다.
+- [ ] 사용자가 누른 동작 결과(`일시정지됨`, `재개됨`, `취소됨`, `재시도 시작`, `처음부터 다시 시작`)는 명령 응답 스냅샷과 이미 받은 `jobs-changed` 스냅샷 중 `revision`이 더 새로운 쪽에서 작업이 기대 상태일 때만 공유 `role="status"`로 1회 알리고 3초간 진행률 알림을 억제한다. 응답보다 먼저 실패·완료로 끝난 더 새로운 스냅샷이 도착했거나 초기 `list_jobs`에 이미 있던 `paused`·`cancelled` 작업에서는 중복 알림을 내지 않는다.
 
 ---
 
