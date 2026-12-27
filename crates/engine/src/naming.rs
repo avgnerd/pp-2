@@ -498,7 +498,7 @@ pub(crate) fn path_key(path: &Path) -> String {
     let text = path.to_string_lossy();
     #[cfg(windows)]
     let text = text.replace('/', "\\");
-    text.to_lowercase()
+    text.to_uppercase()
 }
 
 /// 기록된 최종 경로가 이 작업의 템플릿과 작품 정보로 나올 수 있는 이름인지 본다.
@@ -1108,6 +1108,7 @@ mod tests {
     fn path_key_folds_case_and_slashes() {
         let key = path_key(Path::new(r"C:\Downloads\Foo (2)"));
         assert_eq!(key, path_key(Path::new("c:/downloads/foo (2)")));
+        assert_eq!(path_key(Path::new("XΣ")), path_key(Path::new("xσ")));
         #[cfg(not(windows))]
         assert_ne!(key, path_key(Path::new("/downloads/foo (2)")));
     }
