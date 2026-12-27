@@ -6,6 +6,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
+    open_handle_blocking_rename, staging_folder, stored_paths, wait_for_condition,
     wait_for_terminal, DurableHarness, ResponseGate, TestArticle, TestResponse, TestSite,
     VALID_WEBP,
 };
@@ -1105,13 +1106,14 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
     let first = 9_700_090u64;
     let gated = 9_700_091u64;
     let waiting = 9_700_092u64;
-    for article_id in [first, gated, waiting] {
-        publish_article(&harness, article_id, 1);
-    }
+    publish_article(&harness, first, 2);
+    publish_article(&harness, gated, 1);
+    publish_article(&harness, waiting, 1);
     let first_slide_path = format!("/cdn/{first}/1.webp");
+    let first_second_slide = format!("/cdn/{first}/2.webp");
     let gated_path = format!("/articles/{gated}");
     let waiting_path = format!("/articles/{waiting}");
-    let first_gate = harness.site.hold_response(&first_slide_path);
+    let first_gate = harness.site.hold_response(&first_second_slide);
     let gated_gate = harness.site.hold_response(&gated_path);
     let input = format!(
         "{} {} {}",
@@ -1121,30 +1123,51 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
     );
     let result = submit(&harness, &input).await;
     assert_eq!(result.added.len(), 3);
+    let first_job_id = result.added[0].job_id.clone();
     wait_for_request_count(&harness.site, &first_slide_path, 1).await;
+    wait_for_request_count(&harness.site, &first_second_slide, 1).await;
     wait_for_request_count(&harness.site, &gated_path, 1).await;
+    let partial = wait_for_snapshot(
+        harness.engine(),
+        "첫 작업이 Slide 1을 검증하고 Slide 2를 기다리는 상태",
+        |snapshot| {
+            snapshot.jobs.len() == 3
+                && snapshot.jobs[0].status == JobStatus::Downloading
+                && snapshot.jobs[0].progress
+                    == JobProgress {
+                        completed: 1,
+                        total: Some(2),
+                    }
+        },
+    )
+    .await;
+    assert_eq!(
+        partial.jobs[0].output_folder, None,
+        "내려받는 중인 Download Job의 outputFolder는 null이어야 한다"
+    );
 
-    // Hold SQLite's writer lock from another connection so the first job's
-    // completion transaction waits while shutdown is requested.
+    // staging의 검증된 Slide 파일 핸들을 쥐어 최종 폴더 이동을 막는다.
+    let staging = staging_folder(&harness.database_path(), &first_job_id);
+    let blocked_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    first_gate.release();
+    // 최종 경로 기록은 끝났지만 이동은 막혀 있는 상태를 기다린다.
+    wait_for_condition("첫 작업의 최종 경로 기록", || {
+        stored_paths(&harness.database_path(), &first_job_id)
+            .1
+            .is_some()
+    })
+    .await;
+    // 이제 SQLite writer lock을 쥐어 완료 기록을 막는다.
     let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
     blocker
         .execute_batch("BEGIN IMMEDIATE;")
         .expect("hold SQLite writer lock");
-    first_gate.release();
-    // 마지막 Slide 파일이 생기면 worker가 그 쓰기를 마치고 종료 트랜잭션 쪽으로
-    // 넘어간 관찰 가능한 지점이다. 고정 sleep 대신 이 파일 존재를 기다린다.
-    let output_slide = harness
-        .default_download_root
-        .join(first.to_string())
-        .join("001.webp");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !output_slide.is_file() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for the first job's Slide file"
-        );
-        tokio::task::yield_now().await;
-    }
+    drop(blocked_handle);
+    let first_final = harness.default_download_root.join(first.to_string());
+    wait_for_condition("첫 작업의 최종 폴더 공개", || {
+        first_final.join("001.webp").is_file() && first_final.join("002.webp").is_file()
+    })
+    .await;
 
     let engine = harness.engine().clone();
     let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1164,7 +1187,7 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
     shutdown_started_rx
         .await
         .expect("shutdown future should have been polled once");
-    // shutdown 요청이 관찰된 뒤 writer lock을 풀어 종료 트랜잭션이 진행되게 한다.
+    // shutdown 요청이 관찰된 뒤 writer lock을 풀어 완료 트랜잭션이 진행되게 한다.
     blocker
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
@@ -1390,11 +1413,18 @@ async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history(
                 && snapshot.jobs[0].status == JobStatus::Failed
                 && snapshot.jobs[0].error.as_ref().map(|error| error.code)
                     == Some(ErrorCode::StorageError)
-                && snapshot.jobs[0].output_folder == Some(old_root.join(article_id.to_string()))
+                && snapshot.jobs[0].output_folder.is_none()
         },
     )
     .await;
     assert_eq!(first_failed.jobs.len(), 1);
+    assert!(
+        old_root
+            .join(article_id.to_string())
+            .join("001.webp")
+            .is_file(),
+        "첫 시도가 공개한 최종 폴더는 그대로 남아 있어야 한다"
+    );
 
     // 같은 Article을 새 다운로드 루트로 다시 제출한다. 사용자는 이미 첫 시도를
     // 실패로 보았고, 이번 시도는 새 루트와 새 Completed History를 만든다.

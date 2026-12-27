@@ -5,7 +5,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    submit_one_article, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    staging_folder, submit_one_article, wait_for_condition, wait_for_terminal, DurableHarness,
+    TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{
     ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
@@ -51,6 +52,15 @@ async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+fn request_count(harness: &DurableHarness, path: &str) -> usize {
+    harness
+        .site
+        .request_paths()
+        .iter()
+        .filter(|requested| requested.as_str() == path)
+        .count()
 }
 
 /// Publishes a one-slide Article served entirely from the local fixture server.
@@ -154,7 +164,10 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
     assert!(before.jobs[0].metadata.is_some());
     assert!(before.jobs[1].metadata.is_some());
     assert!(before.jobs[0].output_folder.is_some());
-    assert!(before.jobs[1].output_folder.is_some());
+    assert!(
+        before.jobs[1].output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
     assert!(before.jobs[0].error.is_none());
     assert_eq!(
         before.jobs[1].error.as_ref().map(|error| error.code),
@@ -345,7 +358,7 @@ async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_autom
 }
 
 #[tokio::test]
-async fn a_downloading_job_returns_to_queued_with_zero_progress_and_restarts_automatically() {
+async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_restart() {
     let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
     harness.open().await;
     let article_id = 9_300_012;
@@ -381,35 +394,90 @@ async fn a_downloading_job_returns_to_queued_with_zero_progress_and_restarts_aut
     })
     .await;
     assert!(partial.metadata.is_some());
-    assert!(partial.output_folder.is_some());
-    let old_folder = partial.output_folder.clone().expect("output folder");
-    assert!(old_folder.join("001.webp").is_file());
+    assert!(
+        partial.output_folder.is_none(),
+        "내려받는 중인 Download Job의 outputFolder는 null이어야 한다"
+    );
+    let old_staging = staging_folder(&harness.database_path(), &submitted.id);
+    assert!(old_staging.join("001.webp").is_file());
+    assert!(
+        !old_staging.join("001.webp.part").exists(),
+        "이름을 바꾼 뒤에는 .part 파일이 남지 않는다"
+    );
+    let final_folder = harness.default_download_root.join(article_id.to_string());
+    assert!(
+        !final_folder.exists(),
+        "모든 Slide가 검증되기 전에는 최종 폴더가 나타나면 안 된다"
+    );
+    let partial_facts = crate::support::slide_facts(&harness.database_path(), &submitted.id);
+    assert_eq!(partial_facts[0].byte_count, Some(VALID_WEBP.len() as u64));
+    assert_eq!(partial_facts[0].crc32, Some(0xe2b4_8d03));
+    assert_eq!(partial_facts[1].byte_count, None);
+    assert_eq!(partial_facts[2].byte_count, None);
+    // 진행률만 보고 닫지 않는다. 붙잡아 둔 다음 Slide 요청이 실제로 도착한
+    // 뒤에 엔진을 닫는다.
+    wait_for_site_request(&harness, &slide_paths[1]).await;
 
     harness.close().await;
+    gate.release();
+    // 재시작 뒤 Slide 2 요청이 새로 오면 붙잡아 복구된 진행률과 요청 범위를 본다.
+    let new_gate = harness.site.hold_response(&slide_paths[1]);
     harness.open().await;
 
-    let initial = harness.engine().snapshot();
-    assert_eq!(initial.jobs.len(), 1);
-    let job = &initial.jobs[0];
-    assert_eq!(job.id, submitted.id);
+    let resumed = wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed: 1,
+                    total: Some(3),
+                }
+            && job.output_folder.is_none()
+    })
+    .await;
+    assert_eq!(resumed.metadata, partial.metadata);
+    assert_eq!(resumed.error, None);
     assert_eq!(
-        job.status,
-        JobStatus::Queued,
-        "a job interrupted while downloading must return to queued"
+        staging_folder(&harness.database_path(), &submitted.id),
+        old_staging,
+        "검증된 Slide가 있는 staging 폴더를 이어서 쓴다"
+    );
+    wait_for_condition("restart 뒤 검증되지 않은 Slide 2 요청", || {
+        request_count(&harness, &slide_paths[1]) >= 2
+    })
+    .await;
+    assert_eq!(
+        request_count(&harness, &slide_paths[1]),
+        2,
+        "검증되지 않은 Slide 2만 다시 요청한다"
     );
     assert_eq!(
-        job.progress,
-        JobProgress {
-            completed: 0,
-            total: None
-        },
-        "per-Slide progress is not durable and must reset to zero"
+        request_count(&harness, &slide_paths[0]),
+        1,
+        "검증된 Slide 1은 다시 요청하지 않는다"
     );
-    assert_eq!(job.metadata, partial.metadata);
-    assert_eq!(job.output_folder, Some(old_folder.clone()));
-    assert_eq!(job.error, None);
+    assert_eq!(
+        request_count(&harness, &slide_paths[2]),
+        0,
+        "아직 차례가 아닌 Slide 3은 요청하지 않는다"
+    );
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    assert_eq!(
+        request_count(&harness, &article_path),
+        1,
+        "저장된 Slide Sequence가 있으면 Article을 다시 요청하지 않는다"
+    );
+    assert_eq!(
+        request_count(&harness, &viewer_path),
+        1,
+        "저장된 Slide Sequence가 있으면 viewer 문서를 다시 요청하지 않는다"
+    );
+    assert!(
+        !final_folder.exists(),
+        "복구 중에도 모든 Slide가 검증되기 전에는 최종 폴더가 없다"
+    );
 
-    gate.release();
+    new_gate.release();
     let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
     assert_eq!(
         completed.status,
@@ -426,31 +494,51 @@ async fn a_downloading_job_returns_to_queued_with_zero_progress_and_restarts_aut
         }
     );
     assert_eq!(completed.metadata, partial.metadata);
-    let folder = completed.output_folder.expect("output folder");
-    assert_eq!(folder, old_folder);
+    let folder = completed
+        .output_folder
+        .expect("완료된 Download Job의 outputFolder");
+    assert_eq!(folder, final_folder);
     for (index, name) in ["001.webp", "002.webp", "003.webp"].iter().enumerate() {
         assert_eq!(
             std::fs::read(folder.join(name)).expect("read re-downloaded Slide"),
             VALID_WEBP,
-            "Slide {} must be downloaded again after the restart",
+            "Slide {} must be present after the restart",
             index + 1
         );
     }
-    let article_path = format!("/articles/{article_id}");
     assert_eq!(
-        harness
-            .site
-            .request_paths()
-            .iter()
-            .filter(|path| path.as_str() == article_path)
-            .count(),
+        request_count(&harness, &article_path),
+        1,
+        "복구는 저장된 Slide Sequence를 쓰므로 Article을 다시 요청하지 않는다"
+    );
+    assert_eq!(
+        request_count(&harness, &viewer_path),
+        1,
+        "복구는 저장된 Slide Sequence를 쓰므로 viewer 문서를 다시 요청하지 않는다"
+    );
+    assert_eq!(
+        request_count(&harness, &slide_paths[0]),
+        1,
+        "검증된 Slide 1은 복구 뒤에도 다시 요청하지 않는다"
+    );
+    assert_eq!(
+        request_count(&harness, &slide_paths[1]),
         2,
-        "the interrupted job must re-run automatically after the restart"
+        "검증되지 않았던 Slide 2만 복구에서 다시 요청한다"
+    );
+    assert_eq!(
+        request_count(&harness, &slide_paths[2]),
+        1,
+        "검증되지 않았던 Slide 3은 복구에서 한 번 요청한다"
     );
     assert_eq!(
         harness.engine().snapshot().jobs.len(),
         1,
         "restarting must not duplicate the Download Job"
+    );
+    assert!(
+        !old_staging.exists(),
+        "최종 폴더로 옮긴 staging 폴더는 남지 않는다"
     );
     harness.close().await;
 }

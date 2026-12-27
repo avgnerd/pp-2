@@ -3,8 +3,8 @@
 //! 실제 loopback HTTP 서버로 검증한다.
 
 use crate::support::{
-    list_dir_sorted, submit_one_article, wait_for_terminal, EngineHarness, TestArticle,
-    TestResponse, TestSite, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    list_dir_sorted, staging_folder, submit_one_article, wait_for_terminal, EngineHarness,
+    TestArticle, TestResponse, TestSite, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{
     ClearanceOutcome, ClearanceSession, ErrorCode, JobStatus, TransportError, Url,
@@ -54,12 +54,21 @@ async fn cross_origin_slide_challenge_fails_without_asking_for_clearance() {
     );
     assert_eq!(job.progress.completed, 0);
     assert_eq!(job.progress.total, Some(1));
-    let folder = job
-        .output_folder
-        .expect("output folder recorded before Slides");
+    assert!(
+        job.output_folder.is_none(),
+        "Slides를 받는 중인 작업의 outputFolder는 null이어야 한다"
+    );
+    let folder = staging_folder(&harness.database_path(), &submitted.id);
     assert!(
         list_dir_sorted(&folder).is_empty(),
         "no Slide may be saved from a challenged cross-origin response"
+    );
+    assert!(
+        !harness
+            .download_root()
+            .join(article_id.to_string())
+            .exists(),
+        "최종 폴더는 아직 나타나면 안 된다"
     );
     harness.engine.shutdown().await;
 }

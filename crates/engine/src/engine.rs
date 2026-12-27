@@ -16,6 +16,9 @@ use crate::model::{
     EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
 };
 use crate::session::SiteOrigin;
+use crate::staging::{
+    self, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
+};
 use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
@@ -171,6 +174,10 @@ struct Inner {
     /// was queued on the blocking pool but not yet started when a task was
     /// aborted.
     db_ops: Arc<ActiveDbOps>,
+    /// [`Self::db_ops`]와 같은 shutdown 계약으로 blocking 파일 closure를
+    /// 추적한다. worker task가 abort되어도 큐에 있거나 실행 중인 파일 작업은
+    /// 계속될 수 있고, 다음 `open`이 그것과 겹치면 안 된다.
+    file_ops: Arc<ActiveDbOps>,
     handles: AtomicUsize,
     /// Set as soon as `shutdown()` is called, before it waits for in-flight
     /// lifecycle readers, so scheduler-driven claims and spawns stop promptly.
@@ -327,6 +334,7 @@ impl DownloaderEngine {
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
+            file_ops: ActiveDbOps::new(),
             handles: AtomicUsize::new(1),
             shutdown_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -474,6 +482,9 @@ impl DownloaderEngine {
         // still run it. Wait for every tracked database closure to finish
         // before the caller may reopen the same data root.
         self.inner.db_ops.wait_idle().await;
+        // 파일 작업도 같은 방식으로 기다린다. abort된 worker가 이미 시작했거나
+        // blocking pool에서 기다리던 쓰기·이름 바꾸기가 다음 open과 겹치면 안 된다.
+        self.inner.file_ops.wait_idle().await;
     }
 }
 
@@ -495,6 +506,28 @@ impl Inner {
         })
         .await
         .map_err(|error| join_error(&database_path, error))?
+    }
+
+    /// 파일 작업을 blocking pool에서 실행하고 [`DownloaderEngine::shutdown`]이
+    /// 기다릴 수 있게 추적한다. closure 안에서는 DB 연결 잠금이나 상태 잠금을
+    /// 쥐지 않는다.
+    async fn run_file_op<T, F>(self: &Arc<Self>, operation: F) -> Result<T, EngineError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, EngineError> + Send + 'static,
+    {
+        let guard = self.file_ops.enter();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            operation()
+        })
+        .await
+        .map_err(|error| {
+            EngineError::new(
+                ErrorCode::IoError,
+                format!("The file worker did not finish: {error}"),
+            )
+        })?
     }
 
     /// 내구성 변경은 **데이터베이스 연결 뮤텍스 -> 엔진 상태 뮤텍스** 순서를
@@ -746,16 +779,53 @@ impl Inner {
         Ok(())
     }
 
+    /// **Slide Sequence**를 DB에 기록하고 같은 내용을 상태에 적용해 스냅샷을
+    /// 한 번 발행한다. DB 연결 잠금을 먼저 쥐고 상태 잠금은 SQLite 작업이
+    /// 끝난 뒤에만 잡는다.
+    fn save_sequence_blocking(
+        &self,
+        job: DownloadJob,
+        staging_folder: PathBuf,
+        slides: Vec<(Url, String)>,
+    ) -> Result<(), EngineError> {
+        let mut connection = self.db.lock();
+        storage::persist_slide_sequence(
+            &mut connection,
+            self.db.path(),
+            &job,
+            &staging_folder,
+            &slides,
+        )?;
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(existing) = state.jobs.iter_mut().find(|existing| existing.id == job.id) else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {} disappeared while its Slide Sequence was being saved.",
+                    job.id
+                ),
+            ));
+        };
+        *existing = job;
+        self.publish_locked(&mut state);
+        Ok(())
+    }
+
     /// Finish one job and claim whatever waiting jobs can use the freed slot.
     /// The lifecycle read gate makes this whole sequence mutually exclusive
     /// with shutdown; the database-before-state lock order makes it exclusive
     /// with submissions and other job endings.
-    async fn finish_job(self: &Arc<Self>, job_id: String, error: Option<EngineError>) {
+    async fn finish_job(
+        self: &Arc<Self>,
+        job_id: String,
+        error: Option<EngineError>,
+        output_folder: Option<PathBuf>,
+    ) {
         let lifecycle = Arc::clone(&self.lifecycle).read_owned().await;
         match self
             .run_db_op(move |inner| {
                 let _lifecycle = lifecycle;
-                let claimed = inner.finish_job_blocking(job_id, error);
+                let claimed = inner.finish_job_blocking(job_id, error, output_folder);
                 for job_id in claimed {
                     if inner.shutdown_requested.load(Ordering::SeqCst)
                         || inner.shutting_down.load(Ordering::SeqCst)
@@ -792,7 +862,12 @@ impl Inner {
     /// SQLite가 바쁘거나 최종 쓰기를 거부해도 슬롯을 비우도록 항상 메모리에
     /// 적용된다. 반환된 id는 터미널 스냅샷을 한 번 발행한 뒤 시작하며, 그
     /// 사이 종료가 요청되었다면 시작하지 않는다.
-    fn finish_job_blocking(&self, job_id: String, error: Option<EngineError>) -> Vec<String> {
+    fn finish_job_blocking(
+        &self,
+        job_id: String,
+        error: Option<EngineError>,
+        output_folder: Option<PathBuf>,
+    ) -> Vec<String> {
         let mut connection = self.db.lock();
         let allow_claims = !self.shutdown_requested.load(Ordering::SeqCst)
             && !self.shutting_down.load(Ordering::SeqCst);
@@ -809,6 +884,7 @@ impl Inner {
                 Some(failure) => {
                     ending.status = JobStatus::Failed;
                     ending.error = Some(failure.clone());
+                    ending.output_folder = None;
                 }
                 None => {
                     let total = ending.progress.total.unwrap_or(ending.progress.completed);
@@ -816,6 +892,7 @@ impl Inner {
                     ending.progress.completed = total;
                     ending.progress.total = Some(total);
                     ending.error = None;
+                    ending.output_folder = output_folder;
                 }
             }
             let claimed = if allow_claims {
@@ -897,9 +974,7 @@ impl Inner {
                 if final_ending.metadata.is_some() {
                     current.metadata = final_ending.metadata;
                 }
-                if final_ending.output_folder.is_some() {
-                    current.output_folder = final_ending.output_folder;
-                }
+                current.output_folder = final_ending.output_folder.clone();
             }
             for claimed_job in &claimed {
                 if let Some(current) = state.jobs.iter_mut().find(|job| job.id == claimed_job.id) {
@@ -939,14 +1014,34 @@ impl Inner {
         .await
     }
 
-    /// Per-Slide progress is intentionally memory-only: ticket #4 does not
-    /// persist partially downloaded work (#6 owns resumable Slides).
+    /// 검증 기록이 커밋된 **Slide** 수로 진행률을 갱신한다. 진행률은 이제
+    /// DB의 검증 기록에서 이어지므로 이 함수는 메모리 상태와 스냅샷만 바꾼다.
     fn update_progress(&self, job_id: &str, completed: u32) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
             return;
         };
         job.progress.completed = completed;
+        self.publish_locked(&mut state);
+    }
+
+    /// 복구한 작업이 이어서 내려받기 시작함을 표시한다.
+    ///
+    /// 검증된 **Slide** 수에서 이어지는 진행률과 상태만 메모리에 적용한다.
+    /// 복구 경로에서는 이 시점에 추가 DB 쓰기를 하지 않아 끝나지 않은 작업의
+    /// 기록을 불필요하게 막지 않는다.
+    fn mark_downloading(&self, job_id: &str, completed: u32, total: u32) {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
+            return;
+        };
+        job.status = JobStatus::Downloading;
+        job.error = None;
+        job.output_folder = None;
+        job.progress = JobProgress {
+            completed,
+            total: Some(total),
+        };
         self.publish_locked(&mut state);
     }
 
@@ -1126,13 +1221,61 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
     }
 }
 
-async fn run_job(inner: Arc<Inner>, job_id: String) {
-    let error = execute_job(&inner, &job_id).await.err();
-    inner.finish_job(job_id, error).await;
+/// 공개가 끝난 Download Job. 완료 기록이 성공한 뒤 빈 staging 부모를 정리할
+/// 수 있도록 소유가 확인된 staging 경로를 함께 돌려준다.
+struct CompletedDownload {
+    output_folder: PathBuf,
+    staging_folder: OwnedStagingFolder,
 }
 
-async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError> {
-    let Some(mut current) = inner.job(job_id) else {
+async fn run_job(inner: Arc<Inner>, job_id: String) {
+    match execute_job(&inner, &job_id).await {
+        Ok(completed) => {
+            inner
+                .finish_job(job_id.clone(), None, Some(completed.output_folder))
+                .await;
+            // 완료 기록이 실제로 저장된 경우에만 빈 `.hentaipaw-staging`을 지운다.
+            if inner
+                .job(&job_id)
+                .is_some_and(|job| job.status == JobStatus::Completed)
+            {
+                let staging = completed.staging_folder;
+                let _ = inner
+                    .run_file_op(move || {
+                        if let Err(error) = staging.remove_parent_if_empty() {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not remove the empty staging parent: {error}"
+                            );
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+        }
+        Err(error) => inner.finish_job(job_id, Some(error), None).await,
+    }
+}
+
+/// [처음부터 하기]와 [저장된 **Slide Sequence**로 복구하기]가 공통으로
+/// 이어받는 준비 결과.
+enum PreparedDownload {
+    /// 공개할 준비가 된 staging과 검증된 **Slide** 집합.
+    Ready {
+        staging_folder: OwnedStagingFolder,
+        slides: Vec<SlideRecord>,
+        verified: HashSet<u32>,
+        recorded_final: Option<OwnedFinalFolder>,
+    },
+    /// 최종 폴더가 이미 모든 **Slide**를 검증된 상태로 갖고 있어 네트워크
+    /// 요청 없이 완료만 기록하면 되는 경우.
+    AlreadyPublished {
+        output_folder: OwnedFinalFolder,
+        staging_folder: OwnedStagingFolder,
+    },
+}
+
+async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownload, EngineError> {
+    let Some(current) = inner.job(job_id) else {
         return Err(EngineError::new(
             ErrorCode::InternalError,
             format!("Download Job {job_id} disappeared before it started."),
@@ -1145,9 +1288,244 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError
             format!("Download Job {job_id} has no captured download root."),
         )
     })?;
+    let record = {
+        let job_id = job_id.to_string();
+        let root = download_root.clone();
+        inner
+            .run_db_op(move |inner| {
+                let connection = inner.db.lock();
+                storage::load_stored_record(
+                    &connection,
+                    inner.db.path(),
+                    &job_id,
+                    &root,
+                    article_id,
+                )
+            })
+            .await?
+    };
+    let prepared = match record {
+        storage::StoredRecord::Absent => {
+            prepare_fresh_download(inner, job_id, current, article_id, &download_root).await?
+        }
+        storage::StoredRecord::Valid(sequence) => {
+            prepare_resumed_download(inner, job_id, &download_root, sequence).await?
+        }
+        storage::StoredRecord::Invalid(error) => return Err(error),
+    };
+    let (staging_folder, mut slides, mut verified, mut recorded_final) = match prepared {
+        PreparedDownload::AlreadyPublished {
+            output_folder,
+            staging_folder,
+        } => {
+            return Ok(CompletedDownload {
+                output_folder: output_folder.path().to_path_buf(),
+                staging_folder,
+            });
+        }
+        PreparedDownload::Ready {
+            staging_folder,
+            slides,
+            verified,
+            recorded_final,
+        } => (staging_folder, slides, verified, recorded_final),
+    };
 
+    let pending = slides
+        .iter()
+        .enumerate()
+        .filter(|(_, slide)| !verified.contains(&slide.index))
+        .map(|(position, slide)| {
+            (
+                position,
+                slide.index,
+                slide.url.clone(),
+                slide.filename.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (position, index, url, filename) in pending {
+        let label = format!("Slide {index} ({url})");
+        let response =
+            fetch_with_clearance(inner, SiteRequest::slide(url.clone()), &label, Some(index))
+                .await?;
+        accept_slide_body(index, &url, &response.bytes)?;
+        let staging_for_write = staging_folder.clone();
+        let bytes = response.bytes;
+        // 파일 쓰기·sync·이름 바꾸기는 DB 연결 잠금이나 상태 잠금 없이
+        // blocking thread에서 끝낸다.
+        let written = inner
+            .run_file_op(move || staging_for_write.write_slide(index, &filename, &bytes))
+            .await?;
+        let job_id_owned = job_id.to_string();
+        let verified_count = inner
+            .run_db_op(move |inner| {
+                let mut connection = inner.db.lock();
+                storage::record_verified_slide(
+                    &mut connection,
+                    inner.db.path(),
+                    &job_id_owned,
+                    index,
+                    written.byte_count,
+                    written.crc32,
+                )
+            })
+            .await?;
+        // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
+        slides[position].byte_count = Some(written.byte_count);
+        slides[position].crc32 = Some(written.crc32);
+        verified.insert(index);
+        // 이 DB 기록이 커밋된 **Slide**만 진행률에 센다.
+        inner.update_progress(job_id, verified_count);
+    }
+
+    // 모든 **Slide**가 검증되면 staging에 파일이 모두 있고 크기가 맞는지 다시 본다.
+    let mismatch = {
+        let staging_for_check = staging_folder.clone();
+        let slides_for_check = slides.clone();
+        inner
+            .run_file_op(move || staging_for_check.check_sizes(&slides_for_check))
+            .await?
+    };
+    if let Some(mismatch) = mismatch {
+        return Err(report_slide_mismatch(inner, job_id, &staging_folder, mismatch).await);
+    }
+
+    // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼으면
+    // 다음 이름을 골라 다시 기록한다.
+    loop {
+        let root_for_choice = download_root.clone();
+        let candidate = inner
+            .run_file_op(move || staging::next_free_final_folder(&root_for_choice, article_id))
+            .await?;
+        if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
+            let candidate_for_db = candidate.path().to_path_buf();
+            let job_id_owned = job_id.to_string();
+            inner
+                .run_db_op(move |inner| {
+                    let connection = inner.db.lock();
+                    storage::record_final_folder(
+                        &connection,
+                        inner.db.path(),
+                        &job_id_owned,
+                        &candidate_for_db,
+                    )
+                })
+                .await?;
+            recorded_final = Some(candidate.clone());
+        }
+        let staging_for_move = staging_folder.clone();
+        let target_for_move = candidate.clone();
+        let slides_for_move = slides.clone();
+        let outcome = inner
+            .run_file_op(move || Ok(staging_for_move.publish(&target_for_move, &slides_for_move)))
+            .await?;
+        match outcome {
+            FolderMove::Moved => {
+                return Ok(CompletedDownload {
+                    output_folder: candidate.path().to_path_buf(),
+                    staging_folder,
+                });
+            }
+            FolderMove::TargetExists => continue,
+            FolderMove::Mismatch(mismatch) => {
+                return Err(report_slide_mismatch(inner, job_id, &staging_folder, mismatch).await);
+            }
+            FolderMove::Failed(error) => return Err(error),
+        }
+    }
+}
+
+/// 검증 기록을 지우고 그 결과를 메모리 진행률과 스냅샷에 바로 반영한다.
+///
+/// DB의 검증 기록과 `progress_completed`, 메모리 진행률과 스냅샷을 한 번에
+/// 맞춘다. 이 함수 뒤에 이어지는 파일 정리나 폴더 생성이 실패해도 두 값은
+/// 실제 검증된 **Slide** 수와 같다.
+async fn clear_slide_verifications_and_progress(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    slide_indices: &[u32],
+) -> Result<u32, EngineError> {
+    let job_id_owned = job_id.to_string();
+    let indices = slide_indices.to_vec();
+    let verified_count = inner
+        .run_db_op(move |inner| {
+            let mut connection = inner.db.lock();
+            storage::clear_slide_verifications(
+                &mut connection,
+                inner.db.path(),
+                &job_id_owned,
+                &indices,
+            )
+        })
+        .await?;
+    inner.update_progress(job_id, verified_count);
+    Ok(verified_count)
+}
+
+/// staging이 사라진 작업을 새 staging에서 다시 받도록 기록을 비우고 메모리
+/// 진행률을 0으로 맞춘다.
+async fn reset_for_new_staging_and_progress(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    staging_folder: &Path,
+) -> Result<(), EngineError> {
+    let job_id_owned = job_id.to_string();
+    let staging_for_db = staging_folder.to_path_buf();
+    inner
+        .run_db_op(move |inner| {
+            let mut connection = inner.db.lock();
+            storage::reset_for_new_staging(
+                &mut connection,
+                inner.db.path(),
+                &job_id_owned,
+                &staging_for_db,
+            )
+        })
+        .await?;
+    inner.update_progress(job_id, 0);
+    Ok(())
+}
+
+fn slide_mismatch_error(staging_folder: &Path, mismatch: &SlideMismatch) -> EngineError {
+    io_error(format!(
+        "Slide {} in the staging folder {} is missing or has the wrong size: {}.",
+        mismatch.index,
+        staging_folder.display(),
+        mismatch.detail
+    ))
+    .with_path(mismatch.path.to_string_lossy())
+    .with_slide_index(mismatch.index)
+}
+
+/// 불일치한 **Slide**의 검증 기록을 지우고 메모리 진행률을 맞춘 뒤
+/// `io_error`를 만든다. 기록 정리에 실패하면 그 저장소 오류를 돌려준다.
+async fn report_slide_mismatch(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    staging_folder: &OwnedStagingFolder,
+    mismatch: SlideMismatch,
+) -> EngineError {
+    let error = slide_mismatch_error(staging_folder.path(), &mismatch);
+    match clear_slide_verifications_and_progress(inner, job_id, &[mismatch.index]).await {
+        Ok(_) => error,
+        Err(storage_error) => storage_error,
+    }
+}
+
+/// **Slide Sequence**를 처음 읽는 작업: Article과 viewer를 요청하고,
+/// 메타데이터·순서별 URL과 파일 이름·전체 개수·staging 경로를 한 트랜잭션으로
+/// 기록한 뒤에만 staging 폴더를 만든다.
+async fn prepare_fresh_download(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    mut current: DownloadJob,
+    article_id: u64,
+    download_root: &Path,
+) -> Result<PreparedDownload, EngineError> {
     current.status = JobStatus::Resolving;
     current.error = None;
+    current.output_folder = None;
 
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
@@ -1185,51 +1563,167 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<(), EngineError
         )
     })?;
 
-    let folder = download_root.join(article_id.to_string());
-    std::fs::create_dir_all(&folder).map_err(|error| {
-        io_error(format!(
-            "Could not create the output folder {}: {error}",
-            folder.display()
-        ))
-        .with_path(folder.to_string_lossy())
-    })?;
+    let staging_folder = staging::allocate_staging_folder(download_root, job_id);
     current.status = JobStatus::Downloading;
     current.progress = JobProgress {
         completed: 0,
         total: Some(total),
     };
-    current.output_folder = Some(folder.clone());
-    inner.commit_job(current.clone()).await?;
-
-    for (index, (url, filename)) in slide_urls.iter().zip(filenames.iter()).enumerate() {
-        let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        let label = format!("Slide {position} ({url})");
-        let slide = fetch_with_clearance(
-            inner,
-            SiteRequest::slide(url.clone()),
-            &label,
-            Some(position),
-        )
+    current.output_folder = None;
+    let plan = slide_urls
+        .iter()
+        .cloned()
+        .zip(filenames.iter().cloned())
+        .collect::<Vec<_>>();
+    // Slide Sequence를 기록하기 전에 download root가 있는지 확인하고 없으면
+    // 만든다. 그러면 복구할 때 root가 없는 것은 "접근할 수 없음"뿐이다.
+    let root_for_create = download_root.to_path_buf();
+    inner
+        .run_file_op(move || staging::ensure_download_root_exists(&root_for_create))
         .await?;
-        accept_slide_body(position, url, &slide.bytes)?;
-        let target = folder.join(filename);
-        std::fs::write(&target, &slide.bytes).map_err(|error| {
-            io_error(format!(
-                "Could not write Slide {} to {}: {error}",
-                position,
-                target.display()
-            ))
-            .with_path(target.to_string_lossy())
-            .with_slide_index(position)
-        })?;
-        let completed = position;
-        current.progress.completed = completed;
-        inner.update_progress(job_id, completed);
+    {
+        let job = current.clone();
+        let staging_for_db = staging_folder.path().to_path_buf();
+        let plan_for_db = plan.clone();
+        inner
+            .run_db_op(move |inner| inner.save_sequence_blocking(job, staging_for_db, plan_for_db))
+            .await?;
+    }
+    // staging 경로는 폴더를 만들기 전에 이미 DB에 기록됐다.
+    let staging_for_create = staging_folder.clone();
+    inner
+        .run_file_op(move || staging_for_create.create())
+        .await?;
+    let slides = plan
+        .into_iter()
+        .enumerate()
+        .map(|(offset, (url, filename))| SlideRecord {
+            index: u32::try_from(offset + 1).unwrap_or(u32::MAX),
+            url,
+            filename,
+            byte_count: None,
+            crc32: None,
+        })
+        .collect::<Vec<_>>();
+    Ok(PreparedDownload::Ready {
+        staging_folder,
+        slides,
+        verified: HashSet::new(),
+        recorded_final: None,
+    })
+}
+
+/// 저장된 **Slide Sequence**가 있는 작업의 복구 표를 적용한다.
+async fn prepare_resumed_download(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    download_root: &Path,
+    stored: storage::ValidSequence,
+) -> Result<PreparedDownload, EngineError> {
+    let total = stored.total();
+    let (old_staging, recorded_final, stored_slides) = stored.into_parts();
+    // download root 자체에 접근할 수 없으면 staging이 없는 것으로 보지 않는다.
+    // 검증 기록을 지우지 않고 io_error(path)로 실패한다.
+    let root_for_check = download_root.to_path_buf();
+    inner
+        .run_file_op(move || staging::ensure_download_root_accessible(&root_for_check))
+        .await?;
+
+    let staging_present = {
+        let staging_for_check = old_staging.clone();
+        inner
+            .run_file_op(move || staging_for_check.exists())
+            .await?
+    };
+    if !staging_present {
+        // [최종 경로 있음 | staging 없음] 최종 폴더가 기록된 크기와 CRC-32까지
+        // 모두 맞으면 네트워크 요청 없이 완료만 기록한다.
+        if let Some(final_folder) = recorded_final.clone() {
+            let folder_for_check = final_folder.clone();
+            let slides_for_check = stored_slides.clone();
+            let matches = inner
+                .run_file_op(move || folder_for_check.matches(&slides_for_check))
+                .await?;
+            if matches {
+                return Ok(PreparedDownload::AlreadyPublished {
+                    output_folder: final_folder,
+                    staging_folder: old_staging,
+                });
+            }
+        }
+
+        // [그 밖에 staging이 없는 경우] 검증 기록을 지우고 저장된 Slide
+        // Sequence로 새 staging에서 다시 받는다. 최종 경로의 것은 건드리지 않는다.
+        let new_staging = staging::allocate_staging_folder(download_root, job_id);
+        reset_for_new_staging_and_progress(inner, job_id, new_staging.path()).await?;
+        let staging_for_create = new_staging.clone();
+        inner
+            .run_file_op(move || staging_for_create.create())
+            .await?;
+        let slides = stored_slides
+            .into_iter()
+            .map(|mut slide| {
+                slide.byte_count = None;
+                slide.crc32 = None;
+                slide
+            })
+            .collect::<Vec<_>>();
+        inner.mark_downloading(job_id, 0, total);
+        return Ok(PreparedDownload::Ready {
+            staging_folder: new_staging,
+            slides,
+            verified: HashSet::new(),
+            recorded_final: None,
+        });
     }
 
-    // The terminal Completed state and its Completed History record are
-    // committed together, with the freed-slot claims, by `finish_job`.
-    Ok(())
+    // [최종 경로 없음 | staging 있음]과 [최종 경로 있음 | staging 있음]:
+    // 기록된 Slide의 크기와 CRC-32를 다시 확인하고, 맞는 것은 유지하고
+    // 나머지만 내려받는다.
+    let validation = {
+        let staging_for_validation = old_staging.clone();
+        let slides_for_validation = stored_slides.clone();
+        inner
+            .run_file_op(move || staging_for_validation.validate(&slides_for_validation))
+            .await?
+    };
+    let verified = validation.verified.iter().copied().collect::<HashSet<_>>();
+    let verified_count = if validation.rejected.is_empty() {
+        u32::try_from(validation.verified.len()).unwrap_or(u32::MAX)
+    } else {
+        clear_slide_verifications_and_progress(inner, job_id, &validation.rejected).await?
+    };
+    // DB에서 지운 기록과 검증 기록이 없던 Slide의 파일, 그리고 모든 .part를
+    // 지운다. 이 작업은 기록 정리 뒤에 한다.
+    {
+        let staging_for_cleanup = old_staging.clone();
+        let slides_for_cleanup = stored_slides.clone();
+        let verified_for_cleanup = verified.clone();
+        inner
+            .run_file_op(move || {
+                staging_for_cleanup
+                    .remove_unverified_files(&slides_for_cleanup, &verified_for_cleanup)
+            })
+            .await?;
+    }
+    // 복구한 작업의 진행률은 검증된 Slide 수에서 이어진다.
+    inner.mark_downloading(job_id, verified_count, total);
+    let slides = stored_slides
+        .into_iter()
+        .map(|mut slide| {
+            if !verified.contains(&slide.index) {
+                slide.byte_count = None;
+                slide.crc32 = None;
+            }
+            slide
+        })
+        .collect::<Vec<_>>();
+    Ok(PreparedDownload::Ready {
+        staging_folder: old_staging,
+        slides,
+        verified,
+        recorded_final,
+    })
 }
 
 /// 요청 하나를 수행하고, 챌린지를 받으면 설정된 사이트 출처일 때만

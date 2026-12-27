@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, submit_one_article, wait_for_terminal, DurableHarness, TestArticle,
-    TestResponse, VALID_WEBP,
+    list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article,
+    wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Settings};
 
@@ -569,10 +569,29 @@ async fn an_unavailable_saved_download_root_does_not_stop_startup() {
         .error
         .expect("job failure explains the unusable output folder");
     assert_eq!(error.code, ErrorCode::IoError);
-    let expected_folder = saved_root.join(article_id.to_string());
+    assert!(
+        job.output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
     assert_eq!(
         error.path.as_deref(),
-        Some(expected_folder.to_string_lossy().as_ref())
+        Some(saved_root.to_string_lossy().as_ref()),
+        "staging 경로를 기록하기 전에 download root를 만들지 못한 경로를 실어야 한다"
+    );
+    assert!(error.message.contains("download root"), "{}", error.message);
+    assert!(
+        slide_facts(&harness.database_path(), &job.id).is_empty(),
+        "download root를 만들지 못하면 Slide Sequence를 기록하지 않는다"
+    );
+    assert_eq!(
+        stored_paths(&harness.database_path(), &job.id),
+        (None, None),
+        "staging 경로도 기록하지 않는다"
+    );
+    assert_eq!(
+        std::fs::read(&parent).expect("read blocking parent file"),
+        b"the drive or parent is no longer usable",
+        "download root를 막는 관계없는 파일은 건드리면 안 된다"
     );
 
     let repair = temp_root(&harness).join("repaired-root");
@@ -830,9 +849,19 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
     )
     .await;
     let partial = wait_for_downloading_progress(harness.engine(), &old_job.id, 1, 3).await;
-    assert_eq!(
-        partial.output_folder.as_deref(),
-        Some(old_root.join(old_job_id.to_string()).as_path())
+    assert!(
+        partial.output_folder.is_none(),
+        "내려받는 중인 Download Job의 outputFolder는 null이어야 한다"
+    );
+    let old_staging = staging_folder(&harness.database_path(), &old_job.id);
+    assert!(old_staging.join("001.webp").is_file());
+    assert!(
+        old_staging.starts_with(&old_root),
+        "staging 폴더는 작업이 캡처한 old_root 아래에 있어야 한다"
+    );
+    assert!(
+        !old_root.join(old_job_id.to_string()).exists(),
+        "모든 Slide가 검증되기 전에는 최종 폴더가 없어야 한다"
     );
 
     harness
@@ -840,25 +869,34 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
         .update_settings(settings_for(&new_root))
         .await
         .expect("change the setting before closing the app");
+    // 진행률만 보고 닫지 않는다. 붙잡아 둔 다음 Slide 요청이 실제로 도착한
+    // 뒤에 엔진을 닫는다.
+    wait_for_site_request(&harness, &slide_paths[1]).await;
     harness.close().await;
+    gate.release();
 
+    // 재시작 뒤 검증되지 않은 Slide 2 요청을 붙잡아 복구된 진행률을 본다.
+    let new_gate = harness.site.hold_response(&slide_paths[1]);
     harness.open().await;
-    let initial = harness.engine().snapshot();
-    let recovered = initial
-        .jobs
-        .iter()
-        .find(|job| job.id == old_job.id)
-        .expect("the interrupted job is restored");
-    assert_eq!(recovered.status, JobStatus::Queued);
-    assert_eq!(recovered.progress, hentaipaw_engine::JobProgress::default());
+    let resumed = wait_for_downloading_progress(harness.engine(), &old_job.id, 1, 3).await;
+    assert_eq!(resumed.metadata, partial.metadata);
+    assert!(
+        resumed.output_folder.is_none(),
+        "복구 중인 Download Job의 outputFolder는 null이어야 한다"
+    );
     assert_eq!(
-        recovered.output_folder.as_deref(),
-        Some(old_root.join(old_job_id.to_string()).as_path()),
-        "the restored job still shows its captured output folder while queued"
+        staging_folder(&harness.database_path(), &old_job.id),
+        old_staging,
+        "검증된 Slide가 있는 old_root의 staging을 이어서 쓴다"
+    );
+    assert_eq!(harness.engine().settings().download_root, new_root);
+    assert!(
+        !old_root.join(old_job_id.to_string()).exists(),
+        "복구 중에도 최종 폴더는 아직 없어야 한다"
     );
     assert_eq!(harness.engine().settings().download_root, new_root);
 
-    gate.release();
+    new_gate.release();
     let completed = wait_for_terminal(harness.engine(), &old_job.id).await;
     assert_eq!(
         completed.status,
@@ -870,6 +908,36 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
         completed.output_folder.as_deref(),
         Some(old_root.join(old_job_id.to_string()).as_path()),
         "a recovered job must write to the root captured when it was created, not the current setting"
+    );
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == format!("/articles/{old_job_id}"))
+            .count(),
+        1,
+        "저장된 Slide Sequence가 있으면 Article을 다시 요청하지 않는다"
+    );
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == format!("/viewer?articleId={old_job_id}&page=1"))
+            .count(),
+        1,
+        "저장된 Slide Sequence가 있으면 viewer 문서를 다시 요청하지 않는다"
+    );
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.as_str() == slide_paths[0])
+            .count(),
+        1,
+        "검증된 Slide 1은 복구 뒤에도 다시 요청하지 않는다"
     );
     for name in ["001.webp", "002.webp", "003.webp"] {
         assert_eq!(
