@@ -54,17 +54,20 @@ const outcomes: Record<
 }
 
 /**
- * `job`에 보낸 명령이 뜻대로 되어 `after` 목록이 되었을 때 읽을 글. 그사이 작업이
- * 완료되거나 실패했으면 그 소식으로 충분하므로 `null`이다.
+ * `job`에 보낸 명령에 답이 와 `after` 목록이 되었을 때 읽을 글. 그사이 작업이
+ * 완료되거나 실패했으면 그 소식으로 충분하므로 `null`이다. 다만 `failedUnseen`이면
+ * 다시 시작한 것을 보지 못해 새 실패도 알리지 못했으므로, 그 실패를 읽는다.
  */
 export function commandOutcome(
   command: JobCommand,
   job: DownloadJob,
   after: DownloadJob[],
+  failedUnseen: boolean,
 ): string | null {
   const { reached, say } = outcomes[command]
-  const succeeded = after.some(({ id, status }) => id === job.id && reached(status))
-  return succeeded ? say(jobTitle(job)) : null
+  const current = after.find(({ id }) => id === job.id)
+  if (current && reached(current.status)) return say(jobTitle(job))
+  return current?.status === 'failed' && failedUnseen ? ending(current) : null
 }
 
 function ending(job: DownloadJob): string {

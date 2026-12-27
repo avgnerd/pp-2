@@ -31,6 +31,8 @@ interface State {
    */
   deferred: { messages: string[]; answered: boolean } | null
   progressLog: ProgressLog
+  /** 다시 시작하라고 했지만 아직 `failed`로만 보인 작업. 중간 스냅샷은 빠질 수 있다. */
+  restarting: ReadonlySet<string>
   /** When the user was last told what came of their own action. */
   userAnnouncementAt: number
   announcement: Announcement
@@ -48,6 +50,7 @@ type Action =
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
   | { type: 'submitted'; result: SubmissionResult; now: number }
+  | { type: 'restarting'; jobId: string }
   | {
       type: 'controlled'
       command: JobCommand
@@ -70,6 +73,7 @@ const initialState: State = {
   unspoken: [],
   deferred: null,
   progressLog: new Map(),
+  restarting: new Set(),
   userAnnouncementAt: -Infinity,
   announcement: { id: 0, text: '' },
 }
@@ -93,9 +97,12 @@ function reduce(state: State, action: Action): State {
         action.result.snapshot,
         action.now,
       )
+    case 'restarting':
+      return { ...state, restarting: new Set(state.restarting).add(action.jobId) }
     case 'controlled': {
       const { jobs } = newer(state.snapshot, action.snapshot)
-      const outcome = commandOutcome(action.command, action.job, jobs)
+      const failedUnseen = state.restarting.has(action.job.id)
+      const outcome = commandOutcome(action.command, action.job, jobs, failedUnseen)
       return receive(
         outcome ? tellAboutJob(state, outcome, action.now) : state,
         action.snapshot,
@@ -159,6 +166,11 @@ function receive(state: State, incoming: EngineSnapshot, now: number): State {
         }
       : { unspoken: [...state.unspoken, ...messages] }),
     progressLog: log,
+    restarting: new Set(
+      snapshot.jobs
+        .filter(({ id, status }) => status === 'failed' && state.restarting.has(id))
+        .map(({ id }) => id),
+    ),
   }
 }
 
@@ -241,6 +253,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
 
   const control = useCallback(
     async (command: JobCommand, job: DownloadJob) => {
+      if (job.status === 'failed') dispatch({ type: 'restarting', jobId: job.id })
       const snapshot = await backend.controlJob(command, job.id)
       dispatch({ type: 'controlled', command, job, snapshot, now: performance.now() })
     },

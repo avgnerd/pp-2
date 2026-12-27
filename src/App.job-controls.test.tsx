@@ -280,7 +280,41 @@ describe('명령의 응답', () => {
     await settle(release)
     await toFocus(() => action('재시도'))
     await toHear(heard, '다운로드 실패: Quiet Harbor. 사이트에서 접근을 거부했습니다.')
+    // 뒤늦게 온 응답이 같은 실패를 한 번 더 알리지 않는다.
+    await settle(() => {})
+    expect(heard).toHaveLength(1)
   })
+
+  it.each([
+    ['재시도', '설정이 닫힌 채', { code: 'access_denied', message: '' }, '사이트에서 접근을 거부했습니다.'],
+    ['재시도', '설정이 열린 채', { code: 'access_denied', message: '' }, '사이트에서 접근을 거부했습니다.'],
+    [
+      '처음부터 다시 받기',
+      '설정이 닫힌 채',
+      changed,
+      "사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.",
+    ],
+  ])(
+    '%s 뒤 %s 중간 상태를 건너뛰고 같은 오류로 또 실패해도 한 번 읽는다',
+    async (label, settings, error, message) => {
+      const inSettings = settings === '설정이 열린 채'
+      const { backend, id, user } = await startWith({ status: 'failed', error })
+      const heard = listen()
+      const releaseEvents = backend.holdEvents()
+      const release = backend.hold('controlJob')
+      await user.click(action(label))
+      if (inSettings) await user.click(settingsButton())
+      backend.updateJob(id, { status: 'failed', error, metadata: harbor })
+      await settle(() => backend.deliver(backend.snapshot()))
+      await settle(release)
+      await settle(releaseEvents)
+      if (inSettings) {
+        expect(heard).toEqual([])
+        await user.keyboard('{Escape}')
+      }
+      await toHear(heard, `다운로드 실패: Quiet Harbor. ${message}`)
+    },
+  )
 
   it.each([
     [locked, lockedText, 'storage_error · database is locked'],
