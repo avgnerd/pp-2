@@ -16,6 +16,7 @@ use crate::error::{EngineError, ErrorCode};
 use crate::model::{
     ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus, Settings,
 };
+use crate::naming;
 use crate::staging::{self, OwnedFinalFolder, OwnedStagingFolder, SlideRecord};
 
 /// Name of the SQLite database file created directly under the data root.
@@ -1319,17 +1320,27 @@ pub(crate) fn reset_for_new_staging(
     Ok(())
 }
 
-/// 이름 바꾸기 직전에 고른 최종 경로를 DB에 기록한다.
-///
-/// `output_folder`는 아직 비워 둔다. 공개가 끝나 완료를 기록할 때만 값을
-/// 가진다.
-pub(crate) fn record_final_folder(
-    conn: &Connection,
+/// 다른 활성 작업의 예약과 겹치지 않을 때만 최종 경로를 DB에 기록한다.
+/// 확인과 기록은 하나의 즉시 트랜잭션에서 하며 대소문자를 무시한다. 자기 자신이
+/// 이미 기록한 경로는 다시 기록할 수 있고, 겹치면 아무것도 쓰지 않고 `false`를
+/// 돌려준다. `output_folder`는 공개가 끝나 완료를 기록할 때만 값을 가진다.
+pub(crate) fn claim_final_folder(
+    conn: &mut Connection,
     db_path: &Path,
     job_id: &str,
     final_folder: &Path,
-) -> Result<(), EngineError> {
-    let changed = conn
+) -> Result<bool, EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin claiming the final folder in", error))?;
+    let candidate = naming::path_key(final_folder);
+    if reserved_final_folders(&transaction, db_path, job_id)?
+        .iter()
+        .any(|reserved| naming::path_key(reserved) == candidate)
+    {
+        return Ok(false);
+    }
+    let changed = transaction
         .execute(
             "UPDATE jobs SET final_folder = ?1, output_folder = NULL WHERE id = ?2",
             rusqlite::params![final_folder.to_string_lossy(), job_id],
@@ -1342,7 +1353,10 @@ pub(crate) fn record_final_folder(
         ))
         .with_path(db_path.to_string_lossy()));
     }
-    Ok(())
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit the recorded final folder to", error))?;
+    Ok(true)
 }
 
 /// 끝나지 않은 다른 작업이 최종 경로로 기록해 둔 폴더 목록.

@@ -1440,9 +1440,9 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
             .await?;
     }
 
-    // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼으면
-    // 다음 이름을 골라 다시 기록한다. 충돌 접미사 순서는 이름 모듈이 정하고,
-    // 사용 중인 경로는 디스크와 끝나지 않은 다른 작업의 기록을 함께 본다.
+    // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼거나
+    // 다른 작업이 같은 이름을 먼저 기록했으면 다음 이름을 골라 다시 기록한다.
+    // 예약 재확인과 기록은 같은 DB 트랜잭션이며 파일 작업 동안 잠금을 잡지 않는다.
     let template = captured.output_template.clone();
     let metadata = inner.job(job_id).and_then(|job| job.metadata).ok_or_else(|| {
         EngineError::new(
@@ -1479,17 +1479,20 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
         if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
             let candidate_for_db = candidate.path().to_path_buf();
             let job_id_owned = job_id.to_string();
-            inner
+            let claimed = inner
                 .run_db_op(move |inner| {
-                    let connection = inner.db.lock();
-                    storage::record_final_folder(
-                        &connection,
+                    let mut connection = inner.db.lock();
+                    storage::claim_final_folder(
+                        &mut connection,
                         inner.db.path(),
                         &job_id_owned,
                         &candidate_for_db,
                     )
                 })
                 .await?;
+            if !claimed {
+                continue;
+            }
             recorded_final = Some(candidate.clone());
         }
         let staging_for_move = staging_folder.clone();

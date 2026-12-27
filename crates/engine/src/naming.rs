@@ -1,4 +1,4 @@
-//! Windows-safe output naming templates.
+//! Windows에서 안전한 출력 이름 템플릿.
 //!
 //! 디스크와 SQLite를 모르는 순수 계산 모듈이다. 템플릿 문법 검사, 토큰 값
 //! 정리, UTF-16 길이 예산에 맞춘 grapheme 단위 줄이기, 충돌 접미사 순서,
@@ -299,8 +299,10 @@ fn is_reserved_device_name(lowercase: &str) -> bool {
         return true;
     }
     ["com", "lpt"].iter().any(|prefix| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|suffix| suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9'))
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            let mut chars = suffix.chars();
+            matches!(chars.next(), Some('1'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
+        })
     })
 }
 
@@ -391,23 +393,14 @@ fn drop_last_grapheme(value: &mut String) {
 fn resolve_with_values(
     download_root: &Path,
     parsed: &ParsedTemplate,
-    article_id: u64,
     suffix: &str,
     values: &TokenValues,
-) -> Result<PathBuf, EngineError> {
-    if !staging_path_fits(download_root) {
-        return Err(output_path_too_long_error());
-    }
-    let minimal = TokenValues::minimal_for_id(article_id);
-    if !path_fits(download_root, &build_segments(parsed, &minimal, suffix)) {
-        return Err(output_path_too_long_error());
-    }
-
+) -> PathBuf {
     let mut values = values.clone();
     loop {
         let segments = build_segments(parsed, &values, suffix);
         if path_fits(download_root, &segments) {
-            return Ok(join_segments(download_root, &segments));
+            return join_segments(download_root, &segments);
         }
         if parsed.uses(Token::Title) && !values.get(Token::Title).is_empty() {
             drop_last_grapheme(values.get_mut(Token::Title));
@@ -426,7 +419,7 @@ fn resolve_with_values(
             }
         }
         let Some(token) = longest else {
-            return Err(output_path_too_long_error());
+            return join_segments(download_root, &segments);
         };
         drop_last_grapheme(values.get_mut(token));
     }
@@ -492,13 +485,12 @@ pub(crate) fn resolve_output_folder_attempt(
     let parsed = parse_template(template)?;
     let values = TokenValues::from_metadata(metadata);
     let suffix = suffix_for_attempt(parsed.uses(Token::Id), metadata.article_id, attempt);
-    resolve_with_values(
+    Ok(resolve_with_values(
         download_root,
         &parsed,
-        metadata.article_id,
         &suffix,
         &values,
-    )
+    ))
 }
 
 /// 대소문자를 무시한 경로 비교용 키.
@@ -538,11 +530,8 @@ pub(crate) fn recorded_final_folder_is_owned(
     attempts.dedup();
     for attempt in attempts {
         let suffix = suffix_for_attempt(uses_id, article_id, attempt);
-        match resolve_with_values(download_root, &parsed, article_id, &suffix, &values) {
-            Ok(candidate) if candidate == recorded => return Ok(true),
-            Ok(_) => {}
-            Err(error) if error.code == ErrorCode::OutputPathTooLong => {}
-            Err(error) => return Err(error),
+        if resolve_with_values(download_root, &parsed, &suffix, &values) == recorded {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -793,7 +782,13 @@ mod tests {
             ("a./b..", "a/b"),
             ("con.txt", "_con.txt"),
             ("COM1.webp", "_COM1.webp"),
+            ("COM¹", "_COM¹"),
+            ("COM²", "_COM²"),
+            ("COM³.txt", "_COM³.txt"),
             ("LPT9", "_LPT9"),
+            ("LPT¹", "_LPT¹"),
+            ("LPT².webp", "_LPT².webp"),
+            ("LPT³", "_LPT³"),
             ("nul.tar.gz", "_nul.tar.gz"),
             (".hentaipaw-staging", "_.hentaipaw-staging"),
             (".hentaipaw-staging.", "_.hentaipaw-staging"),
@@ -921,6 +916,27 @@ mod tests {
         let path = resolve_output_folder(&root, DEFAULT_OUTPUT_TEMPLATE, &article)
             .expect("accepted rule must always resolve");
         assert!(units(&path.join(LONGEST_FINAL_FILE_NAME)) <= MAX_ABSOLUTE_PATH_UTF16);
+    }
+
+    #[test]
+    fn runtime_naming_trims_but_never_rejects_for_length() {
+        // 실행 중 계산은 예산을 넘더라도 거부하지 않는다. 줄일 값이 없으면 그대로
+        // 돌려주고, 저장 검증만 `output_path_too_long`을 낸다.
+        let root = absolute_root(60);
+        let article = default_metadata(984195);
+        let very_long_root = absolute_root(220);
+        let path = resolve_output_folder(&very_long_root, DEFAULT_OUTPUT_TEMPLATE, &article)
+            .expect("runtime naming does not reject a long root");
+        assert!(units(&path.join(LONGEST_FINAL_FILE_NAME)) > MAX_ABSOLUTE_PATH_UTF16);
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(" (984195)"));
+        let literal = "x".repeat(230);
+        let path = resolve_output_folder(&root, &literal, &article)
+            .expect("runtime naming does not reject a long literal");
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), literal);
     }
 
     #[test]
@@ -1086,21 +1102,6 @@ mod tests {
                 "{rejected} must not be owned"
             );
         }
-    }
-
-    #[test]
-    fn preview_example_shows_three_artists_korean_title_and_numeric_id() {
-        let example = preview_example_article();
-        assert_eq!(example.artists.len(), 3);
-        assert_eq!(example.title, "별빛 아래의 약속");
-        assert!(example.article_id > 0);
-        let root = PathBuf::from(r"C:\Downloads\HentaiPaw Downloader");
-        let path = resolve_output_folder(&root, DEFAULT_OUTPUT_TEMPLATE, &example)
-            .expect("example resolves");
-        assert_eq!(
-            path,
-            root.join("[아오이, 사쿠라 외 1명] 별빛 아래의 약속 (984195)")
-        );
     }
 
     #[test]

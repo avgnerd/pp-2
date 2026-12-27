@@ -105,11 +105,11 @@ pub enum ErrorCode {
     DownloadRootUnavailable,
     /// A download root exists but a probe file could not be written and removed there. Carries `path`.
     DownloadRootNotWritable,
-    /// The output naming template has an unknown token or an unmatched brace.
+    /// 출력 이름 템플릿에 모르는 토큰이 있거나 중괄호 짝이 맞지 않는다.
     OutputTemplateUnknownToken,
-    /// The output naming template is empty or contains an invalid path segment or character.
+    /// 출력 이름 템플릿이 비어 있거나 잘못된 경로 구간·문자를 포함한다.
     OutputTemplateInvalidPath,
-    /// The download root and output template cannot fit the 240 UTF-16 code-unit path budget.
+    /// 저장 폴더와 출력 템플릿이 240 UTF-16 코드 단위 경로 예산에 들어가지 못한다.
     OutputPathTooLong,
     /// SQLite persistence failed. Carries `path` when the database location is known.
     StorageError,

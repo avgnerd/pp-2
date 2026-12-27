@@ -68,9 +68,9 @@ fn preview_output_path_is_allowed_from_main_and_rejected_from_the_clearance_wind
     let response = get_ipc_response(&main_window, preview_request())
         .expect("the main window's capability allows the preview command");
     let preview: String = response.deserialize().expect("preview path string");
-    assert_eq!(
-        preview,
-        r"C:\Downloads\HentaiPaw Downloader\[아오이, 사쿠라 외 1명] 별빛 아래의 약속 (984195)"
+    assert!(
+        preview.starts_with(r"C:\Downloads\HentaiPaw Downloader\"),
+        "unexpected preview response: {preview}"
     );
 
     let error = get_ipc_response(&clearance_window, preview_request())

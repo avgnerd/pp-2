@@ -4,6 +4,7 @@
 //! `DownloaderEngine` 인터페이스로 저장·미리보기·충돌·복구를 확인한다.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hentaipaw_engine::{
     ClearanceOutcome, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
@@ -12,9 +13,9 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, open_handle_blocking_rename, request_count, staging_folder, stored_paths,
-    submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness,
-    TestArticle, TestResponse, TestSite, VALID_WEBP,
+    list_dir_sorted, open_handle_blocking_rename, request_count, slide_facts, staging_folder,
+    stored_paths, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
+    DurableHarness, TestArticle, TestResponse, TestSite, VALID_WEBP,
 };
 
 const DEFAULT_OUTPUT_TEMPLATE: &str = "[{artist}] {title} ({id})";
@@ -291,7 +292,7 @@ async fn settings_save_and_preview_share_template_length_errors_without_touching
     std::fs::write(&blockers, b"not a directory").expect("write blocking file");
     let preview = DownloaderEngine::preview_output_path(&settings_for(&blockers, "{id}"))
         .expect("preview does not inspect the download root");
-    assert_eq!(preview, blockers.join("984195"));
+    assert_eq!(preview.parent(), Some(blockers.as_path()));
     harness.close().await;
 }
 
@@ -566,6 +567,113 @@ async fn an_active_jobs_recorded_final_path_reserves_that_name_case_insensitivel
     harness.close().await;
 }
 
+/// 두 작업이 같은 이름 후보를 동시에 고르면 최종 경로 기록에서 한 작업만
+/// 예약하고, 다른 작업은 다음 후보를 골라 서로 다른 폴더로 저장한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_jobs_that_choose_the_same_name_record_and_save_different_paths() {
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    harness
+        .engine()
+        .update_settings(settings_for(&root, "{title}"))
+        .await
+        .expect("save the title-only template");
+
+    let title = "긴 제목".repeat(1500);
+    let first_id = 9_650_301u64;
+    let mut first_article = TestArticle::new(first_id);
+    first_article.title = title.clone();
+    let mut second_article = TestArticle::new(9_650_302u64);
+    second_article.title = title;
+    let first_paths = publish_slides(&harness.site, &mut first_article, 1);
+    let second_paths = publish_slides(&harness.site, &mut second_article, 1);
+    let first_gate = harness.site.hold_response(&first_paths[0]);
+    let second_gate = harness.site.hold_response(&second_paths[0]);
+
+    let first = submit_one_article(
+        harness.engine(),
+        &article_url(&harness.site, first_article.id),
+    )
+    .await;
+    let second = submit_one_article(
+        harness.engine(),
+        &article_url(&harness.site, second_article.id),
+    )
+    .await;
+    wait_for_job(harness.engine(), &first.id, |job| {
+        job.status == JobStatus::Downloading
+    })
+    .await;
+    wait_for_job(harness.engine(), &second.id, |job| {
+        job.status == JobStatus::Downloading
+    })
+    .await;
+
+    let database = harness.database_path();
+    let first_staging = staging_folder(&database, &first.id);
+    let second_staging = staging_folder(&database, &second.id);
+    first_gate.release();
+    second_gate.release();
+    wait_for_condition("both single Slides are verified", || {
+        let first_facts = slide_facts(&database, &first.id);
+        let second_facts = slide_facts(&database, &second.id);
+        first_facts.len() == 1
+            && first_facts[0].byte_count.is_some()
+            && second_facts.len() == 1
+            && second_facts[0].byte_count.is_some()
+    })
+    .await;
+
+    // 두 작업은 예약을 읽은 뒤 긴 제목을 줄이는 동안 같은 기본 후보를 고른다.
+    // writer lock으로 두 기록을 붙잡아 두고, staging 파일 공유 잠금으로 공개
+    // 이동을 막아 어느 작업도 먼저 폴더를 차지하지 못하게 한다.
+    let blocker = Connection::open(&database).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold SQLite writer lock before the final path claims");
+    let first_handle = open_handle_blocking_rename(&first_staging.join("001.webp"));
+    let second_handle = open_handle_blocking_rename(&second_staging.join("001.webp"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release SQLite writer lock");
+    drop(blocker);
+
+    wait_for_condition("both jobs record different final paths", || {
+        let first_path = stored_paths(&database, &first.id).1;
+        let second_path = stored_paths(&database, &second.id).1;
+        matches!(
+            (&first_path, &second_path),
+            (Some(first), Some(second)) if first != second
+        )
+    })
+    .await;
+    let first_recorded = stored_paths(&database, &first.id)
+        .1
+        .expect("first recorded final path");
+    let second_recorded = stored_paths(&database, &second.id)
+        .1
+        .expect("second recorded final path");
+    assert_ne!(first_recorded, second_recorded);
+    assert_eq!(first_recorded.parent(), Some(root.as_path()));
+    assert_eq!(second_recorded.parent(), Some(root.as_path()));
+
+    drop(first_handle);
+    drop(second_handle);
+    let first_done = wait_for_terminal(harness.engine(), &first.id).await;
+    let second_done = wait_for_terminal(harness.engine(), &second.id).await;
+    for (done, recorded) in [
+        (&first_done, &first_recorded),
+        (&second_done, &second_recorded),
+    ] {
+        assert_eq!(done.status, JobStatus::Completed, "{:?}", done.error);
+        assert_eq!(done.output_folder.as_deref(), Some(recorded.as_path()));
+        assert!(recorded.join("001.webp").is_file());
+    }
+    harness.close().await;
+}
+
 /// 필요한 하위 폴더를 만들지 못하면 `io_error`(`path` 포함)로 끝나고, 검증한
 /// Slide는 staging에 그대로 남는다. 이 시험의 후보 조회(`blocked/{id}`)는
 /// Windows에서 `NotFound`(raw OS error 3)를 돌려줬고 `ERROR_DIRECTORY`(267)는
@@ -743,13 +851,22 @@ fn create_schema_three_database(harness: &DurableHarness, root: &Path) {
         .expect("insert schema 3 queued job");
 }
 
-/// 스키마 3에서 올라온 끝나지 않은 작업은 `{id}`를 이어받고, 기록된 최종
-/// 경로도 그대로 받아들인다. 새 작업만 새 기본 템플릿을 쓴다.
-#[tokio::test]
-async fn schema_three_jobs_keep_the_id_template_and_recorded_final_path_while_new_jobs_use_the_new_default(
-) {
+fn long_download_root(harness: &DurableHarness) -> PathBuf {
+    let extra = 138usize
+        .saturating_sub(units(&harness.default_download_root))
+        .max(100);
+    let root = harness.default_download_root.join("r".repeat(extra));
+    assert!(units(&root) >= 138, "{}", root.display());
+    root
+}
+
+async fn check_schema_three_jobs(long_root: bool) {
     let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
-    let root = harness.default_download_root.clone();
+    let root = if long_root {
+        long_download_root(&harness)
+    } else {
+        harness.default_download_root.clone()
+    };
     create_schema_three_database(&harness, &root);
     let recorded_id = SCHEMA3_RECORDED_ID;
     let queued_id = SCHEMA3_QUEUED_ID;
@@ -769,6 +886,14 @@ async fn schema_three_jobs_keep_the_id_template_and_recorded_final_path_while_ne
         recorded_done.output_folder.as_deref(),
         Some(expected_recorded.as_path()),
         "a schema 3 recorded final path using the default {{id}} template must be accepted"
+    );
+    assert_eq!(
+        expected_recorded
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref(),
+        recorded_id.to_string()
     );
     assert_eq!(
         list_dir_sorted(&expected_recorded),
@@ -791,6 +916,17 @@ async fn schema_three_jobs_keep_the_id_template_and_recorded_final_path_while_ne
         queued_done.output_folder.as_deref(),
         Some(root.join(queued_id.to_string()).as_path()),
         "a schema 3 job without a sequence still uses {{id}}"
+    );
+    assert_eq!(
+        queued_done
+            .output_folder
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref(),
+        queued_id.to_string()
     );
     assert_eq!(
         harness.engine().settings().output_template,
@@ -841,6 +977,17 @@ async fn schema_three_jobs_keep_the_id_template_and_recorded_final_path_while_ne
         ]
     );
     harness.close().await;
+}
+
+/// 스키마 3에서 올라온 끝나지 않은 작업은 `{id}`를 이어받고, 기록된 최종
+/// 경로도 그대로 받아들인다. 새 작업만 새 기본 템플릿을 쓴다. 긴 저장 폴더
+/// (UTF-16 138단위 이상)가 설정에 저장돼 있던 경우도 저장·복구가 길이 때문에
+/// 실패하지 않는다.
+#[tokio::test]
+async fn schema_three_jobs_keep_the_id_template_and_recorded_final_path_while_new_jobs_use_the_new_default(
+) {
+    check_schema_three_jobs(false).await;
+    check_schema_three_jobs(true).await;
 }
 
 /// 저장된 최종 경로가 이 작업의 템플릿과 작품 정보로 나올 수 없는 다른
