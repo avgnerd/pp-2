@@ -789,7 +789,7 @@ pub(crate) struct StoredSequence {
     pub(crate) slides: Vec<SlideRecord>,
 }
 
-/// 작업 하나의 저장된 **Slide Sequence**와 경로 기둥을 읽는다.
+/// 작업 하나의 저장된 **Slide Sequence**와 경로 열을 읽는다.
 pub(crate) fn load_stored_sequence(
     conn: &Connection,
     db_path: &Path,

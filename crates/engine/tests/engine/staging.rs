@@ -529,6 +529,14 @@ async fn final_size_recheck_clears_the_mismatched_record_and_fails_with_slide_de
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("explicit io_error");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert!(
+        !error
+            .message
+            .chars()
+            .any(|character| ('가'..='힣').contains(&character)),
+        "크기 불일치 오류 문구는 한글 없이 영어여야 한다: {}",
+        error.message
+    );
     assert_eq!(
         error.path.as_deref(),
         Some(slide_one.to_string_lossy().as_ref()),

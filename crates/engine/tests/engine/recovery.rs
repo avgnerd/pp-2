@@ -5,9 +5,9 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    list_dir_sorted, request_count, slide_facts, staging_folder, stored_paths, submit_one_article,
-    wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse,
-    VALID_WEBP,
+    list_dir_sorted, open_handle_denying_read, request_count, slide_facts, staging_folder,
+    stored_paths, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
+    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus};
 
@@ -516,6 +516,85 @@ async fn a_matching_final_folder_without_staging_completes_without_network_reque
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].output_folder, folder);
     assert_eq!(history[0].slide_count, 2);
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_temporarily_unreadable_final_slide_fails_with_io_error_and_keeps_records() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_610_108u64;
+    let (_, _) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
+    let requests_before = harness.site.request_paths().len();
+    let folder = final_folder(&harness, article_id);
+    let recorded_staging = staging_folder(&harness.database_path(), "job-1");
+    assert!(!recorded_staging.exists());
+    let facts_before = slide_facts(&harness.database_path(), "job-1");
+    harness.close().await;
+
+    // 공개된 최종 폴더의 Slide 2를 공유 없이 열어 둔다. 파일 속성 조회는 되지만
+    // 내용을 읽는 열기는 Windows 공유 위반으로 실패한다.
+    let locked_slide = folder.join("002.webp");
+    let handle = open_handle_denying_read(&locked_slide);
+    harness.open().await;
+    let failed = wait_for_terminal(harness.engine(), "job-1").await;
+
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(locked_slide.to_string_lossy().as_ref()),
+        "읽지 못한 최종 폴더 Slide 경로를 실어야 한다"
+    );
+    assert_eq!(error.slide_index, Some(2));
+    assert!(
+        failed.output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before,
+        "일시적인 읽기 오류를 불일치로 보고 다시 받으면 안 된다"
+    );
+    let next = harness
+        .default_download_root
+        .join(format!("{article_id} (2)"));
+    assert!(
+        !next.exists(),
+        "읽기 오류로 다음 이름의 최종 폴더를 만들면 안 된다"
+    );
+    assert_eq!(
+        list_dir_sorted(&harness.default_download_root),
+        vec![article_id.to_string()],
+        "최종 폴더만 남아야 한다"
+    );
+    let facts_after = slide_facts(&harness.database_path(), "job-1");
+    assert_eq!(facts_after, facts_before, "검증 기록을 그대로 남겨야 한다");
+    let (staging_after, final_after) = stored_paths(&harness.database_path(), "job-1");
+    assert_eq!(
+        staging_after,
+        Some(recorded_staging),
+        "기록된 staging 경로를 바꾸면 안 된다"
+    );
+    assert_eq!(
+        final_after.as_deref(),
+        Some(folder.as_path()),
+        "기록된 최종 경로를 지우면 안 된다"
+    );
+    assert_eq!(
+        failed.progress,
+        JobProgress {
+            completed: 2,
+            total: Some(2),
+        }
+    );
+    assert_eq!(list_dir_sorted(&folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        std::fs::read(folder.join("001.webp")).expect("read final Slide 1"),
+        VALID_WEBP
+    );
+    drop(handle);
     harness.close().await;
 }
 

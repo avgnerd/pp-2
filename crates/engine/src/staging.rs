@@ -24,7 +24,7 @@ use crate::error::{EngineError, ErrorCode};
 /// **Slide** staging 폴더를 담는 download root 아래 폴더 이름.
 pub(crate) const STAGING_PARENT_NAME: &str = ".hentaipaw-staging";
 
-/// Windows 공유 위반 이름 바꾸기 재시도의 전체 한도.
+/// Windows 공유 위반 이름 바꾸기와 staging 부모 생성 경합 재시도의 전체 한도.
 const SHARING_RETRY_BUDGET: Duration = Duration::from_secs(3);
 const SHARING_RETRY_INITIAL: Duration = Duration::from_millis(10);
 const SHARING_RETRY_MAX: Duration = Duration::from_millis(100);
@@ -69,7 +69,6 @@ pub(crate) struct StagingValidation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlideMismatch {
     pub(crate) index: u32,
-    pub(crate) filename: String,
     pub(crate) path: PathBuf,
     pub(crate) detail: String,
 }
@@ -116,14 +115,55 @@ pub(crate) fn allocate_staging_folder(download_root: &Path, job_id: &str) -> Pat
 }
 
 /// staging 폴더와 필요한 부모 폴더를 만든다.
+///
+/// 다른 작업이 끝나며 빈 `.hentaipaw-staging`을 지우는 순간 부모와 자식을
+/// 차례로 만들면 `NotFound`나 삭제 대기 중의 접근 거부가 날 수 있다. 그
+/// 경합에서 나오는 오류만 짧은 간격으로 [`SHARING_RETRY_BUDGET`]까지 다시
+/// 시도한다.
 pub(crate) fn create_staging_folder(folder: &Path) -> Result<(), EngineError> {
-    fs::create_dir_all(folder).map_err(|error| {
-        io_error(format!(
-            "Could not create the staging folder {}: {error}",
-            folder.display()
-        ))
-        .with_path(folder.to_string_lossy())
-    })
+    let deadline = Instant::now() + SHARING_RETRY_BUDGET;
+    let mut delay = SHARING_RETRY_INITIAL;
+    loop {
+        match fs::create_dir_all(folder) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_staging_parent_race(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(staging_folder_create_error(folder, &error));
+                }
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(SHARING_RETRY_MAX);
+            }
+            Err(error) => return Err(staging_folder_create_error(folder, &error)),
+        }
+    }
+}
+
+fn staging_folder_create_error(folder: &Path, error: &io::Error) -> EngineError {
+    io_error(format!(
+        "Could not create the staging folder {}: {error}",
+        folder.display()
+    ))
+    .with_path(folder.to_string_lossy())
+}
+
+/// staging 부모 폴더를 다른 작업이 지우는 경합에서 날 수 있는 오류인지.
+///
+/// `create_dir_all`이 부모를 만든 뒤 자식을 만들기 전에 부모가 지워지면
+/// `NotFound`가 나고, 삭제가 끝나기를 기다리는 동안 접근이 거부될 수 있다.
+/// 그 밖의 오류는 다시 시도하지 않는다.
+fn is_staging_parent_race(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING};
+        if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_DELETE_PENDING as i32 {
+            return true;
+        }
+    }
+    false
 }
 
 /// download root 자체에 접근할 수 있는지 확인한다.
@@ -242,62 +282,98 @@ fn remove_file_if_present(path: &Path, slide_index: u32) -> Result<(), EngineErr
 /// 모든 **Slide**가 검증된 뒤 staging 파일이 모두 있고 크기가 맞는지 다시 본다.
 ///
 /// `CRC-32`는 다시 읽지 않는다. 크기는 썼을 때 기록한 바이트 수와 비교한다.
-pub(crate) fn check_staged_sizes(staging: &Path, slides: &[SlideRecord]) -> Option<SlideMismatch> {
+/// 검증 기록이 없거나 파일이 없거나 크기가 다르거나 파일이 아니면 첫 번째
+/// 불일치를 돌려준다. `NotFound`가 아닌 읽기 오류는 불일치로 보지 않고
+/// `path`와 `slideIndex`를 담은 `io_error`로 전파한다.
+pub(crate) fn check_staged_sizes(
+    staging: &Path,
+    slides: &[SlideRecord],
+) -> Result<Option<SlideMismatch>, EngineError> {
     for slide in slides {
         let path = staging.join(&slide.filename);
         let expected = match (slide.byte_count, slide.crc32) {
             (Some(byte_count), Some(_)) => byte_count,
             _ => {
-                return Some(SlideMismatch {
+                return Ok(Some(SlideMismatch {
                     index: slide.index,
-                    filename: slide.filename.clone(),
                     path,
-                    detail: "검증 기록이 없다".to_string(),
-                });
+                    detail: "no verification record".to_string(),
+                }));
             }
         };
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() && metadata.len() == expected => {}
             Ok(metadata) if metadata.is_file() => {
-                return Some(SlideMismatch {
+                return Ok(Some(SlideMismatch {
                     index: slide.index,
-                    filename: slide.filename.clone(),
                     path,
                     detail: format!(
-                        "기록된 크기 {expected}바이트와 실제 크기 {}바이트가 다르다",
+                        "recorded size {expected} bytes, actual size {} bytes",
                         metadata.len()
                     ),
-                });
+                }));
             }
             Ok(_) => {
-                return Some(SlideMismatch {
+                return Ok(Some(SlideMismatch {
                     index: slide.index,
-                    filename: slide.filename.clone(),
                     path,
-                    detail: "파일이 아니라 폴더나 다른 대상이다".to_string(),
-                });
+                    detail: "not a file".to_string(),
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some(SlideMismatch {
+                    index: slide.index,
+                    path,
+                    detail: format!("could not read the file: {error}"),
+                }));
             }
             Err(error) => {
-                return Some(SlideMismatch {
-                    index: slide.index,
-                    filename: slide.filename.clone(),
-                    path,
-                    detail: format!("파일을 읽을 수 없다: {error}"),
-                });
+                return Err(slide_io_error(
+                    slide.index,
+                    &path,
+                    format!(
+                        "Could not verify the size of Slide {} in the staging folder {}: {error}",
+                        slide.index,
+                        path.display()
+                    ),
+                ));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// 최종 폴더의 모든 **Slide**가 기록된 크기와 `CRC-32`까지 맞는지 확인한다.
 ///
-/// 하나라도 검증 기록이 없거나 파일이 없거나 다르면 `false`다. 이 확인은
+/// 하나라도 검증 기록이 없거나 파일이 없거나 다르면 `Ok(false)`다. 그 밖의
+/// 읽기 오류는 `path`와 `slideIndex`를 담은 `io_error`로 전파한다. 이 확인은
 /// 최종 폴더를 수정하지 않는다.
-pub(crate) fn final_folder_matches(folder: &Path, slides: &[SlideRecord]) -> bool {
-    slides.iter().all(|slide| {
-        slide.is_verified() && file_matches(&folder.join(&slide.filename), slide).unwrap_or(false)
-    })
+pub(crate) fn final_folder_matches(
+    folder: &Path,
+    slides: &[SlideRecord],
+) -> Result<bool, EngineError> {
+    for slide in slides {
+        if !slide.is_verified() {
+            return Ok(false);
+        }
+        let path = folder.join(&slide.filename);
+        match file_matches(&path, slide) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                return Err(slide_io_error(
+                    slide.index,
+                    &path,
+                    format!(
+                        "Could not verify Slide {} in the final folder {}: {error}",
+                        slide.index,
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// 파일 크기와 `CRC-32`를 기록 값과 비교한다.
@@ -309,15 +385,19 @@ fn file_matches(path: &Path, slide: &SlideRecord) -> io::Result<bool> {
         (Some(byte_count), Some(crc32)) => (byte_count, crc32),
         _ => return Ok(false),
     };
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() != expected_bytes {
+        return Ok(false);
+    }
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != expected_bytes {
-        return Ok(false);
-    }
     let mut hasher = crc32fast::Hasher::new();
     let mut buffer = vec![0u8; WRITE_CHUNK_SIZE];
     let mut read_total = 0u64;
@@ -336,7 +416,9 @@ fn file_matches(path: &Path, slide: &SlideRecord) -> io::Result<bool> {
 ///
 /// 순서: 쓰기 -> flush -> sync -> 파일 닫기 -> 이름 바꾸기. 이름 바꾸기가
 /// Windows 공유 위반(오류 5, 32, 33)이면 짧은 간격으로 3초까지 재시도한다.
-/// 어떤 단계가 실패해도 이 함수는 대상을 덮어쓰지 않는다.
+/// `.part`의 이름 바꾸기는 자기 staging 폴더 안의 같은 이름 파일을 대체할 수
+/// 있으며, 그 파일은 검증 기록이 없는 **Slide** 파일이다. staging 폴더 밖의
+/// 대상은 덮어쓰지 않는다.
 pub(crate) fn write_slide(
     staging: &Path,
     index: u32,
@@ -595,4 +677,181 @@ fn rename_once(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
         ));
     }
     fs::rename(source, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// 부모 폴더를 반복해서 지우는 동안에도 staging 폴더 생성이 성공해야 한다.
+    #[test]
+    fn staging_folder_creation_survives_a_parent_removed_in_a_loop() {
+        let root = tempfile::tempdir().expect("create temporary download root");
+        let parent = staging_parent(root.path());
+        let folder = parent.join("job-race");
+        fs::create_dir_all(&parent).expect("create staging parent");
+
+        let removals = Arc::new(AtomicUsize::new(0));
+        let remover = {
+            let parent = parent.clone();
+            let removals = Arc::clone(&removals);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while Instant::now() < deadline {
+                    if fs::remove_dir(&parent).is_ok() {
+                        removals.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        while removals.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+
+        let result = create_staging_folder(&folder);
+        remover.join().expect("remover thread");
+
+        result.expect("부모 폴더를 지우는 경합 중에도 staging 폴더를 만들어야 한다");
+        assert!(folder.is_dir());
+    }
+
+    /// 만들 수 없는 경로는 정해진 재시도 한도 안에 `io_error`로 끝나야 한다.
+    #[test]
+    fn staging_folder_creation_fails_within_the_retry_limit_for_an_uncreatable_path() {
+        let root = tempfile::tempdir().expect("create temporary download root");
+        let blocker = root.path().join("blocker");
+        fs::write(&blocker, b"a file, not a folder").expect("write blocker file");
+        let blocked = blocker.join("staging").join("job-blocked");
+        let started = Instant::now();
+        let error = create_staging_folder(&blocked).expect_err("파일 아래 경로는 만들 수 없다");
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert_eq!(
+            error.path.as_deref(),
+            Some(blocked.to_string_lossy().as_ref())
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "만들 수 없는 경로는 재시도 한도 안에 실패해야 한다: {:?}",
+            started.elapsed()
+        );
+
+        #[cfg(windows)]
+        {
+            // 없는 드라이브의 경로는 `NotFound`가 계속 나므로 재시도가 끝나는지 본다.
+            let Some(letter) =
+                ('G'..='Z').find(|letter| fs::metadata(format!("{letter}:\\")).is_err())
+            else {
+                return;
+            };
+            let missing_drive = PathBuf::from(format!("{letter}:\\hentaipaw-staging-test\\job-1"));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let target = missing_drive.clone();
+            let started = Instant::now();
+            std::thread::spawn(move || {
+                let _ = sender.send(create_staging_folder(&target));
+            });
+            let error = receiver
+                .recv_timeout(Duration::from_secs(6))
+                .expect("재시도는 정해진 한도 안에 멈춰야 한다")
+                .expect_err("없는 드라이브에는 staging 폴더를 만들 수 없다");
+            let elapsed = started.elapsed();
+            assert_eq!(error.code, ErrorCode::IoError);
+            assert_eq!(
+                error.path.as_deref(),
+                Some(missing_drive.to_string_lossy().as_ref())
+            );
+            assert!(
+                elapsed < Duration::from_secs(6),
+                "재시도는 정해진 한도 안에 멈춰야 한다: {elapsed:?}"
+            );
+            assert!(!missing_drive.exists());
+        }
+    }
+
+    /// `NotFound`가 아닌 읽기 오류는 불일치가 아니라 `path`와 `slideIndex`를
+    /// 담은 `io_error`로 전파해야 한다.
+    #[test]
+    fn staged_size_recheck_propagates_read_errors_other_than_not_found() {
+        let root = tempfile::tempdir().expect("create temporary root");
+        let staging = root.path().join("staging");
+        fs::create_dir_all(&staging).expect("create staging folder");
+        let filename = format!("{}.webp", "a".repeat(300));
+        let path = staging.join(&filename);
+        let slides = vec![SlideRecord {
+            index: 2,
+            url: Url::parse("https://cdn.example/2.webp").expect("parse Slide URL"),
+            filename,
+            byte_count: Some(3),
+            crc32: Some(0x1234_5678),
+        }];
+
+        let error = check_staged_sizes(&staging, &slides)
+            .expect_err("NotFound가 아닌 읽기 오류는 불일치가 아니라 오류여야 한다");
+
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert_eq!(error.slide_index, Some(2));
+        assert_eq!(error.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+    }
+
+    /// 크기 재확인의 불일치 `detail`은 모두 영어여야 한다.
+    #[test]
+    fn staged_size_recheck_details_are_english() {
+        let root = tempfile::tempdir().expect("create temporary root");
+        let staging = root.path().join("staging");
+        fs::create_dir_all(&staging).expect("create staging folder");
+
+        let slide = |index: u32, filename: &str, byte_count, crc32| SlideRecord {
+            index,
+            url: Url::parse(&format!("https://cdn.example/{index}.webp")).expect("parse URL"),
+            filename: filename.to_string(),
+            byte_count,
+            crc32,
+        };
+        let is_english = |detail: &str| {
+            !detail
+                .chars()
+                .any(|character| ('가'..='힣').contains(&character))
+        };
+
+        let no_record = check_staged_sizes(&staging, &[slide(1, "001.webp", None, None)])
+            .expect("mismatch result")
+            .expect("missing verification record is a mismatch");
+        assert!(is_english(&no_record.detail), "{}", no_record.detail);
+
+        let missing = check_staged_sizes(
+            &staging,
+            &[slide(2, "002.webp", Some(3), Some(0x1234_5678))],
+        )
+        .expect("mismatch result")
+        .expect("missing file is a mismatch");
+        // OS 오류 원문은 Windows 표시 언어를 따라가므로, 엔진이 쓴 앞부분만 본다.
+        assert!(
+            missing.detail.starts_with("could not read the file:"),
+            "{}",
+            missing.detail
+        );
+
+        fs::write(staging.join("003.webp"), b"abc").expect("write short Slide");
+        let wrong_size = check_staged_sizes(
+            &staging,
+            &[slide(3, "003.webp", Some(10), Some(0x1234_5678))],
+        )
+        .expect("mismatch result")
+        .expect("wrong size is a mismatch");
+        assert!(is_english(&wrong_size.detail), "{}", wrong_size.detail);
+
+        fs::create_dir(staging.join("004.webp")).expect("create folder at Slide path");
+        let not_a_file = check_staged_sizes(
+            &staging,
+            &[slide(4, "004.webp", Some(3), Some(0x1234_5678))],
+        )
+        .expect("mismatch result")
+        .expect("a folder at the Slide path is a mismatch");
+        assert!(is_english(&not_a_file.detail), "{}", not_a_file.detail);
+    }
 }

@@ -1334,12 +1334,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
         let staging_for_check = staging_folder.clone();
         let slides_for_check = slides.clone();
         inner
-            .run_file_op(move || {
-                Ok(staging::check_staged_sizes(
-                    &staging_for_check,
-                    &slides_for_check,
-                ))
-            })
+            .run_file_op(move || staging::check_staged_sizes(&staging_for_check, &slides_for_check))
             .await?
     };
     if let Some(mismatch) = mismatch {
@@ -1547,10 +1542,7 @@ async fn prepare_resumed_download(
             let slides_for_check = stored.slides.clone();
             let matches = inner
                 .run_file_op(move || {
-                    Ok(staging::final_folder_matches(
-                        &folder_for_check,
-                        &slides_for_check,
-                    ))
+                    staging::final_folder_matches(&folder_for_check, &slides_for_check)
                 })
                 .await?;
             if matches {

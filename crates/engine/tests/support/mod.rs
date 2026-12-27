@@ -920,6 +920,26 @@ pub fn open_handle_blocking_rename(path: &Path) -> File {
     }
 }
 
+/// 이 파일 핸들이 열려 있는 동안 다른 열기와 읽기를 막는다.
+///
+/// 공유 모드를 0으로 두어 `File::open`과 `fs::read`가 Windows 공유 위반
+/// (오류 32)으로 실패한다. 파일 속성 조회는 여전히 된다.
+pub fn open_handle_denying_read(path: &Path) -> File {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open exclusive handle for {}: {error}", path.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path).unwrap_or_else(|error| panic!("open {}: {error}", path.display()))
+    }
+}
+
 #[derive(Clone)]
 enum RawBodyMode {
     Stall,
