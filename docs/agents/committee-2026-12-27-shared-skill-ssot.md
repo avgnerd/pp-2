@@ -92,4 +92,4 @@
 
 - `templates/AGENTS.md`: `6,815B` → `2,569B` (−62%)
 - SSOT 단일 출현 검증: `신뢰할 수 없는 외부 입력`(정상 사용)·`권한·보안 경계`(위험 변경) → `references/review-brief.md` 각 1곳, `필요한 방어만 둔다`(구현 기준)·`codebase-memory-mcp cli`(코드 인덱스) → `references/standards.md` 각 1곳, `delete_project` → `references/orchestration.md` 1곳, `이전 지적`(구 용어) → 0건.
-- 참고: 본 저장소(`hentaipaw-downloader`)는 3~5티켓 관찰 기간이 진행 중이므로 `AGENTS.md`의 인라인 구조를 당장 바꾸지 않고 합의 기록만 보존한다.
+- 본 저장소(`hentaipaw-downloader`)에도 2026-12-28에 동일 SSOT 구조(`docs/agents/standards.md`·`review-brief.md`·`orchestration.md` 무수정 복사 + `AGENTS.md` 포인터화)를 반영했다.
