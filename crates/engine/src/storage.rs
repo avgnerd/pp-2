@@ -510,8 +510,7 @@ ALTER TABLE jobs ADD COLUMN metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (
 ALTER TABLE settings ADD COLUMN metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1));
 "#;
 
-/// One persisted Download Job together with the Settings captured when it was
-/// created.
+/// 저장된 Download Job 하나와 만들 때 캡처한 Settings.
 pub(crate) struct LoadedJob {
     pub(crate) job: DownloadJob,
     pub(crate) settings: Settings,
