@@ -101,7 +101,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
   - **오른쪽 텍스트 열 (`flex: 1; min-width: 0`):**
     - **항목 이름:** `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지). 파일 이름은 넣지 않는다.
     - **짧은 설명 (`#settings-metadata-sidecars-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지하고 파일 이름 복사를 허용).
-      - 문구: `완료된 작품 폴더마다 ComicInfo.xml과 info.json을 함께 저장합니다. 만화 리더와 미디어 서버가 제목과 작가 같은 작품 정보를 자동으로 읽을 수 있습니다.`
+      - 문구: `완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`
 
 #### 일반 저장 오류 자리 (`#settings-save-error`)
 
@@ -303,7 +303,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.downloadRoot.browse` | `찾아보기...` | Native folder picker button |
 | *(셸 폴더 선택 창 제목, `src-tauri/src/commands.rs`)* | `저장 폴더 선택` | 네이티브 Windows 폴더 선택 대화상자 제목 |
 | `settings.metadataSidecars.label` | `메타데이터 파일 저장` | **Metadata Sidecar** 체크 상자 `<label>` |
-| `settings.metadataSidecars.help` | `완료된 작품 폴더마다 ComicInfo.xml과 info.json을 함께 저장합니다. 만화 리더와 미디어 서버가 제목과 작가 같은 작품 정보를 자동으로 읽을 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
+| `settings.metadataSidecars.help` | `완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -352,9 +352,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         | +------------------------------------+ +-------------+ |         |
 |         |                                                        |         |
 |         | [v] 메타데이터 파일 저장                               |         |
-|         |     완료된 작품 폴더마다 ComicInfo.xml과 info.json을   |         |
-|         |     함께 저장합니다. 만화 리더와 미디어 서버가 제목과  |         |
-|         |     작가 같은 작품 정보를 자동으로 읽을 수 있습니다.   |         |
+|         |     완료된 작품 폴더마다 제목과 작가 같은 작품 정보를  |         |
+|         |     ComicInfo.xml과 info.json으로 저장합니다.          |         |
+|         |     이 파일을 지원하는 만화 리더나 미디어 서버에서     |         |
+|         |     작품 정보를 볼 수 있습니다.                        |         |
 |         +--------------------------------------------------------+         |
 |         |                                     [ 취소 ]  [ 저장 ] |         |
 |         +--------------------------------------------------------+         |
@@ -378,11 +379,11 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | +==============================+ +-------------+ |  | +------------------------------+ +-------------+ |
 | |! 지정한 저장 폴더에 파일을 쓸 수 없습니다.     |  |                                                  |
 | |  폴더 권한이나 디스크 공간을 확인해 주세요.    |  | [ ] 메타데이터 파일 저장                         |
-| |  문제 경로: [Z:\Archive\HentaiPaw]             |  |     완료된 작품 폴더마다 ComicInfo.xml과         |
-| |  download_root_not_writable · read-only        |  |     info.json을 함께 저장합니다. ...             |
+| |  문제 경로: [Z:\Archive\HentaiPaw]             |  |     완료된 작품 폴더마다 제목과 작가 같은      |
+| |  download_root_not_writable · read-only        |  |     작품 정보를 ComicInfo.xml과 info.json...   |
 |                                                  |  |                                                  |
 | [v] 메타데이터 파일 저장                         |  | |! 설정을 읽거나 저장하지 못했습니다. 앱 데이터  |
-|     완료된 작품 폴더마다 ComicInfo.xml과 ...     |  | |  폴더의 권한이나 디스크 공간을 확인해 주세요.  |
+|     완료된 작품 폴더마다 제목과 작가 같은 ...  |  | |  폴더의 권한이나 디스크 공간을 확인해 주세요.  |
 |                                                  |  | |  문제 경로: [C:\Users\...\state.sqlite]        |
 |                                                  |  | |  storage_error · database is locked            |
 +--------------------------------------------------+  +--------------------------------------------------+
@@ -406,9 +407,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | +------------------------------------+ +-------------+ |
 |                                                        |
 | [ ] 메타데이터 파일 저장                               |
-|     완료된 작품 폴더마다 ComicInfo.xml과 info.json을   |
-|     함께 저장합니다. 만화 리더와 미디어 서버가 제목과  |
-|     작가 같은 작품 정보를 자동으로 읽을 수 있습니다.   |
+|     완료된 작품 폴더마다 제목과 작가 같은 작품 정보를  |
+|     ComicInfo.xml과 info.json으로 저장합니다.          |
+|     이 파일을 지원하는 만화 리더나 미디어 서버에서     |
+|     작품 정보를 볼 수 있습니다.                        |
 +--------------------------------------------------------+
 | 저장하지 않은 변경 사항이 있습니다.                    |
 |                     [ 계속 편집 ]  [ 저장하지 않고 닫기 ] |
@@ -459,7 +461,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 ### 편집, 폴더 선택, 저장
 - [ ] Editing `#settings-download-root-input` to a different non-empty path enables `저장`; reverting to the saved path or clearing to whitespace disables `저장`.
-- [ ] `메타데이터 파일 저장` 체크 상자는 접근 가능한 이름 `메타데이터 파일 저장`과 `aria-describedby` 설명(`완료된 작품 폴더마다 ComicInfo.xml과 info.json을 함께 저장합니다. 만화 리더와 미디어 서버가 제목과 작가 같은 작품 정보를 자동으로 읽을 수 있습니다.`)을 노출한다.
+- [ ] `메타데이터 파일 저장` 체크 상자는 접근 가능한 이름 `메타데이터 파일 저장`과 `aria-describedby` 설명(`완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`)을 노출한다.
 - [ ] `메타데이터 파일 저장`만 바꿨을 때(`Space` 또는 클릭): `저장`이 활성화되고, 다시 원래 값으로 되돌리면(`저장 폴더` 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`가 공백이면 체크 상자를 바꿔도 `저장`은 비활성이다.
 - [ ] `메타데이터 파일 저장` 체크 상자에 초점이 있을 때 `Enter`를 눌러도 체크 상태가 바뀌거나 저장되지 않는다. 반대로 체크 상자만 바꾼 뒤 `#settings-download-root-input`에서 `Enter`를 누르면 변경된 `metadataSidecars`와 함께 저장된다.
 - [ ] Clicking `찾아보기...` invokes `pickDownloadRoot`, sets `#settings-download-root-input` `readOnly` and disables buttons and `#settings-metadata-sidecars-input` while pending, and never calls `updateSettings` automatically.
