@@ -15,10 +15,8 @@ import {
 } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
 
-const completed =
-  "보안 인증이 완료되었습니다. 실패한 작업이 있으면 '재시도'를 눌러 주세요."
-const incomplete =
-  "보안 인증이 완료되지 않았습니다. '보안 인증 필요' 버튼에서 인증 창을 다시 열어 주세요."
+const completed = '보안 인증이 완료되었습니다.'
+const incomplete = '보안 인증이 완료되지 않았습니다. 인증 창을 다시 열어 주세요.'
 const checkFailed =
   '보안 인증 확인 실패: 네트워크 연결 문제나 시간 초과로 보안 인증을 확인하지 못했습니다.'
 const openFailed = '인증 창 열기 실패: 앱 내부 오류로 인증 창을 열지 못했습니다.'

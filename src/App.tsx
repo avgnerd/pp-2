@@ -3,8 +3,10 @@ import type { BackendAdapter, JobStatus } from './backend'
 import { headerButton, primaryButton } from './buttons'
 import { ClearanceBadge } from './ClearanceBadge'
 import { DropOverlay } from './DropOverlay'
+import { HoldBanner } from './HoldBanner'
 import { JobRow } from './JobRow'
-import { isActive, isCancellable } from './job'
+import { isActive, isCancellable, visibleHold } from './job'
+import { bar, column } from './layout'
 import { SettingsDialog } from './SettingsDialog'
 import { SubmitForm } from './SubmitForm'
 import { text } from './text'
@@ -18,7 +20,13 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const ready = downloader.phase === 'ready'
   const [inSettings, setInSettings] = useState(false)
   const intake = useIntake(downloader, inSettings)
-  const clearance = useClearance(backend, { connected: ready, tell: downloader.tell })
+  const hold = ready ? visibleHold(downloader) : null
+  const clearance = useClearance(backend, {
+    connected: ready,
+    required: downloader.hold?.kind === 'clearanceRequired',
+    held: hold?.kind === 'clearanceRequired',
+    tell: downloader.tell,
+  })
   const dragged = useWindowDrop({
     accepting: ready && !intake.pending && !inSettings,
     ownField: '#article-url-input',
@@ -88,12 +96,20 @@ export function App({ backend }: { backend: BackendAdapter }) {
         <main className="flex min-h-0 flex-1 flex-col">
           <section
             aria-label={text['input.sectionAriaLabel']}
-            className={bar}
+            className={`${bar} border-divider`}
           >
             <div className={`${column} px-4 py-3`}>
               <SubmitForm disabled={!ready} covered={inSettings} intake={intake} />
             </div>
           </section>
+          {hold && (
+            <HoldBanner
+              key={hold.kind}
+              hold={hold}
+              clearance={clearance}
+              onFocusLost={() => queue.current?.focus()}
+            />
+          )}
           <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
             <div
               ref={queue}
@@ -108,6 +124,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
                 {populated ? (
                   <Queue
                     downloader={downloader}
+                    held={hold !== null}
                     covered={inSettings}
                     popoverOpen={clearance.popover !== 'closed'}
                   />
@@ -145,21 +162,15 @@ export function App({ backend }: { backend: BackendAdapter }) {
   )
 }
 
-/**
- * 1120px of content plus padding: keeps titles and badges close enough to scan
- * on very wide windows.
- */
-const column = 'mx-auto w-full max-w-[1152px]'
-
-/** The bars reserve the list's scrollbar space too, so that all edges line up. */
-const bar = 'shrink-0 overflow-hidden border-b border-divider [scrollbar-gutter:stable]'
-
 function Queue({
   downloader,
+  held,
   covered,
   popoverOpen,
 }: {
   downloader: Downloader
+  /** 대기열이 보류되어 작업들이 기다린다. */
+  held: boolean
   covered: boolean
   popoverOpen: boolean
 }) {
@@ -178,7 +189,7 @@ function Queue({
   const failed = count('failed')
   const cancelled = count('cancelled')
   const summary = [
-    active > 0 && text['queue.summaryActive'](active),
+    active > 0 && text[held ? 'queue.summaryHeld' : 'queue.summaryActive'](active),
     paused > 0 && text['queue.summaryPaused'](paused),
     completed > 0 && text['queue.summaryCompleted'](completed),
     failed > 0 && text['queue.summaryFailed'](failed),
@@ -203,6 +214,7 @@ function Queue({
           <JobRow
             key={job.id}
             job={job}
+            held={held && isActive(job.status)}
             downloader={downloader}
             confirming={job.id === confirmingId}
             onConfirming={(confirming) =>

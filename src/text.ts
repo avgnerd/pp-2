@@ -32,21 +32,40 @@ export const text = {
   'clearance.body.idle':
     '아직 사이트에서 보안 인증을 요청하지 않았습니다. 필요하면 인증 창을 미리 열어 사이트 접속을 확인할 수 있습니다.',
   'clearance.body.required':
-    "사이트에서 보안 인증을 요청해 다운로드 작업이 중단되었습니다. 인증 창에서 인증을 마친 뒤 실패한 작업의 '재시도'를 눌러 주세요.",
+    '사이트에서 보안 인증을 요청했습니다. 인증 창에서 인증을 마쳐 주세요. 완료되면 보류된 다운로드 작업이 자동으로 이어집니다.',
   'clearance.body.verifying': '열린 인증 창에서 보안 인증을 마쳐 주세요. 그다음 앱이 결과를 확인합니다.',
   'clearance.body.verifyingHint':
     '인증 요청으로 열린 창은 통과하면 자동으로 닫힙니다. 직접 연 창은 인증을 마친 뒤 닫아 주세요.',
   'clearance.body.checking':
     '사이트에 정상적으로 접속할 수 있는지 확인하는 중입니다. 네트워크 상태에 따라 시간이 조금 걸릴 수 있습니다.',
   'clearance.body.ready':
-    "이제 사이트에 접속할 수 있습니다. 실패한 작업이 있으면 '재시도'를 눌러 주세요.",
+    '이제 사이트에 접속할 수 있습니다. 보류된 다운로드 작업이 있으면 자동으로 이어집니다.',
   'clearance.body.failedNext':
-    "인증 창을 다시 열어 보안 인증을 마친 뒤 실패한 작업의 '재시도'를 눌러 주세요.",
+    '인증 창을 다시 열어 보안 인증을 마쳐 주세요. 완료되면 보류된 다운로드 작업이 자동으로 이어집니다.',
   'clearance.action.open': '인증 창 열기',
   'clearance.action.focus': '인증 창 앞으로 가져오기',
   'clearance.action.reopen': '인증 창 다시 열기',
   'clearance.action.opening': '창 여는 중...',
   'clearance.action.checking': '확인 중...',
+
+  'hold.clearance.title': '보안 인증 필요',
+  'hold.clearance.body':
+    '사이트에서 보안 인증을 요청해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.',
+  'hold.clearanceVerifying.title': '보안 인증 진행 중',
+  'hold.clearanceVerifying.body':
+    '열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 다운로드가 자동으로 이어집니다.',
+  'hold.clearanceChecking.title': '보안 인증 확인 중',
+  'hold.clearanceChecking.body':
+    '보안 인증 결과를 확인하는 중입니다. 통과하면 다운로드가 자동으로 이어집니다.',
+  'hold.clearanceFailed.title': '보안 인증 실패',
+  'hold.clearanceFailed.body':
+    "보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요. 원인은 오른쪽 위 '보안 인증 실패'에서 확인할 수 있습니다.",
+  'hold.clearanceRejected.title': '보안 인증 다시 필요',
+  'hold.clearanceRejected.body':
+    '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.',
+  'hold.network.title': '서버에 연결할 수 없음',
+  'hold.network.body':
+    '서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.',
 
   'settings.title': '설정',
   'settings.closeAria': '닫기',
@@ -130,6 +149,7 @@ export const text = {
 
   'queue.heading': '다운로드 작업',
   'queue.summaryActive': (count: number) => `진행 중 ${count}건`,
+  'queue.summaryHeld': (count: number) => `보류 중 ${count}건`,
   'queue.summaryPaused': (count: number) => `일시정지 ${count}건`,
   'queue.summaryCompleted': (count: number) => `완료 ${count}건`,
   'queue.summaryFailed': (count: number) => `실패 ${count}건`,
@@ -139,6 +159,7 @@ export const text = {
   'status.queued': '대기 중',
   'status.resolving': '확인 중',
   'status.downloading': '다운로드 중',
+  'status.held': '보류 중',
   'status.paused': '일시정지',
   'status.completed': '완료',
   'status.failed': '실패',
@@ -167,6 +188,11 @@ export const text = {
     `이미지 ${total}장 중 ${completed}장 완료, ${percent}%`,
   'progress.ariaUnknown': (completed: number) =>
     `이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
+  'progress.held': '보류 중',
+  'progress.ariaHeldKnown': (completed: number, total: number, percent: number) =>
+    `보류 중, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%`,
+  'progress.ariaHeldUnknown': (completed: number) =>
+    `보류 중, 이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
   'progress.paused': '일시정지됨',
   'progress.ariaPausedKnown': (completed: number, total: number, percent: number) =>
     `일시정지됨, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%`,
@@ -218,12 +244,18 @@ export const text = {
     `작업 제어 실패: ${title}. ${message}`,
   'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
-  'sr.clearanceReady':
-    "보안 인증이 완료되었습니다. 실패한 작업이 있으면 '재시도'를 눌러 주세요.",
+  'sr.clearanceReady': '보안 인증이 완료되었습니다.',
   'sr.clearanceFailed': (message: string) => `보안 인증 확인 실패: ${message}`,
-  'sr.clearanceIncomplete':
-    "보안 인증이 완료되지 않았습니다. '보안 인증 필요' 버튼에서 인증 창을 다시 열어 주세요.",
+  'sr.clearanceIncomplete': '보안 인증이 완료되지 않았습니다. 인증 창을 다시 열어 주세요.',
   'sr.clearanceOpenFailed': (message: string) => `인증 창 열기 실패: ${message}`,
+  'sr.holdClearance':
+    '보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.',
+  'sr.holdClearanceRejected':
+    '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청해 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.',
+  'sr.holdNetworkBlocked':
+    '서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.',
+  'sr.holdClearanceCleared': '보안 인증이 완료되어 다운로드를 이어갑니다.',
+  'sr.holdNetworkCleared': '서버에 다시 연결되어 다운로드를 이어갑니다.',
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',

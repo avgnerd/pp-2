@@ -11,6 +11,7 @@ import { type ControlSink, useJobControl } from './useJobControl'
  */
 export function JobRow({
   job,
+  held,
   downloader,
   confirming,
   onConfirming,
@@ -18,6 +19,8 @@ export function JobRow({
   popoverOpen,
 }: {
   job: DownloadJob
+  /** 대기열이 보류되어 기다린다. */
+  held: boolean
   downloader: ControlSink
   /** 이 작업을 취소해도 되는지 묻는 중이다. */
   confirming: boolean
@@ -33,6 +36,7 @@ export function JobRow({
     covered,
     onSettled: () => onConfirming(false),
   })
+  const stalled = held && job.status !== 'queued'
   const siteTitle = metadata?.title.trim() ? metadata.title : null
 
   return (
@@ -55,9 +59,9 @@ export function JobRow({
             {title}
           </p>
           <span
-            className={`pill mt-0.5 shrink-0 rounded-sm px-2 text-badge whitespace-nowrap ${badgeColors[job.status]}`}
+            className={`pill mt-0.5 shrink-0 rounded-sm px-2 text-badge whitespace-nowrap ${badgeColors[stalled ? 'queued' : job.status]}`}
           >
-            {statusText[job.status]}
+            {stalled ? text['status.held'] : statusText[job.status]}
           </span>
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-meta text-secondary">
@@ -65,7 +69,7 @@ export function JobRow({
             {metadata ? (
               <MetadataLine metadata={metadata} articleId={job.articleId} />
             ) : (
-              <PendingMetadata job={job} />
+              <PendingMetadata job={job} held={held} />
             )}
           </div>
           <JobActions
@@ -83,7 +87,7 @@ export function JobRow({
           />
         </div>
         <div className="mt-2 text-meta">
-          <Outcome job={job} />
+          <Outcome job={job} held={held} />
         </div>
         {confirming && (
           <CancelConfirm
@@ -110,11 +114,13 @@ const badgeColors: Record<JobStatus, string> = {
 }
 
 /** Stands in for the metadata line until the Article page has been read. */
-function PendingMetadata({ job }: { job: DownloadJob }) {
+function PendingMetadata({ job, held }: { job: DownloadJob; held: boolean }) {
   switch (job.status) {
     case 'queued':
-      return <p className="text-muted">{text['row.queuedMeta']}</p>
     case 'resolving':
+      if (held || job.status === 'queued') {
+        return <p className="text-muted">{text['row.queuedMeta']}</p>
+      }
       return <p>{text['row.resolvingMeta']}</p>
     case 'paused':
     case 'failed':
@@ -200,7 +206,7 @@ function LanguagePill({ language }: { language: Language }) {
   )
 }
 
-function Outcome({ job }: { job: DownloadJob }) {
+function Outcome({ job, held }: { job: DownloadJob; held: boolean }) {
   if (job.status === 'completed') {
     return (
       <div className="flex items-start gap-3 text-secondary">
@@ -217,7 +223,7 @@ function Outcome({ job }: { job: DownloadJob }) {
   if (job.status === 'cancelled') {
     return <p className="text-muted">{text['cancelled.note']}</p>
   }
-  return <Progress job={job} />
+  return <Progress job={job} held={held} />
 }
 
 function SavedLocation({ folder, onCallout }: { folder: string; onCallout?: boolean }) {
@@ -235,39 +241,57 @@ function SavedLocation({ folder, onCallout }: { folder: string; onCallout?: bool
   )
 }
 
-function Progress({ job }: { job: DownloadJob }) {
+/** 진행률이 멈춰 있을 때의 문구와 모양. */
+const stops = {
+  held: {
+    bar: 'held',
+    early: 'progress.held',
+    known: 'progress.ariaHeldKnown',
+    unknown: 'progress.ariaHeldUnknown',
+  },
+  paused: {
+    bar: 'paused',
+    early: 'progress.paused',
+    known: 'progress.ariaPausedKnown',
+    unknown: 'progress.ariaPausedUnknown',
+  },
+} as const
+
+function Progress({ job, held }: { job: DownloadJob; held: boolean }) {
   const known = knownProgress(job)
   const saved = job.progress.completed
-  const paused = job.status === 'paused'
-  const pausedEarly = paused && !known && saved === 0
+  const stop = held ? stops.held : job.status === 'paused' ? stops.paused : null
   // 재개하거나 재시도한 작업은 차례를 기다리는 동안에도 받아 둔 만큼을 보여 준다.
   const waitingEmpty = job.status === 'queued' && !(known && saved > 0)
   let readout: string
   let spoken: string
   /** `null` while there is nothing to measure against. */
   let measured: { completed: number; total: number; percent: number } | null
+  let muted = false
 
   if (waitingEmpty) {
     readout = spoken = text['progress.queued']
     measured = { completed: 0, total: known?.total ?? 100, percent: 0 }
+    muted = true
+  } else if (stop && (job.status === 'resolving' || (!known && saved === 0))) {
+    readout = spoken = text[stop.early]
+    measured = job.status === 'resolving' ? null : { completed: 0, total: 100, percent: 0 }
+    muted = true
   } else if (job.status === 'resolving') {
     readout = text['progress.resolving']
     spoken = text['progress.ariaResolving']
     measured = null
   } else if (known) {
     readout = text['progress.knownCount'](known.completed, known.total, known.percent)
-    spoken = text[paused ? 'progress.ariaPausedKnown' : 'progress.ariaKnown'](
+    spoken = text[stop ? stop.known : 'progress.ariaKnown'](
       known.completed,
       known.total,
       known.percent,
     )
     measured = known
-  } else if (pausedEarly) {
-    readout = spoken = text['progress.paused']
-    measured = { completed: 0, total: 100, percent: 0 }
   } else {
     readout = saved > 0 ? text['progress.unknownCount'](saved) : text['progress.starting']
-    spoken = text[paused ? 'progress.ariaPausedUnknown' : 'progress.ariaUnknown'](saved)
+    spoken = text[stop ? stop.unknown : 'progress.ariaUnknown'](saved)
     measured = null
   }
 
@@ -282,17 +306,17 @@ function Progress({ job }: { job: DownloadJob }) {
           'aria-valuemax': measured.total,
           'aria-valuenow': measured.completed,
         })}
-        className={`progress min-w-[160px] flex-1 ${paused ? 'paused' : ''}`}
+        className={`progress min-w-[160px] flex-1 ${stop?.bar ?? ''}`}
       >
         {measured ? (
           <div style={{ width: `${measured.percent}%` }} />
         ) : (
-          <div className={paused ? 'striped' : 'indeterminate'} />
+          <div className={stop ? 'striped' : 'indeterminate'} />
         )}
       </div>
       <span
         className={`min-w-[164px] text-right whitespace-nowrap ${
-          waitingEmpty || pausedEarly ? 'text-muted' : 'text-secondary'
+          muted ? 'text-muted' : 'text-secondary'
         }`}
       >
         {readout}

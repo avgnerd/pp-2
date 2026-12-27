@@ -14,6 +14,7 @@ import type {
   EngineError,
   ErrorCode,
   Language,
+  QueueHold,
 } from '../backend'
 import '../styles.css'
 import { MemoryBackend, metadata } from '../test/memoryBackend'
@@ -328,19 +329,58 @@ const scenarios: Record<string, () => MemoryBackend> = {
     })
     return backend
   },
+  // 대기열 보류. 배너마다 하나씩 둔다.
+  'hold-clearance': () => held(needsClearance, 'required'),
+  'hold-verifying': () => held(needsClearance, 'verifying'),
+  'hold-checking': () => held(needsClearance, 'checking'),
+  'hold-failed': () => held(needsClearance, 'failed'),
+  'hold-rejected': () => held({ kind: 'clearanceRequired', rejected: true }, 'required'),
+  'hold-network': () => held({ kind: 'networkBlocked' }),
+  'hold-refused'() {
+    const backend = held(needsClearance, 'required')
+    backend.failNext('openClearanceWindow', {
+      code: 'clearance_unavailable',
+      message: 'clearance window is unavailable',
+    })
+    whenShown('#queue-hold-banner button', (action) => flushSync(() => action.click()))
+    return backend
+  },
+  /** 인증 창을 열면 몇 초 뒤 통과하고 보류가 풀린다. */
+  'hold-live'() {
+    const backend = held(needsClearance, 'required')
+    passSoon(backend)
+    return backend
+  },
   /** 인증 창을 열면 몇 초 뒤 통과한다. */
   'clearance-live'() {
     const backend = filled(everyState)
     backend.setClearance('required')
-    let requests = 0
-    setInterval(() => {
-      if (backend.clearanceWindowRequests === requests) return
-      requests = backend.clearanceWindowRequests
-      setTimeout(() => backend.setClearance('checking'), 2_000)
-      setTimeout(() => backend.setClearance('ready'), 4_000)
-    }, 200)
+    passSoon(backend)
     return backend
   },
+}
+
+const needsClearance: QueueHold = { kind: 'clearanceRequired', rejected: false }
+
+function held(hold: QueueHold, state?: ClearanceState): MemoryBackend {
+  const backend = filled(everyState)
+  backend.setQueueHold(hold)
+  if (state) backend.setClearance(state)
+  return backend
+}
+
+/** 인증 창을 열 때마다 몇 초 뒤 통과시킨다. */
+function passSoon(backend: MemoryBackend) {
+  let requests = 0
+  setInterval(() => {
+    if (backend.clearanceWindowRequests === requests) return
+    requests = backend.clearanceWindowRequests
+    setTimeout(() => backend.setClearance('checking'), 2_000)
+    setTimeout(() => {
+      backend.setClearance('ready')
+      if (backend.snapshot().hold) backend.setQueueHold(null)
+    }, 4_000)
+  }, 200)
 }
 
 /** 일시정지한 작업의 버튼을 차례로 누른다. */

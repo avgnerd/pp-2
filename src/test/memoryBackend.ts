@@ -8,6 +8,7 @@ import {
   type EngineSnapshot,
   type JobCommand,
   type JobStatus,
+  type QueueHold,
   type Settings,
   type SubmissionResult,
   defaultOutputTemplate,
@@ -53,6 +54,7 @@ export class MemoryBackend implements BackendAdapter {
 
   #revision = 0
   #jobs: DownloadJob[] = []
+  #queueHold: QueueHold | null = null
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
   #holds = new Map<Command, Promise<void>>()
@@ -69,7 +71,11 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   snapshot(): EngineSnapshot {
-    return structuredClone({ revision: this.#revision, jobs: this.#jobs })
+    return structuredClone({
+      revision: this.#revision,
+      jobs: this.#jobs,
+      hold: this.#queueHold,
+    })
   }
 
   async listJobs(): Promise<EngineSnapshot> {
@@ -215,6 +221,12 @@ export class MemoryBackend implements BackendAdapter {
     if (!before) throw new Error(`There is no ${id}`)
     this.#jobs = this.#jobs.map((job) => (job === before ? change(job, fields) : job))
     this.#startWaitingJobs()
+    this.#publish()
+  }
+
+  /** 대기열 보류를 걸거나 `null`로 푼다. 엔진처럼 작업의 상태는 그대로 둔다. */
+  setQueueHold(hold: QueueHold | null): void {
+    this.#queueHold = hold
     this.#publish()
   }
 

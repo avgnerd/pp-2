@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useReducer } from 'react'
-import { announceChanges, commandOutcome, type ProgressLog } from './announcements'
+import { announceChanges, commandOutcome, holdNews, type ProgressLog } from './announcements'
 import type {
   BackendAdapter,
   DownloadJob,
   EngineSnapshot,
   JobCommand,
+  QueueHold,
   SubmissionResult,
 } from './backend'
 import { describe } from './failure'
+import { visibleHold } from './job'
 import { summarize } from './submission'
 
-/** How long progress stays silent after an answer to something the user did. */
+/** 사용자가 한 일의 결과나 보류 소식을 읽은 뒤 진행률을 읽지 않는 시간. */
 const QUIET_WINDOW = 3_000
 
 type Phase = 'booting' | 'unreachable' | 'reconnecting' | 'ready'
@@ -27,14 +29,15 @@ interface State {
   unspoken: string[]
   /**
    * 대화상자가 닫히면 알릴 작업 소식. 열려 있지 않으면 `null`이다. `answered`는
-   * 그중에 사용자가 보낸 명령의 결과가 있는지를 뜻한다.
+   * 그중에 사용자가 보낸 명령의 결과가 있는지를, `hold`는 대화상자를 열 때 보이던
+   * 보류를 뜻한다.
    */
-  deferred: { messages: string[]; answered: boolean } | null
+  deferred: { messages: string[]; answered: boolean; hold: QueueHold | null } | null
   progressLog: ProgressLog
   /** 다시 시작하라고 했지만 아직 `failed`로만 보인 작업. 중간 스냅샷은 빠질 수 있다. */
   restarting: ReadonlySet<string>
-  /** When the user was last told what came of their own action. */
-  userAnnouncementAt: number
+  /** `QUIET_WINDOW`를 재기 시작한 때. */
+  quietSince: number
   announcement: Announcement
 }
 
@@ -68,13 +71,13 @@ type Action =
 const initialState: State = {
   phase: 'booting',
   failureDetail: null,
-  snapshot: { revision: -1, jobs: [] },
+  snapshot: { revision: -1, jobs: [], hold: null },
   additionCount: 0,
   unspoken: [],
   deferred: null,
   progressLog: new Map(),
   restarting: new Set(),
-  userAnnouncementAt: -Infinity,
+  quietSince: -Infinity,
   announcement: { id: 0, text: '' },
 }
 
@@ -114,14 +117,25 @@ function reduce(state: State, action: Action): State {
     case 'told_about_job':
       return tellAboutJob(state, action.message, action.now)
     case 'pause_job_news':
-      return { ...state, deferred: state.deferred ?? { messages: [], answered: false } }
-    case 'resume_job_news':
       return {
         ...state,
-        unspoken: [...state.unspoken, ...(state.deferred?.messages ?? [])],
-        deferred: null,
-        userAnnouncementAt: state.deferred?.answered ? action.now : state.userAnnouncementAt,
+        deferred: state.deferred ?? {
+          messages: [],
+          answered: false,
+          hold: visibleHold(state.snapshot),
+        },
       }
+    case 'resume_job_news': {
+      if (!state.deferred) return state
+      const { messages, answered, hold } = state.deferred
+      const news = holdNews(hold, state.snapshot)
+      return {
+        ...state,
+        unspoken: [...state.unspoken, ...(news ? [news] : []), ...messages],
+        deferred: null,
+        quietSince: answered || news ? action.now : state.quietSince,
+      }
+    }
     case 'speak':
       return {
         ...state,
@@ -133,26 +147,29 @@ function reduce(state: State, action: Action): State {
 
 /** Queues the answer to something the user did, and keeps progress off it. */
 function tellUser(state: State, message: string, now: number): State {
-  return { ...state, unspoken: [...state.unspoken, message], userAnnouncementAt: now }
+  return { ...state, unspoken: [...state.unspoken, message], quietSince: now }
 }
 
 /** `tellUser`와 같지만, 대화상자가 열려 있으면 다른 작업 소식과 함께 미룬다. */
 function tellAboutJob(state: State, message: string, now: number): State {
   if (!state.deferred) return tellUser(state, message, now)
   const messages = [...state.deferred.messages, message]
-  return { ...state, deferred: { messages, answered: true } }
+  return { ...state, deferred: { ...state.deferred, messages, answered: true } }
 }
 
 function receive(state: State, incoming: EngineSnapshot, now: number): State {
   const snapshot = newer(state.snapshot, incoming)
   // What happened before the list was first shown is not news.
   if (snapshot === state.snapshot || state.phase !== 'ready') return { ...state, snapshot }
+  // 대화상자가 열려 있으면 닫을 때 한꺼번에 비교한다.
+  const news = state.deferred ? null : holdNews(visibleHold(state.snapshot), snapshot)
+  const quietSince = news ? now : state.quietSince
   const { messages, log } = announceChanges(
     state.snapshot.jobs,
     snapshot.jobs,
     state.progressLog,
     now,
-    state.deferred !== null || now - state.userAnnouncementAt < QUIET_WINDOW,
+    state.deferred !== null || now - quietSince < QUIET_WINDOW,
   )
   return {
     ...state,
@@ -164,7 +181,8 @@ function receive(state: State, incoming: EngineSnapshot, now: number): State {
             messages: [...state.deferred.messages, ...messages],
           },
         }
-      : { unspoken: [...state.unspoken, ...messages] }),
+      : { unspoken: [...state.unspoken, ...(news ? [news] : []), ...messages] }),
+    quietSince,
     progressLog: log,
     restarting: new Set(
       snapshot.jobs
@@ -184,6 +202,7 @@ export interface Downloader {
   failureDetail: string | null
   /** Submission order, oldest first. */
   jobs: DownloadJob[]
+  hold: QueueHold | null
   additionCount: number
   announcement: Announcement
   reconnect(): void
@@ -285,6 +304,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     phase: state.phase,
     failureDetail: state.failureDetail,
     jobs: state.snapshot.jobs,
+    hold: state.snapshot.hold,
     additionCount: state.additionCount,
     announcement: state.announcement,
     reconnect,
