@@ -31,6 +31,8 @@ const longJapanese =
 const longChinese =
   '[示例社团 (示例作者)] 用于确认很长的占位标题在超过两行时能够在字符之间自然换行并以省略号显示其余部分的中文示例句子，为了在较宽的窗口中也能超过两行，这里继续补充一些文字作为示例标题内容，直到长度足够为止'
 
+const paused = 'Paused Sketchbook'
+
 /** Every row state, oldest first. The engine never runs this many at once. */
 const everyState: Partial<DownloadJob>[] = [
   {
@@ -66,6 +68,29 @@ const everyState: Partial<DownloadJob>[] = [
     progress: { completed: 1200, total: 1200 },
     outputFolder:
       'D:\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\또 하나의 긴 하위 폴더 이름\\984103',
+  },
+  { status: 'cancelled' },
+  {
+    status: 'cancelled',
+    metadata: metadata({ title: 'Cancelled Sketchbook' }),
+    progress: { completed: 9, total: 30 },
+  },
+  {
+    status: 'failed',
+    metadata: metadata({ title: 'Revised Sketchbook', language: ja }),
+    progress: { completed: 12, total: 45 },
+    error: { code: 'article_changed', message: 'the Slide Sequence has changed' },
+  },
+  { status: 'paused' },
+  {
+    status: 'paused',
+    metadata: metadata({ title: 'Paused Without A Total' }),
+    progress: { completed: 7, total: null },
+  },
+  {
+    status: 'paused',
+    metadata: metadata({ title: paused, artists: names('Artist A', 'Artist B', 'C', 'D', 'E') }),
+    progress: { completed: 12, total: 45 },
   },
   {
     status: 'downloading',
@@ -120,6 +145,29 @@ const scenarios: Record<string, () => MemoryBackend> = {
       Array.from({ length: 50 }, (_, index) => everyState[index % everyState.length]!),
     )
     setInterval(() => advance(backend), 200)
+    return backend
+  },
+  // 작업별 제어. 명령마다 결과는 `live`와 `rows`에서 직접 눌러 볼 수 있다.
+  'control-pending'() {
+    const backend = controlling('재개')
+    backend.hold('controlJob')
+    return backend
+  },
+  'control-confirm': () => controlling('취소'),
+  'control-confirm-pending'() {
+    const backend = controlling('취소', '이미지 지우고 취소')
+    backend.hold('controlJob')
+    // 응답보다 먼저 온 이벤트도 붙잡아, 확인 막대가 닫히지 않게 한다.
+    backend.holdEvents()
+    return backend
+  },
+  'control-error'() {
+    const backend = controlling('재개')
+    backend.failNext('controlJob', {
+      code: 'storage_error',
+      message: 'database is locked',
+      path: 'C:\\Users\\sample\\AppData\\Local\\hentaipaw-downloader\\state.sqlite',
+    })
     return backend
   },
   // One state per summary sentence, reached by dropping a text on the window.
@@ -295,6 +343,18 @@ const scenarios: Record<string, () => MemoryBackend> = {
   },
 }
 
+/** 일시정지한 작업의 버튼을 차례로 누른다. */
+function controlling(...labels: string[]): MemoryBackend {
+  whenReady(() => {
+    for (const label of labels) {
+      const name = `${label}: ${paused}`
+      const button = document.querySelector<HTMLElement>(`[aria-label="${name}"]`)
+      flushSync(() => button?.click())
+    }
+  })
+  return filled(everyState)
+}
+
 const longFolder =
   '\\\\NAS-01\\Media\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\a-very-long-folder-name-without-any-spaces-to-break-at\\또 하나의 긴 하위 폴더 이름\\HentaiPaw'
 
@@ -405,7 +465,7 @@ function step(backend: MemoryBackend, job: DownloadJob) {
     backend.updateJob(job.id, {
       status: 'downloading',
       metadata: metadata({ title: `Placeholder Title ${job.articleId}` }),
-      progress: { completed: 0, total },
+      progress: { completed: job.progress.completed, total },
     })
   } else {
     backend.updateJob(job.id, {

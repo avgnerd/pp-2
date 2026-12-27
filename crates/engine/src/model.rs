@@ -14,13 +14,17 @@ pub enum JobStatus {
     Queued,
     Resolving,
     Downloading,
+    /// 사용자가 일시정지한 **Download Job**. 끝나지 않았고 스스로 시작하지 않는다.
+    Paused,
     Completed,
     Failed,
+    /// 사용자가 취소한 **Download Job**. 끝난 작업이다.
+    Cancelled,
 }
 
 impl JobStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 

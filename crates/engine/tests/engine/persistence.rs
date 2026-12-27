@@ -469,8 +469,8 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
     );
     assert_eq!(
         request_count(&harness, &viewer_path),
-        1,
-        "저장된 Slide Sequence가 있으면 viewer 문서를 다시 요청하지 않는다"
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
     );
     assert!(
         !final_folder.exists(),
@@ -513,8 +513,8 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
     );
     assert_eq!(
         request_count(&harness, &viewer_path),
-        1,
-        "복구는 저장된 Slide Sequence를 쓰므로 viewer 문서를 다시 요청하지 않는다"
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
     );
     assert_eq!(
         request_count(&harness, &slide_paths[0]),

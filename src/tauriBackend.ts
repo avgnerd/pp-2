@@ -12,6 +12,7 @@ import type {
 export const tauriBackend: BackendAdapter = {
   listJobs: () => invoke<EngineSnapshot>('list_jobs'),
   submitText: (input) => invoke<SubmissionResult>('submit_text', { input }),
+  controlJob: (command, jobId) => invoke<EngineSnapshot>(command, { jobId }),
   onJobsChanged: (listener) =>
     listen<EngineSnapshot>('jobs-changed', (event) => listener(event.payload)),
   getSettings: () => invoke<Settings>('get_settings'),

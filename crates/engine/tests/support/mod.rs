@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,15 @@ pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
 pub const VALID_PNG: &[u8] = include_bytes!("../fixtures/images/slide.png");
 pub const VALID_GIF: &[u8] = include_bytes!("../fixtures/images/slide.gif");
 pub const VALID_AVIF: &[u8] = include_bytes!("../fixtures/images/slide.avif");
+
+/// 기존 시험 서버가 `5xx`와 시간 초과를 돌려줄 때 자동 재시도가 빨리 끝나게
+/// 대기 시간만 줄인 정책이다. 연결 재시도와 읽기 제한은 기본값을 그대로 쓴다.
+pub fn fast_response_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        response_retry_initial_delay: Duration::from_millis(2),
+        ..RetryPolicy::default()
+    }
+}
 
 pub fn escape_html(value: &str) -> String {
     value
@@ -170,6 +179,29 @@ pub fn viewer_html_for(article_id: u64, slide_urls: &[String]) -> String {
     viewer_html_with_payload(&viewer_payload(article_id, slide_urls))
 }
 
+/// 작품 문서와 viewer를 게시하고 Slide 응답을 모두 준비한 뒤, 만든 Slide 경로를
+/// `article.slide_urls` 순서대로 돌려준다.
+pub fn publish_article(site: &TestSite, article_id: u64, slide_count: u32) -> Vec<String> {
+    let mut article = TestArticle::new(article_id);
+    let mut paths = Vec::new();
+    for number in 1..=slide_count {
+        let path = format!("/cdn/{article_id}/{number}.webp");
+        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        article.slide_urls.push(site.url(&path));
+        paths.push(path);
+    }
+    site.publish(&article);
+    paths
+}
+
+pub fn article_url(site: &TestSite, article_id: u64) -> String {
+    site.url(&format!("/articles/{article_id}"))
+}
+
+pub fn viewer_path(article_id: u64) -> String {
+    format!("/viewer?articleId={article_id}&page=1")
+}
+
 #[derive(Clone)]
 pub struct TestResponse {
     pub status: u16,
@@ -250,6 +282,7 @@ impl RecordedRequest {
 
 struct SiteState {
     routes: Mutex<HashMap<String, TestResponse>>,
+    sequences: Mutex<HashMap<String, VecDeque<TestResponse>>>,
     requests: Mutex<Vec<RecordedRequest>>,
     path_challenges: Mutex<HashMap<String, usize>>,
     gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
@@ -280,6 +313,7 @@ impl TestSite {
     pub async fn start() -> Self {
         let state = Arc::new(SiteState {
             routes: Mutex::new(HashMap::new()),
+            sequences: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
             path_challenges: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
@@ -326,6 +360,16 @@ impl TestSite {
             path.push_str(query);
         }
         self.serve(&path, response);
+    }
+
+    /// 그 경로의 다음 요청부터 `responses`를 순서대로 돌려주고, 다 쓰면
+    /// `serve`로 등록한 응답으로 돌아간다.
+    pub fn serve_sequence(&self, path: &str, responses: Vec<TestResponse>) {
+        self.state
+            .sequences
+            .lock()
+            .expect("sequences lock")
+            .insert(path.to_string(), VecDeque::from(responses));
     }
 
     pub fn serve_html(&self, path: &str, html: impl Into<String>) {
@@ -448,13 +492,22 @@ async fn handle_request(
         return build_response(TestResponse::challenge());
     }
 
-    let response = state
-        .routes
+    let sequenced = state
+        .sequences
         .lock()
-        .expect("routes lock")
-        .get(&path)
-        .cloned()
-        .unwrap_or_else(|| TestResponse::status(404));
+        .expect("sequences lock")
+        .get_mut(&path)
+        .and_then(VecDeque::pop_front);
+    let response = match sequenced {
+        Some(response) => response,
+        None => state
+            .routes
+            .lock()
+            .expect("routes lock")
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| TestResponse::status(404)),
+    };
     build_response(response)
 }
 
@@ -527,8 +580,10 @@ impl EngineHarness {
 
     pub async fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
         let transport = Arc::new(
-            ReqwestSiteTransport::new(
+            ReqwestSiteTransport::with_policy(
                 SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
+                Duration::from_secs(30),
+                fast_response_retry_policy(),
             )
             .expect("build reqwest transport"),
         );
@@ -550,12 +605,20 @@ impl EngineHarness {
         outcome: ClearanceOutcome,
         read_timeout: Duration,
     ) -> Self {
+        Self::start_with_policy(outcome, read_timeout, fast_response_retry_policy()).await
+    }
+
+    pub async fn start_with_policy(
+        outcome: ClearanceOutcome,
+        read_timeout: Duration,
+        retry: RetryPolicy,
+    ) -> Self {
         let site = TestSite::start().await;
         let transport = Arc::new(
             ReqwestSiteTransport::with_policy(
                 SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
                 read_timeout,
-                RetryPolicy::default(),
+                retry,
             )
             .expect("build reqwest transport"),
         );
@@ -689,8 +752,10 @@ impl DurableHarness {
         default_download_root: PathBuf,
     ) -> Result<DownloaderEngine, EngineError> {
         let transport = Arc::new(
-            ReqwestSiteTransport::new(
+            ReqwestSiteTransport::with_policy(
                 SiteOrigin::from_url(self.site.base_url()).expect("TestSite URL is an http origin"),
+                Duration::from_secs(30),
+                fast_response_retry_policy(),
             )
             .expect("build reqwest transport"),
         );

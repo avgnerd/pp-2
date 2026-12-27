@@ -8,6 +8,7 @@ import {
 } from 'react'
 import type { ClearanceState } from './backend'
 import { compactPrimaryButton, compactSecondaryButton } from './buttons'
+import { CloseIcon } from './CloseIcon'
 import { FailureCallout } from './ErrorDetails'
 import { explain, type Failure } from './failure'
 import { isComposing, isJumpToInput } from './keyboard'
@@ -161,9 +162,7 @@ function Popover({
           onClick={clearance.close}
           className="flex size-6 shrink-0 items-center justify-center rounded-md text-secondary hover:bg-hover"
         >
-          <svg aria-hidden="true" width="10" height="10" stroke="currentColor" strokeWidth="1.5">
-            <path d="M1 1l8 8M9 1l-8 8" />
-          </svg>
+          <CloseIcon />
         </button>
       </div>
       <div className="mt-2 space-y-2 text-meta text-secondary">

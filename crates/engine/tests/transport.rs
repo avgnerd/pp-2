@@ -12,6 +12,8 @@ use hentaipaw_engine::{
     ClearanceSession, ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport,
     TransportError, Url,
 };
+use time::format_description::well_known::Rfc2822;
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -1085,7 +1087,15 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
         })
         .await
     };
-    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let transport = ReqwestSiteTransport::with_policy(
+        site.origin(),
+        Duration::from_secs(30),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        },
+    )
+    .expect("build transport");
     let candidate = session(
         &[("cf_clearance", OLD_SECRET), ("__cf_bm", BAD_SECRET)],
         WEBVIEW_UA,
@@ -1893,7 +1903,7 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         }
         "/denied" => HttpReply::text(403, "denied"),
         "/missing" => HttpReply::text(404, "missing"),
-        "/limited" => HttpReply::text(429, "slow down").with_header("retry-after", "7"),
+        "/limited" => HttpReply::text(429, "slow down").with_header("retry-after", "61"),
         "/limited-without-header" => HttpReply::text(429, "slow down"),
         "/server-error" => HttpReply::text(500, "boom"),
         "/no-content" => HttpReply::text(204, ""),
@@ -1901,7 +1911,15 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         _ => HttpReply::text(404, "missing"),
     })
     .await;
-    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(30),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        },
+    )
+    .expect("build transport");
 
     let challenge_url = server.url("/challenge");
     assert_eq!(
@@ -1944,7 +1962,7 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
             .fetch(SiteRequest::document(server.url("/limited")))
             .await,
         Err(TransportError::RateLimited {
-            retry_after: Some(Duration::from_secs(7))
+            retry_after: Some(Duration::from_secs(61))
         })
     );
     assert_eq!(
@@ -2282,7 +2300,7 @@ async fn dropping_the_fetch_future_stops_the_retries_immediately() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failures_after_the_request_is_sent_are_not_retried() {
+async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_times() {
     let server = TestServer::start(|request| match request.path.as_str() {
         "/broken" => HttpReply::text(200, "short")
             .with_declared_length(100)
@@ -2294,11 +2312,14 @@ async fn failures_after_the_request_is_sent_are_not_retried() {
     let transport = ReqwestSiteTransport::with_policy(
         server.origin(),
         Duration::from_millis(150),
-        RetryPolicy::new(
-            Duration::from_millis(900),
-            Duration::from_millis(20),
-            Duration::from_millis(250),
-        ),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::from_millis(10),
+            ..RetryPolicy::new(
+                Duration::from_millis(900),
+                Duration::from_millis(20),
+                Duration::from_millis(250),
+            )
+        },
     )
     .expect("build transport");
 
@@ -2322,17 +2343,203 @@ async fn failures_after_the_request_is_sent_are_not_retried() {
         .await
         .expect_err("a delayed response times out");
     assert!(
-        matches!(slow, TransportError::RequestFailed(_)),
-        "response timeout must be RequestFailed, got {slow:?}"
+        matches!(slow, TransportError::ResponseTimeout(_)),
+        "response timeout must be ResponseTimeout, got {slow:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "a response timeout must not restart the connect retry loop"
+        started.elapsed() < Duration::from_secs(3),
+        "the response retries must use the shortened response delays, not the connect budget; took {:?}",
+        started.elapsed()
     );
     assert_eq!(
         server.requests_for("/slow").len(),
-        1,
-        "a timeout after the request was sent must not be retried"
+        4,
+        "a response timeout gets the initial attempt plus three retries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_response_body_times_out_and_is_retried_three_more_times() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/stalled" => HttpReply::text(200, "partial").with_declared_length(1000),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_millis(120),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::from_millis(10),
+            ..RetryPolicy::new(
+                Duration::from_millis(900),
+                Duration::from_millis(20),
+                Duration::from_millis(250),
+            )
+        },
+    )
+    .expect("build transport");
+
+    let error = transport
+        .fetch(SiteRequest::document(server.url("/stalled")))
+        .await
+        .expect_err("a body that never completes times out");
+    assert!(
+        matches!(error, TransportError::ResponseTimeout(_)),
+        "a stalled response body must be ResponseTimeout, got {error:?}"
+    );
+    assert_eq!(
+        server.requests_for("/stalled").len(),
+        4,
+        "a body-read timeout gets the initial attempt plus three retries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/imf-fixdate" => HttpReply::text(429, "slow down")
+            .with_header("retry-after", "Thu, 01 Jan 2060 00:00:00 GMT"),
+        "/rfc850" => HttpReply::text(429, "slow down")
+            .with_header("retry-after", "Thursday, 01-Jan-60 00:00:00 GMT"),
+        "/asctime" => {
+            HttpReply::text(429, "slow down").with_header("retry-after", "Thu Jan  1 00:00:00 2060")
+        }
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(1),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::from_millis(10),
+            ..RetryPolicy::default()
+        },
+    )
+    .expect("build transport");
+
+    let started = Instant::now();
+    for path in ["/imf-fixdate", "/rfc850", "/asctime"] {
+        let error = transport
+            .fetch(SiteRequest::document(server.url(path)))
+            .await
+            .expect_err("a Retry-After HTTP date beyond 60 seconds must fail");
+        assert!(
+            matches!(
+                error,
+                TransportError::RateLimited {
+                    retry_after: Some(retry_after)
+                } if retry_after > Duration::from_secs(60)
+            ),
+            "{path}: a far-future HTTP date must carry its retry-after, got {error:?}"
+        );
+        assert_eq!(
+            server.requests_for(path).len(),
+            1,
+            "{path}: a Retry-After over 60 seconds must not be retried"
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a Retry-After over 60 seconds must not be waited for"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_http_date_waits_until_that_time() {
+    let retry_at =
+        OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp() + 2)
+            .expect("valid future timestamp");
+    let retry_after = retry_at
+        .format(&Rfc2822)
+        .expect("format Retry-After HTTP date")
+        .replace(" +0000", " GMT");
+    assert!(retry_after.ends_with(" GMT"), "{retry_after}");
+
+    let arrivals = Arc::new(Mutex::new(Vec::<OffsetDateTime>::new()));
+    let handler_arrivals = Arc::clone(&arrivals);
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/dated" => {
+            let mut arrivals = handler_arrivals.lock().expect("arrivals lock");
+            arrivals.push(OffsetDateTime::now_utc());
+            if arrivals.len() == 1 {
+                HttpReply::text(429, "slow down").with_header("retry-after", &retry_after)
+            } else {
+                HttpReply::text(200, "ok")
+            }
+        }
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(1),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::from_millis(10),
+            ..RetryPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+        },
+    )
+    .expect("build transport");
+
+    let response = transport
+        .fetch(SiteRequest::document(server.url("/dated")))
+        .await
+        .expect("the retry after the HTTP date succeeds");
+    assert_eq!(response.bytes, b"ok");
+    let arrivals = arrivals.lock().expect("arrivals lock");
+    assert_eq!(arrivals.len(), 2, "the first request is retried once");
+    assert!(
+        arrivals[0] < retry_at,
+        "test setup must send the first request before the Retry-After date"
+    );
+    assert!(
+        arrivals[1] >= retry_at,
+        "the retry must not arrive before the Retry-After date: {:?} < {:?}",
+        arrivals[1],
+        retry_at
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_after_past_http_date_is_treated_as_zero() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let handler_attempts = Arc::clone(&attempts);
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/past" => {
+            if handler_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                HttpReply::text(429, "slow down")
+                    .with_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")
+            } else {
+                HttpReply::text(200, "ok")
+            }
+        }
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::with_policy(
+        server.origin(),
+        Duration::from_secs(1),
+        RetryPolicy {
+            response_retry_initial_delay: Duration::from_millis(10),
+            ..RetryPolicy::default()
+        },
+    )
+    .expect("build transport");
+
+    let started = Instant::now();
+    let response = transport
+        .fetch(SiteRequest::document(server.url("/past")))
+        .await
+        .expect("a past Retry-After date retries after the normal backoff");
+    assert_eq!(response.bytes, b"ok");
+    assert_eq!(server.requests_for("/past").len(), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a past Retry-After date must not wait: {:?}",
+        started.elapsed()
     );
 }
 

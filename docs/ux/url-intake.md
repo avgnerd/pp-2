@@ -70,7 +70,7 @@ Every sentence uses formal polite `합니다체`, approved Glossary terms (`작�
 | --- | --- | --- | --- | --- |
 | **`0, 0, 0`** *(none found)* | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | Warning (`--status-warn-*`) | **Keep** text (normal result; **no** `aria-invalid`) | Unchanged |
 | **`A > 0, 0, 0`** *(added only)* | `작품 {A}건을 추가했습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
-| **`0, D > 0, 0`** *(duplicates only)* | `이미 대기·진행 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
+| **`0, D > 0, 0`** *(duplicates only)* | `이미 대기·진행·일시정지 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
 | **`0, 0, L > 0`** *(unsupported listings only)* | `목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Keep** text (**no** `aria-invalid`) | Unchanged |
 | **`A > 0, D > 0, 0`** *(added + duplicates)* | `작품 {A}건을 추가했습니다. 중복 {D}건은 건너뛰었습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
 | **`A > 0, 0, L > 0`** *(added + listings)* | `작품 {A}건을 추가했습니다. 목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
@@ -167,7 +167,7 @@ Drag-and-drop is strictly an optional pointer shortcut; every intake capability 
 - `Ctrl+V` pastes a single URL or multi-line chat message; `Shift+Enter` inserts manual line breaks.
 - `Enter`, `Ctrl+Enter`, or `Tab` → `다운로드` invokes `submit_text({ input })`.
 - `Escape` dismisses the summary or error banner without clearing typed text.
-- **Tab order in main window (`ready`):** Header `설정` button → `#article-url-input` → `다운로드` (skipped when disabled) → `결과 닫기` (`×`, only when summary is visible) → Main queue scroll container (`populated` only). Initial focus on app ready remains `#article-url-input`.
+- **메인 창 `Tab` 순서:** 전체 순서는 [main-window.md 5절](./main-window.md#5-accessibility-wcag-21-aa)을 따른다. URL 입력 영역 안에서는 `#article-url-input`(앱 준비 완료 시 초기 초점 유지) → `다운로드`(비활성일 때 건너뜀) → `결과 닫기`(`×`, 요약이 보일 때만) 순으로 이동한다.
 
 ### Sharing the single polite live region without talking over job updates
 
@@ -206,7 +206,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 | `intake.dismissAria` | `결과 닫기` | Accessible label and tooltip for summary `×` button |
 | `intake.summary.none` | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | `A = 0, D = 0, L = 0` |
 | `intake.summary.added` | `작품 {added}건을 추가했습니다.` | `A > 0, D = 0, L = 0` |
-| `intake.summary.dupOnly` | `이미 대기·진행 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0, L = 0` |
+| `intake.summary.dupOnly` | `이미 대기·진행·일시정지 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0, L = 0` |
 | `intake.summary.listingsOnly` | `목록 URL {listings}개는 아직 지원하지 않습니다.` | `A = 0, D = 0, L > 0` |
 | `intake.summary.addedAndDup` | `작품 {added}건을 추가했습니다. 중복 {duplicates}건은 건너뛰었습니다.` | `A > 0, D > 0, L = 0` |
 | `intake.summary.addedAndListings` | `작품 {added}건을 추가했습니다. 목록 URL {listings}개는 아직 지원하지 않습니다.` | `A > 0, D = 0, L > 0` |

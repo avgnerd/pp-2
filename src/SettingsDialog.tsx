@@ -10,6 +10,7 @@ import {
 } from 'react'
 import { type BackendAdapter, defaultOutputTemplate } from './backend'
 import { dangerButton, primaryButton, secondaryButton } from './buttons'
+import { CloseIcon } from './CloseIcon'
 import { FailureCallout } from './ErrorDetails'
 import { isComposing } from './keyboard'
 import { text } from './text'
@@ -87,9 +88,7 @@ export function SettingsDialog({
             onClick={settings.dismiss}
             className="flex size-7 shrink-0 items-center justify-center rounded-md text-secondary hover:bg-hover disabled:pointer-events-none disabled:text-disabled-text"
           >
-            <svg aria-hidden="true" width="10" height="10" stroke="currentColor" strokeWidth="1.5">
-              <path d="M1 1l8 8M9 1l-8 8" />
-            </svg>
+            <CloseIcon />
           </button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto p-4">

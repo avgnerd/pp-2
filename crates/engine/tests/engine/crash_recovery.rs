@@ -476,7 +476,8 @@ async fn force_termination_while_the_nth_slide_is_being_fetched_recovers_from_ve
     );
     assert_eq!(
         request_count(&site, &viewer_path(article_id)),
-        requests_before[1]
+        requests_before[1] + 1,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
     );
     assert_eq!(
         request_count(&site, &paths[0]),
@@ -599,7 +600,11 @@ async fn force_termination_after_a_slide_rename_before_its_db_record_redownloads
     );
     assert_eq!(request_count(&site, &paths[2]), 1);
     assert_eq!(request_count(&site, &article_path(article_id)), 1);
-    assert_eq!(request_count(&site, &viewer_path(article_id)), 1);
+    assert_eq!(
+        request_count(&site, &viewer_path(article_id)),
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
+    );
     assert_eq!(
         std::fs::read(case.download_root.join("keep.txt")).expect("read unrelated file"),
         b"unrelated file"
@@ -944,10 +949,14 @@ async fn repeated_force_termination_at_varied_times_converges_and_keeps_verified
                 before[0],
                 "round {round}: Slide Sequence가 있으면 Article을 다시 요청하지 않는다"
             );
+            let all_verified_at_kill = facts.len() == slide_count as usize
+                && facts
+                    .iter()
+                    .all(|fact| fact.byte_count.is_some() && fact.crc32.is_some());
             assert_eq!(
                 request_count(&site, &viewer_path(article_id)),
-                before[1],
-                "round {round}: Slide Sequence가 있으면 viewer 문서를 다시 요청하지 않는다"
+                before[1] + usize::from(!all_verified_at_kill),
+                "round {round}: 받을 Slide가 남아 있을 때만 viewer 문서를 다시 요청한다"
             );
         }
         assert_eq!(

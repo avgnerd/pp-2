@@ -277,11 +277,22 @@
   border-radius: 4px;
   background: var(--progress-track);
 }
+.progress.paused {
+  --progress-fill: var(--status-warn-border);
+}
 .progress > div {
+  --stripes: repeating-linear-gradient(
+    45deg,
+    var(--progress-fill) 0 6px,
+    var(--progress-track) 6px 12px
+  );
   height: 100%;
   border-radius: inherit;
   background: var(--progress-fill);
   transition: width var(--duration-normal) var(--easing-standard);
+}
+.progress > .striped {
+  background: var(--stripes);
 }
 .progress > .indeterminate {
   width: 30%;
@@ -303,11 +314,7 @@
   .progress > .indeterminate {
     width: 100%;
     animation: none;
-    background: repeating-linear-gradient(
-      45deg,
-      var(--progress-fill) 0 6px,
-      var(--progress-track) 6px 12px
-    );
+    background: var(--stripes);
   }
 }
 
@@ -323,6 +330,11 @@
   .progress {
     border: 1px solid ButtonText;
   }
+  button:disabled,
+  button[aria-disabled='true'] {
+    border-color: GrayText;
+    color: GrayText;
+  }
   textarea[aria-invalid='true'],
   input[aria-invalid='true'] {
     border-width: 2px;
@@ -336,6 +348,10 @@
   .settings-dialog,
   .clearance-popover {
     border: 2px solid CanvasText;
+  }
+  .cancel-confirm {
+    border: 2px solid CanvasText;
+    background: Canvas;
   }
   .discard-prompt {
     border-top: 2px solid CanvasText;
@@ -363,11 +379,11 @@
     height: 6px;
   }
   .progress > div {
-    forced-color-adjust: none;
-    background: Highlight;
-  }
-  .progress > .indeterminate {
     --progress-fill: Highlight;
     --progress-track: Canvas;
+    forced-color-adjust: none;
+  }
+  .progress.paused > div {
+    --progress-fill: ButtonText;
   }
 }

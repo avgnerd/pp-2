@@ -938,8 +938,8 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
             .iter()
             .filter(|path| path.as_str() == format!("/viewer?articleId={old_job_id}&page=1"))
             .count(),
-        1,
-        "저장된 Slide Sequence가 있으면 viewer 문서를 다시 요청하지 않는다"
+        2,
+        "받을 Slide가 남아 있으면 viewer 문서를 다시 읽어 Slide Sequence를 비교한다"
     );
     assert_eq!(
         harness

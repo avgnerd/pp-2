@@ -1,9 +1,10 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { BackendAdapter, DownloadJob, JobStatus } from './backend'
+import type { BackendAdapter, JobStatus } from './backend'
 import { headerButton, primaryButton } from './buttons'
 import { ClearanceBadge } from './ClearanceBadge'
 import { DropOverlay } from './DropOverlay'
 import { JobRow } from './JobRow'
+import { isActive, isCancellable } from './job'
 import { SettingsDialog } from './SettingsDialog'
 import { SubmitForm } from './SubmitForm'
 import { text } from './text'
@@ -105,7 +106,11 @@ export function App({ backend }: { backend: BackendAdapter }) {
             >
               <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
                 {populated ? (
-                  <Queue jobs={downloader.jobs} />
+                  <Queue
+                    downloader={downloader}
+                    covered={inSettings}
+                    popoverOpen={clearance.popover !== 'closed'}
+                  />
                 ) : (
                   <>
                     <h2 id="queue-heading" className="sr-only">
@@ -149,21 +154,40 @@ const column = 'mx-auto w-full max-w-[1152px]'
 /** The bars reserve the list's scrollbar space too, so that all edges line up. */
 const bar = 'shrink-0 overflow-hidden border-b border-divider [scrollbar-gutter:stable]'
 
-function Queue({ jobs }: { jobs: DownloadJob[] }) {
-  const count = (...statuses: JobStatus[]) =>
-    jobs.filter((job) => statuses.includes(job.status)).length
-  const active = count('queued', 'resolving', 'downloading')
+function Queue({
+  downloader,
+  covered,
+  popoverOpen,
+}: {
+  downloader: Downloader
+  covered: boolean
+  popoverOpen: boolean
+}) {
+  const { jobs } = downloader
+  /** 취소해도 되는지 묻고 있는 작업. 한 번에 하나뿐이다. */
+  const [confirmingId, setConfirmingId] = useState<string | null>(null)
+  const stillAsking =
+    !covered && jobs.some((job) => job.id === confirmingId && isCancellable(job))
+  // 감추기만 하면, 끝난 작업을 재시도할 때 다시 나타난다.
+  if (confirmingId !== null && !stillAsking) setConfirmingId(null)
+
+  const count = (status: JobStatus) => jobs.filter((job) => job.status === status).length
+  const active = jobs.filter((job) => isActive(job.status)).length
+  const paused = count('paused')
   const completed = count('completed')
   const failed = count('failed')
+  const cancelled = count('cancelled')
   const summary = [
     active > 0 && text['queue.summaryActive'](active),
+    paused > 0 && text['queue.summaryPaused'](paused),
     completed > 0 && text['queue.summaryCompleted'](completed),
     failed > 0 && text['queue.summaryFailed'](failed),
+    cancelled > 0 && text['queue.summaryCancelled'](cancelled),
   ].filter(Boolean)
 
   return (
     <>
-      <div className="flex h-8 items-start gap-2 whitespace-nowrap">
+      <div className="flex min-h-8 flex-wrap items-baseline gap-x-2 gap-y-1 pb-2 whitespace-nowrap">
         <h2 id="queue-heading" className="text-body font-semibold">
           {text['queue.heading']}
         </h2>
@@ -176,7 +200,17 @@ function Queue({ jobs }: { jobs: DownloadJob[] }) {
       >
         {/* Never sort by id: ids are opaque, and the order is guaranteed. */}
         {[...jobs].reverse().map((job) => (
-          <JobRow key={job.id} job={job} />
+          <JobRow
+            key={job.id}
+            job={job}
+            downloader={downloader}
+            confirming={job.id === confirmingId}
+            onConfirming={(confirming) =>
+              setConfirmingId((id) => (confirming ? job.id : id === job.id ? null : id))
+            }
+            covered={covered}
+            popoverOpen={popoverOpen}
+          />
         ))}
       </ul>
     </>

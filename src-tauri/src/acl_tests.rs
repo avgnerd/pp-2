@@ -8,7 +8,11 @@
 
 use std::sync::Arc;
 
-use hentaipaw_engine::{ReqwestSiteTransport, SiteOrigin};
+use async_trait::async_trait;
+use hentaipaw_engine::{
+    ClearanceOutcome, ClearanceProvider, DownloaderEngine, EngineConfig, EngineSnapshot,
+    ReqwestSiteTransport, SiteOrigin,
+};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
@@ -17,6 +21,7 @@ use tauri::{App, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use crate::clearance::ClearanceCoordinator;
 use crate::clearance_state::{ClearanceState, ClearanceStatus};
 use crate::commands;
+use crate::instance_lock::InstanceLock;
 
 fn test_coordinator() -> Arc<ClearanceCoordinator> {
     let site_home: tauri::Url = "http://127.0.0.1:48777/".parse().expect("loopback URL");
@@ -110,6 +115,81 @@ fn app_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
     );
 }
 
+struct NoClearance;
+
+#[async_trait]
+impl ClearanceProvider for NoClearance {
+    async fn provide_clearance(&self, _challenged_url: url::Url) -> ClearanceOutcome {
+        ClearanceOutcome::Unavailable
+    }
+}
+
+/// `{ jobId }`로 부르는 제어 명령이 메인 창에서는 핸들러까지 닿고 인증 창에서는
+/// ACL에 막히는지 실제 엔진 상태로 확인한다.
+#[test]
+fn job_control_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    std::fs::create_dir_all(&data_root).expect("create data root");
+    let site_home: tauri::Url = "http://127.0.0.1:48777/".parse().expect("loopback URL");
+    let site_origin = SiteOrigin::from_url(&site_home).expect("loopback origin");
+    let transport =
+        Arc::new(ReqwestSiteTransport::loopback_only(site_origin).expect("loopback transport"));
+    let config = EngineConfig::new(site_home, temp.path().join("downloads"))
+        .expect("valid test engine config");
+    let lock = InstanceLock::acquire(&data_root).expect("acquire test instance lock");
+    let engine = tauri::async_runtime::block_on(DownloaderEngine::open(
+        config,
+        data_root,
+        transport,
+        Arc::new(NoClearance),
+    ))
+    .expect("open test engine");
+    let engine_for_shutdown = engine.clone();
+    let app_state = commands::AppState {
+        engine,
+        _instance_lock: lock,
+    };
+    let (app, main_window, clearance_window) = build_mock_app(Some(app_state));
+
+    for command in [
+        "pause_job",
+        "resume_job",
+        "cancel_job",
+        "retry_job",
+        "start_over_job",
+    ] {
+        let request = || {
+            let mut request = invoke_request(command);
+            request.body = InvokeBody::Json(serde_json::json!({ "jobId": "missing-job" }));
+            request
+        };
+        let response = get_ipc_response(&main_window, request())
+            .unwrap_or_else(|error| panic!("the main window must allow {command}: {error}"));
+        let snapshot: EngineSnapshot = response
+            .deserialize()
+            .unwrap_or_else(|error| panic!("{command} must return a snapshot: {error}"));
+        assert_eq!(snapshot.revision, 0);
+        assert!(snapshot.jobs.is_empty());
+
+        let error = get_ipc_response(&clearance_window, request())
+            .expect_err("the clearance window must not call app job control commands");
+        let message = error.to_string();
+        assert!(
+            message.contains("not allowed") || message.contains("ACL"),
+            "expected an ACL rejection for {command}, got: {message}"
+        );
+    }
+    assert!(
+        app.get_webview_window("main").is_some(),
+        "main window is registered"
+    );
+    drop(app);
+    tauri::async_runtime::block_on(engine_for_shutdown.shutdown());
+    drop(engine_for_shutdown);
+    drop(temp);
+}
+
 #[test]
 fn the_clearance_window_cannot_subscribe_to_events() {
     let (_app, main_window, clearance_window) = build_test_app();
@@ -145,13 +225,34 @@ fn build_test_app() -> (
     WebviewWindow<MockRuntime>,
     WebviewWindow<MockRuntime>,
 ) {
-    let app = mock_builder()
-        .manage(test_coordinator())
-        .invoke_handler(tauri::generate_handler![
-            commands::get_clearance_status,
-            commands::open_clearance_window,
-            commands::preview_output_path
-        ])
+    build_mock_app(None)
+}
+
+fn build_mock_app(
+    app_state: Option<commands::AppState>,
+) -> (
+    App<MockRuntime>,
+    WebviewWindow<MockRuntime>,
+    WebviewWindow<MockRuntime>,
+) {
+    let builder =
+        mock_builder()
+            .manage(test_coordinator())
+            .invoke_handler(tauri::generate_handler![
+                commands::get_clearance_status,
+                commands::open_clearance_window,
+                commands::preview_output_path,
+                commands::pause_job,
+                commands::resume_job,
+                commands::cancel_job,
+                commands::retry_job,
+                commands::start_over_job
+            ]);
+    let builder = match app_state {
+        Some(state) => builder.manage(state),
+        None => builder,
+    };
+    let app = builder
         .build(tauri::generate_context!())
         .expect("mock app builds with the generated context and ACL");
 

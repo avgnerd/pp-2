@@ -411,6 +411,27 @@ impl OwnedStagingFolder {
         }
         Ok(())
     }
+
+    /// 기록된 **Slide** 파일, 남은 `.part`, **Metadata Sidecar**와 빈 staging
+    /// 폴더를 지운다.
+    ///
+    /// 이 작업이 기록한 파일 이름과 엔진이 만든 Sidecar 이름만 다룬다. 그 밖의
+    /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 취소와 처음부터
+    /// 다시 받기에서만 쓴다.
+    pub(crate) fn remove_owned_files(&self, slide_filenames: &[String]) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        for filename in slide_filenames {
+            remove_cleanup_file(&self.path.join(filename))?;
+            remove_cleanup_file(&self.path.join(format!("{filename}.part")))?;
+        }
+        remove_cleanup_file(&self.path.join(sidecar::COMIC_INFO_XML))?;
+        remove_cleanup_file(&self.path.join(sidecar::INFO_JSON))?;
+        let _ = fs::remove_dir(&self.path);
+        if !self.path.exists() {
+            self.remove_parent_if_empty()?;
+        }
+        Ok(())
+    }
 }
 
 fn remove_file_if_present(path: &Path, slide_index: u32) -> Result<(), EngineError> {
@@ -425,6 +446,18 @@ fn remove_file_if_present(path: &Path, slide_index: u32) -> Result<(), EngineErr
                 path.display()
             ),
         )),
+    }
+}
+
+fn remove_cleanup_file(path: &Path) -> Result<(), EngineError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(format!(
+            "Could not remove the temporary file {}: {error}",
+            path.display()
+        ))
+        .with_path(path.to_string_lossy())),
     }
 }
 

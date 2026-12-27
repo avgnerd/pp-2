@@ -6,6 +6,7 @@ import {
   type DownloadJob,
   type EngineError,
   type EngineSnapshot,
+  type JobCommand,
   type JobStatus,
   type Settings,
   type SubmissionResult,
@@ -16,6 +17,7 @@ type Listing = SubmissionResult['listings'][number]
 type Command =
   | 'listJobs'
   | 'submitText'
+  | 'controlJob'
   | 'getSettings'
   | 'updateSettings'
   | 'previewOutputPath'
@@ -78,7 +80,7 @@ export class MemoryBackend implements BackendAdapter {
     this.submissions.push(input)
     return this.#answer('submitText', () => {
       const { articleIds, listings } = this.#extract(input)
-      const active = new Set(this.#jobs.filter(isActive).map((job) => job.articleId))
+      const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
       const mentions = new Map<number, number>()
       for (const id of articleIds) mentions.set(id, (mentions.get(id) ?? 0) + 1)
       const jobs: DownloadJob[] = []
@@ -95,6 +97,16 @@ export class MemoryBackend implements BackendAdapter {
       if (jobs.length > 0) this.#append(jobs)
       const added = jobs.map(({ id, articleId }) => ({ jobId: id, articleId }))
       return { snapshot: this.snapshot(), added, duplicates, listings }
+    })
+  }
+
+  /** 받아들인 명령은 바로 끝난다. 통하지 않는 상태이면 아무것도 바꾸지 않는다. */
+  async controlJob(command: JobCommand, jobId: string): Promise<EngineSnapshot> {
+    return this.#answer('controlJob', () => {
+      const job = this.#jobs.find(({ id }) => id === jobId)
+      const { from, to } = transitions[command]
+      if (job && from.includes(job.status)) this.updateJob(jobId, to)
+      return this.snapshot()
     })
   }
 
@@ -208,7 +220,7 @@ export class MemoryBackend implements BackendAdapter {
 
   /** Oldest first, up to two running jobs. */
   #startWaitingJobs(): void {
-    const running = this.#jobs.filter((job) => isActive(job) && job.status !== 'queued').length
+    const running = this.#jobs.filter(isRunning).length
     const starting = this.#jobs
       .filter((job) => job.status === 'queued')
       .slice(0, Math.max(0, 2 - running))
@@ -290,7 +302,29 @@ export class MemoryBackend implements BackendAdapter {
   }
 }
 
-const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
+const isRunning = ({ status }: DownloadJob) => status === 'resolving' || status === 'downloading'
+const isUnfinished = (job: DownloadJob) =>
+  isRunning(job) || job.status === 'queued' || job.status === 'paused'
+
+/** 명령이 통하는 상태와 그 결과. */
+const transitions: Record<JobCommand, { from: JobStatus[]; to: Partial<DownloadJob> }> = {
+  pause_job: { from: ['queued', 'resolving', 'downloading'], to: { status: 'paused' } },
+  resume_job: { from: ['paused'], to: { status: 'queued' } },
+  cancel_job: {
+    from: ['queued', 'resolving', 'downloading', 'paused'],
+    to: { status: 'cancelled' },
+  },
+  retry_job: { from: ['failed'], to: { status: 'queued', error: null } },
+  start_over_job: {
+    from: ['failed'],
+    to: {
+      status: 'queued',
+      error: null,
+      metadata: null,
+      progress: { completed: 0, total: null },
+    },
+  },
+}
 
 /** 엔진의 예시 작품. 값은 `preview_example_article`과 같다. */
 const exampleValues: Record<string, string> = {

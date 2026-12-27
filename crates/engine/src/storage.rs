@@ -27,7 +27,7 @@ pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 
 /// Latest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRIVE_REMOTE: u32 = 4;
@@ -431,6 +431,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (2, MIGRATION_2),
     (3, MIGRATION_3),
     (4, MIGRATION_4),
+    (5, MIGRATION_5),
 ];
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
@@ -521,6 +522,59 @@ ALTER TABLE jobs ADD COLUMN output_template TEXT NOT NULL DEFAULT '{id}';
 ALTER TABLE settings ADD COLUMN output_template TEXT NOT NULL DEFAULT '[{artist}] {title} ({id})';
 "#;
 
+/// `jobs.status`의 `CHECK` 제약에 `paused`·`cancelled`를 더한다.
+///
+/// SQLite는 `CHECK` 제약을 바꿀 수 없어 `jobs`와 그것을 참조하는 `job_slides`를
+/// 다시 만든다. 기존 행, `seq` 값과 외래 키 연쇄 삭제, `jobs_article_id`
+/// 인덱스를 그대로 옮긴다. `ALTER TABLE jobs RENAME`이 `job_slides`의
+/// `REFERENCES`를 옛 이름으로 바꾸므로 자식 테이블도 함께 새로 만든 뒤 옛
+/// 테이블을 지운다.
+const MIGRATION_5: &str = r#"
+ALTER TABLE jobs RENAME TO jobs_v4;
+DROP INDEX jobs_article_id;
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'paused', 'completed', 'failed', 'cancelled')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL,
+    staging_folder TEXT,
+    final_folder TEXT,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '{id}'
+);
+INSERT INTO jobs (seq, id, article_id, source_url, status, progress_completed,
+                  progress_total, metadata_json, output_folder, error_json,
+                  download_root, staging_folder, final_folder, metadata_sidecars,
+                  output_template)
+SELECT seq, id, article_id, source_url, status, progress_completed,
+       progress_total, metadata_json, output_folder, error_json,
+       download_root, staging_folder, final_folder, metadata_sidecars,
+       output_template
+FROM jobs_v4;
+CREATE INDEX jobs_article_id ON jobs (article_id);
+CREATE TABLE job_slides_v5 (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    slide_index INTEGER NOT NULL CHECK (slide_index >= 1),
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    byte_count INTEGER CHECK (byte_count IS NULL OR byte_count >= 0),
+    crc32 INTEGER CHECK (crc32 IS NULL OR (crc32 >= 0 AND crc32 <= 4294967295)),
+    PRIMARY KEY (job_id, slide_index)
+);
+INSERT INTO job_slides_v5 (job_id, slide_index, url, filename, byte_count, crc32)
+SELECT job_id, slide_index, url, filename, byte_count, crc32 FROM job_slides;
+DROP TABLE job_slides;
+ALTER TABLE job_slides_v5 RENAME TO job_slides;
+DROP TABLE jobs_v4;
+"#;
+
 /// 저장된 Download Job 하나와 만들 때 캡처한 Settings.
 pub(crate) struct LoadedJob {
     pub(crate) job: DownloadJob,
@@ -547,8 +601,10 @@ fn status_as_str(status: JobStatus) -> &'static str {
         JobStatus::Queued => "queued",
         JobStatus::Resolving => "resolving",
         JobStatus::Downloading => "downloading",
+        JobStatus::Paused => "paused",
         JobStatus::Completed => "completed",
         JobStatus::Failed => "failed",
+        JobStatus::Cancelled => "cancelled",
     }
 }
 
@@ -557,8 +613,10 @@ fn parse_status(raw: &str) -> Option<JobStatus> {
         "queued" => Some(JobStatus::Queued),
         "resolving" => Some(JobStatus::Resolving),
         "downloading" => Some(JobStatus::Downloading),
+        "paused" => Some(JobStatus::Paused),
         "completed" => Some(JobStatus::Completed),
         "failed" => Some(JobStatus::Failed),
+        "cancelled" => Some(JobStatus::Cancelled),
         _ => None,
     }
 }
@@ -581,7 +639,8 @@ fn parse_persisted_download_root(raw: &str) -> Option<PathBuf> {
 }
 
 /// 모든 Download Job을 제출 순서대로 불러오고, Article마다 가장 최신 행만
-/// `queued`로 되돌려 재시작한다.
+/// `queued`로 되돌려 재시작한다. 사용자가 일시정지한 최신 행은 `paused`로
+/// 남겨 스스로 시작하지 않는다.
 ///
 /// 같은 Article에 더 새로운 행이 있으면 이전 미완료 행은 새 시도가 시작되기
 /// 전에 끝났던 작업이다. 그런 오래된 행은 `failed(storage_error)`로 기록하고
@@ -627,20 +686,21 @@ pub(crate) fn load_and_recover_jobs(
             loaded_job.job.metadata.as_ref(),
         )?;
         let newest = newest_by_article.get(&loaded_job.job.article_id) == Some(&index);
+        let paused = loaded_job.job.status == JobStatus::Paused;
         loaded_job.job.output_folder = None;
         loaded_job.job.error = None;
         match record {
             StoredRecord::Absent => {
                 // 스키마 1에서 올라온 Slide Sequence 없는 작업은 처음부터 다시 한다.
                 loaded_job.job.progress = JobProgress::default();
-                mark_recovered_job(&mut loaded_job.job, newest, db_path);
+                mark_recovered_job(&mut loaded_job.job, newest, paused, db_path);
             }
             StoredRecord::Valid(sequence) => {
                 loaded_job.job.progress = JobProgress {
                     completed: sequence.verified_count(),
                     total: Some(sequence.total()),
                 };
-                mark_recovered_job(&mut loaded_job.job, newest, db_path);
+                mark_recovered_job(&mut loaded_job.job, newest, paused, db_path);
             }
             StoredRecord::Invalid(error) => {
                 // 기록이 손상된 작업만 실패시킨다. 진행률, 저장된 경로, 검증
@@ -657,9 +717,13 @@ pub(crate) fn load_and_recover_jobs(
     Ok(loaded)
 }
 
-fn mark_recovered_job(job: &mut DownloadJob, newest: bool, db_path: &Path) {
+fn mark_recovered_job(job: &mut DownloadJob, newest: bool, paused: bool, db_path: &Path) {
     if newest {
-        job.status = JobStatus::Queued;
+        job.status = if paused {
+            JobStatus::Paused
+        } else {
+            JobStatus::Queued
+        };
     } else {
         job.status = JobStatus::Failed;
         job.error = Some(superseded_recovery_error(db_path, &job.id));
@@ -1371,7 +1435,7 @@ pub(crate) fn reserved_final_folders(
         .prepare(
             "SELECT final_folder FROM jobs
              WHERE id <> ?1 AND final_folder IS NOT NULL
-               AND status NOT IN ('completed', 'failed')",
+               AND status NOT IN ('completed', 'failed', 'cancelled')",
         )
         .map_err(|error| path_error(db_path, "read reserved final folders from", error))?;
     let rows = statement
@@ -1433,6 +1497,89 @@ fn persist_claimed_jobs_typed(
     transaction.commit().map_err(|error| {
         StorageWriteError::sqlite(db_path, "commit claimed Download Jobs to", error)
     })?;
+    Ok(())
+}
+
+/// 취소·처음부터 다시 받기로 버릴 staging 폴더와 그 안의 기록된 Slide 파일 이름.
+pub(crate) struct StagingCleanupPlan {
+    pub(crate) staging: OwnedStagingFolder,
+    pub(crate) slide_filenames: Vec<String>,
+}
+
+/// 작업이 기록해 둔 staging 경로와 Slide 파일 이름을 정리 계획으로 읽는다.
+///
+/// 소유가 확인되지 않은 staging 경로와 안전하지 않은 파일 이름은 정리하지
+/// 않는다. 연결 폴더 확인은 [`OwnedStagingFolder`]의 파일 작업이 다시 한다.
+pub(crate) fn staging_cleanup_plan(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    download_root: &Path,
+) -> Result<Option<StagingCleanupPlan>, EngineError> {
+    let staging_raw = conn
+        .query_row(
+            "SELECT staging_folder FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| path_error(db_path, "read the staging folder of", error))?;
+    let Some(Some(staging_raw)) = staging_raw else {
+        return Ok(None);
+    };
+    let Ok(staging) =
+        staging::recover_staging_folder(download_root, job_id, Path::new(&staging_raw))
+    else {
+        return Ok(None);
+    };
+    let slide_filenames = read_slide_rows(conn, db_path, job_id)?
+        .into_iter()
+        .map(|row| row.filename)
+        .filter(|filename| is_plain_slide_filename(filename))
+        .collect();
+    Ok(Some(StagingCleanupPlan {
+        staging,
+        slide_filenames,
+    }))
+}
+
+/// 제어 명령의 상태 전이와 그로 인해 새로 클레임한 작업을 한 Immediate
+/// 트랜잭션으로 저장한다.
+///
+/// `discard_stored_progress`가 참이면 저장된 **Slide Sequence**, staging·최종
+/// 경로 기록과 진행률을 함께 버린다. 이 경우 호출자는 이미 `changed`의 진행률과
+/// 작품 정보를 비운 상태를 넘긴다. `claimed`에 `changed`와 같은 작업이 들어
+/// 있어도 그 작업은 한 번만 저장한다.
+pub(crate) fn persist_job_transition(
+    conn: &mut Connection,
+    db_path: &Path,
+    changed: &DownloadJob,
+    claimed: &[DownloadJob],
+    discard_stored_progress: bool,
+) -> Result<(), EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin a Download Job transition in", error))?;
+    update_job_row(&transaction, db_path, changed)?;
+    if discard_stored_progress {
+        transaction
+            .execute("DELETE FROM job_slides WHERE job_id = ?1", [&changed.id])
+            .map_err(|error| path_error(db_path, "discard the Slide Sequence of", error))?;
+        transaction
+            .execute(
+                "UPDATE jobs SET staging_folder = NULL, final_folder = NULL WHERE id = ?1",
+                [&changed.id],
+            )
+            .map_err(|error| path_error(db_path, "discard the staging paths of", error))?;
+    }
+    for job in claimed {
+        if job.id != changed.id {
+            update_job_row(&transaction, db_path, job)?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit a Download Job transition to", error))?;
     Ok(())
 }
 
@@ -2170,5 +2317,201 @@ mod tests {
         let error = schema_version_from_pending_wal(&invalid)
             .expect_err("metadata errors other than NotFound must not look like no WAL");
         assert_eq!(error.code, ErrorCode::StorageError);
+    }
+
+    #[test]
+    fn schema_five_keeps_rows_slide_references_and_autoincrement_and_allows_new_statuses() {
+        let temp = tempdir().expect("tempdir");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(&data_root).expect("create data root");
+        let path = database_path(&data_root);
+        {
+            let connection = Connection::open(&path).expect("open raw schema 4 connection");
+            for migration in [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4] {
+                connection
+                    .execute_batch(migration)
+                    .expect("apply an old migration");
+            }
+            connection
+                .execute_batch("PRAGMA user_version = 4;")
+                .expect("mark schema 4");
+            connection
+                .execute(
+                    "INSERT INTO settings (id, download_root, metadata_sidecars, output_template)
+                     VALUES (1, ?1, 0, '[{artist}] {title} ({id})')",
+                    [r"C:\saved"],
+                )
+                .expect("insert settings");
+            connection
+                .execute(
+                    "INSERT INTO completed_history
+                         (article_id, title, source_url, output_folder, slide_count, completed_at)
+                     VALUES (1, 'Kept', 'https://hentaipaw.com/articles/1', ?1, 2,
+                             '2026-01-02T03:04:05Z')",
+                    [r"C:\saved\1"],
+                )
+                .expect("insert history");
+            connection
+                .execute(
+                    "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                        progress_total, metadata_json, output_folder, error_json,
+                                        download_root, staging_folder, final_folder,
+                                        metadata_sidecars, output_template)
+                     VALUES ('job-1', 1, 'https://hentaipaw.com/articles/1', 'completed', 2, 2,
+                             NULL, ?1, NULL, ?2, NULL, NULL, 0, '{id}')",
+                    [r"C:\saved\1", r"C:\saved"],
+                )
+                .expect("insert completed job");
+            connection
+                .execute(
+                    "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                        progress_total, metadata_json, output_folder, error_json,
+                                        download_root, staging_folder, final_folder,
+                                        metadata_sidecars, output_template)
+                     VALUES ('job-2', 2, 'https://hentaipaw.com/articles/2', 'downloading', 1, 3,
+                             NULL, NULL, NULL, ?1, ?2, NULL, 1, 'legacy')",
+                    [r"C:\saved", r"C:\saved\.hentaipaw-staging\job-2-x"],
+                )
+                .expect("insert unfinished job");
+            connection
+                .execute(
+                    "INSERT INTO job_slides (job_id, slide_index, url, filename, byte_count, crc32)
+                     VALUES ('job-2', 1, 'https://cdn.example/1.webp', '001.webp', 3, 7),
+                            ('job-2', 2, 'https://cdn.example/2.webp', '002.webp', NULL, NULL)",
+                    [],
+                )
+                .expect("insert Slide rows");
+        }
+
+        let database = Database::open(&data_root).expect("open and migrate schema 4 database");
+        let connection = database.lock();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read schema version");
+        assert_eq!(version, i64::from(CURRENT_SCHEMA_VERSION));
+        let statuses: Vec<(String, String, String)> = connection
+            .prepare("SELECT id, status, output_template FROM jobs ORDER BY seq")
+            .expect("prepare jobs query")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query jobs")
+            .map(|row| row.expect("job row"))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                (
+                    "job-1".to_string(),
+                    "completed".to_string(),
+                    "{id}".to_string()
+                ),
+                (
+                    "job-2".to_string(),
+                    "downloading".to_string(),
+                    "legacy".to_string()
+                ),
+            ],
+            "기존 작업 행과 템플릿이 그대로 남아야 한다"
+        );
+        let slides: Vec<(String, i64, Option<i64>, Option<i64>)> = connection
+            .prepare(
+                "SELECT filename, slide_index, byte_count, crc32
+                 FROM job_slides WHERE job_id = 'job-2' ORDER BY slide_index",
+            )
+            .expect("prepare slides query")
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("query slides")
+            .map(|row| row.expect("slide row"))
+            .collect();
+        assert_eq!(
+            slides,
+            vec![
+                ("001.webp".to_string(), 1, Some(3), Some(7)),
+                ("002.webp".to_string(), 2, None, None),
+            ]
+        );
+        let history: (String, i64) = connection
+            .query_row(
+                "SELECT title, slide_count FROM completed_history WHERE article_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read preserved history");
+        assert_eq!(history, ("Kept".to_string(), 2));
+        let settings: (String, bool, String) = connection
+            .query_row(
+                "SELECT download_root, metadata_sidecars, output_template FROM settings WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read preserved settings");
+        assert_eq!(
+            settings,
+            (
+                r"C:\saved".to_string(),
+                false,
+                "[{artist}] {title} ({id})".to_string()
+            )
+        );
+
+        // 새 상태를 저장할 수 있고 id는 기존 seq 뒤로 이어진다.
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, download_root)
+                 VALUES ('job-3', 3, 'https://hentaipaw.com/articles/3', 'paused', ?1),
+                        ('job-4', 4, 'https://hentaipaw.com/articles/4', 'cancelled', ?1)",
+                [r"C:\saved"],
+            )
+            .expect("insert paused and cancelled rows");
+        let next_seq: i64 = connection
+            .query_row("SELECT seq FROM jobs WHERE id = 'job-3'", [], |row| {
+                row.get(0)
+            })
+            .expect("read the next seq");
+        assert_eq!(
+            next_seq, 3,
+            "AUTOINCREMENT must continue past copied seq values"
+        );
+        connection
+            .execute(
+                "UPDATE jobs SET status = 'cancelled' WHERE id = 'job-2'",
+                [],
+            )
+            .expect("update status to a newly allowed value");
+
+        // 외래 키 연쇄 삭제와 인덱스가 보존되어야 한다.
+        let indexes: Vec<String> = connection
+            .prepare("PRAGMA index_list('jobs')")
+            .expect("prepare index list")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query indexes")
+            .map(|row| row.expect("index name"))
+            .collect();
+        assert!(
+            indexes.contains(&"jobs_article_id".to_string()),
+            "{indexes:?}"
+        );
+        connection
+            .execute("DELETE FROM jobs WHERE id = 'job-2'", [])
+            .expect("delete parent row");
+        let remaining: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM job_slides WHERE job_id = 'job-2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count remaining slides");
+        assert_eq!(remaining, 0, "ON DELETE CASCADE must survive the rebuild");
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO job_slides (job_id, slide_index, url, filename)
+                     VALUES ('missing-job', 1, 'https://cdn.example/1.webp', '001.webp')",
+                    [],
+                )
+                .is_err(),
+            "the rebuilt job_slides must still reference jobs(id)"
+        );
     }
 }

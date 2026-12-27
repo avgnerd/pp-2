@@ -5,7 +5,9 @@
 //! 행을 만들지 않고 직접 `Cookie` 헤더로 만들며, 리다이렉트를 따라갈 때마다
 //! 목적지 출처를 다시 비교한다.
 
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::io::ErrorKind;
 use std::sync::{Once, RwLock};
 use std::time::{Duration, Instant};
@@ -36,6 +38,13 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// 세션 확인 전체에 허용하는 기본 마감 시간.
 const DEFAULT_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// 응답 실패 뒤 자동 재시도의 첫 대기 시간.
+const DEFAULT_RESPONSE_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+/// 첫 시도 뒤에 더 시도할 수 있는 최대 횟수.
+const MAX_RESPONSE_RETRIES: usize = 3;
+/// 이보다 긴 `Retry-After`는 기다리지 않고 바로 `rate_limited`로 끝낸다.
+const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(60);
+
 /// 연결 수립 실패를 다시 시도하는 정책과 세션 확인 마감.
 ///
 /// `budget`은 한 요청에서 새 연결 시도를 시작할 수 있는 시간이다. 실제 사이트
@@ -56,6 +65,13 @@ const DEFAULT_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(90);
 /// `verification_timeout`은 세션 확인 전체에 거는 별도의 마감이다(기본 90초).
 /// 확인 요청의 연결 재시도·리다이렉트·본문 읽기를 모두 포함하며, 다운로드의
 /// 읽기 제한(`read_timeout`)과는 별개다.
+///
+/// 문서·**Slide** 요청의 응답 실패(응답 시간 초과, `5xx`, `429`)는 첫 시도 뒤에
+/// 최대 3번 더 시도한다. `response_retry_initial_delay`에서 시작해 두 배씩
+/// 늘어나며(기본 1·2·4초), 매번 80~100% 사이의 무작위 값으로 조금씩 달라진다.
+/// `429`에 `Retry-After`가 있으면 그 값 이상 기다리되, 60초를 넘으면 기다리지
+/// 않고 바로 실패한다. 세션 확인 요청에는 이 응답 재시도를 적용하지 않는다.
+/// 테스트는 첫 지연 값을 줄여 자동 재시도를 빠르게 확인한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// 새 연결 시도를 시작할 수 있는 시간. 마지막 시도는 이 시간을 넘겨 끝날 수 있다.
@@ -66,17 +82,20 @@ pub struct RetryPolicy {
     pub attempt_timeout: Duration,
     /// 세션 확인 전체(연결 재시도·리다이렉트·본문 읽기 포함)에 허용하는 마감. 기본값은 90초.
     pub verification_timeout: Duration,
+    /// 응답 실패 뒤 첫 자동 재시도까지 기다리는 시간. 0이면 쉬지 않는다.
+    pub response_retry_initial_delay: Duration,
 }
 
 impl RetryPolicy {
-    /// 새 정책을 만든다. `verification_timeout`은 기본값인 90초로 채운다.
-    /// 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
+    /// 새 정책을 만든다. `verification_timeout`과 응답 재시도 첫 지연은
+    /// 기본값으로 채운다. 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
     pub fn new(budget: Duration, interval: Duration, attempt_timeout: Duration) -> Self {
         Self {
             budget,
             interval,
             attempt_timeout,
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
+            response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
         }
     }
 }
@@ -88,6 +107,7 @@ impl Default for RetryPolicy {
             interval: Duration::from_millis(400),
             attempt_timeout: Duration::from_secs(10),
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
+            response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
         }
     }
 }
@@ -278,6 +298,10 @@ impl ReqwestSiteTransport {
             ("interval", retry.interval),
             ("attempt_timeout", retry.attempt_timeout),
             ("verification_timeout", retry.verification_timeout),
+            (
+                "response_retry_initial_delay",
+                retry.response_retry_initial_delay,
+            ),
         ] {
             if deadline_now.checked_add(value).is_none() {
                 return Err(TransportInitError(format!(
@@ -444,6 +468,11 @@ impl ReqwestSiteTransport {
 
     /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
     /// 리다이렉트를 따르지 않는다.
+    ///
+    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 응답 본문을 다 읽기 전
+    /// 연결이 끊긴 경우와 리다이렉트 처리 실패는 여기서 바로 끝나고 다시
+    /// 시도하지 않는다. 본문 읽기 시간 초과는
+    /// [`TransportError::ResponseTimeout`]으로 돌려 자동 재시도 대상이 된다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
@@ -542,12 +571,15 @@ impl ReqwestSiteTransport {
                 .map_err(|error| {
                     let timed_out = error.is_timeout();
                     let error = error.without_url();
-                    let detail = if timed_out {
-                        "timed out while reading the response body"
+                    if timed_out {
+                        TransportError::ResponseTimeout(format!(
+                            "timed out while reading the response body: {error}"
+                        ))
                     } else {
-                        "could not read response body"
-                    };
-                    TransportError::RequestFailed(format!("{detail}: {error}"))
+                        TransportError::RequestFailed(format!(
+                            "could not read response body: {error}"
+                        ))
+                    }
                 })?
                 .to_vec();
             return Ok(SiteResponse { bytes, final_url });
@@ -564,7 +596,8 @@ impl ReqwestSiteTransport {
     ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
     /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
-    /// 태스크를 만들지 않는다.
+    /// 태스크를 만들지 않는다. 응답 대기 중 시간 초과는 여기서 다시 시도하지
+    /// 않고 [`TransportError::ResponseTimeout`]으로 돌려준다.
     async fn send_with_retry(
         &self,
         url: &Url,
@@ -591,15 +624,85 @@ impl ReqwestSiteTransport {
             }
         }
     }
+
+    /// 응답 실패를 정책에 따라 자동 재시도한다.
+    ///
+    /// 응답 시간 초과·`5xx`·`429`만 최대 [`MAX_RESPONSE_RETRIES`]번 더 시도한다.
+    /// `429`에 `Retry-After`가 있으면 그만큼 이상 기다리되 60초를 넘으면 기다리지
+    /// 않고 실패한다. 다른 오류는 바로 돌려준다.
+    async fn fetch_with_response_retries(
+        &self,
+        request: &SiteRequest,
+    ) -> Result<SiteResponse, TransportError> {
+        let mut retry_index = 0usize;
+        loop {
+            let session = self.current_session();
+            match self
+                .fetch_with_session(request, session.as_ref(), RedirectScope::Any)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    let Some(delay) = self.response_retry_delay(retry_index, &error) else {
+                        return Err(error);
+                    };
+                    tokio::time::sleep(delay).await;
+                    retry_index += 1;
+                }
+            }
+        }
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        if retry_index >= MAX_RESPONSE_RETRIES {
+            return None;
+        }
+        let retryable = matches!(
+            error,
+            TransportError::ResponseTimeout(_)
+                | TransportError::RateLimited { .. }
+                | TransportError::HttpError { status: 500..=599 }
+        );
+        if !retryable {
+            return None;
+        }
+        let backoff = jittered_response_retry_delay(
+            self.retry.response_retry_initial_delay,
+            retry_index,
+            RandomState::new().hash_one(retry_index),
+        );
+        match error {
+            TransportError::RateLimited {
+                retry_after: Some(retry_after),
+            } => {
+                if *retry_after > RETRY_AFTER_LIMIT {
+                    return None;
+                }
+                Some((*retry_after).max(backoff))
+            }
+            _ => Some(backoff),
+        }
+    }
 }
 
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
-        let session = self.current_session();
-        self.fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
-            .await
+        self.fetch_with_response_retries(&request).await
     }
+}
+
+/// 응답 실패 자동 재시도의 대기 시간을 무작위로 조금씩 흔든다.
+///
+/// `retry_index`는 0부터 시작하는 재시도 순번이며 최대 3번의 재시도라 0~2다.
+/// 기준값은 첫 지연에서 두 배씩 늘어나고, 매번 80~100% 사이의 무작위 배율을
+/// 곱한다. 그래서 앞 재시도보다 항상 더 오래 기다리고, 같은 순번에서도 값이
+/// 조금씩 달라진다.
+fn jittered_response_retry_delay(initial: Duration, retry_index: usize, random: u64) -> Duration {
+    let base = initial.saturating_mul(1u32 << retry_index);
+    // 80%에서 100% 사이.
+    let percent = 80 + (random % 21) as u32;
+    base.mul_f64(f64::from(percent) / 100.0)
 }
 
 /// Shared loopback-host predicate for the smoke override rule in the shell and
@@ -630,11 +733,16 @@ fn is_challenge(headers: &HeaderMap) -> bool {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    Some(
+        retry_at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 /// 원인 사슬에서 `std::io::Error`의 종류와 OS 오류 코드를 재귀적으로 모은다.
@@ -729,7 +837,7 @@ fn map_request_error(error: reqwest::Error) -> TransportError {
             TransportError::RequestFailed(format!("could not connect: {error}"))
         }
     } else if error.is_timeout() {
-        TransportError::RequestFailed(format!("request timed out: {error}"))
+        TransportError::ResponseTimeout(error.to_string())
     } else {
         TransportError::RequestFailed(error.to_string())
     }
@@ -758,6 +866,7 @@ mod tests {
         assert_eq!(policy.attempt_timeout, Duration::from_secs(10));
         assert_eq!(policy.interval, Duration::from_millis(400));
         assert_eq!(policy.verification_timeout, Duration::from_secs(90));
+        assert_eq!(policy.response_retry_initial_delay, Duration::from_secs(1));
         assert_eq!(
             RetryPolicy::new(
                 Duration::from_secs(60),
@@ -770,6 +879,38 @@ mod tests {
         assert!(
             policy.attempt_timeout * 2 <= policy.budget,
             "한 번의 연결 시도 제한은 예산보다 충분히 짧아야 한다"
+        );
+    }
+
+    #[test]
+    fn response_retry_delays_grow_and_stay_within_their_jittered_bounds() {
+        let initial = Duration::from_millis(100);
+        let mut previous = Duration::ZERO;
+        for retry_index in 0..3 {
+            let base = initial.saturating_mul(1u32 << retry_index as u32);
+            let low = base.mul_f64(0.8);
+            let mut seen = std::collections::HashSet::new();
+            for seed in 0..64u64 {
+                let delay = jittered_response_retry_delay(initial, retry_index, seed);
+                assert!(
+                    delay >= low && delay <= base,
+                    "retry {retry_index} seed {seed}: {delay:?} not in [{low:?}, {base:?}]"
+                );
+                assert!(
+                    delay > previous,
+                    "each retry must wait longer than the last"
+                );
+                seen.insert(delay);
+            }
+            assert!(
+                seen.len() > 1,
+                "jitter must vary the delay between retries at index {retry_index}"
+            );
+            previous = base;
+        }
+        assert_eq!(
+            jittered_response_retry_delay(Duration::ZERO, 0, 7),
+            Duration::ZERO
         );
     }
 
@@ -839,6 +980,13 @@ mod tests {
                 "verification_timeout",
                 RetryPolicy {
                     verification_timeout: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "response_retry_initial_delay",
+                RetryPolicy {
+                    response_retry_initial_delay: Duration::MAX,
                     ..base
                 },
             ),
