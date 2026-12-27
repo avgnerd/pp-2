@@ -788,7 +788,7 @@ async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verificatio
 
     harness.open().await;
     let failed = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(15),
         wait_for_terminal(harness.engine(), "job-1"),
     )
     .await

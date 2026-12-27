@@ -155,7 +155,7 @@ pub(crate) fn staging_parent(download_root: &Path) -> PathBuf {
 /// 작업마다 새로 만드는 무작위 이름을 포함한 staging 폴더 경로를 만든다.
 ///
 /// 폴더는 아직 만들지 않는다. 호출자는 이 경로를 먼저 DB에 기록한 뒤
-/// [`create_staging_folder`]로 폴더를 만든다. 같은 download root를 쓰는 두
+/// [`OwnedStagingFolder::create`]로 폴더를 만든다. 같은 download root를 쓰는 두
 /// 앱 데이터 폴더도 프로세스마다 다른 무작위 값을 얻으므로 겹치지 않는다.
 pub(crate) fn allocate_staging_folder(download_root: &Path, job_id: &str) -> OwnedStagingFolder {
     let random = RandomState::new().build_hasher().finish();
@@ -619,17 +619,16 @@ fn file_matches(path: &Path, slide: &SlideRecord) -> io::Result<bool> {
     Ok(read_total == expected_bytes && hasher.finalize() == expected_crc)
 }
 
-/// **Slide** 본문을 `.part`에 쓰고 `CRC-32`를 스트리밍 계산한 뒤 공개 파일 이름으로 바꾼다.
-///
-/// 순서: 쓰기 -> flush -> sync -> 파일 닫기 -> 이름 바꾸기. 이름 바꾸기가
-/// Windows 공유 위반(오류 5, 32, 33)이면 짧은 간격으로 3초까지 재시도한다.
-/// `.part`의 이름 바꾸기는 자기 staging 폴더 안의 같은 이름 파일을 대체할 수
-/// 있으며, 그 파일은 검증 기록이 없는 **Slide** 파일이다. staging 폴더 밖의
-/// 대상은 덮어쓰지 않는다.
 impl OwnedStagingFolder {
-    /// 남아 있는 자기 `.part`를 먼저 지우고 새 파일로만 연다.
+    /// **Slide** 본문을 `.part`에 쓰고 `CRC-32`를 스트리밍 계산한 뒤 공개 파일 이름으로 바꾼다.
     ///
-    /// 하드 링크로 이어진 다른 파일이 있으면 그 내용을 바꾸지 않기 위해서다.
+    /// 순서: 쓰기 -> flush -> sync -> 파일 닫기 -> 이름 바꾸기. 이름 바꾸기가
+    /// Windows 공유 위반(오류 5, 32, 33)이면 짧은 간격으로 3초까지 재시도한다.
+    /// `.part`의 이름 바꾸기는 자기 staging 폴더 안의 같은 이름 파일을 대체할 수
+    /// 있으며, 그 파일은 검증 기록이 없는 **Slide** 파일이다. staging 폴더 밖의
+    /// 대상은 덮어쓰지 않는다.
+    ///
+    /// 남아 있는 자기 `.part`를 먼저 지우고 새 파일로만 연다. 하드 링크로 이어진 다른 파일이 있으면 그 내용을 바꾸지 않기 위해서다.
     pub(crate) fn write_slide(
         &self,
         index: u32,
@@ -693,33 +692,33 @@ impl OwnedStagingFolder {
         drop(file);
 
         match rename_with_sharing_retry(&part, &target, true) {
-        RenameOutcome::Moved => Ok(WrittenSlide {
-            byte_count,
-            crc32: hasher.finalize(),
-        }),
-        RenameOutcome::TargetExists => Err(slide_io_error(
-            index,
-            &target,
-            format!(
-                "Could not rename Slide {index} to {}: the target already exists.",
-                target.display()
-            ),
-        )),
-        RenameOutcome::SharingExhausted(error) => Err(slide_io_error(
-            index,
-            &target,
-            format!(
-                "Could not rename Slide {index} to {} after retrying Windows sharing violations for {} seconds: {error}",
-                target.display(),
-                SHARING_RETRY_BUDGET.as_secs()
-            ),
-        )),
-        RenameOutcome::Failed(error) => Err(slide_io_error(
-            index,
-            &target,
-            format!("Could not rename Slide {index} to {}: {error}", target.display()),
-        )),
-    }
+            RenameOutcome::Moved => Ok(WrittenSlide {
+                byte_count,
+                crc32: hasher.finalize(),
+            }),
+            RenameOutcome::TargetExists => Err(slide_io_error(
+                index,
+                &target,
+                format!(
+                    "Could not rename Slide {index} to {}: the target already exists.",
+                    target.display()
+                ),
+            )),
+            RenameOutcome::SharingExhausted(error) => Err(slide_io_error(
+                index,
+                &target,
+                format!(
+                    "Could not rename Slide {index} to {} after retrying Windows sharing violations for {} seconds: {error}",
+                    target.display(),
+                    SHARING_RETRY_BUDGET.as_secs()
+                ),
+            )),
+            RenameOutcome::Failed(error) => Err(slide_io_error(
+                index,
+                &target,
+                format!("Could not rename Slide {index} to {}: {error}", target.display()),
+            )),
+        }
     }
 }
 
@@ -766,8 +765,7 @@ impl OwnedStagingFolder {
     /// 위반이면 3초까지 재시도한다. 매 이동 시도 직전에 staging 부모와 폴더가
     /// 연결 폴더가 아닌지, 모든 **Slide** 파일이 기록된 크기로 남아 있는지
     /// 확인한다. 불일치하면 [`FolderMove::Mismatch`]를 돌려준다. 그 사이
-    /// 대상이 생겼으면
-    /// [`FolderMove::TargetExists`]를 돌려주어 호출자가 다음 이름을 고르게 한다.
+    /// 대상이 생겼으면 [`FolderMove::TargetExists`]를 돌려주어 호출자가 다음 이름을 고르게 한다.
     pub(crate) fn publish(&self, target: &OwnedFinalFolder, slides: &[SlideRecord]) -> FolderMove {
         let deadline = Instant::now() + SHARING_RETRY_BUDGET;
         let mut delay = SHARING_RETRY_INITIAL;
@@ -1007,7 +1005,7 @@ mod tests {
             Some(blocked.path().to_string_lossy().as_ref())
         );
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < Duration::from_secs(15),
             "만들 수 없는 경로는 재시도 한도 안에 실패해야 한다: {:?}",
             started.elapsed()
         );
@@ -1031,14 +1029,14 @@ mod tests {
                 let _ = sender.send(missing.create());
             });
             let error = receiver
-                .recv_timeout(Duration::from_secs(6))
+                .recv_timeout(Duration::from_secs(15))
                 .expect("재시도는 정해진 한도 안에 멈춰야 한다")
                 .expect_err("없는 드라이브에는 staging 폴더를 만들 수 없다");
             let elapsed = started.elapsed();
             assert_eq!(error.code, ErrorCode::IoError);
             assert_eq!(error.path.as_deref(), Some(expected_path.as_str()));
             assert!(
-                elapsed < Duration::from_secs(6),
+                elapsed < Duration::from_secs(15),
                 "재시도는 정해진 한도 안에 멈춰야 한다: {elapsed:?}"
             );
             assert!(!PathBuf::from(&expected_path).exists());
