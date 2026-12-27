@@ -79,7 +79,7 @@ trait DestroyableWindow: Send + Sync {
     fn destroy(&self) -> Result<(), String>;
 }
 
-impl<R: TauriRuntime> DestroyableWindow for WebviewWindow<R> {
+impl DestroyableWindow for WebviewWindow {
     fn destroy(&self) -> Result<(), String> {
         WebviewWindow::destroy(self).map_err(|error| error.to_string())
     }
@@ -433,9 +433,7 @@ impl ClearanceCoordinator<tauri::Wry> {
 
         Ok(())
     }
-}
 
-impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 닫기 처리가 끝날 때까지 기다린다. 닫기와 무관하면 바로 돌아온다.
     async fn wait_for_close_sequence(&self) -> Result<(), EngineError> {
         loop {
@@ -459,10 +457,10 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 이동 허용 목록, 새 창 차단, 다운로드 차단, 페이지 로드 콜백만 등록한다.
     fn build_window(
         self: &Arc<Self>,
-        app: &AppHandle<R>,
+        app: &AppHandle,
         url: &Url,
         window_id: u64,
-    ) -> Result<WebviewWindow<R>, String> {
+    ) -> Result<WebviewWindow, String> {
         let site_origin = self.site_origin.clone();
         let page_load_coordinator = Arc::clone(self);
         let builder = WebviewWindowBuilder::new(
@@ -513,7 +511,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     fn on_window_event(
         self: &Arc<Self>,
         window_id: u64,
-        window: &WebviewWindow<R>,
+        window: &WebviewWindow,
         event: &WindowEvent,
     ) {
         match event {
@@ -530,7 +528,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     fn on_close_requested(
         self: &Arc<Self>,
         window_id: u64,
-        window: &WebviewWindow<R>,
+        window: &WebviewWindow,
         api: &CloseRequestApi,
     ) {
         let request = {
@@ -561,7 +559,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     }
 
     /// 숨긴 창에서 쿠키·User-Agent를 읽고 창을 없앤 뒤 최종 결과를 반영한다.
-    async fn finish_close(self: Arc<Self>, window: WebviewWindow<R>, verify_url: Url) {
+    async fn finish_close(self: Arc<Self>, window: WebviewWindow, verify_url: Url) {
         let observation = self.read_observation(&window, verify_url).await;
         let app = window.app_handle().clone();
         // 쿠키·UA를 읽은 뒤 창을 없앤다. 확인은 창이 없는 상태에서 시작한다.
@@ -584,7 +582,9 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         self.lock_runtime().closing = false;
         self.close_done.notify_one();
     }
+}
 
+impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 창이 실제로 사라졌을 때. 닫기 흐름에서 이미 넘긴 창이거나 새 창으로 대체된
     /// 옛 창이면 아무 일도 없다(진행 중인 최종 확인과 새 창을 건드리지 않는다).
     /// 지금 창이 예상 밖으로 파괴됐으면 확인을 취소하고 `verifying`·`checking`을
@@ -605,9 +605,11 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         };
         self.publish_if_changed(before, &status);
     }
+}
 
+impl ClearanceCoordinator<tauri::Wry> {
     /// PageLoad Finished 관찰 처리. 쿠키·UA는 비동기로 읽어 온다.
-    async fn handle_page_loaded(self: Arc<Self>, event_window: WebviewWindow<R>, window_id: u64) {
+    async fn handle_page_loaded(self: Arc<Self>, event_window: WebviewWindow, window_id: u64) {
         // 창 열기(창 생성 → window_opened)가 끝날 때까지 기다린다. 초기 페이지
         // 로드가 window_opened보다 먼저 끝나도 관찰을 잃지 않는다.
         let _gate = self.window_gate.lock().await;
@@ -717,7 +719,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 없이 세션이 저장되는 일은 없다.
     async fn read_observation(
         &self,
-        window: &WebviewWindow<R>,
+        window: &WebviewWindow,
         cookie_url: Url,
     ) -> Option<ObservedSession> {
         let cookie_window = window.clone();
@@ -762,7 +764,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
 }
 
 #[async_trait]
-impl<R: TauriRuntime> ClearanceProvider for ClearanceCoordinator<R> {
+impl ClearanceProvider for ClearanceCoordinator {
     /// 엔진 작업이 같은 출처에서 챌린지를 받았을 때 불린다.
     ///
     /// 받은 URL을 상태 기계에 알려 `required`(창이 열려 있으면 `verifying`)로
@@ -782,7 +784,7 @@ impl<R: TauriRuntime> ClearanceProvider for ClearanceCoordinator<R> {
 
 /// 창이 관리자에서 사라질 때까지 잠깐 기다린다. `destroy()`는 이벤트 루프로
 /// 메시지를 보내므로 호출 직후에는 아직 등록되어 있을 수 있다.
-async fn wait_until_window_gone<R: TauriRuntime>(app: &AppHandle<R>) -> bool {
+async fn wait_until_window_gone(app: &AppHandle) -> bool {
     let started = std::time::Instant::now();
     while app.get_webview_window(CLEARANCE_WINDOW_LABEL).is_some() {
         if started.elapsed() >= WINDOW_GONE_TIMEOUT {
@@ -794,7 +796,7 @@ async fn wait_until_window_gone<R: TauriRuntime>(app: &AppHandle<R>) -> bool {
 }
 
 /// 보여 주지 못한 창을 없애고 사라지기를 기다린다. 실패는 기록만 한다.
-async fn discard_unshown_window<R: TauriRuntime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
+async fn discard_unshown_window(app: &AppHandle, window: &WebviewWindow) {
     if let Err(error) = window.destroy() {
         eprintln!("Clearance: could not destroy the unshown clearance window: {error}");
     } else if !wait_until_window_gone(app).await {
@@ -804,7 +806,7 @@ async fn discard_unshown_window<R: TauriRuntime>(app: &AppHandle<R>, window: &We
 
 /// 확보한 창을 앞으로 가져온다. 위치·크기는 건드리지 않고 최소화만 되돌린다.
 /// 숨김은 되돌리지 않는다: 숨겨진 창은 닫는 중이므로 열기 요청은 새 창을 기다린다.
-fn focus_clearance_window<R: TauriRuntime>(window: &WebviewWindow<R>) -> Result<(), EngineError> {
+fn focus_clearance_window(window: &WebviewWindow) -> Result<(), EngineError> {
     let result = (|| -> tauri::Result<()> {
         if window.is_minimized().unwrap_or(false) {
             window.unminimize()?;
@@ -864,9 +866,7 @@ async fn ensure_data_dir(path: &Path) -> Result<(), String> {
 /// 이 함수는 `with_webview` 결과를 기다리므로 반드시 async 작업(메인 스레드가 아닌
 /// 곳)에서 불러야 한다.
 #[cfg(windows)]
-async fn read_settings_user_agent<R: TauriRuntime>(
-    window: &WebviewWindow<R>,
-) -> Result<String, String> {
+async fn read_settings_user_agent(window: &WebviewWindow) -> Result<String, String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
     use windows_core::{Interface, PWSTR};
 
@@ -897,9 +897,7 @@ async fn read_settings_user_agent<R: TauriRuntime>(
 }
 
 #[cfg(not(windows))]
-async fn read_settings_user_agent<R: TauriRuntime>(
-    _window: &WebviewWindow<R>,
-) -> Result<String, String> {
+async fn read_settings_user_agent(_window: &WebviewWindow) -> Result<String, String> {
     Err("WebView2 is only available on Windows".to_string())
 }
 
