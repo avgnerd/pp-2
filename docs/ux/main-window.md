@@ -3,7 +3,7 @@
 - **Target ticket:** Issue #3 (Walking Skeleton)
 - **Parent spec:** Issue #1
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
-- **Interface language:** Korean (`<html lang="ko">`), using formal polite **`합니다체`** for sentences and short noun-style labels for buttons, headings, and statuses. Never mix `해요체` (`-해요`, `-하세요`) or stiff imperative (`-하십시오`) into the interface. Keep the brand name `HentaiPaw Downloader` untranslated in the title bar and header.
+- **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다. 제목 표시줄과 헤더의 앱 이름 `HentaiPaw Downloader`는 번역하지 않는다.
 - **Domain vocabulary:** Code and this document use the English canonical terms from `GLOSSARY.md` (**Article**, **Slide**, **Slide Sequence**, **Listing**, **Listing Candidate**, **Download Job**, **Completed History**, **Clearance Session**, **Output Mode**, **Metadata Sidecar**). All on-screen Korean text follows the Glossary-to-Korean display term table below.
 
 This document is the shared baseline for the main window (originally built for Issue #3). Companion specifications extend or supersede specific regions:
@@ -337,23 +337,23 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 
 | `ErrorCode` or fallback key | Korean text | English gloss |
 | --- | --- | --- |
-| `not_found` | `작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.` | Article or Slide not found (HTTP 404) |
+| `not_found` | `작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.` | Article or Slide not found (HTTP 404) |
 | `access_denied` | `사이트에서 접근을 거부했습니다.` | Site denied access (HTTP 403 without challenge) |
-| `rate_limited` (without `retryAfterSeconds` or `0`) | `서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.` | Server rate limit reached; try again later |
-| `rate_limited` (with `retryAfterSeconds > 0`) | `서버 요청 제한에 도달했습니다. 약 {retryAfterSeconds}초 후 다시 다운로드할 수 있습니다.` | Server rate limit reached; try again after N seconds |
-| `http_error` (without `status`) | `서버에서 오류 응답을 반환했습니다.` | Server returned an error HTTP response |
-| `http_error` (with `status`) | `서버에서 오류 응답을 반환했습니다. (HTTP {status})` | Server returned HTTP error response with status code |
-| `network_error` | `네트워크 연결 또는 시간 초과로 서버와 통신하지 못했습니다.` | Request failed before HTTP status (connection, timeout, body read) |
-| `challenge_required` | `사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가할 수 있습니다.` | Cross-origin host (such as the image host) presented a challenge that the verification window cannot solve |
+| `rate_limited` (without `retryAfterSeconds` or `0`) | `서버 요청 제한으로 다운로드하지 못했습니다. 잠시 후 다시 시도해 주세요.` | Server rate limit reached; try again later |
+| `rate_limited` (with `retryAfterSeconds > 0`) | `서버 요청 제한으로 다운로드하지 못했습니다. 약 {retryAfterSeconds}초 후 다시 시도해 주세요.` | Server rate limit reached; try again after N seconds |
+| `http_error` (without `status`) | `서버가 오류로 응답했습니다.` | Server returned an error HTTP response |
+| `http_error` (with `status`) | `서버가 오류로 응답했습니다. (HTTP {status})` | Server returned HTTP error response with status code |
+| `network_error` | `네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.` | Request failed before HTTP status (connection, timeout, body read) |
+| `challenge_required` | `사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가해 주세요.` | Cross-origin host (such as the image host) presented a challenge that the verification window cannot solve |
 | `clearance_rejected` | `보안 인증이 취소되어 다운로드를 진행할 수 없습니다.` | Clearance verification was dismissed by the user |
-| `clearance_unavailable` | `보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가할 수 있습니다.` | Site presented a challenge; user must verify via the header badge and re-submit the URL |
-| `connection_reset_exhausted` | `서버에 연결하는 과정에서 연결이 반복적으로 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가할 수 있습니다.` | Repeated connection-establishment resets or timeouts exhausted |
+| `clearance_unavailable` | `보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.` | Site presented a challenge; user must verify via the header badge and re-submit the URL |
+| `connection_reset_exhausted` | `서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.` | Repeated connection-establishment resets or timeouts exhausted |
 | `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
-| `site_layout_changed` | `사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.` | Site HTML or Flight layout did not match expected structure |
-| `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | File-system write or access failure |
-| `storage_error` | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | SQLite / app data persistence failure on a **Download Job** |
-| `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.` | Engine could not build a request URL from configured site base URL |
-| `internal_error` | `앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.` | Internal engine failure before worker execution |
+| `site_layout_changed` | `작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` | Site HTML or Flight layout did not match expected structure |
+| `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.` | File-system write or access failure |
+| `storage_error` | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data persistence failure on a **Download Job** |
+| `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 사이트에 접속할 수 없습니다.` | Engine could not build a request URL from configured site base URL |
+| `internal_error` | `앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.` | Internal engine failure before worker execution |
 | `error.submit.unknown` | `알 수 없는 오류로 URL을 추가하지 못했습니다.` | Fallback when `submit_text` returns an unrecognized `ErrorCode` |
 | `error.job.unknown` | `알 수 없는 오류로 다운로드에 실패했습니다.` | Fallback when `DownloadJob.error` has an unrecognized `ErrorCode` |
 
@@ -372,6 +372,15 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | --- | --- | --- |
 | `boot.error.title` / `boot.error.body` | `다운로더에 연결할 수 없습니다` / `시작할 때 백그라운드 서비스가 응답하지 않았습니다.` | Initial `list_jobs` IPC failure at startup |
 | `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, `update_settings`, `get_clearance_status`, or `open_clearance_window` IPC failure after startup |
+
+#### 셸 시작 실패 대화상자 문구 (`src-tauri/src/lib.rs`)
+
+Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Windows 오류 대화상자를 표시한다. 창 제목은 `HentaiPaw Downloader`를 그대로 쓴다. 단, 같은 데이터 폴더로 앱이 이미 실행 중이거나 시작 설정이 거부된 경우에는 대화상자를 띄우지 않고 바로 종료한다.
+
+| 상황 | 한국어 문구 | 용도 |
+| --- | --- | --- |
+| 저장소 열기 실패 (`StartupError::Storage`) | `앱을 시작하지 못했습니다.\n저장된 데이터를 열 수 없습니다.\n\n파일: {path}\n원인: {message}\n\n다른 프로그램이 이 파일을 사용 중이면 닫고 다시 시도해 주세요.` | SQLite 데이터베이스를 열지 못해 앱을 시작할 수 없을 때 |
+| 기타 시작 실패 | `앱을 시작하지 못했습니다.\n\n원인: {other}` | 그 밖의 복구 불가능한 시작 오류 |
 
 ---
 
@@ -445,7 +454,8 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | +------------------------------------------------------------------------+ |
 | | Broken Mirror Anthology                                       [ 실패 ] | |
 | | Artist C · [알 수 없음] · #984077                                      | |
-| | |! 작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.| |
+| | |! 작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수    | |
+| | |  있습니다.                                                           | |
 | | |  오류 위치: 이미지 #13 · 이미지 45장 중 12장 저장 후 중단됨          | |
 | | |  저장 위치: [C:\Downloads\[Artist C] Broken Mirror...]               | |
 | | |  not_found · the requested resource was not found (HTTP 404)         | |

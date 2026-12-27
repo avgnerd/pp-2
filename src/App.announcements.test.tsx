@@ -264,7 +264,7 @@ describe('screen reader announcements', () => {
 
       await user.keyboard('{Escape}')
       expect(heard).toEqual([
-        `${harborDone} 다운로드 실패: 작품 #9. 작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.`,
+        `${harborDone} 다운로드 실패: 작품 #9. 작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.`,
       ])
 
       await openSettings()

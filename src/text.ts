@@ -32,16 +32,16 @@ export const text = {
   'clearance.body.idle':
     '아직 사이트에서 보안 인증을 요청하지 않았습니다. 필요하면 인증 창을 미리 열어 사이트 접속을 확인할 수 있습니다.',
   'clearance.body.required':
-    '사이트가 보안 인증을 요청해 다운로드 작업이 중단되었습니다. 인증 창에서 보안 인증을 마친 뒤, 실패한 작품의 URL을 다시 추가할 수 있습니다.',
-  'clearance.body.verifying': '열린 인증 창에서 보안 인증을 직접 마친 뒤 결과를 확인합니다.',
+    '사이트에서 보안 인증을 요청해 다운로드 작업이 중단되었습니다. 인증 창에서 인증을 마친 뒤 실패한 작품의 URL을 다시 추가해 주세요.',
+  'clearance.body.verifying': '열린 인증 창에서 보안 인증을 마쳐 주세요. 그다음 앱이 결과를 확인합니다.',
   'clearance.body.verifyingHint':
-    '인증 요청으로 열린 창은 통과하면 자동으로 닫힙니다. 직접 연 창은 인증을 마친 뒤 닫을 수 있습니다.',
+    '인증 요청으로 열린 창은 통과하면 자동으로 닫힙니다. 직접 연 창은 인증을 마친 뒤 닫아 주세요.',
   'clearance.body.checking':
-    '다운로드용 연결이 사이트를 통과하는지 확인하는 중입니다. 네트워크 상태에 따라 잠시 시간이 걸릴 수 있습니다.',
+    '사이트에 정상적으로 접속할 수 있는지 확인하는 중입니다. 네트워크 상태에 따라 시간이 조금 걸릴 수 있습니다.',
   'clearance.body.ready':
-    '다운로드용 연결이 사이트에 접속할 수 있습니다. 실패한 작품이 있으면 URL을 다시 추가할 수 있습니다.',
+    '이제 사이트에 접속할 수 있습니다. 실패한 작품이 있으면 URL을 다시 추가해 주세요.',
   'clearance.body.failedNext':
-    '인증 창을 다시 열어 보안 인증을 마친 뒤, 실패한 작품의 URL을 다시 추가할 수 있습니다.',
+    '인증 창을 다시 열어 보안 인증을 마친 뒤 실패한 작품의 URL을 다시 추가해 주세요.',
   'clearance.action.open': '인증 창 열기',
   'clearance.action.focus': '인증 창 앞으로 가져오기',
   'clearance.action.reopen': '인증 창 다시 열기',
@@ -65,7 +65,7 @@ export const text = {
   'settings.discard.keepEditing': '계속 편집',
   'settings.discard.confirm': '저장하지 않고 닫기',
   'settings.picker.failed':
-    '폴더 선택 창을 열지 못했습니다. 경로를 직접 입력할 수 있습니다.',
+    '폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.',
 
   'input.sectionAriaLabel': '작품 URL 입력',
   'input.label': '작품 URL',
@@ -94,7 +94,7 @@ export const text = {
   'drop.validTitle': '여기에 놓아 다운로드 작업 추가',
   'drop.validBody': '브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.',
   'drop.unsupportedTitle': '파일이나 이미지는 지원하지 않습니다',
-  'drop.unsupportedBody': '브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.',
+  'drop.unsupportedBody': '브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.',
   'drop.notice.empty': '끌어다 놓은 항목에 텍스트나 URL이 없습니다.',
 
   'boot.loading': '다운로드 작업을 불러오는 중...',
@@ -163,16 +163,16 @@ export const text = {
   'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
   'sr.clearanceReady':
-    '보안 인증이 완료되었습니다. 실패한 작품이 있으면 URL을 다시 추가할 수 있습니다.',
+    '보안 인증이 완료되었습니다. 실패한 작품이 있으면 URL을 다시 추가해 주세요.',
   'sr.clearanceFailed': (message: string) => `보안 인증 확인 실패: ${message}`,
   'sr.clearanceIncomplete':
-    '보안 인증이 완료되지 않았습니다. 보안 인증 필요 버튼에서 인증 창을 다시 열 수 있습니다.',
+    "보안 인증이 완료되지 않았습니다. '보안 인증 필요' 버튼에서 인증 창을 다시 열어 주세요.",
   'sr.clearanceOpenFailed': (message: string) => `인증 창 열기 실패: ${message}`,
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
   'error.settings.storage':
-    '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+    '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
   'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
   'error.clearance.checkUnknown': '알 수 없는 오류로 보안 인증을 확인하지 못했습니다.',
@@ -220,40 +220,40 @@ type ErrorTexts = Partial<Record<ErrorCode, string | ((error: EngineError) => st
 
 /** Leaving out a known code is a type error. */
 const errorTexts: Required<ErrorTexts> = {
-  not_found: '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.',
+  not_found: '작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.',
   access_denied: '사이트에서 접근을 거부했습니다.',
   rate_limited: ({ retryAfterSeconds }) =>
     retryAfterSeconds
-      ? `서버 요청 제한에 도달했습니다. 약 ${retryAfterSeconds}초 후 다시 다운로드할 수 있습니다.`
-      : '서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.',
+      ? `서버 요청 제한으로 다운로드하지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 시도해 주세요.`
+      : '서버 요청 제한으로 다운로드하지 못했습니다. 잠시 후 다시 시도해 주세요.',
   http_error: ({ status }) =>
     status
-      ? `서버에서 오류 응답을 반환했습니다. (HTTP ${status})`
-      : '서버에서 오류 응답을 반환했습니다.',
-  network_error: '네트워크 연결 또는 시간 초과로 서버와 통신하지 못했습니다.',
+      ? `서버가 오류로 응답했습니다. (HTTP ${status})`
+      : '서버가 오류로 응답했습니다.',
+  network_error: '네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.',
   challenge_required:
-    '사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가할 수 있습니다.',
+    '사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가해 주세요.',
   clearance_rejected: '보안 인증이 취소되어 다운로드를 진행할 수 없습니다.',
   clearance_unavailable:
-    "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가할 수 있습니다.",
+    "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.",
   connection_reset_exhausted:
-    '서버에 연결하는 과정에서 연결이 반복적으로 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가할 수 있습니다.',
+    '서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.',
   unexpected_content:
     '서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.',
   site_layout_changed:
-    '사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.',
+    '작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.',
   io_error:
-    '파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+    '파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   configuration_error:
-    '앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.',
+    '앱의 사이트 주소 설정이 올바르지 않아 사이트에 접속할 수 없습니다.',
   storage_error:
-    '앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+    '앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   download_root_not_absolute: '저장 폴더는 전체 경로여야 합니다. (예: C:\\Downloads)',
   download_root_not_a_folder: '지정한 경로는 폴더가 아니라 파일입니다.',
   download_root_unavailable:
-    '지정한 저장 폴더에 접근할 수 없습니다. 드라이브가 연결되어 있지 않거나 경로를 사용할 수 없습니다.',
-  download_root_not_writable: '지정한 저장 폴더에 쓰기 권한이 없어 저장할 수 없습니다.',
-  internal_error: '앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.',
+    '지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.',
+  download_root_not_writable: '지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.',
+  internal_error: '앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.',
 }
 
 /** Korean message for an engine error, or `fallback` for a code unknown here. */
@@ -286,21 +286,21 @@ export function settingsErrorText(error: EngineError, fallback: string): string 
 
 const clearanceCheckErrors: ErrorTexts = {
   challenge_required:
-    '보안 인증을 마쳤지만 다운로드용 연결에서 인증 요청이 다시 발생했습니다.',
+    '앱으로 접속하자 사이트에서 보안 인증을 다시 요청했습니다.',
   access_denied:
     '사이트에서 접근을 거부했습니다. 보안 인증 문제가 아닌 접근 차단일 수 있습니다.',
   connection_reset_exhausted:
-    '보안 인증을 확인하는 동안 서버 연결이 반복적으로 끊어졌습니다. 네트워크 상태를 확인한 뒤 다시 진행할 수 있습니다.',
-  network_error: '네트워크 연결 또는 시간 초과로 보안 인증을 확인하지 못했습니다.',
+    '보안 인증을 확인하는 동안 서버 연결이 계속 끊어졌습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요.',
+  network_error: '네트워크 연결 문제나 시간 초과로 보안 인증을 확인하지 못했습니다.',
   rate_limited: ({ retryAfterSeconds }) =>
     retryAfterSeconds
-      ? `서버 요청 제한에 도달해 보안 인증을 확인하지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 진행할 수 있습니다.`
-      : '서버 요청 제한에 도달해 보안 인증을 확인하지 못했습니다. 잠시 후 다시 진행할 수 있습니다.',
+      ? `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 시도해 주세요.`
+      : '서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.',
   http_error: ({ status }) =>
     status
-      ? `보안 인증을 확인하는 중 서버가 오류 응답을 반환했습니다. (HTTP ${status})`
-      : '보안 인증을 확인하는 중 서버가 오류 응답을 반환했습니다.',
-  not_found: '보안 인증을 확인하는 주소가 사이트에서 찾을 수 없는 상태로 응답했습니다.',
+      ? `보안 인증을 확인하는 중 서버가 오류로 응답했습니다. (HTTP ${status})`
+      : '보안 인증을 확인하는 중 서버가 오류로 응답했습니다.',
+  not_found: '보안 인증 확인 주소를 사이트에서 찾을 수 없습니다.',
   unexpected_content: '보안 인증을 확인하는 중 서버에서 예상과 다른 형식의 응답을 받았습니다.',
   configuration_error:
     '앱의 사이트 주소 설정이 올바르지 않아 보안 인증을 확인할 수 없습니다.',
@@ -315,9 +315,9 @@ export function clearanceCheckErrorText(error: EngineError | undefined): string 
 const clearanceOpenErrors: ErrorTexts = {
   configuration_error: '앱의 사이트 주소 설정이 올바르지 않아 인증 창을 열 수 없습니다.',
   io_error:
-    '인증 창용 데이터 폴더에 접근하지 못해 인증 창을 열 수 없습니다. 폴더 권한이나 디스크 공간을 확인할 수 있습니다.',
+    '인증 창 데이터 폴더에 접근하지 못해 창을 열 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.',
   storage_error:
-    '앱 데이터에 접근하지 못해 인증 창을 열 수 없습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+    '앱 데이터에 접근하지 못해 인증 창을 열 수 없습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   clearance_unavailable: '이 환경에서는 보안 인증 창을 열 수 없습니다.',
   internal_error: '앱 내부 오류로 인증 창을 열지 못했습니다.',
 }

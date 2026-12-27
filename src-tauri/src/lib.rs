@@ -92,7 +92,7 @@ fn startup_dialog(error: &StartupError) -> Option<(&'static str, String)> {
             error,
             database_path,
         } => format!(
-            "앱을 시작하지 못했습니다.\n저장된 데이터를 열 수 없습니다.\n\n파일: {}\n원인: {}\n\n다른 프로그램이 이 파일을 사용 중이면 닫고 다시 시도하세요.",
+            "앱을 시작하지 못했습니다.\n저장된 데이터를 열 수 없습니다.\n\n파일: {}\n원인: {}\n\n다른 프로그램이 이 파일을 사용 중이면 닫고 다시 시도해 주세요.",
             database_path.display(),
             error.message
         ),
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                "앱을 시작하지 못했습니다.\n저장된 데이터를 열 수 없습니다.\n\n파일: {database_path}\n원인: database is locked\n\n다른 프로그램이 이 파일을 사용 중이면 닫고 다시 시도하세요."
+                "앱을 시작하지 못했습니다.\n저장된 데이터를 열 수 없습니다.\n\n파일: {database_path}\n원인: database is locked\n\n다른 프로그램이 이 파일을 사용 중이면 닫고 다시 시도해 주세요."
             )
         );
     }

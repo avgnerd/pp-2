@@ -138,39 +138,39 @@ describe('a failed Download Job', () => {
     rowOf({ status: 'failed', error, ...fields })
 
   it.each([
-    ['not_found', '작품 또는 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소입니다.'],
+    ['not_found', '작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.'],
     ['access_denied', '사이트에서 접근을 거부했습니다.'],
-    ['rate_limited', '서버 요청 제한에 도달했습니다. 잠시 후 다시 다운로드할 수 있습니다.'],
-    ['http_error', '서버에서 오류 응답을 반환했습니다.'],
-    ['network_error', '네트워크 연결 또는 시간 초과로 서버와 통신하지 못했습니다.'],
+    ['rate_limited', '서버 요청 제한으로 다운로드하지 못했습니다. 잠시 후 다시 시도해 주세요.'],
+    ['http_error', '서버가 오류로 응답했습니다.'],
+    ['network_error', '네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.'],
     [
       'challenge_required',
-      '사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가할 수 있습니다.',
+      '사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가해 주세요.',
     ],
     ['clearance_rejected', '보안 인증이 취소되어 다운로드를 진행할 수 없습니다.'],
     [
       'clearance_unavailable',
-      "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가할 수 있습니다.",
+      "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.",
     ],
     [
       'connection_reset_exhausted',
-      '서버에 연결하는 과정에서 연결이 반복적으로 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가할 수 있습니다.',
+      '서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.',
     ],
     [
       'unexpected_content',
       '서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.',
     ],
-    ['site_layout_changed', '사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.'],
+    ['site_layout_changed', '작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.'],
     [
       'io_error',
-      '파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+      '파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.',
     ],
-    ['configuration_error', '앱의 사이트 주소 설정이 올바르지 않아 요청을 만들 수 없습니다.'],
+    ['configuration_error', '앱의 사이트 주소 설정이 올바르지 않아 사이트에 접속할 수 없습니다.'],
     [
       'storage_error',
-      '앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.',
+      '앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
     ],
-    ['internal_error', '앱 내부 오류가 발생하여 다운로드 작업을 완료하지 못했습니다.'],
+    ['internal_error', '앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.'],
     ['brand_new_code', '알 수 없는 오류로 다운로드에 실패했습니다.'],
     ['toString', '알 수 없는 오류로 다운로드에 실패했습니다.'],
   ])('explains %s in Korean', async (code, message) => {
@@ -187,10 +187,10 @@ describe('a failed Download Job', () => {
       status: 429,
       retryAfterSeconds: 30,
     })
-    expect(row).toHaveTextContent('약 30초 후 다시 다운로드할 수 있습니다.')
+    expect(row).toHaveTextContent('약 30초 후 다시 시도해 주세요.')
 
     await update({ error: { code: 'http_error', message: 'bad gateway', status: 502 } })
-    expect(row).toHaveTextContent('서버에서 오류 응답을 반환했습니다. (HTTP 502)')
+    expect(row).toHaveTextContent('서버가 오류로 응답했습니다. (HTTP 502)')
   })
 
   it('says where it stopped and where the saved Slides are', async () => {
