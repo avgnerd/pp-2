@@ -29,6 +29,13 @@ describe('a Download Job', () => {
     expect(bar()).toHaveAttribute('aria-valuenow', '0')
     expect(bar()).toHaveAttribute('aria-valuetext', '대기 중')
 
+    // 재개하거나 재시도해 차례를 기다리는 작업은 받아 둔 만큼을 보여 준다.
+    await update({ progress: { completed: 12, total: 45 } })
+    expect(within(row).getByText('대기 중')).toBeVisible()
+    expect(row).toHaveTextContent('이미지 12 / 45 · 26%')
+    expect(bar()).toHaveAttribute('aria-valuenow', '12')
+    expect(bar()).toHaveAttribute('aria-valuetext', '이미지 45장 중 12장 완료, 26%')
+
     await settle(makeRoom)
     expect(row).toHaveTextContent('확인 중')
     expect(row).toHaveTextContent('작품 정보와 이미지 구성을 확인하는 중...')

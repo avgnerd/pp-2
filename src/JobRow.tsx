@@ -240,12 +240,14 @@ function Progress({ job }: { job: DownloadJob }) {
   const saved = job.progress.completed
   const paused = job.status === 'paused'
   const pausedEarly = paused && !known && saved === 0
+  // 재개하거나 재시도한 작업은 차례를 기다리는 동안에도 받아 둔 만큼을 보여 준다.
+  const waitingEmpty = job.status === 'queued' && !(known && saved > 0)
   let readout: string
   let spoken: string
   /** `null` while there is nothing to measure against. */
   let measured: { completed: number; total: number; percent: number } | null
 
-  if (job.status === 'queued') {
+  if (waitingEmpty) {
     readout = spoken = text['progress.queued']
     measured = { completed: 0, total: known?.total ?? 100, percent: 0 }
   } else if (job.status === 'resolving') {
@@ -290,7 +292,7 @@ function Progress({ job }: { job: DownloadJob }) {
       </div>
       <span
         className={`min-w-[164px] text-right whitespace-nowrap ${
-          job.status === 'queued' || pausedEarly ? 'text-muted' : 'text-secondary'
+          waitingEmpty || pausedEarly ? 'text-muted' : 'text-secondary'
         }`}
       >
         {readout}
