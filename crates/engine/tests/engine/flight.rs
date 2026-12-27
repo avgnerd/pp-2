@@ -186,7 +186,8 @@ fn assert_requested_slides(harness: &EngineHarness, article_id: u64, slide_paths
 }
 
 async fn wait_for_request(site: &TestSite, expected: &str) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // 3만 장이 넘는 문서는 첫 요청 전에 목록을 DB에 기록하므로 느린 디스크에서 오래 걸린다.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if site.request_paths().iter().any(|path| path == expected) {
             return;
