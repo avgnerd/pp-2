@@ -17,6 +17,7 @@ mod language;
 mod model;
 mod session;
 mod settings;
+mod staging;
 mod storage;
 mod text;
 mod transport;
