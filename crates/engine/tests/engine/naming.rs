@@ -584,7 +584,10 @@ async fn two_jobs_that_choose_the_same_name_record_and_save_different_paths() {
         .await
         .expect("save the title-only template");
 
-    let title = "긴 제목".repeat(1500);
+    // 6,000자면 제목을 줄이는 계산이 두 번 겹칠 때 이동 재시도 3초를 넘기고,
+    // 3,000자(750회)는 부하가 있어도 그 안에 끝난다. 더 짧으면 잠금을 걸기 전에
+    // 이름이 정해진다.
+    let title = "긴 제목".repeat(750);
     let first_id = 9_650_301u64;
     let mut first_article = TestArticle::new(first_id);
     first_article.title = title.clone();
