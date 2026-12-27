@@ -845,6 +845,7 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
     let settings_error = engine
         .update_settings(Settings {
             download_root: harness.default_download_root.clone(),
+            metadata_sidecars: true,
         })
         .await
         .expect_err("Settings updates must be rejected after shutdown");
@@ -957,6 +958,7 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
         Duration::from_secs(2),
         engine.update_settings(Settings {
             download_root: rejected_root.clone(),
+            metadata_sidecars: true,
         }),
     )
     .await

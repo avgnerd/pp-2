@@ -22,6 +22,7 @@ fn temp_root(harness: &DurableHarness) -> PathBuf {
 fn settings_for(path: &Path) -> Settings {
     Settings {
         download_root: path.to_path_buf(),
+        metadata_sidecars: true,
     }
 }
 
@@ -238,12 +239,19 @@ async fn settings_default_to_the_configured_download_root() {
     assert_eq!(settings.download_root, harness.default_download_root);
     assert_eq!(
         serde_json::to_value(&settings).expect("serialize Settings"),
-        json!({"downloadRoot": harness.default_download_root.to_string_lossy()}),
-        "Settings must be camelCase JSON with exactly the downloadRoot field"
+        json!({
+            "downloadRoot": harness.default_download_root.to_string_lossy(),
+            "metadataSidecars": true,
+        }),
+        "Settings must be camelCase JSON with downloadRoot and metadataSidecars"
     );
     let parsed: Settings = serde_json::from_value(json!({"downloadRoot": r"C:\chosen\folder"}))
         .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
+    assert!(
+        parsed.metadata_sidecars,
+        "omitted metadataSidecars must default to true"
+    );
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"

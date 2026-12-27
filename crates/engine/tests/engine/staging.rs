@@ -108,7 +108,13 @@ async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
     );
     assert_eq!(
         list_dir_sorted(&final_folder),
-        vec!["001.webp", "002.webp", "003.webp"]
+        vec![
+            "001.webp",
+            "002.webp",
+            "003.webp",
+            "ComicInfo.xml",
+            "info.json"
+        ]
     );
     for (name, expected) in [
         ("001.webp", VALID_WEBP),
@@ -295,7 +301,10 @@ async fn brief_sharing_violation_during_publication_succeeds_after_release() {
         completed.output_folder.as_deref(),
         Some(final_folder.as_path())
     );
-    assert_eq!(list_dir_sorted(&final_folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&final_folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert!(!staging.exists());
     harness.close().await;
 }
@@ -421,7 +430,7 @@ async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() 
     );
     assert_eq!(
         list_dir_sorted(&staging),
-        vec!["001.webp", "002.webp"],
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "실패한 작업의 staging은 남긴다"
     );
     assert!(
@@ -501,7 +510,10 @@ async fn rechooses_and_records_the_next_name_when_a_target_appears_before_the_mo
         b"appeared after recording",
         "그 사이 생긴 대상은 건드리면 안 된다"
     );
-    assert_eq!(list_dir_sorted(&next_name), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&next_name),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert!(!staging.exists());
     harness.close().await;
 }
@@ -614,7 +626,7 @@ async fn leaves_a_non_empty_staging_parent_in_place() {
     let final_folder = completed.output_folder.expect("output folder");
     assert_eq!(
         list_dir_sorted(&final_folder),
-        vec!["001.webp"],
+        vec!["001.webp", "ComicInfo.xml", "info.json"],
         "작업 staging 안의 내용은 최종 폴더로 옮긴다"
     );
     harness.close().await;
@@ -842,7 +854,10 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
     );
     match expected_slide_two {
         None => {
-            assert_eq!(list_dir_sorted(&staging), vec!["001.webp"]);
+            assert_eq!(
+                list_dir_sorted(&staging),
+                vec!["001.webp", "ComicInfo.xml", "info.json"]
+            );
             assert!(
                 error.message.contains("could not read the file"),
                 "사라진 파일은 읽지 못한 불일치여야 한다: {}",
@@ -850,7 +865,10 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
             );
         }
         Some(bytes) => {
-            assert_eq!(list_dir_sorted(&staging), vec!["001.webp", "002.webp"]);
+            assert_eq!(
+                list_dir_sorted(&staging),
+                vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+            );
             assert_eq!(
                 std::fs::read(staging.join("002.webp")).expect("read resized Slide 2"),
                 bytes
@@ -1048,7 +1066,7 @@ async fn shutdown_waits_for_an_in_progress_folder_move() {
     );
     assert_eq!(
         list_dir_sorted(&staging),
-        vec!["001.webp", "002.webp"],
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "실패한 작업의 staging은 남아야 한다"
     );
     assert_eq!(
@@ -1086,7 +1104,7 @@ async fn a_download_root_that_is_a_junction_is_allowed() {
     assert_eq!(list_dir_sorted(&target), vec![article_id.to_string()]);
     assert_eq!(
         list_dir_sorted(&target.join(article_id.to_string())),
-        vec!["001.webp"]
+        vec!["001.webp", "ComicInfo.xml", "info.json"]
     );
     assert!(
         std::fs::symlink_metadata(&harness.default_download_root)

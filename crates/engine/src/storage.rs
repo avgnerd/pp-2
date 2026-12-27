@@ -13,7 +13,9 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
-use crate::model::{ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus};
+use crate::model::{
+    ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus, Settings,
+};
 use crate::staging::{self, OwnedFinalFolder, OwnedStagingFolder, SlideRecord};
 
 /// Name of the SQLite database file created directly under the data root.
@@ -24,7 +26,7 @@ pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 
 /// Latest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRIVE_REMOTE: u32 = 4;
@@ -423,7 +425,7 @@ fn windows_drive_type(drive: char) -> Option<u32> {
     (drive_type != 0).then_some(drive_type)
 }
 
-const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_1), (2, MIGRATION_2)];
+const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3)];
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
     let mut version: i32 = connection
@@ -503,11 +505,17 @@ CREATE TABLE job_slides (
 );
 "#;
 
+const MIGRATION_3: &str = r#"
+ALTER TABLE jobs ADD COLUMN metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1));
+ALTER TABLE settings ADD COLUMN metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1));
+"#;
+
 /// One persisted Download Job together with the download root captured when it
 /// was created.
 pub(crate) struct LoadedJob {
     pub(crate) job: DownloadJob,
     pub(crate) download_root: PathBuf,
+    pub(crate) metadata_sidecars: bool,
 }
 
 struct RawJobRow {
@@ -521,6 +529,7 @@ struct RawJobRow {
     output_folder: Option<String>,
     error_json: Option<String>,
     download_root: String,
+    metadata_sidecars: bool,
 }
 
 fn status_as_str(status: JobStatus) -> &'static str {
@@ -657,7 +666,7 @@ pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJ
     let mut statement = conn
         .prepare(
             "SELECT id, article_id, source_url, status, progress_completed, progress_total,
-                    metadata_json, output_folder, error_json, download_root
+                    metadata_json, output_folder, error_json, download_root, metadata_sidecars
              FROM jobs ORDER BY seq",
         )
         .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
@@ -674,6 +683,7 @@ pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJ
                 output_folder: row.get(7)?,
                 error_json: row.get(8)?,
                 download_root: row.get(9)?,
+                metadata_sidecars: row.get(10)?,
             })
         })
         .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
@@ -755,6 +765,7 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             error,
         },
         download_root,
+        metadata_sidecars: raw.metadata_sidecars,
     })
 }
 
@@ -1000,6 +1011,7 @@ fn insert_job_row(
     source_url: &Url,
     download_root: &Path,
     status: JobStatus,
+    metadata_sidecars: bool,
 ) -> Result<(DownloadJob, PathBuf), EngineError> {
     let article_id_sql = i64::try_from(article_id).map_err(|_| {
         storage_error(format!(
@@ -1011,13 +1023,14 @@ fn insert_job_row(
     conn.execute(
         "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
                            progress_total, metadata_json, output_folder, error_json,
-                           download_root)
-         VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4)",
+                           download_root, metadata_sidecars)
+         VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4, ?5)",
         rusqlite::params![
             article_id_sql,
             source_url.as_str(),
             status_as_str(status),
-            download_root_sql
+            download_root_sql,
+            metadata_sidecars
         ],
     )
     .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
@@ -1059,6 +1072,7 @@ pub(crate) fn persist_submission_jobs(
     conn: &mut Connection,
     db_path: &Path,
     download_root: &Path,
+    metadata_sidecars: bool,
     claimed_existing: &[DownloadJob],
     new_jobs: &[NewJobSpec],
 ) -> Result<Vec<DownloadJob>, EngineError> {
@@ -1077,6 +1091,7 @@ pub(crate) fn persist_submission_jobs(
             &spec.source_url,
             download_root,
             spec.status,
+            metadata_sidecars,
         )?;
         created.push(job);
     }
@@ -1427,24 +1442,33 @@ fn update_job_row_typed(
     Ok(())
 }
 
-/// Read the saved download root. `None` means the user has never saved
-/// Settings, so the configured default still applies.
-pub(crate) fn load_download_root(
+/// 저장된 Settings. 행이 없으면 사용자가 아직 저장하지 않은 것이므로 호출자가
+/// 기본값을 쓴다.
+pub(crate) struct StoredSettings {
+    pub(crate) download_root: PathBuf,
+    pub(crate) metadata_sidecars: bool,
+}
+
+/// 저장된 Settings를 읽는다. `None`은 아직 저장한 적이 없다는 뜻이다.
+pub(crate) fn load_settings(
     conn: &Connection,
     db_path: &Path,
-) -> Result<Option<PathBuf>, EngineError> {
+) -> Result<Option<StoredSettings>, EngineError> {
     let saved = conn
         .query_row(
-            "SELECT download_root FROM settings WHERE id = 1",
+            "SELECT download_root, metadata_sidecars FROM settings WHERE id = 1",
             [],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()
         .map_err(|error| path_error(db_path, "read Settings from", error))?;
     match saved {
         None => Ok(None),
-        Some(raw) => match parse_persisted_download_root(&raw) {
-            Some(path) => Ok(Some(path)),
+        Some((raw, metadata_sidecars)) => match parse_persisted_download_root(&raw) {
+            Some(download_root) => Ok(Some(StoredSettings {
+                download_root,
+                metadata_sidecars,
+            })),
             None => Err(storage_error(format!(
                 "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
                 db_path.display()
@@ -1454,16 +1478,18 @@ pub(crate) fn load_download_root(
     }
 }
 
-pub(crate) fn save_download_root(
+pub(crate) fn save_settings(
     conn: &Connection,
     db_path: &Path,
-    download_root: &Path,
+    settings: &Settings,
 ) -> Result<(), EngineError> {
-    let saved = download_root.to_string_lossy().into_owned();
+    let saved = settings.download_root.to_string_lossy().into_owned();
     conn.execute(
-        "INSERT INTO settings (id, download_root) VALUES (1, ?1)
-         ON CONFLICT(id) DO UPDATE SET download_root = excluded.download_root",
-        rusqlite::params![saved],
+        "INSERT INTO settings (id, download_root, metadata_sidecars) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+             download_root = excluded.download_root,
+             metadata_sidecars = excluded.metadata_sidecars",
+        rusqlite::params![saved, settings.metadata_sidecars],
     )
     .map_err(|error| path_error(db_path, "save Settings to", error))?;
     Ok(())

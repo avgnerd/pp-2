@@ -252,7 +252,8 @@ async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
     assert_eq!(
         engine.settings(),
         Settings {
-            download_root: disconnected.clone()
+            download_root: disconnected.clone(),
+            metadata_sidecars: true,
         }
     );
     let snapshot = engine.snapshot();

@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
+use crate::model::ArticleMetadata;
+use crate::sidecar;
 
 /// **Slide** staging 폴더를 담는 download root 아래 폴더 이름.
 pub(crate) const STAGING_PARENT_NAME: &str = ".hentaipaw-staging";
@@ -114,6 +116,14 @@ fn slide_io_error(index: u32, path: &Path, message: impl Into<String>) -> Engine
 fn link_error(path: &Path, label: &str) -> EngineError {
     io_error(format!(
         "The {label} {} is a symbolic link or junction.",
+        path.display()
+    ))
+    .with_path(path.to_string_lossy())
+}
+
+fn sidecar_io_error(path: &Path, action: &str, error: &io::Error) -> EngineError {
+    io_error(format!(
+        "Could not {action} the Metadata Sidecar {}: {error}",
         path.display()
     ))
     .with_path(path.to_string_lossy())
@@ -690,6 +700,44 @@ impl OwnedStagingFolder {
             RenameOutcome::CheckFailed(error) => Err(error),
             RenameOutcome::Rejected(never) => match never {},
         }
+    }
+
+    /// **Metadata Sidecar** 두 파일을 staging 폴더에 새로 쓴다.
+    ///
+    /// `ComicInfo.xml`과 `info.json`을 각각 쓰기 → flush → sync → 닫기까지
+    /// 마친다. 기존 파일은 잘라서 이어받은 staging에 남은 부분 내용이 섞이지
+    /// 않게 한다. 실패하면 실패한 파일 경로를 담은 `io_error`를 돌려주며, 이미
+    /// 쓴 다른 파일과 검증된 **Slide**는 건드리지 않는다.
+    pub(crate) fn write_metadata_sidecars(
+        &self,
+        metadata: &ArticleMetadata,
+        source_url: &Url,
+        slide_count: u32,
+    ) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        let comic_info = sidecar::comic_info_xml(metadata, source_url, slide_count);
+        let info = sidecar::info_json(metadata, source_url, slide_count);
+        self.write_sidecar_file(sidecar::COMIC_INFO_XML, &comic_info)?;
+        self.write_sidecar_file(sidecar::INFO_JSON, &info)?;
+        Ok(())
+    }
+
+    fn write_sidecar_file(&self, filename: &str, bytes: &[u8]) -> Result<(), EngineError> {
+        let path = self.path.join(filename);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| sidecar_io_error(&path, "create", &error))?;
+        file.write_all(bytes)
+            .map_err(|error| sidecar_io_error(&path, "write", &error))?;
+        file.flush()
+            .map_err(|error| sidecar_io_error(&path, "flush", &error))?;
+        file.sync_all()
+            .map_err(|error| sidecar_io_error(&path, "sync", &error))?;
+        drop(file);
+        Ok(())
     }
 }
 

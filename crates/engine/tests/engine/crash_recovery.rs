@@ -332,16 +332,18 @@ fn viewer_path(article_id: u64) -> String {
 }
 
 fn assert_complete_folder(folder: &Path, slide_count: u32) {
-    let expected = (1..=slide_count)
+    let slides = (1..=slide_count)
         .map(|number| format!("{number:03}.webp"))
         .collect::<Vec<_>>();
+    let mut expected = slides.clone();
+    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
     assert_eq!(
         list_dir_sorted(folder),
         expected,
         "최종 폴더 {}는 완전해야 한다",
         folder.display()
     );
-    for name in expected {
+    for name in slides {
         assert_eq!(
             std::fs::read(folder.join(&name)).expect("read final Slide"),
             VALID_WEBP,
@@ -614,7 +616,10 @@ async fn force_termination_after_final_path_record_while_the_move_is_blocked_rep
         !recorded_final.exists(),
         "종료 뒤에도 최종 폴더는 아직 없어야 한다"
     );
-    assert_eq!(list_dir_sorted(&staging), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&staging),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     let facts = slide_facts(&database, "job-1");
     assert_eq!(facts[0].byte_count, Some(VALID_WEBP.len() as u64));
     assert_eq!(facts[0].crc32, Some(0xe2b4_8d03));
@@ -684,7 +689,10 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
     assert!(setup_child.kill_and_wait().await);
     drop(handle);
     assert!(!recorded_final.exists());
-    assert_eq!(list_dir_sorted(&staging), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&staging),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     let requests_before = harness_request_snapshot(&site, &paths, article_id);
 
     // 이제 자식에서 복구를 시작하되, current_thread 런타임이 양보하기 전에

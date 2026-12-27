@@ -247,6 +247,9 @@ struct State {
     /// Download root captured when each job was created. This is deliberately
     /// not part of `DownloadJob`'s UI contract.
     job_roots: HashMap<String, PathBuf>,
+    /// Metadata Sidecar 설정도 작업을 추가할 때 캡처한다. `DownloadJob`의 UI
+    /// 계약에 넣지 않고 여기서만 추적한다.
+    job_metadata_sidecars: HashMap<String, bool>,
     settings: Settings,
 }
 
@@ -256,6 +259,7 @@ struct SubmissionPlan {
     new_specs: Vec<storage::NewJobSpec>,
     claimed_existing: Vec<DownloadJob>,
     download_root: PathBuf,
+    metadata_sidecars: bool,
 }
 
 impl DownloaderEngine {
@@ -302,6 +306,7 @@ impl DownloaderEngine {
         let StartupState {
             jobs: loaded_jobs,
             job_roots,
+            job_metadata_sidecars,
             settings,
         } = {
             let database = Arc::clone(&database);
@@ -328,6 +333,7 @@ impl DownloaderEngine {
                 revision: 0,
                 jobs: loaded_jobs,
                 job_roots,
+                job_metadata_sidecars,
                 settings,
             }),
             snapshot_tx,
@@ -634,6 +640,7 @@ impl Inner {
                 new_specs,
                 claimed_existing,
                 download_root: state.settings.download_root.clone(),
+                metadata_sidecars: state.settings.metadata_sidecars,
             }
         };
 
@@ -641,6 +648,7 @@ impl Inner {
             &mut connection,
             self.db.path(),
             &plan.download_root,
+            plan.metadata_sidecars,
             &plan.claimed_existing,
             &plan.new_specs,
         )?;
@@ -664,6 +672,9 @@ impl Inner {
                 state
                     .job_roots
                     .insert(job.id.clone(), plan.download_root.clone());
+                state
+                    .job_metadata_sidecars
+                    .insert(job.id.clone(), plan.metadata_sidecars);
             }
             state.jobs.extend(created.iter().cloned());
             self.publish_snapshot_locked(&mut state)
@@ -998,7 +1009,7 @@ impl Inner {
     fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
         crate::settings::validate_download_root(&settings.download_root)?;
         let connection = self.db.lock();
-        storage::save_download_root(&connection, self.db.path(), &settings.download_root)?;
+        storage::save_settings(&connection, self.db.path(), &settings)?;
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         state.settings = settings.clone();
         Ok(settings)
@@ -1088,6 +1099,15 @@ impl Inner {
             .cloned()
     }
 
+    fn job_metadata_sidecars(&self, job_id: &str) -> Option<bool> {
+        self.state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .job_metadata_sidecars
+            .get(job_id)
+            .copied()
+    }
+
     fn article_url(&self, article_id: u64) -> Result<Url, String> {
         self.config
             .site_base_url
@@ -1147,6 +1167,7 @@ impl Inner {
 struct StartupState {
     jobs: Vec<DownloadJob>,
     job_roots: HashMap<String, PathBuf>,
+    job_metadata_sidecars: HashMap<String, bool>,
     settings: Settings,
 }
 
@@ -1156,20 +1177,35 @@ fn load_startup_state(
     fallback_download_root: PathBuf,
 ) -> Result<StartupState, EngineError> {
     let mut connection = database.lock();
-    let saved_download_root = storage::load_download_root(&connection, database_path)?;
+    let saved_settings = storage::load_settings(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
-    let settings = Settings {
-        download_root: saved_download_root.unwrap_or(fallback_download_root),
+    let settings = match saved_settings {
+        Some(saved) => Settings {
+            download_root: saved.download_root,
+            metadata_sidecars: saved.metadata_sidecars,
+        },
+        None => Settings {
+            download_root: fallback_download_root,
+            metadata_sidecars: true,
+        },
     };
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_roots = HashMap::with_capacity(loaded.len());
-    for LoadedJob { job, download_root } in loaded {
+    let mut job_metadata_sidecars = HashMap::with_capacity(loaded.len());
+    for LoadedJob {
+        job,
+        download_root,
+        metadata_sidecars,
+    } in loaded
+    {
         job_roots.insert(job.id.clone(), download_root);
+        job_metadata_sidecars.insert(job.id.clone(), metadata_sidecars);
         jobs.push(job);
     }
     Ok(StartupState {
         jobs,
         job_roots,
+        job_metadata_sidecars,
         settings,
     })
 }
@@ -1389,6 +1425,35 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
     };
     if let Some(mismatch) = mismatch {
         return Err(report_slide_mismatch(inner, job_id, &staging_folder, mismatch).await);
+    }
+
+    // 모든 Slide 검증을 마쳤다. 최종 경로를 기록하기 전에 staging에 Metadata
+    // Sidecar를 새로 쓴다. 설정은 작업을 추가할 때 캡처한 값이다.
+    if inner.job_metadata_sidecars(job_id).unwrap_or(true) {
+        let Some(job) = inner.job(job_id) else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {job_id} disappeared before its Metadata Sidecars were written."
+                ),
+            ));
+        };
+        let Some(metadata) = job.metadata else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {job_id} has no stored Article metadata for its Metadata Sidecars."
+                ),
+            ));
+        };
+        let source_url = job.source_url;
+        let slide_count = u32::try_from(slides.len()).unwrap_or(u32::MAX);
+        let staging_for_sidecars = staging_folder.clone();
+        inner
+            .run_file_op(move || {
+                staging_for_sidecars.write_metadata_sidecars(&metadata, &source_url, slide_count)
+            })
+            .await?;
     }
 
     // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼으면
