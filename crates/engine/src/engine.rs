@@ -1288,30 +1288,32 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
             format!("Download Job {job_id} has no captured download root."),
         )
     })?;
-    let stored = {
+    let record = {
         let job_id = job_id.to_string();
+        let root = download_root.clone();
         inner
             .run_db_op(move |inner| {
                 let connection = inner.db.lock();
-                storage::load_stored_sequence(&connection, inner.db.path(), &job_id)
+                storage::load_stored_record(
+                    &connection,
+                    inner.db.path(),
+                    &job_id,
+                    &root,
+                    article_id,
+                )
             })
             .await?
     };
-    let recorded_total = current.progress.total;
-    let prepared = if stored.slides.is_empty() {
-        prepare_fresh_download(inner, job_id, current, article_id, &download_root).await?
-    } else {
-        prepare_resumed_download(
-            inner,
-            job_id,
-            article_id,
-            recorded_total,
-            &download_root,
-            stored,
-        )
-        .await?
+    let prepared = match record {
+        storage::StoredRecord::Absent => {
+            prepare_fresh_download(inner, job_id, current, article_id, &download_root).await?
+        }
+        storage::StoredRecord::Valid(sequence) => {
+            prepare_resumed_download(inner, job_id, &download_root, sequence).await?
+        }
+        storage::StoredRecord::Invalid(error) => return Err(error),
     };
-    let (staging_folder, slides, mut verified, mut recorded_final) = match prepared {
+    let (staging_folder, mut slides, mut verified, mut recorded_final) = match prepared {
         PreparedDownload::AlreadyPublished {
             output_folder,
             staging_folder,
@@ -1331,10 +1333,18 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
 
     let pending = slides
         .iter()
-        .filter(|slide| !verified.contains(&slide.index))
-        .map(|slide| (slide.index, slide.url.clone(), slide.filename.clone()))
+        .enumerate()
+        .filter(|(_, slide)| !verified.contains(&slide.index))
+        .map(|(position, slide)| {
+            (
+                position,
+                slide.index,
+                slide.url.clone(),
+                slide.filename.clone(),
+            )
+        })
         .collect::<Vec<_>>();
-    for (index, url, filename) in pending {
+    for (position, index, url, filename) in pending {
         let label = format!("Slide {index} ({url})");
         let response =
             fetch_with_clearance(inner, SiteRequest::slide(url.clone()), &label, Some(index))
@@ -1361,22 +1371,13 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
                 )
             })
             .await?;
+        // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
+        slides[position].byte_count = Some(written.byte_count);
+        slides[position].crc32 = Some(written.crc32);
         verified.insert(index);
         // 이 DB 기록이 커밋된 **Slide**만 진행률에 센다.
         inner.update_progress(job_id, verified_count);
     }
-
-    // 최종 확인과 공개는 DB에 남은 검증 기록을 기준으로 한다.
-    let reloaded = {
-        let job_id = job_id.to_string();
-        inner
-            .run_db_op(move |inner| {
-                let connection = inner.db.lock();
-                storage::load_stored_sequence(&connection, inner.db.path(), &job_id)
-            })
-            .await?
-    };
-    let slides = reloaded.slides;
 
     // 모든 **Slide**가 검증되면 staging에 파일이 모두 있고 크기가 맞는지 다시 본다.
     let mismatch = {
@@ -1616,52 +1617,17 @@ async fn prepare_fresh_download(
 async fn prepare_resumed_download(
     inner: &Arc<Inner>,
     job_id: &str,
-    article_id: u64,
-    recorded_total: Option<u32>,
     download_root: &Path,
-    stored: storage::StoredSequence,
+    stored: storage::ValidSequence,
 ) -> Result<PreparedDownload, EngineError> {
-    let total = recorded_total.ok_or_else(|| {
-        EngineError::new(
-            ErrorCode::StorageError,
-            format!("Download Job {job_id} has a Slide Sequence without a recorded Slide count."),
-        )
-    })?;
+    let total = stored.total();
+    let (old_staging, recorded_final, stored_slides) = stored.into_parts();
     // download root 자체에 접근할 수 없으면 staging이 없는 것으로 보지 않는다.
     // 검증 기록을 지우지 않고 io_error(path)로 실패한다.
     let root_for_check = download_root.to_path_buf();
     inner
         .run_file_op(move || staging::ensure_download_root_accessible(&root_for_check))
         .await?;
-
-    let recorded_staging = stored.staging_folder.clone().ok_or_else(|| {
-        EngineError::new(
-            ErrorCode::InternalError,
-            format!("Download Job {job_id} has a Slide Sequence without a staging folder."),
-        )
-    })?;
-    // 기록된 경로가 이 작업 소유인지, staging 부모와 폴더가 연결 폴더가
-    // 아닌지 파일을 하나라도 바꾸기 전에 확인한다.
-    let recovered = {
-        let root = download_root.to_path_buf();
-        let job_id_owned = job_id.to_string();
-        let recorded_final = stored.final_folder.clone();
-        inner
-            .run_file_op(move || {
-                staging::recover_recorded_paths(
-                    &root,
-                    &job_id_owned,
-                    article_id,
-                    &recorded_staging,
-                    recorded_final.as_deref(),
-                )
-            })
-            .await?
-    };
-    let staging::RecoveredPaths {
-        staging_folder: old_staging,
-        final_folder: recorded_final,
-    } = recovered;
 
     let staging_present = {
         let staging_for_check = old_staging.clone();
@@ -1674,7 +1640,7 @@ async fn prepare_resumed_download(
         // 모두 맞으면 네트워크 요청 없이 완료만 기록한다.
         if let Some(final_folder) = recorded_final.clone() {
             let folder_for_check = final_folder.clone();
-            let slides_for_check = stored.slides.clone();
+            let slides_for_check = stored_slides.clone();
             let matches = inner
                 .run_file_op(move || folder_for_check.matches(&slides_for_check))
                 .await?;
@@ -1694,8 +1660,7 @@ async fn prepare_resumed_download(
         inner
             .run_file_op(move || staging_for_create.create())
             .await?;
-        let slides = stored
-            .slides
+        let slides = stored_slides
             .into_iter()
             .map(|mut slide| {
                 slide.byte_count = None;
@@ -1717,7 +1682,7 @@ async fn prepare_resumed_download(
     // 나머지만 내려받는다.
     let validation = {
         let staging_for_validation = old_staging.clone();
-        let slides_for_validation = stored.slides.clone();
+        let slides_for_validation = stored_slides.clone();
         inner
             .run_file_op(move || staging_for_validation.validate(&slides_for_validation))
             .await?
@@ -1732,7 +1697,7 @@ async fn prepare_resumed_download(
     // 지운다. 이 작업은 기록 정리 뒤에 한다.
     {
         let staging_for_cleanup = old_staging.clone();
-        let slides_for_cleanup = stored.slides.clone();
+        let slides_for_cleanup = stored_slides.clone();
         let verified_for_cleanup = verified.clone();
         inner
             .run_file_op(move || {
@@ -1743,8 +1708,7 @@ async fn prepare_resumed_download(
     }
     // 복구한 작업의 진행률은 검증된 Slide 수에서 이어진다.
     inner.mark_downloading(job_id, verified_count, total);
-    let slides = stored
-        .slides
+    let slides = stored_slides
         .into_iter()
         .map(|mut slide| {
             if !verified.contains(&slide.index) {

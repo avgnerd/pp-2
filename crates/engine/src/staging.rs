@@ -101,12 +101,6 @@ pub(crate) struct OwnedFinalFolder {
     path: PathBuf,
 }
 
-/// 복구할 때 소유권과 연결 폴더 상태를 확인한 기록 경로.
-pub(crate) struct RecoveredPaths {
-    pub(crate) staging_folder: OwnedStagingFolder,
-    pub(crate) final_folder: Option<OwnedFinalFolder>,
-}
-
 fn io_error(message: impl Into<String>) -> EngineError {
     EngineError::new(ErrorCode::IoError, message)
 }
@@ -143,10 +137,6 @@ fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineError> {
     }
 }
 
-fn ownership_error(recorded: &Path, message: String) -> EngineError {
-    EngineError::new(ErrorCode::StorageError, message).with_path(recorded.to_string_lossy())
-}
-
 /// download root 아래 staging 부모 폴더 경로.
 pub(crate) fn staging_parent(download_root: &Path) -> PathBuf {
     download_root.join(STAGING_PARENT_NAME)
@@ -175,12 +165,12 @@ pub(crate) fn allocate_staging_folder(download_root: &Path, job_id: &str) -> Own
 /// 기록된 staging 경로가 이 작업 소유인지 확인한다.
 ///
 /// 그 작업의 download root 바로 아래 `.hentaipaw-staging` 안의 폴더 하나이고
-/// 이름이 `<job id>-`로 시작해야 한다. 맞지 않으면 `storage_error`다.
-fn recover_staging_folder(
+/// 이름이 `<job id>-`로 시작해야 한다. 맞지 않으면 이유를 돌려준다.
+pub(crate) fn recover_staging_folder(
     download_root: &Path,
     job_id: &str,
     recorded: &Path,
-) -> Result<OwnedStagingFolder, EngineError> {
+) -> Result<OwnedStagingFolder, String> {
     let parent = staging_parent(download_root);
     let prefix = format!("{job_id}-");
     let owned = recorded.parent() == Some(parent.as_path())
@@ -189,12 +179,9 @@ fn recover_staging_folder(
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with(&prefix));
     if !owned {
-        return Err(ownership_error(
-            recorded,
-            format!(
-                "The recorded staging folder {} is not owned by Download Job {job_id}.",
-                recorded.display()
-            ),
+        return Err(format!(
+            "The recorded staging folder {} is not owned by Download Job {job_id}.",
+            recorded.display()
         ));
     }
     Ok(OwnedStagingFolder {
@@ -223,50 +210,24 @@ fn is_owned_final_folder_name(name: &str, article_id: u64) -> bool {
 }
 
 /// 기록된 최종 경로가 이 작업 소유인지 확인한다.
-fn recover_final_folder(
+pub(crate) fn recover_final_folder(
     download_root: &Path,
     article_id: u64,
     recorded: &Path,
-) -> Result<OwnedFinalFolder, EngineError> {
+) -> Result<OwnedFinalFolder, String> {
     let owned = recorded.parent() == Some(download_root)
         && recorded
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| is_owned_final_folder_name(name, article_id));
     if !owned {
-        return Err(ownership_error(
-            recorded,
-            format!(
-                "The recorded final folder {} is not an owned folder name for Article {article_id}.",
-                recorded.display()
-            ),
+        return Err(format!(
+            "The recorded final folder {} is not an owned folder name for Article {article_id}.",
+            recorded.display()
         ));
     }
     Ok(OwnedFinalFolder {
         path: recorded.to_path_buf(),
-    })
-}
-
-/// 저장된 staging·최종 경로가 이 작업 소유인지 확인하고, staging 부모와 폴더가
-/// 연결 폴더가 아닌지도 확인한다.
-///
-/// 복구는 파일을 하나라도 바꾸기 전에 이 함수를 거친다. 확인되지 않은
-/// 경로는 [`OwnedStagingFolder`]나 [`OwnedFinalFolder`]로 만들 수 없다.
-pub(crate) fn recover_recorded_paths(
-    download_root: &Path,
-    job_id: &str,
-    article_id: u64,
-    staging_folder: &Path,
-    final_folder: Option<&Path>,
-) -> Result<RecoveredPaths, EngineError> {
-    let staging_folder = recover_staging_folder(download_root, job_id, staging_folder)?;
-    let final_folder = final_folder
-        .map(|path| recover_final_folder(download_root, article_id, path))
-        .transpose()?;
-    staging_folder.ensure_not_link()?;
-    Ok(RecoveredPaths {
-        staging_folder,
-        final_folder,
     })
 }
 
@@ -624,6 +585,7 @@ impl OwnedStagingFolder {
     ///
     /// 순서: 쓰기 -> flush -> sync -> 파일 닫기 -> 이름 바꾸기. 이름 바꾸기가
     /// Windows 공유 위반(오류 5, 32, 33)이면 짧은 간격으로 3초까지 재시도한다.
+    /// 재시도할 때마다 먼저 staging 부모와 폴더가 연결 폴더가 아닌지 확인한다.
     /// `.part`의 이름 바꾸기는 자기 staging 폴더 안의 같은 이름 파일을 대체할 수
     /// 있으며, 그 파일은 검증 기록이 없는 **Slide** 파일이다. staging 폴더 밖의
     /// 대상은 덮어쓰지 않는다.
@@ -691,7 +653,14 @@ impl OwnedStagingFolder {
         })?;
         drop(file);
 
-        match rename_with_sharing_retry(&part, &target, true) {
+        let outcome = rename_with_retry::<std::convert::Infallible>(
+            &part,
+            &target,
+            true,
+            || self.ensure_not_link().map(|()| None),
+            rename_once,
+        );
+        match outcome {
             RenameOutcome::Moved => Ok(WrittenSlide {
                 byte_count,
                 crc32: hasher.finalize(),
@@ -718,6 +687,8 @@ impl OwnedStagingFolder {
                 &target,
                 format!("Could not rename Slide {index} to {}: {error}", target.display()),
             )),
+            RenameOutcome::CheckFailed(error) => Err(error),
+            RenameOutcome::Rejected(never) => match never {},
         }
     }
 }
@@ -767,40 +738,25 @@ impl OwnedStagingFolder {
     /// 확인한다. 불일치하면 [`FolderMove::Mismatch`]를 돌려준다. 그 사이
     /// 대상이 생겼으면 [`FolderMove::TargetExists`]를 돌려주어 호출자가 다음 이름을 고르게 한다.
     pub(crate) fn publish(&self, target: &OwnedFinalFolder, slides: &[SlideRecord]) -> FolderMove {
-        let deadline = Instant::now() + SHARING_RETRY_BUDGET;
-        let mut delay = SHARING_RETRY_INITIAL;
-        loop {
+        let outcome = rename_with_retry(
+            &self.path,
+            target.path(),
+            false,
             // 매 이동 시도 직전에 연결 폴더와 모든 Slide의 존재·크기를 확인한다.
             // 확인과 이동 사이의 아주 짧은 틈은 받아들인다.
-            match self.check_sizes(slides) {
-                Ok(None) => {}
-                Ok(Some(mismatch)) => return FolderMove::Mismatch(mismatch),
-                Err(error) => return FolderMove::Failed(error),
+            || self.check_sizes(slides),
+            rename_once,
+        );
+        match outcome {
+            RenameOutcome::Moved => FolderMove::Moved,
+            RenameOutcome::TargetExists => FolderMove::TargetExists,
+            RenameOutcome::Rejected(mismatch) => FolderMove::Mismatch(mismatch),
+            RenameOutcome::CheckFailed(error) => FolderMove::Failed(error),
+            RenameOutcome::SharingExhausted(error) => {
+                FolderMove::Failed(publish_sharing_error(&self.path, target.path(), &error))
             }
-            match rename_once(&self.path, target.path(), false) {
-                Ok(()) => return FolderMove::Moved,
-                Err(error) => match classify_rename_error(&error) {
-                    RenameFailureKind::TargetExists => return FolderMove::TargetExists,
-                    RenameFailureKind::SharingViolation => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return FolderMove::Failed(publish_sharing_error(
-                                &self.path,
-                                target.path(),
-                                &error,
-                            ));
-                        }
-                        std::thread::sleep(delay.min(remaining));
-                        delay = (delay * 2).min(SHARING_RETRY_MAX);
-                    }
-                    RenameFailureKind::Other => {
-                        return FolderMove::Failed(publish_error(
-                            &self.path,
-                            target.path(),
-                            &error,
-                        ));
-                    }
-                },
+            RenameOutcome::Failed(error) => {
+                FolderMove::Failed(publish_error(&self.path, target.path(), &error))
             }
         }
     }
@@ -835,18 +791,38 @@ fn publish_error(staging: &Path, target: &Path, error: &io::Error) -> EngineErro
     .with_path(target.to_string_lossy())
 }
 
-enum RenameOutcome {
+/// 이름 바꾸기 시도마다 먼저 확인 함수를 부른 결과.
+enum RenameOutcome<T> {
     Moved,
     TargetExists,
+    /// 확인이 재시도를 멈추고 돌려준 값.
+    Rejected(T),
+    CheckFailed(EngineError),
     SharingExhausted(io::Error),
     Failed(io::Error),
 }
 
-fn rename_with_sharing_retry(source: &Path, target: &Path, replace: bool) -> RenameOutcome {
+/// 이름 바꾸기를 시도하고 공유 위반이면 짧은 간격으로 다시 시도한다.
+///
+/// 시도마다 `check`를 먼저 부르고, 실패하거나 거부하면 이름을 바꾸지 않고
+/// 끝낸다. `rename`은 제품 코드에서는 [`rename_once`]이고, 단위 시험에서는
+/// 가짜 동작을 넣는다.
+fn rename_with_retry<T>(
+    source: &Path,
+    target: &Path,
+    replace: bool,
+    mut check: impl FnMut() -> Result<Option<T>, EngineError>,
+    mut rename: impl FnMut(&Path, &Path, bool) -> io::Result<()>,
+) -> RenameOutcome<T> {
     let deadline = Instant::now() + SHARING_RETRY_BUDGET;
     let mut delay = SHARING_RETRY_INITIAL;
     loop {
-        match rename_once(source, target, replace) {
+        match check() {
+            Ok(None) => {}
+            Ok(Some(rejected)) => return RenameOutcome::Rejected(rejected),
+            Err(error) => return RenameOutcome::CheckFailed(error),
+        }
+        match rename(source, target, replace) {
             Ok(()) => return RenameOutcome::Moved,
             Err(error) => match classify_rename_error(&error) {
                 RenameFailureKind::TargetExists => return RenameOutcome::TargetExists,
@@ -949,6 +925,74 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// 재시도는 시도마다 확인 함수를 먼저 부르고, 확인이 거부하면 이름을 바꾸지 않는다.
+    #[cfg(windows)]
+    #[test]
+    fn rename_retry_rechecks_before_each_attempt_and_obeys_the_check() {
+        use std::cell::Cell;
+
+        let checks = Cell::new(0usize);
+        let renames = Cell::new(0usize);
+        let outcome = rename_with_retry::<()>(
+            Path::new("source"),
+            Path::new("target"),
+            false,
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(None)
+                } else {
+                    Err(EngineError::new(ErrorCode::IoError, "retry check failed"))
+                }
+            },
+            |_, _, _| {
+                renames.set(renames.get() + 1);
+                Err(io::Error::from_raw_os_error(32))
+            },
+        );
+        assert_eq!(
+            checks.get(),
+            2,
+            "두 번째 시도 전에 확인 함수를 다시 불러야 한다"
+        );
+        assert_eq!(
+            renames.get(),
+            1,
+            "확인이 실패하면 이름 바꾸기를 부르면 안 된다"
+        );
+        match outcome {
+            RenameOutcome::CheckFailed(error) => {
+                assert_eq!(error.code, ErrorCode::IoError);
+                assert_eq!(error.message, "retry check failed");
+            }
+            _ => panic!("확인 실패가 결과로 전달되어야 한다"),
+        }
+
+        // 확인이 성공하면 공유 위반 뒤 두 번째 이름 바꾸기가 실제로 불린다.
+        let checks = Cell::new(0usize);
+        let renames = Cell::new(0usize);
+        let outcome = rename_with_retry::<()>(
+            Path::new("source"),
+            Path::new("target"),
+            false,
+            || {
+                checks.set(checks.get() + 1);
+                Ok(None)
+            },
+            |_, _, _| {
+                renames.set(renames.get() + 1);
+                if renames.get() == 1 {
+                    Err(io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(checks.get(), 2);
+        assert_eq!(renames.get(), 2);
+        assert!(matches!(outcome, RenameOutcome::Moved));
+    }
 
     /// 부모 폴더를 반복해서 지우는 동안에도 staging 폴더 생성이 성공해야 한다.
     #[test]

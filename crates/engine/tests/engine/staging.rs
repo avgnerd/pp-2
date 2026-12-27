@@ -1,5 +1,6 @@
 //! 공개 인터페이스로 관찰하는 **Slide** staging과 최종 폴더 공개 계약.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::support::{
@@ -766,8 +767,12 @@ async fn a_slide_write_refuses_a_staging_folder_replaced_by_a_junction() {
     harness.close().await;
 }
 
-#[tokio::test]
-async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
+/// 이동 재시도가 공유 위반으로 막힌 동안 Slide 2를 `damage`로 바꾼 뒤,
+/// 다음 이동 시도가 불일치로 실패하는지 확인한다.
+async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
+    damage: impl FnOnce(&Path),
+    expected_slide_two: Option<Vec<u8>>,
+) {
     let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
     harness.open().await;
     let article_id = 9_600_504u64;
@@ -796,17 +801,17 @@ async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
         .1
         .expect("recorded final folder");
     // 첫 이름 바꾸기 시도가 공유 위반으로 막힌 뒤 다음 시도가 시작되기 전에
-    // Slide 2를 지운다.
+    // Slide 2를 바꾼다.
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!recorded_final.exists());
-    std::fs::remove_file(staging.join("002.webp")).expect("remove staged Slide 2 during retry");
+    damage(&staging.join("002.webp"));
 
     let failed = tokio::time::timeout(
         Duration::from_secs(15),
         wait_for_terminal(harness.engine(), &submitted.id),
     )
     .await
-    .expect("재시도 중 사라진 Slide는 불일치로 실패해야 한다");
+    .expect("재시도 중 바뀐 Slide는 불일치로 실패해야 한다");
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("explicit io_error");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
@@ -835,8 +840,164 @@ async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
         !recorded_final.exists(),
         "불일치가 발견되면 공개하면 안 된다"
     );
-    assert_eq!(list_dir_sorted(&staging), vec!["001.webp"]);
+    match expected_slide_two {
+        None => {
+            assert_eq!(list_dir_sorted(&staging), vec!["001.webp"]);
+            assert!(
+                error.message.contains("could not read the file"),
+                "사라진 파일은 읽지 못한 불일치여야 한다: {}",
+                error.message
+            );
+        }
+        Some(bytes) => {
+            assert_eq!(list_dir_sorted(&staging), vec!["001.webp", "002.webp"]);
+            assert_eq!(
+                std::fs::read(staging.join("002.webp")).expect("read resized Slide 2"),
+                bytes
+            );
+            assert!(
+                error
+                    .message
+                    .contains(&format!("actual size {} bytes", bytes.len())),
+                "길이만 바뀐 파일은 크기 불일치여야 한다: {}",
+                error.message
+            );
+        }
+    }
     drop(handle);
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
+    assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
+        |slide_two| std::fs::remove_file(slide_two).expect("remove staged Slide 2 during retry"),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_slide_resized_during_publish_retry_fails_as_a_mismatch() {
+    let resized = VALID_WEBP[..10].to_vec();
+    let expected = resized.clone();
+    assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
+        move |slide_two| {
+            std::fs::write(slide_two, resized).expect("resize staged Slide 2 during retry")
+        },
+        Some(expected),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_600_507u64;
+    let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
+    let gate = harness.site.hold_response(&paths[0]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.total == Some(1)
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    wait_for_condition("staging 폴더 생성", || staging.is_dir()).await;
+
+    // 검증 기록이 없는 기존 대상 파일을 읽기 전용으로 두어 `.part` 이름
+    // 바꾸기를 공유 위반(오류 5)으로 막는다. 핸들이 없으므로 폴더는 옮길 수 있다.
+    let stale_target = staging.join("001.webp");
+    std::fs::write(&stale_target, b"stale unverified target").expect("write stale target");
+    let mut permissions = std::fs::metadata(&stale_target)
+        .expect("inspect stale target")
+        .permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&stale_target, permissions).expect("make stale target read-only");
+
+    let junction_target = harness
+        .default_download_root
+        .with_file_name("slide-rename-junction-target");
+    std::fs::create_dir_all(&junction_target).expect("create junction target");
+    std::fs::write(junction_target.join("keep.txt"), b"keep me").expect("write sentinel");
+    let swap_link = harness
+        .default_download_root
+        .with_file_name("slide-rename-swap-link");
+    create_directory_junction(&swap_link, &junction_target);
+
+    gate.release();
+    let part = staging.join("001.webp.part");
+    wait_for_condition("Slide 1 .part 쓰기 완료", || {
+        std::fs::metadata(&part)
+            .map(|metadata| metadata.len() == VALID_WEBP.len() as u64)
+            .unwrap_or(false)
+    })
+    .await;
+    // 이름 바꾸기 재시도가 진행 중일 때 staging을 연결 폴더로 바꾼다.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let moved = harness
+        .default_download_root
+        .with_file_name("slide-rename-moved-staging");
+    std::fs::rename(&staging, &moved).expect("move staging aside");
+    std::fs::rename(&swap_link, &staging).expect("put junction in place of staging");
+
+    let failed = tokio::time::timeout(
+        Duration::from_secs(15),
+        wait_for_terminal(harness.engine(), &submitted.id),
+    )
+    .await
+    .expect("연결 폴더로 바뀐 staging의 재시도는 멈춰야 한다");
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(staging.to_string_lossy().as_ref()),
+        "재시도 직전에 거부한 staging 연결 폴더 경로를 실어야 한다"
+    );
+    assert!(failed.output_folder.is_none());
+    assert_eq!(list_dir_sorted(&junction_target), vec!["keep.txt"]);
+    assert_eq!(
+        std::fs::read(junction_target.join("keep.txt")).expect("read sentinel"),
+        b"keep me"
+    );
+    assert!(
+        std::fs::symlink_metadata(&staging)
+            .expect("inspect junction")
+            .file_type()
+            .is_symlink(),
+        "연결 폴더 자체는 지우지 않는다"
+    );
+    assert_eq!(
+        std::fs::read(moved.join("001.webp")).expect("read moved target"),
+        b"stale unverified target"
+    );
+    assert_eq!(
+        std::fs::read(moved.join("001.webp.part")).expect("read moved part"),
+        VALID_WEBP
+    );
+    assert!(!harness
+        .default_download_root
+        .join(article_id.to_string())
+        .exists());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+
+        let path: Vec<u16> = moved
+            .join("001.webp")
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `path`는 NUL로 끝나는 UTF-16이며 호출 동안 살아 있다.
+        let changed = unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        assert!(changed != 0, "make moved target writable for cleanup");
+    }
+    std::fs::remove_dir(&staging).expect("remove junction before cleanup");
     harness.close().await;
 }
 
@@ -870,22 +1031,30 @@ async fn shutdown_waits_for_an_in_progress_folder_move() {
         .1
         .expect("recorded final folder");
     // 이동 재시도가 공유 위반으로 막혀 있는 동안 shutdown을 시작한다.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!final_folder.exists());
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        drop(handle);
-    });
 
-    harness.engine().shutdown().await;
+    tokio::time::timeout(Duration::from_secs(15), harness.engine().shutdown())
+        .await
+        .expect("shutdown은 진행 중인 파일 이동이 멈출 때까지 기다려야 한다");
 
+    // shutdown이 반환된 뒤에야 이동을 막던 핸들을 놓는다. 그 뒤에도 파일이
+    // 바뀌지 않아야 늦게 남은 파일 작업이 없다고 할 수 있다.
+    drop(handle);
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        final_folder.is_dir(),
-        "shutdown은 진행 중인 폴더 이동이 끝난 뒤에 반환되어야 한다"
+        !final_folder.exists(),
+        "shutdown이 반환된 뒤에는 최종 폴더가 생기면 안 된다"
     );
-    assert_eq!(list_dir_sorted(&final_folder), vec!["001.webp", "002.webp"]);
-    assert!(!staging.exists());
-    release.await.expect("release handle");
+    assert_eq!(
+        list_dir_sorted(&staging),
+        vec!["001.webp", "002.webp"],
+        "실패한 작업의 staging은 남아야 한다"
+    );
+    assert_eq!(
+        std::fs::read(staging.join("001.webp")).expect("read staged Slide 1"),
+        VALID_WEBP
+    );
     harness.close().await;
 }
 

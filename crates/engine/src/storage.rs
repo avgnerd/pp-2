@@ -1,6 +1,6 @@
 //! SQLite persistence for Download Jobs, Settings and Completed History.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
 use crate::model::{ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus};
-use crate::staging::SlideRecord;
+use crate::staging::{self, OwnedFinalFolder, OwnedStagingFolder, SlideRecord};
 
 /// Name of the SQLite database file created directly under the data root.
 pub const DATABASE_FILE_NAME: &str = "hentaipaw.db";
@@ -570,10 +570,12 @@ fn parse_persisted_download_root(raw: &str) -> Option<PathBuf> {
 /// Completed History를 덮어쓰지 않게 하기 위해서다.
 ///
 /// 재시작할 최신 행의 진행률은 DB에 검증 기록이 남은 **Slide** 수에서
-/// 이어진다. 저장된 **Slide Sequence**가 없으면(스키마 1에서 올라온 미완료
-/// 작업 포함) "처음부터"로 보고 진행률을 비운다. 아직 끝나지 않은 작업의
-/// `output_folder`는 계약상 항상 `null`이므로 여기서 비운다. 초기화는 호출자가
-/// 시작 스냅샷을 발행하기 전에 한 트랜잭션으로 커밋한다.
+/// 이어진다. 저장된 기록이 없으면(스키마 1에서 올라온 미완료 작업 포함)
+/// "처음부터"로 보고 진행률을 비운다. 저장된 기록이 검사를 통과하지 못하면
+/// 그 작업만 `storage_error`로 끝내고 파일과 기록은 건드리지 않는다. 아직
+/// 끝나지 않은 작업의 `output_folder`는 계약상 항상 `null`이므로 여기서
+/// 비운다. 초기화는 호출자가 시작 스냅샷을 발행하기 전에 한 트랜잭션으로
+/// 커밋한다.
 pub(crate) fn load_and_recover_jobs(
     conn: &mut Connection,
     db_path: &Path,
@@ -597,47 +599,34 @@ pub(crate) fn load_and_recover_jobs(
             }
             continue;
         }
-        let summary = slide_sequence_summary(&transaction, db_path, &loaded_job.job.id)?;
-        let recorded_total = loaded_job.job.progress.total;
-        let has_sequence = summary.has_recorded_staging || summary.row_count > 0;
+        let record = load_stored_record(
+            &transaction,
+            db_path,
+            &loaded_job.job.id,
+            &loaded_job.download_root,
+            loaded_job.job.article_id,
+        )?;
+        let newest = newest_by_article.get(&loaded_job.job.article_id) == Some(&index);
         loaded_job.job.output_folder = None;
         loaded_job.job.error = None;
-        if !has_sequence {
-            // 스키마 1에서 올라온 Slide Sequence 없는 작업은 처음부터 다시 한다.
-            loaded_job.job.progress = JobProgress::default();
-            if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
-                loaded_job.job.status = JobStatus::Queued;
-            } else {
-                loaded_job.job.status = JobStatus::Failed;
-                loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
+        match record {
+            StoredRecord::Absent => {
+                // 스키마 1에서 올라온 Slide Sequence 없는 작업은 처음부터 다시 한다.
+                loaded_job.job.progress = JobProgress::default();
+                mark_recovered_job(&mut loaded_job.job, newest, db_path);
             }
-        } else if recorded_total != Some(summary.row_count) {
-            // job_slides 행 수가 기록된 전체 수와 다르면 그 작업만 저장소
-            // 오류로 끝낸다. 진행률의 전체 수는 기록된 값을 그대로 둔다.
-            loaded_job.job.status = JobStatus::Failed;
-            loaded_job.job.error = Some(corrupt_job_error(
-                db_path,
-                &loaded_job.job.id,
-                format!(
-                    "the job_slides row count {} does not match the recorded Slide total {}",
-                    summary.row_count,
-                    recorded_total.map_or_else(|| "none".to_string(), |total| total.to_string())
-                ),
-            ));
-            loaded_job.job.progress = JobProgress {
-                completed: summary.verified,
-                total: recorded_total,
-            };
-        } else {
-            loaded_job.job.progress = JobProgress {
-                completed: summary.verified,
-                total: recorded_total,
-            };
-            if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
-                loaded_job.job.status = JobStatus::Queued;
-            } else {
+            StoredRecord::Valid(sequence) => {
+                loaded_job.job.progress = JobProgress {
+                    completed: sequence.verified_count(),
+                    total: Some(sequence.total()),
+                };
+                mark_recovered_job(&mut loaded_job.job, newest, db_path);
+            }
+            StoredRecord::Invalid(error) => {
+                // 기록이 손상된 작업만 실패시킨다. 진행률, 저장된 경로, 검증
+                // 기록은 그대로 둔다.
                 loaded_job.job.status = JobStatus::Failed;
-                loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
+                loaded_job.job.error = Some(error);
             }
         }
         update_job_row(&transaction, db_path, &loaded_job.job)?;
@@ -648,52 +637,13 @@ pub(crate) fn load_and_recover_jobs(
     Ok(loaded)
 }
 
-struct SequenceSummary {
-    row_count: u32,
-    verified: u32,
-    has_recorded_staging: bool,
-}
-
-/// 저장된 **Slide Sequence**의 행 수와 검증된 수, staging 경로 기록 여부.
-fn slide_sequence_summary(
-    conn: &Connection,
-    db_path: &Path,
-    job_id: &str,
-) -> Result<SequenceSummary, EngineError> {
-    let (row_count, verified, incomplete): (i64, i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN byte_count IS NOT NULL AND crc32 IS NOT NULL THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN (byte_count IS NULL) != (crc32 IS NULL) THEN 1 ELSE 0 END), 0)
-             FROM job_slides WHERE job_id = ?1",
-            [job_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|error| path_error(db_path, "read the Slide Sequence of", error))?;
-    if incomplete != 0 {
-        return Err(corrupt_job_error(
-            db_path,
-            job_id,
-            "a Slide verification record has only one of byte count and CRC-32",
-        ));
+fn mark_recovered_job(job: &mut DownloadJob, newest: bool, db_path: &Path) {
+    if newest {
+        job.status = JobStatus::Queued;
+    } else {
+        job.status = JobStatus::Failed;
+        job.error = Some(superseded_recovery_error(db_path, &job.id));
     }
-    let row_count = u32::try_from(row_count).map_err(|_| {
-        corrupt_job_error(db_path, job_id, "the Slide Sequence is too long to number")
-    })?;
-    let verified = u32::try_from(verified)
-        .map_err(|_| corrupt_job_error(db_path, job_id, "the verified Slide count is invalid"))?;
-    let has_recorded_staging: bool = conn
-        .query_row(
-            "SELECT staging_folder IS NOT NULL FROM jobs WHERE id = ?1",
-            [job_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| path_error(db_path, "read the recorded staging path of", error))?;
-    Ok(SequenceSummary {
-        row_count,
-        verified,
-        has_recorded_staging,
-    })
 }
 
 fn superseded_recovery_error(db_path: &Path, job_id: &str) -> EngineError {
@@ -808,87 +758,116 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
     })
 }
 
-/// 한 Download Job의 저장된 **Slide Sequence**와 staging·최종 경로.
-///
-/// `slides`가 비어 있으면 저장된 **Slide Sequence**가 없다는 뜻이다. 그때는
-/// staging과 최종 경로도 아직 없다.
-pub(crate) struct StoredSequence {
-    pub(crate) staging_folder: Option<PathBuf>,
-    pub(crate) final_folder: Option<PathBuf>,
-    pub(crate) slides: Vec<SlideRecord>,
+/// 저장된 **Slide Sequence**와 경로의 검증 결과.
+pub(crate) enum StoredRecord {
+    /// staging 경로, 최종 경로, `job_slides` 행이 모두 없다. 처음부터 받는다.
+    Absent,
+    /// 모든 검사를 통과한 기록.
+    Valid(ValidSequence),
+    /// 기록이 손상됐다. 그 작업만 이 오류로 끝낸다.
+    Invalid(EngineError),
 }
 
-/// 작업 하나의 저장된 **Slide Sequence**와 경로 열을 읽는다.
-pub(crate) fn load_stored_sequence(
+/// 검사를 통과한 **Slide Sequence**와 소유가 확인된 경로.
+///
+/// 필드가 비공개라 [`load_stored_record`]가 만든 값만 복구 코드에 쓸 수 있다.
+pub(crate) struct ValidSequence {
+    staging_folder: OwnedStagingFolder,
+    final_folder: Option<OwnedFinalFolder>,
+    slides: Vec<SlideRecord>,
+    total: u32,
+}
+
+impl ValidSequence {
+    pub(crate) fn total(&self) -> u32 {
+        self.total
+    }
+
+    pub(crate) fn verified_count(&self) -> u32 {
+        self.slides
+            .iter()
+            .filter(|slide| slide.is_verified())
+            .count() as u32
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        OwnedStagingFolder,
+        Option<OwnedFinalFolder>,
+        Vec<SlideRecord>,
+    ) {
+        (self.staging_folder, self.final_folder, self.slides)
+    }
+}
+
+/// 작업 하나의 저장된 **Slide Sequence**와 경로를 읽고 한곳에서 검사한다.
+///
+/// 세 기록 중 하나라도 있으면 **Slide Sequence**가 있는 작업으로 본다. 검사를
+/// 통과한 결과는 [`StoredRecord::Valid`]로만 돌려준다. 기록 내용이 잘못된
+/// 경우는 그 작업만의 오류인 [`StoredRecord::Invalid`]이고, SQLite를 읽지
+/// 못한 오류만 `Err`로 돌려 `open`을 실패시킨다.
+pub(crate) fn load_stored_record(
     conn: &Connection,
     db_path: &Path,
     job_id: &str,
-) -> Result<StoredSequence, EngineError> {
+    download_root: &Path,
+    article_id: u64,
+) -> Result<StoredRecord, EngineError> {
     let row = conn
         .query_row(
-            "SELECT staging_folder, final_folder FROM jobs WHERE id = ?1",
+            "SELECT staging_folder, final_folder, progress_total FROM jobs WHERE id = ?1",
             [job_id],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| path_error(db_path, "read the staged paths of", error))?;
-    let Some((staging_raw, final_raw)) = row else {
+    let Some((staging_raw, final_raw, recorded_total)) = row else {
         return Err(storage_error(format!(
             "Download Job {job_id} was not found in the database at {}.",
             db_path.display()
         ))
         .with_path(db_path.to_string_lossy()));
     };
-    let staging_folder =
-        parse_optional_stored_path(db_path, job_id, "staging", staging_raw.as_deref())?;
-    let final_folder = parse_optional_stored_path(db_path, job_id, "final", final_raw.as_deref())?;
-    let slides = load_slide_records(conn, db_path, job_id)?;
-    if !slides.is_empty() && staging_folder.is_none() {
-        return Err(corrupt_job_error(
-            db_path,
-            job_id,
-            "the Slide Sequence has no recorded staging folder",
-        ));
+    let rows = read_slide_rows(conn, db_path, job_id)?;
+    if staging_raw.is_none() && final_raw.is_none() && rows.is_empty() {
+        return Ok(StoredRecord::Absent);
     }
-    Ok(StoredSequence {
-        staging_folder,
-        final_folder,
-        slides,
-    })
+    match validate_sequence(
+        download_root,
+        job_id,
+        article_id,
+        staging_raw.as_deref(),
+        final_raw.as_deref(),
+        recorded_total,
+        rows,
+    ) {
+        Ok(sequence) => Ok(StoredRecord::Valid(sequence)),
+        Err(detail) => Ok(StoredRecord::Invalid(corrupt_job_error(
+            db_path, job_id, detail,
+        ))),
+    }
 }
 
-fn parse_optional_stored_path(
-    db_path: &Path,
-    job_id: &str,
-    label: &str,
-    raw: Option<&str>,
-) -> Result<Option<PathBuf>, EngineError> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    parse_persisted_download_root(raw).map(Some).ok_or_else(|| {
-        corrupt_job_error(
-            db_path,
-            job_id,
-            format!("the recorded {label} folder is empty or not an absolute path"),
-        )
-    })
+struct StoredSlideRow {
+    index: i64,
+    url: String,
+    filename: String,
+    byte_count: Option<i64>,
+    crc32: Option<i64>,
 }
 
-/// 순서대로 저장된 **Slide** 레코드를 읽는다.
-///
-/// 인덱스가 1부터 빈틈없이 이어지고 파일 이름이 staging 안의 단일 이름이며
-/// 크기와 `CRC-32`가 모두 있거나 모두 없는지 확인한다.
-pub(crate) fn load_slide_records(
+fn read_slide_rows(
     conn: &Connection,
     db_path: &Path,
     job_id: &str,
-) -> Result<Vec<SlideRecord>, EngineError> {
+) -> Result<Vec<StoredSlideRow>, EngineError> {
     let mut statement = conn
         .prepare(
             "SELECT slide_index, url, filename, byte_count, crc32
@@ -897,82 +876,106 @@ pub(crate) fn load_slide_records(
         .map_err(|error| path_error(db_path, "read the Slide Sequence of", error))?;
     let rows = statement
         .query_map([job_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-            ))
+            Ok(StoredSlideRow {
+                index: row.get(0)?,
+                url: row.get(1)?,
+                filename: row.get(2)?,
+                byte_count: row.get(3)?,
+                crc32: row.get(4)?,
+            })
         })
         .map_err(|error| path_error(db_path, "read the Slide Sequence of", error))?;
-    let mut slides = Vec::new();
-    for row in rows {
-        let (index_raw, url_raw, filename, byte_count_raw, crc32_raw) =
-            row.map_err(|error| path_error(db_path, "read a Slide record from", error))?;
-        let index = u32::try_from(index_raw).map_err(|_| {
-            corrupt_job_error(db_path, job_id, "a Slide index is not a positive integer")
-        })?;
-        let expected_index = u32::try_from(slides.len() + 1).unwrap_or(u32::MAX);
-        if index != expected_index {
-            return Err(corrupt_job_error(
-                db_path,
-                job_id,
-                format!(
-                    "the Slide Sequence is not contiguous: expected Slide {expected_index}, found {index}"
-                ),
+    rows.map(|row| row.map_err(|error| path_error(db_path, "read a Slide record from", error)))
+        .collect()
+}
+
+/// 저장된 경로와 **Slide Sequence**가 이 작업의 복구에 쓸 만한지 검사한다.
+fn validate_sequence(
+    download_root: &Path,
+    job_id: &str,
+    article_id: u64,
+    staging_raw: Option<&str>,
+    final_raw: Option<&str>,
+    recorded_total: Option<i64>,
+    rows: Vec<StoredSlideRow>,
+) -> Result<ValidSequence, String> {
+    let total = recorded_total
+        .and_then(|total| u32::try_from(total).ok())
+        .ok_or_else(|| "the recorded Slide total is missing or invalid".to_string())?;
+    let staging_raw = staging_raw
+        .ok_or_else(|| "the Slide Sequence has no recorded staging folder".to_string())?;
+    let staging_folder =
+        staging::recover_staging_folder(download_root, job_id, Path::new(staging_raw))?;
+    let final_folder = final_raw
+        .map(|raw| staging::recover_final_folder(download_root, article_id, Path::new(raw)))
+        .transpose()?;
+    let row_count = u32::try_from(rows.len())
+        .map_err(|_| "the Slide Sequence is too long to number".to_string())?;
+    if row_count != total {
+        return Err(format!(
+            "the job_slides row count {row_count} does not match the recorded Slide total {total}"
+        ));
+    }
+    let mut slides = Vec::with_capacity(rows.len());
+    let mut filenames = HashSet::with_capacity(rows.len());
+    for (position, row) in rows.into_iter().enumerate() {
+        let expected = u32::try_from(position + 1)
+            .map_err(|_| "the Slide Sequence is too long".to_string())?;
+        let index = u32::try_from(row.index)
+            .map_err(|_| format!("Slide index {} is not a positive integer", row.index))?;
+        if index != expected {
+            return Err(format!(
+                "the Slide Sequence is not contiguous: expected Slide {expected}, found {index}"
             ));
         }
-        let url = Url::parse(&url_raw).map_err(|error| {
-            corrupt_job_error(
-                db_path,
-                job_id,
-                format!("the URL of Slide {index} is invalid: {error}"),
-            )
-        })?;
-        if !is_plain_slide_filename(&filename) {
-            return Err(corrupt_job_error(
-                db_path,
-                job_id,
-                format!("the filename of Slide {index} is not a single safe file name"),
+        let url = Url::parse(&row.url)
+            .map_err(|error| format!("the URL of Slide {index} is invalid: {error}"))?;
+        if !is_plain_slide_filename(&row.filename) {
+            return Err(format!(
+                "the filename of Slide {index} is not a single safe file name"
             ));
         }
-        let byte_count = match byte_count_raw {
-            None => None,
-            Some(raw) => Some(u64::try_from(raw).map_err(|_| {
-                corrupt_job_error(
-                    db_path,
-                    job_id,
-                    format!("the byte count of Slide {index} is invalid"),
-                )
-            })?),
-        };
-        let crc32 = match crc32_raw {
-            None => None,
-            Some(raw) => Some(u32::try_from(raw).map_err(|_| {
-                corrupt_job_error(
-                    db_path,
-                    job_id,
-                    format!("the CRC-32 of Slide {index} is invalid"),
-                )
-            })?),
-        };
+        let folded = row.filename.to_lowercase();
+        if folded.ends_with(".part") {
+            return Err(format!("the filename of Slide {index} ends with .part"));
+        }
+        if !filenames.insert(folded) {
+            return Err(format!(
+                "the filename of Slide {index} collides with another Slide filename when case is ignored"
+            ));
+        }
+        let byte_count = row
+            .byte_count
+            .map(|raw| {
+                u64::try_from(raw)
+                    .map_err(|_| format!("the byte count of Slide {index} is invalid"))
+            })
+            .transpose()?;
+        let crc32 = row
+            .crc32
+            .map(|raw| {
+                u32::try_from(raw).map_err(|_| format!("the CRC-32 of Slide {index} is invalid"))
+            })
+            .transpose()?;
         if byte_count.is_some() != crc32.is_some() {
-            return Err(corrupt_job_error(
-                db_path,
-                job_id,
-                format!("Slide {index} has only one of byte count and CRC-32"),
+            return Err(format!(
+                "Slide {index} has only one of byte count and CRC-32"
             ));
         }
         slides.push(SlideRecord {
             index,
             url,
-            filename,
+            filename: row.filename,
             byte_count,
             crc32,
         });
     }
-    Ok(slides)
+    Ok(ValidSequence {
+        staging_folder,
+        final_folder,
+        slides,
+        total,
+    })
 }
 
 fn is_plain_slide_filename(filename: &str) -> bool {

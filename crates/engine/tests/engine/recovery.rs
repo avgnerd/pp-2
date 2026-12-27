@@ -1,5 +1,6 @@
 //! 계약 4절의 시작 시 복구 표, 스키마 1 이전, 지우는 범위, 접근 불가 root 시험.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -8,7 +9,7 @@ use crate::support::{
     create_directory_junction, list_dir_sorted, open_handle_blocking_rename,
     open_handle_denying_read, request_count, slide_facts, staging_folder, stored_paths,
     stored_progress, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
-    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    DurableHarness, StoredSlideFact, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus};
 
@@ -33,6 +34,228 @@ fn article_url(harness: &DurableHarness, article_id: u64) -> String {
 
 fn final_folder(harness: &DurableHarness, article_id: u64) -> std::path::PathBuf {
     harness.default_download_root.join(article_id.to_string())
+}
+
+const DAMAGED_ARTICLE: u64 = 9_620_001;
+const HEALTHY_ARTICLE: u64 = 9_620_002;
+
+struct InterruptedPair {
+    bad_job: String,
+    good_job: String,
+    bad_paths: Vec<String>,
+    bad_staging: PathBuf,
+    bad_final: PathBuf,
+    good_final: PathBuf,
+}
+
+/// 손상시킬 작업과 정상 작업 하나를 각각 2장 중 1장 검증 상태로 남기고
+/// 엔진을 닫는다. 두 작업의 두 번째 Slide 응답 gate는 닫은 뒤에 푼다.
+async fn interrupt_two_jobs(harness: &mut DurableHarness) -> InterruptedPair {
+    harness.open().await;
+    let bad_paths = publish_article(harness, DAMAGED_ARTICLE, 2);
+    let good_paths = publish_article(harness, HEALTHY_ARTICLE, 2);
+    let bad_gate = harness.site.hold_response(&bad_paths[1]);
+    let good_gate = harness.site.hold_response(&good_paths[1]);
+    let submitted = harness
+        .engine()
+        .submit_text(&format!(
+            "{}\n{}",
+            article_url(harness, DAMAGED_ARTICLE),
+            article_url(harness, HEALTHY_ARTICLE),
+        ))
+        .await
+        .expect("submit two Articles");
+    let job_for = |article_id: u64| {
+        submitted
+            .added
+            .iter()
+            .find(|added| added.article_id == article_id)
+            .map(|added| added.job_id.clone())
+            .expect("submitted Article must add a Download Job")
+    };
+    let bad_job = job_for(DAMAGED_ARTICLE);
+    let good_job = job_for(HEALTHY_ARTICLE);
+    for (job_id, paths) in [(&bad_job, &bad_paths), (&good_job, &good_paths)] {
+        wait_for_job(harness.engine(), job_id, |job| {
+            job.status == JobStatus::Downloading
+                && job.progress
+                    == JobProgress {
+                        completed: 1,
+                        total: Some(2),
+                    }
+        })
+        .await;
+        wait_for_condition("두 번째 Slide 요청 도착", || {
+            request_count(&harness.site, &paths[1]) >= 1
+        })
+        .await;
+    }
+    let bad_staging = staging_folder(&harness.database_path(), &bad_job);
+    assert!(bad_staging.join("001.webp").is_file());
+    harness.close().await;
+    bad_gate.release();
+    good_gate.release();
+    InterruptedPair {
+        bad_job,
+        good_job,
+        bad_paths,
+        bad_staging,
+        bad_final: final_folder(harness, DAMAGED_ARTICLE),
+        good_final: final_folder(harness, HEALTHY_ARTICLE),
+    }
+}
+
+type FileTree = Vec<(String, Vec<u8>)>;
+
+struct BadRecordBaseline {
+    facts: Vec<StoredSlideFact>,
+    paths: (Option<PathBuf>, Option<PathBuf>),
+    progress: (u32, Option<u32>),
+    trees: Vec<(PathBuf, FileTree)>,
+    requests: Vec<usize>,
+}
+
+/// 경로 하나의 내용을 비교 가능한 형태로 읽는다. 폴더면 안의 파일마다,
+/// 파일이면 그 내용을, 없는 경로면 빈 목록을 돌려준다.
+fn read_path(path: &Path) -> FileTree {
+    if path.is_file() {
+        return vec![(
+            "<file>".to_string(),
+            std::fs::read(path).expect("read stored file"),
+        )];
+    }
+    if !path.is_dir() {
+        return Vec::new();
+    }
+    let mut files = std::fs::read_dir(path)
+        .expect("read stored folder")
+        .map(|entry| {
+            let entry = entry.expect("directory entry");
+            let bytes = std::fs::read(entry.path()).expect("read stored file");
+            (entry.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+fn damaged_requests(harness: &DurableHarness, pair: &InterruptedPair) -> Vec<usize> {
+    let mut counts = vec![
+        request_count(&harness.site, &format!("/articles/{DAMAGED_ARTICLE}")),
+        request_count(
+            &harness.site,
+            &format!("/viewer?articleId={DAMAGED_ARTICLE}&page=1"),
+        ),
+    ];
+    counts.extend(
+        pair.bad_paths
+            .iter()
+            .map(|path| request_count(&harness.site, path)),
+    );
+    counts
+}
+
+fn capture_bad_baseline(harness: &DurableHarness, pair: &InterruptedPair) -> BadRecordBaseline {
+    let paths = stored_paths(&harness.database_path(), &pair.bad_job);
+    let mut roots = vec![pair.bad_staging.clone(), pair.bad_final.clone()];
+    roots.extend(paths.0.clone());
+    roots.extend(paths.1.clone());
+    roots.sort();
+    roots.dedup();
+    let trees = roots
+        .into_iter()
+        .map(|path| {
+            let files = read_path(&path);
+            (path, files)
+        })
+        .collect();
+    BadRecordBaseline {
+        facts: slide_facts(&harness.database_path(), &pair.bad_job),
+        progress: stored_progress(&harness.database_path(), &pair.bad_job),
+        paths,
+        trees,
+        requests: damaged_requests(harness, pair),
+    }
+}
+
+async fn reopen_and_assert_bad_job_isolated(
+    harness: &mut DurableHarness,
+    pair: &InterruptedPair,
+    baseline: &BadRecordBaseline,
+    kind: DamagedRecord,
+) {
+    harness.open().await;
+    let bad = wait_for_terminal(harness.engine(), &pair.bad_job).await;
+    assert_eq!(bad.status, JobStatus::Failed, "case {kind:?}");
+    let error = bad.error.expect("explicit storage_error");
+    assert_eq!(
+        error.code,
+        ErrorCode::StorageError,
+        "case {kind:?}: {error:?}"
+    );
+    assert!(bad.output_folder.is_none());
+    assert_eq!(
+        stored_progress(&harness.database_path(), &pair.bad_job),
+        baseline.progress,
+        "case {kind:?}: 손상된 작업의 진행률 기록은 그대로여야 한다"
+    );
+    assert_eq!(
+        bad.progress,
+        JobProgress {
+            completed: baseline.progress.0,
+            total: baseline.progress.1,
+        },
+        "case {kind:?}"
+    );
+    assert_eq!(
+        slide_facts(&harness.database_path(), &pair.bad_job),
+        baseline.facts,
+        "case {kind:?}: 손상된 작업의 검증 기록은 그대로여야 한다"
+    );
+    assert_eq!(
+        stored_paths(&harness.database_path(), &pair.bad_job),
+        baseline.paths,
+        "case {kind:?}: 손상된 작업의 기록된 경로는 그대로여야 한다"
+    );
+    for (path, files) in &baseline.trees {
+        assert_eq!(
+            read_path(path),
+            *files,
+            "case {kind:?}: 손상된 작업의 파일 {}은 그대로여야 한다",
+            path.display()
+        );
+    }
+    assert_eq!(
+        damaged_requests(harness, pair),
+        baseline.requests,
+        "case {kind:?}: 손상된 작업으로 복구를 시작하면 안 된다"
+    );
+
+    let good = wait_for_terminal(harness.engine(), &pair.good_job).await;
+    assert_eq!(
+        good.status,
+        JobStatus::Completed,
+        "case {kind:?}: {:?}",
+        good.error
+    );
+    assert_eq!(
+        good.progress,
+        JobProgress {
+            completed: 2,
+            total: Some(2),
+        }
+    );
+    assert_eq!(
+        list_dir_sorted(&pair.good_final),
+        vec!["001.webp", "002.webp"]
+    );
+    for name in ["001.webp", "002.webp"] {
+        assert_eq!(
+            std::fs::read(pair.good_final.join(name)).expect("read healthy Slide"),
+            VALID_WEBP
+        );
+    }
+    harness.close().await;
 }
 
 /// `verified`번째 Slide까지 검증 기록을 남긴 채 작업을 중단하고 gate를 푼다.
@@ -845,198 +1068,6 @@ async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verificatio
 }
 
 #[tokio::test]
-async fn recovery_rejects_recorded_staging_folders_that_are_not_owned_by_the_job() {
-    #[derive(Clone, Copy)]
-    enum BadStaging {
-        WrongParent,
-        WrongPrefix,
-        Nested,
-    }
-    for (case_index, case) in [
-        BadStaging::WrongParent,
-        BadStaging::WrongPrefix,
-        BadStaging::Nested,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
-        harness.open().await;
-        let article_id = 9_610_201 + case_index as u64;
-        let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
-        let recorded_staging = staging_folder(&harness.database_path(), "job-1");
-        let root = harness.default_download_root.clone();
-        let tampered = match case {
-            BadStaging::WrongParent => root.join("other-staging").join("job-1-x"),
-            BadStaging::WrongPrefix => root.join(".hentaipaw-staging").join("other-job-x"),
-            BadStaging::Nested => root
-                .join(".hentaipaw-staging")
-                .join("nested")
-                .join("job-1-x"),
-        };
-        std::fs::create_dir_all(&tampered).expect("create tampered staging folder");
-        std::fs::write(tampered.join("001.webp"), VALID_WEBP).expect("write valid looking Slide");
-        std::fs::write(tampered.join("keep.txt"), b"do not touch").expect("write sentinel");
-        {
-            let connection = Connection::open(harness.database_path()).expect("open database");
-            connection
-                .execute(
-                    "UPDATE jobs SET staging_folder = ?1 WHERE id = 'job-1'",
-                    rusqlite::params![tampered.to_string_lossy().into_owned()],
-                )
-                .expect("tamper the recorded staging path");
-        }
-        let facts_before = slide_facts(&harness.database_path(), "job-1");
-        let requests_before = harness.site.request_paths().len();
-
-        harness.open().await;
-        let failed = wait_for_terminal(harness.engine(), "job-1").await;
-        assert_eq!(failed.status, JobStatus::Failed, "case {case_index}");
-        let error = failed.error.expect("explicit storage_error");
-        assert_eq!(
-            error.code,
-            ErrorCode::StorageError,
-            "case {case_index}: {error:?}"
-        );
-        assert!(failed.output_folder.is_none());
-        assert_eq!(
-            harness.site.request_paths().len(),
-            requests_before,
-            "case {case_index}: 소유권이 없는 staging으로 복구를 시작하면 안 된다"
-        );
-        assert_eq!(
-            slide_facts(&harness.database_path(), "job-1"),
-            facts_before,
-            "case {case_index}: 검증 기록은 그대로 남아야 한다"
-        );
-        assert_eq!(
-            stored_paths(&harness.database_path(), "job-1").0,
-            Some(tampered.clone()),
-            "case {case_index}: 기록된 staging 경로를 바꾸면 안 된다"
-        );
-        assert_eq!(
-            list_dir_sorted(&tampered),
-            vec!["001.webp", "keep.txt"],
-            "case {case_index}: 소유권이 없는 폴더를 건드리면 안 된다"
-        );
-        assert_eq!(
-            std::fs::read(tampered.join("001.webp")).expect("read tampered Slide"),
-            VALID_WEBP
-        );
-        assert_eq!(
-            std::fs::read(tampered.join("keep.txt")).expect("read sentinel"),
-            b"do not touch"
-        );
-        assert_eq!(
-            list_dir_sorted(&recorded_staging),
-            vec!["001.webp"],
-            "case {case_index}: 원래 staging도 그대로여야 한다"
-        );
-        assert!(
-            !final_folder(&harness, article_id).exists(),
-            "case {case_index}"
-        );
-        {
-            let connection = Connection::open(harness.database_path()).expect("open database");
-            connection
-                .execute(
-                    "UPDATE jobs SET staging_folder = ?1 WHERE id = 'job-1'",
-                    rusqlite::params![recorded_staging.to_string_lossy().into_owned()],
-                )
-                .expect("restore the recorded staging path");
-        }
-        harness.close().await;
-    }
-}
-
-#[tokio::test]
-async fn recovery_rejects_recorded_final_folders_that_are_not_owned_by_the_job() {
-    #[derive(Clone, Copy)]
-    enum BadFinal {
-        NumberedOne,
-        OutsideRoot,
-    }
-    for (case_index, case) in [BadFinal::NumberedOne, BadFinal::OutsideRoot]
-        .into_iter()
-        .enumerate()
-    {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
-        harness.open().await;
-        let article_id = 9_610_220 + case_index as u64;
-        let (_, _) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
-        let valid = final_folder(&harness, article_id);
-        let tampered = match case {
-            BadFinal::NumberedOne => harness
-                .default_download_root
-                .join(format!("{article_id} (1)")),
-            BadFinal::OutsideRoot => harness
-                .default_download_root
-                .with_file_name("outside-final"),
-        };
-        std::fs::rename(&valid, &tampered).expect("move published folder to unowned path");
-        {
-            let connection = Connection::open(harness.database_path()).expect("open database");
-            connection
-                .execute(
-                    "UPDATE jobs SET final_folder = ?1 WHERE id = 'job-1'",
-                    rusqlite::params![tampered.to_string_lossy().into_owned()],
-                )
-                .expect("tamper the recorded final path");
-        }
-        let facts_before = slide_facts(&harness.database_path(), "job-1");
-        let requests_before = harness.site.request_paths().len();
-        harness.close().await;
-
-        harness.open().await;
-        let failed = wait_for_terminal(harness.engine(), "job-1").await;
-        assert_eq!(failed.status, JobStatus::Failed, "case {case_index}");
-        let error = failed.error.expect("explicit storage_error");
-        assert_eq!(
-            error.code,
-            ErrorCode::StorageError,
-            "case {case_index}: {error:?}"
-        );
-        assert!(failed.output_folder.is_none());
-        assert_eq!(
-            harness.site.request_paths().len(),
-            requests_before,
-            "case {case_index}: 소유권이 없는 최종 폴더로 복구를 시작하면 안 된다"
-        );
-        assert_eq!(
-            slide_facts(&harness.database_path(), "job-1"),
-            facts_before,
-            "case {case_index}: 검증 기록은 그대로 남아야 한다"
-        );
-        assert_eq!(
-            stored_paths(&harness.database_path(), "job-1").1,
-            Some(tampered.clone()),
-            "case {case_index}: 기록된 최종 경로를 바꾸면 안 된다"
-        );
-        assert_eq!(
-            list_dir_sorted(&tampered),
-            vec!["001.webp", "002.webp"],
-            "case {case_index}: 소유권이 없는 최종 폴더를 건드리면 안 된다"
-        );
-        assert_eq!(
-            std::fs::read(tampered.join("001.webp")).expect("read Slide 1"),
-            VALID_WEBP
-        );
-        assert_eq!(
-            std::fs::read(tampered.join("002.webp")).expect("read Slide 2"),
-            VALID_WEBP
-        );
-        assert!(
-            !harness
-                .default_download_root
-                .join(format!("{article_id} (2)"))
-                .exists(),
-            "case {case_index}: 소유권이 없는 경로를 대신할 새 폴더를 만들면 안 된다"
-        );
-        harness.close().await;
-    }
-}
-
-#[tokio::test]
 async fn recovery_refuses_a_staging_folder_that_is_a_junction() {
     let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
     harness.open().await;
@@ -1150,78 +1181,6 @@ async fn recovery_refuses_a_staging_parent_that_is_a_junction_without_resetting_
     );
 
     std::fs::remove_dir(&staging_parent).expect("remove junction before cleanup");
-    harness.close().await;
-}
-
-#[tokio::test]
-async fn recovery_fails_only_the_job_when_job_slides_rows_do_not_match_the_recorded_total() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.open().await;
-    let article_id = 9_610_240u64;
-    let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
-    let staging = staging_folder(&harness.database_path(), "job-1");
-    let facts_before = slide_facts(&harness.database_path(), "job-1");
-    let mut expected_facts = facts_before.clone();
-    assert_eq!(expected_facts.len(), 3);
-    expected_facts.remove(2);
-    {
-        let connection = Connection::open(harness.database_path()).expect("open database");
-        let deleted = connection
-            .execute(
-                "DELETE FROM job_slides WHERE job_id = 'job-1' AND slide_index = 3",
-                [],
-            )
-            .expect("delete a Slide row");
-        assert_eq!(deleted, 1);
-    }
-    let requests_before = harness.site.request_paths().len();
-
-    harness.open().await;
-    let failed = wait_for_terminal(harness.engine(), "job-1").await;
-    assert_eq!(failed.status, JobStatus::Failed);
-    let error = failed.error.expect("explicit storage_error");
-    assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
-    assert!(failed.output_folder.is_none());
-    assert_eq!(
-        failed.progress.total,
-        Some(3),
-        "기록된 전체 수를 job_slides 행 수로 덮어쓰면 안 된다"
-    );
-    assert_eq!(failed.progress.completed, 1);
-    assert_eq!(
-        harness.site.request_paths().len(),
-        requests_before,
-        "행 수가 기록된 전체 수와 다르면 복구를 시작하면 안 된다"
-    );
-    assert_eq!(
-        slide_facts(&harness.database_path(), "job-1"),
-        expected_facts,
-        "job_slides 행은 그대로여야 한다"
-    );
-    assert_eq!(
-        list_dir_sorted(&staging),
-        vec!["001.webp"],
-        "staging 파일은 그대로여야 한다"
-    );
-    assert_eq!(
-        stored_paths(&harness.database_path(), "job-1").0,
-        Some(staging.clone())
-    );
-    assert!(!final_folder(&harness, article_id).exists());
-
-    // 이 작업만 실패하고 앱 전체는 열린 채 다른 작업을 처리할 수 있어야 한다.
-    let other_article = 9_610_241u64;
-    let _ = publish_article(&harness, other_article, 1);
-    let submitted =
-        submit_one_article(harness.engine(), &article_url(&harness, other_article)).await;
-    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "{:?}",
-        completed.error
-    );
-    assert_eq!(completed.progress.completed, 1);
     harness.close().await;
 }
 
@@ -1467,4 +1426,224 @@ async fn recovery_removes_unverified_staging_files_before_downloading_the_next_s
         vec!["001.webp", "002.webp", "003.webp", "notes.txt"]
     );
     harness.close().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DamagedRecord {
+    StagingOnly,
+    FinalOnly,
+    RowsOnly,
+    StagingWrongParent,
+    StagingWrongPrefix,
+    StagingNested,
+    FinalNumberedOne,
+    FinalOutsideRoot,
+    RowCountMismatch,
+    IndexGap,
+    FilenameTraversal,
+    FilenameCaseCollision,
+    FilenameEndsWithPart,
+    HalfVerificationRecord,
+    InvalidUrl,
+}
+
+fn write_tampered_folder(folder: &Path, files: &[(&str, &[u8])]) {
+    std::fs::create_dir_all(folder).expect("create tampered folder");
+    for (name, bytes) in files {
+        std::fs::write(folder.join(name), bytes).expect("write tampered file");
+    }
+}
+
+fn record_unowned_path(connection: &Connection, column: &str, path: &Path, job_id: &str) {
+    connection
+        .execute(
+            &format!("UPDATE jobs SET {column} = ?1 WHERE id = ?2"),
+            rusqlite::params![path.to_string_lossy().into_owned(), job_id],
+        )
+        .expect("record an unowned folder path");
+}
+
+/// 손상된 기록의 종류마다 DB(또는 그 기록이 가리키는 파일)만 바꾼다.
+fn damage_record(
+    connection: &Connection,
+    harness: &DurableHarness,
+    pair: &InterruptedPair,
+    kind: DamagedRecord,
+) {
+    let staging_parent = pair.bad_staging.parent().expect("staging has a parent");
+    let bad_job = pair.bad_job.as_str();
+    match kind {
+        DamagedRecord::StagingOnly => {
+            connection
+                .execute("DELETE FROM job_slides WHERE job_id = ?1", [bad_job])
+                .expect("delete the Slide Sequence rows");
+        }
+        DamagedRecord::FinalOnly => {
+            connection
+                .execute(
+                    "UPDATE jobs SET staging_folder = NULL, final_folder = ?1 WHERE id = ?2",
+                    rusqlite::params![pair.bad_final.to_string_lossy().into_owned(), bad_job],
+                )
+                .expect("keep only the final folder record");
+            connection
+                .execute("DELETE FROM job_slides WHERE job_id = ?1", [bad_job])
+                .expect("delete the Slide Sequence rows");
+            std::fs::remove_dir_all(&pair.bad_staging).expect("move staging aside");
+            write_tampered_folder(
+                &pair.bad_final,
+                &[("001.webp", VALID_WEBP), ("002.webp", VALID_WEBP)],
+            );
+        }
+        DamagedRecord::RowsOnly => {
+            connection
+                .execute(
+                    "UPDATE jobs SET staging_folder = NULL, final_folder = NULL WHERE id = ?1",
+                    [bad_job],
+                )
+                .expect("keep only the Slide Sequence rows");
+        }
+        DamagedRecord::StagingWrongParent => {
+            let tampered = harness
+                .default_download_root
+                .join("other-staging")
+                .join(format!("{bad_job}-x"));
+            write_tampered_folder(
+                &tampered,
+                &[("001.webp", VALID_WEBP), ("keep.txt", b"do not touch")],
+            );
+            record_unowned_path(connection, "staging_folder", &tampered, bad_job);
+        }
+        DamagedRecord::StagingWrongPrefix => {
+            let tampered = staging_parent.join("other-job-x");
+            write_tampered_folder(
+                &tampered,
+                &[("001.webp", VALID_WEBP), ("keep.txt", b"do not touch")],
+            );
+            record_unowned_path(connection, "staging_folder", &tampered, bad_job);
+        }
+        DamagedRecord::StagingNested => {
+            let tampered = staging_parent.join("nested").join(format!("{bad_job}-x"));
+            write_tampered_folder(
+                &tampered,
+                &[("001.webp", VALID_WEBP), ("keep.txt", b"do not touch")],
+            );
+            record_unowned_path(connection, "staging_folder", &tampered, bad_job);
+        }
+        DamagedRecord::FinalNumberedOne => {
+            let tampered = harness
+                .default_download_root
+                .join(format!("{DAMAGED_ARTICLE} (1)"));
+            write_tampered_folder(
+                &tampered,
+                &[("001.webp", VALID_WEBP), ("002.webp", VALID_WEBP)],
+            );
+            record_unowned_path(connection, "final_folder", &tampered, bad_job);
+        }
+        DamagedRecord::FinalOutsideRoot => {
+            let tampered = harness
+                .default_download_root
+                .with_file_name("outside-final");
+            write_tampered_folder(
+                &tampered,
+                &[("001.webp", VALID_WEBP), ("002.webp", VALID_WEBP)],
+            );
+            record_unowned_path(connection, "final_folder", &tampered, bad_job);
+        }
+        DamagedRecord::RowCountMismatch => {
+            connection
+                .execute(
+                    "DELETE FROM job_slides WHERE job_id = ?1 AND slide_index = 2",
+                    [bad_job],
+                )
+                .expect("delete a Slide row");
+        }
+        DamagedRecord::IndexGap => {
+            connection
+                .execute(
+                    "UPDATE job_slides SET slide_index = 3 WHERE job_id = ?1 AND slide_index = 2",
+                    [bad_job],
+                )
+                .expect("leave a gap in the Slide indices");
+        }
+        DamagedRecord::FilenameTraversal => {
+            // 파일 이름이 staging 밖을 가리키면 이 sentinel을 지우거나 바꿀 수 있다.
+            std::fs::write(&pair.bad_final, b"outside staging sentinel")
+                .expect("write traversal sentinel");
+            connection
+                .execute(
+                    "UPDATE job_slides SET filename = ?1 WHERE job_id = ?2 AND slide_index = 2",
+                    rusqlite::params![format!("../{DAMAGED_ARTICLE}"), bad_job],
+                )
+                .expect("write a traversal filename");
+        }
+        DamagedRecord::FilenameCaseCollision => {
+            connection
+                .execute(
+                    "UPDATE job_slides SET filename = '001.WEBP'
+                     WHERE job_id = ?1 AND slide_index = 2",
+                    [bad_job],
+                )
+                .expect("write a case-colliding filename");
+        }
+        DamagedRecord::FilenameEndsWithPart => {
+            connection
+                .execute(
+                    "UPDATE job_slides SET filename = '002.webp.part'
+                     WHERE job_id = ?1 AND slide_index = 2",
+                    [bad_job],
+                )
+                .expect("write a .part filename");
+        }
+        DamagedRecord::HalfVerificationRecord => {
+            connection
+                .execute(
+                    "UPDATE job_slides SET byte_count = 62, crc32 = NULL
+                     WHERE job_id = ?1 AND slide_index = 2",
+                    [bad_job],
+                )
+                .expect("write half a verification record");
+        }
+        DamagedRecord::InvalidUrl => {
+            connection
+                .execute(
+                    "UPDATE job_slides SET url = 'not a url'
+                     WHERE job_id = ?1 AND slide_index = 2",
+                    [bad_job],
+                )
+                .expect("write an invalid Slide URL");
+        }
+    }
+}
+
+/// 저장된 기록의 규칙 하나가 어긋날 때마다 그 작업만 `storage_error`로 끝나고
+/// 파일과 기록이 보존되며, 같은 데이터베이스의 정상 작업은 완료되는지 본다.
+#[tokio::test]
+async fn recovery_fails_only_the_damaged_job_for_each_invalid_stored_record() {
+    let cases = [
+        DamagedRecord::StagingOnly,
+        DamagedRecord::FinalOnly,
+        DamagedRecord::RowsOnly,
+        DamagedRecord::StagingWrongParent,
+        DamagedRecord::StagingWrongPrefix,
+        DamagedRecord::StagingNested,
+        DamagedRecord::FinalNumberedOne,
+        DamagedRecord::FinalOutsideRoot,
+        DamagedRecord::RowCountMismatch,
+        DamagedRecord::IndexGap,
+        DamagedRecord::FilenameTraversal,
+        DamagedRecord::FilenameCaseCollision,
+        DamagedRecord::FilenameEndsWithPart,
+        DamagedRecord::HalfVerificationRecord,
+        DamagedRecord::InvalidUrl,
+    ];
+    for kind in cases {
+        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let pair = interrupt_two_jobs(&mut harness).await;
+        {
+            let connection = Connection::open(harness.database_path()).expect("open database");
+            damage_record(&connection, &harness, &pair, kind);
+        }
+        let baseline = capture_bad_baseline(&harness, &pair);
+        reopen_and_assert_bad_job_isolated(&mut harness, &pair, &baseline, kind).await;
+    }
 }
