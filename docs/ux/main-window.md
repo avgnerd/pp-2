@@ -349,7 +349,7 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 | `clearance_unavailable` | `보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.` | Site presented a challenge; user must verify via the header badge and re-submit the URL |
 | `connection_reset_exhausted` | `서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.` | Repeated connection-establishment resets or timeouts exhausted |
 | `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
-| `site_layout_changed` | `사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.` | Site HTML or Flight layout did not match expected structure |
+| `site_layout_changed` | `작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` | Site HTML or Flight layout did not match expected structure |
 | `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.` | File-system write or access failure |
 | `storage_error` | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data persistence failure on a **Download Job** |
 | `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 사이트에 접속할 수 없습니다.` | Engine could not build a request URL from configured site base URL |
