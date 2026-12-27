@@ -12,19 +12,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{EngineError, ErrorCode};
+use crate::model::Settings;
+use crate::naming;
 
 const PROBE_FILE_PREFIX: &str = ".hentaipaw-download-root-probe-";
 static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// 저장과 미리보기에 공통인 출력 설정 검사.
+///
+/// 템플릿 문법, 다운로드 루트 절대 경로, 경로 길이 예산을 디스크를 건드리지
+/// 않고 확인한다.
+pub(crate) fn validate_output_settings(settings: &Settings) -> Result<(), EngineError> {
+    naming::validate_output_template(&settings.output_template)?;
+    validate_download_root_absolute(&settings.download_root)?;
+    naming::validate_output_path_budget(&settings.download_root, &settings.output_template)
+}
+
+/// [`validate_output_settings`]를 통과한 다운로드 루트를 실제로 사용해 본다.
 pub(crate) fn validate_download_root(path: &Path) -> Result<(), EngineError> {
     let display = path.to_string_lossy().into_owned();
-    if path.as_os_str().is_empty() || !path.is_absolute() {
-        return Err(root_error(
-            ErrorCode::DownloadRootNotAbsolute,
-            &display,
-            format!("The download folder must be an absolute path, got {display:?}."),
-        ));
-    }
 
     match fs::metadata(path) {
         Ok(metadata) => {
@@ -61,6 +67,19 @@ pub(crate) fn validate_download_root(path: &Path) -> Result<(), EngineError> {
     }
 
     probe_write_access(path, &display)
+}
+
+/// 다운로드 루트가 비어 있지 않은 절대 경로인지만 본다. 디스크는 건드리지 않는다.
+fn validate_download_root_absolute(path: &Path) -> Result<(), EngineError> {
+    let display = path.to_string_lossy().into_owned();
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(root_error(
+            ErrorCode::DownloadRootNotAbsolute,
+            &display,
+            format!("The download folder must be an absolute path, got {display:?}."),
+        ));
+    }
+    Ok(())
 }
 
 /// 다운로드가 실제로 하는 일과 같은 형태로 하위 폴더 생성과 내부 파일 쓰기를

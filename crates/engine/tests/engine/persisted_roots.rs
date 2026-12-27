@@ -254,6 +254,7 @@ async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
         Settings {
             download_root: disconnected.clone(),
             metadata_sidecars: true,
+            output_template: "{id}".to_string(),
         }
     );
     let snapshot = engine.snapshot();

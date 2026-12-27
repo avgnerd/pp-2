@@ -27,6 +27,9 @@ export type ErrorCode =
   | 'download_root_not_a_folder'
   | 'download_root_unavailable'
   | 'download_root_not_writable'
+  | 'output_template_unknown_token'
+  | 'output_template_invalid_path'
+  | 'output_path_too_long'
 
 export interface EngineError {
   /** An `ErrorCode`, or a code added by an engine newer than this interface. */
@@ -108,9 +111,14 @@ export interface SubmissionResult {
 export interface Settings {
   /** The folder that new Download Jobs are saved under. */
   downloadRoot: string
+  /** 새 Download Job의 폴더 이름을 짓는 규칙. `/`로 하위 폴더를 나눈다. */
+  outputTemplate: string
   /** 새 Download Job이 **Metadata Sidecar**를 저장하는지. */
   metadataSidecars: boolean
 }
+
+/** 엔진의 기본 이름 규칙. */
+export const defaultOutputTemplate = '[{artist}] {title} ({id})'
 
 export type ClearanceState =
   | 'idle'
@@ -147,6 +155,11 @@ export interface BackendAdapter {
   getSettings(): Promise<Settings>
   /** Resolves with what was saved, or rejects and changes nothing. */
   updateSettings(settings: Settings): Promise<Settings>
+  /**
+   * `settings`로 저장하면 예시 작품이 들어갈 폴더의 절대 경로. 아무것도 저장하지
+   * 않고, 저장할 수 없는 값은 `updateSettings`와 같은 오류로 거부한다.
+   */
+  previewOutputPath(settings: Settings): Promise<string>
   /** Lets the user choose a folder. `null` if they cancel. Saves nothing. */
   pickDownloadRoot(): Promise<string | null>
   getClearanceStatus(): Promise<ClearanceStatus>

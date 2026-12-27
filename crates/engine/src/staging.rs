@@ -21,10 +21,11 @@ use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
 use crate::model::ArticleMetadata;
+use crate::naming;
 use crate::sidecar;
 
 /// **Slide** staging 폴더를 담는 download root 아래 폴더 이름.
-pub(crate) const STAGING_PARENT_NAME: &str = ".hentaipaw-staging";
+pub(crate) const STAGING_PARENT_NAME: &str = naming::STAGING_PARENT_NAME;
 
 /// Windows 공유 위반 이름 바꾸기와 staging 부모 생성 경합 재시도의 전체 한도.
 const SHARING_RETRY_BUDGET: Duration = Duration::from_secs(3);
@@ -200,40 +201,23 @@ pub(crate) fn recover_staging_folder(
     })
 }
 
-/// 최종 폴더 이름이 `<articleId>` 또는 `<articleId> (n)`(n은 2 이상)인지 본다.
-fn is_owned_final_folder_name(name: &str, article_id: u64) -> bool {
-    let base = article_id.to_string();
-    if name == base {
-        return true;
-    }
-    let Some(rest) = name.strip_prefix(&format!("{base} (")) else {
-        return false;
-    };
-    let Some(number) = rest.strip_suffix(')') else {
-        return false;
-    };
-    number
-        .parse::<u64>()
-        .ok()
-        .filter(|suffix| *suffix >= 2)
-        .is_some_and(|suffix| suffix.to_string() == number)
-}
-
 /// 기록된 최종 경로가 이 작업 소유인지 확인한다.
+///
+/// 이 작업의 템플릿과 저장된 작품 정보로 나올 수 있는 충돌 이름 중 하나와
+/// 정확히 같아야 한다. 저장 폴더 밖이나 다른 작품의 이름은 받아들이지 않는다.
 pub(crate) fn recover_final_folder(
     download_root: &Path,
-    article_id: u64,
+    template: &str,
+    metadata: &ArticleMetadata,
     recorded: &Path,
 ) -> Result<OwnedFinalFolder, String> {
-    let owned = recorded.parent() == Some(download_root)
-        && recorded
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| is_owned_final_folder_name(name, article_id));
+    let owned = naming::recorded_final_folder_is_owned(download_root, template, metadata, recorded)
+        .map_err(|error| error.message)?;
     if !owned {
         return Err(format!(
-            "The recorded final folder {} is not an owned folder name for Article {article_id}.",
-            recorded.display()
+            "The recorded final folder {} is not an owned folder name for Article {}.",
+            recorded.display(),
+            metadata.article_id
         ));
     }
     Ok(OwnedFinalFolder {
@@ -743,35 +727,38 @@ impl OwnedStagingFolder {
 
 /// 최종 폴더 후보 이름을 고른다.
 ///
-/// `<articleId>`가 이미 있으면(파일이든 빈 폴더든) 건드리지 않고
-/// `<articleId> (2)`, `<articleId> (3)` 순서로 비어 있는 이름을 찾는다.
+/// 대소문자를 무시한 `reserved`의 경로와 디스크에 이미 있는 경로(파일이든 빈
+/// 폴더든)는 건드리지 않는다. 충돌 접미사 순서와 길이 계산은 이름 모듈이
+/// 정한다. 하위 폴더는 후보를 고를 때 만들지 않고 공개 직전에 만든다.
 pub(crate) fn next_free_final_folder(
     download_root: &Path,
-    article_id: u64,
+    template: &str,
+    metadata: &ArticleMetadata,
+    reserved: &HashSet<String>,
 ) -> Result<OwnedFinalFolder, EngineError> {
-    let mut suffix = 1u64;
+    let mut attempt = 0u64;
     loop {
-        let candidate = if suffix == 1 {
-            download_root.join(article_id.to_string())
-        } else {
-            download_root.join(format!("{article_id} ({suffix})"))
-        };
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(OwnedFinalFolder { path: candidate });
-            }
-            Err(error) => {
-                return Err(io_error(format!(
-                    "Could not inspect the output folder candidate {}: {error}",
-                    candidate.display()
-                ))
-                .with_path(candidate.to_string_lossy()));
+        let candidate =
+            naming::resolve_output_folder_attempt(download_root, template, metadata, attempt)?;
+        if !reserved.contains(&naming::path_key(&candidate)) {
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(OwnedFinalFolder { path: candidate });
+                }
+                Err(error) => {
+                    return Err(io_error(format!(
+                        "Could not inspect the output folder candidate {}: {error}",
+                        candidate.display()
+                    ))
+                    .with_path(candidate.to_string_lossy()));
+                }
             }
         }
-        suffix = suffix.checked_add(1).ok_or_else(|| {
+        attempt = attempt.checked_add(1).ok_or_else(|| {
             io_error(format!(
-                "Could not find a free output folder name for Article {article_id}."
+                "Could not find a free output folder name for Article {}.",
+                metadata.article_id
             ))
         })?;
     }
@@ -786,6 +773,19 @@ impl OwnedStagingFolder {
     /// 확인한다. 불일치하면 [`FolderMove::Mismatch`]를 돌려준다. 그 사이
     /// 대상이 생겼으면 [`FolderMove::TargetExists`]를 돌려주어 호출자가 다음 이름을 고르게 한다.
     pub(crate) fn publish(&self, target: &OwnedFinalFolder, slides: &[SlideRecord]) -> FolderMove {
+        // 하위 폴더는 최종 폴더로 옮기기 직전에 만든다. 여기서 실패하면 staging은
+        // 그대로 남고 호출자가 `io_error`(`path` 포함)로 작업을 끝낸다.
+        if let Some(parent) = target.path().parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return FolderMove::Failed(
+                    io_error(format!(
+                        "Could not create the output parent folder {}: {error}",
+                        parent.display()
+                    ))
+                    .with_path(parent.to_string_lossy()),
+                );
+            }
+        }
         let outcome = rename_with_retry(
             &self.path,
             target.path(),
@@ -1285,7 +1285,11 @@ mod tests {
         let recorded = parent.join("job-1-junction");
         create_junction(&recorded, &target_dir);
         let staging = owned_staging(root.path(), "job-1", "job-1-junction");
-        let final_folder = next_free_final_folder(root.path(), 123).expect("final candidate");
+        let example = naming::preview_example_article();
+        let final_folder = OwnedFinalFolder {
+            path: naming::resolve_output_folder(root.path(), "{id}", &example)
+                .expect("final candidate"),
+        };
 
         let outcome = staging.publish(&final_folder, &[]);
 
@@ -1339,28 +1343,5 @@ mod tests {
             b"keep me"
         );
         fs::remove_dir(&parent).expect("remove junction");
-    }
-
-    #[test]
-    fn final_folder_ownership_accepts_only_the_article_id_and_numbered_names() {
-        for accepted in ["123", "123 (2)", "123 (10)"] {
-            assert!(
-                is_owned_final_folder_name(accepted, 123),
-                "{accepted} should be owned"
-            );
-        }
-        for rejected in [
-            "123 (1)",
-            "123 (0)",
-            "123 (02)",
-            "123 (2) extra",
-            "124",
-            "x123",
-        ] {
-            assert!(
-                !is_owned_final_folder_name(rejected, 123),
-                "{rejected} should not be owned"
-            );
-        }
     }
 }

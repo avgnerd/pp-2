@@ -368,7 +368,7 @@ PRAGMA user_version = 1;
 
 #[tokio::test]
 async fn an_unfinished_job_without_a_slide_sequence_resolves_from_scratch() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
     harness.open().await;
     let article_id = 9_610_001u64;
     let paths = publish_article(&harness, article_id, 2);
@@ -413,7 +413,10 @@ async fn an_unfinished_job_without_a_slide_sequence_resolves_from_scratch() {
         assert_eq!(request_count(&harness.site, path), 1);
     }
     let folder = completed.output_folder.expect("completed output folder");
-    assert_eq!(folder, final_folder(&harness, article_id));
+    let expected = harness.default_download_root.join(format!(
+        "[sample artist] Sample Article {article_id} ({article_id})"
+    ));
+    assert_eq!(folder, expected);
     assert_eq!(
         list_dir_sorted(&folder),
         vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
@@ -423,7 +426,7 @@ async fn an_unfinished_job_without_a_slide_sequence_resolves_from_scratch() {
 
 #[tokio::test]
 async fn a_schema_one_unfinished_job_starts_from_scratch_and_clears_its_output_folder() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
     let article_id = 9_610_002u64;
     let paths = publish_article(&harness, article_id, 2);
     let old_root = harness.default_download_root.clone();
@@ -1229,7 +1232,7 @@ async fn recovery_refuses_a_staging_parent_that_is_a_junction_without_resetting_
 
 #[tokio::test]
 async fn a_failed_download_root_creation_records_no_slide_sequence() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
     let root = harness.default_download_root.clone();
     std::fs::create_dir_all(root.parent().expect("download root has a parent"))
         .expect("create temporary parent");
@@ -1498,6 +1501,7 @@ enum DamagedRecord {
     FilenameEndsWithPart,
     HalfVerificationRecord,
     InvalidUrl,
+    MissingMetadata,
 }
 
 fn write_tampered_folder(folder: &Path, files: &[(&str, &[u8])]) {
@@ -1665,6 +1669,14 @@ fn damage_record(
                 )
                 .expect("write an invalid Slide URL");
         }
+        DamagedRecord::MissingMetadata => {
+            connection
+                .execute(
+                    "UPDATE jobs SET metadata_json = NULL WHERE id = ?1",
+                    [bad_job],
+                )
+                .expect("remove the stored Article metadata");
+        }
     }
 }
 
@@ -1688,6 +1700,7 @@ async fn recovery_fails_only_the_damaged_job_for_each_invalid_stored_record() {
         DamagedRecord::FilenameEndsWithPart,
         DamagedRecord::HalfVerificationRecord,
         DamagedRecord::InvalidUrl,
+        DamagedRecord::MissingMetadata,
     ];
     for kind in cases {
         let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;

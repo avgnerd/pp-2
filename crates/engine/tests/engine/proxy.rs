@@ -9,8 +9,8 @@ use crate::support::{
     TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
-    Url,
+    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, Settings,
+    SiteOrigin, Url,
 };
 
 const CHILD_TEST_NAME: &str = "proxy::proxy_child_download";
@@ -70,6 +70,14 @@ async fn run_child_download(case: &str) {
     )
     .await
     .expect("open child engine");
+    engine
+        .update_settings(Settings {
+            download_root: download_root.clone(),
+            metadata_sidecars: true,
+            output_template: "{id}".to_string(),
+        })
+        .await
+        .expect("save child output template");
     let article_url = site_base
         .join(&format!("articles/{article_id}"))
         .expect("valid child Article URL");

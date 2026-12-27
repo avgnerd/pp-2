@@ -222,6 +222,33 @@ const scenarios: Record<string, () => MemoryBackend> = {
     })
     return backend
   },
+  /** 입력하는 중의 오류. 예시 경로 자리에 나온다. */
+  'settings-template-error': () =>
+    inSettings(() => typeTemplate('[{artist}] {unknown} ({id})')),
+  /** 저장이 거부된 이름 규칙. 가장 긴 문구다. */
+  'settings-template-refused': () =>
+    inSettings(() => {
+      typeTemplate('{artist}//{title}')
+      press('저장')
+    }),
+  /** 앞의 예시 경로를 둔 채 다시 계산한다. */
+  'settings-template-slow'() {
+    const backend = inSettings()
+    whenShown('#settings-output-template-preview code', () => {
+      backend.hold('previewOutputPath')
+      typeTemplate('{language}/{artist}/{title}')
+    })
+    return backend
+  },
+  /** 앞의 오류를 둔 채 다시 계산한다. */
+  'settings-template-error-slow'() {
+    const backend = inSettings(() => typeTemplate('{artist}//{title}'))
+    whenShown('#settings-output-template-error', () => {
+      backend.hold('previewOutputPath')
+      typeTemplate('{artist}/{title}')
+    })
+    return backend
+  },
   'settings-discard': () => inSettings(startToDiscard),
   // 보안 인증. 팝오버를 연 채로 상태마다 하나씩 둔다.
   'clearance-idle': () => inClearance('idle'),
@@ -315,6 +342,10 @@ function refusing(path: string, code: ErrorCode): MemoryBackend {
 function startToDiscard(input: HTMLInputElement) {
   type(input, 'D:\\Comics\\HentaiPaw')
   press('취소')
+}
+
+function typeTemplate(value: string) {
+  type(document.querySelector<HTMLInputElement>('#settings-output-template-input')!, value)
 }
 
 /** Enters text the way React notices. */

@@ -13,7 +13,7 @@ use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
     ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
-    EngineSnapshot, ReqwestSiteTransport, RetryPolicy, SiteOrigin, Url,
+    EngineSnapshot, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, Url,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -596,6 +596,19 @@ impl EngineHarness {
     pub fn database_path(&self) -> PathBuf {
         hentaipaw_engine::database_path(&self.data_root())
     }
+
+    /// 기존 시험이 `<articleId>` 폴더를 기대하므로 그 시험의 목적이 이름이
+    /// 아닐 때만 `{id}` 템플릿을 저장한다.
+    pub async fn use_id_template(&self) {
+        self.engine
+            .update_settings(Settings {
+                download_root: self.download_root(),
+                metadata_sidecars: true,
+                output_template: "{id}".to_string(),
+            })
+            .await
+            .expect("save the test-only {id} output template");
+    }
 }
 
 /// A test harness that can close an engine and reopen one on the same data root,
@@ -606,6 +619,7 @@ pub struct DurableHarness {
     pub default_download_root: PathBuf,
     clearance: Arc<TestClearanceProvider>,
     engine: Option<DownloaderEngine>,
+    pending_output_template: Option<String>,
     _temp: TempDir,
 }
 
@@ -619,6 +633,19 @@ impl Drop for DurableHarness {
 
 impl DurableHarness {
     pub async fn start(outcome: ClearanceOutcome) -> Self {
+        Self::start_with_output_template(outcome, Some("{id}")).await
+    }
+
+    /// 엔진 기본 Settings(`[{artist}] {title} ({id})`)를 그대로 쓰는 시험.
+    /// 기본값 시험, 마이그레이션 시험, 저장 폴더를 만들지 않는지 보는 시험에 쓴다.
+    pub async fn start_pristine(outcome: ClearanceOutcome) -> Self {
+        Self::start_with_output_template(outcome, None).await
+    }
+
+    async fn start_with_output_template(
+        outcome: ClearanceOutcome,
+        pending_output_template: Option<&str>,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("create durable test root");
         let data_root = temp.path().join("data");
         let default_download_root = temp.path().join("downloads");
@@ -627,6 +654,7 @@ impl DurableHarness {
             data_root,
             default_download_root,
             clearance: TestClearanceProvider::new(outcome),
+            pending_output_template: pending_output_template.map(str::to_string),
             _temp: temp,
             engine: None,
         }
@@ -643,6 +671,16 @@ impl DurableHarness {
             .open_engine(default_download_root)
             .await
             .expect("open durable engine");
+        if let Some(template) = self.pending_output_template.take() {
+            engine
+                .update_settings(Settings {
+                    download_root: self.default_download_root.clone(),
+                    metadata_sidecars: true,
+                    output_template: template,
+                })
+                .await
+                .expect("save the test-only output template on first open");
+        }
         self.engine = Some(engine);
     }
 

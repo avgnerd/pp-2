@@ -49,6 +49,39 @@ fn invoke_request(cmd: &str) -> InvokeRequest {
     }
 }
 
+fn preview_request() -> InvokeRequest {
+    let mut request = invoke_request("preview_output_path");
+    request.body = InvokeBody::Json(serde_json::json!({
+        "settings": {
+            "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+            "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})"
+        }
+    }));
+    request
+}
+
+#[test]
+fn preview_output_path_is_allowed_from_main_and_rejected_from_the_clearance_window() {
+    let (_app, main_window, clearance_window) = build_test_app();
+
+    let response = get_ipc_response(&main_window, preview_request())
+        .expect("the main window's capability allows the preview command");
+    let preview: String = response.deserialize().expect("preview path string");
+    assert!(
+        preview.starts_with(r"C:\Downloads\HentaiPaw Downloader\"),
+        "unexpected preview response: {preview}"
+    );
+
+    let error = get_ipc_response(&clearance_window, preview_request())
+        .expect_err("the clearance window must not call the preview command");
+    let message = error.to_string();
+    assert!(
+        message.contains("not allowed") || message.contains("ACL"),
+        "expected an ACL rejection for preview_output_path, got: {message}"
+    );
+}
+
 #[test]
 fn app_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
     let (app, main_window, clearance_window) = build_test_app();
@@ -116,7 +149,8 @@ fn build_test_app() -> (
         .manage(test_coordinator())
         .invoke_handler(tauri::generate_handler![
             commands::get_clearance_status,
-            commands::open_clearance_window
+            commands::open_clearance_window,
+            commands::preview_output_path
         ])
         .build(tauri::generate_context!())
         .expect("mock app builds with the generated context and ACL");

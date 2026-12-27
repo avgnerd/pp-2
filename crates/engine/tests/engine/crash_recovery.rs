@@ -29,6 +29,7 @@ const CHILD_DATA_ROOT: &str = "HENTAIPAW_CRASH_TEST_DATA_ROOT";
 const CHILD_DOWNLOAD_ROOT: &str = "HENTAIPAW_CRASH_TEST_DOWNLOAD_ROOT";
 const CHILD_ARTICLE_ID: &str = "HENTAIPAW_CRASH_TEST_ARTICLE_ID";
 const CHILD_READY_FILE: &str = "HENTAIPAW_CRASH_TEST_READY_FILE";
+const CHILD_OUTPUT_TEMPLATE: &str = "HENTAIPAW_CRASH_TEST_OUTPUT_TEMPLATE";
 
 /// 자식 쪽 작업. 표식 환경 변수가 없으면 아무것도 하지 않아 일반 시험 실행에서는
 /// 통과하는 빈 시험 하나가 된다.
@@ -88,6 +89,16 @@ async fn run_crash_child(case: &str) {
 
     match case {
         "download" => {
+            let output_template =
+                std::env::var(CHILD_OUTPUT_TEMPLATE).unwrap_or_else(|_| "{id}".to_string());
+            engine
+                .update_settings(hentaipaw_engine::Settings {
+                    download_root: download_root.clone(),
+                    metadata_sidecars: true,
+                    output_template,
+                })
+                .await
+                .expect("save child output template");
             let article_url = format!(
                 "{}/articles/{article_id}",
                 site_base.as_str().trim_end_matches('/')
@@ -136,6 +147,7 @@ impl ChildProcess {
         download_root: &Path,
         article_id: u64,
         ready_file: Option<&Path>,
+        output_template: Option<&str>,
     ) -> Self {
         let mut command = Command::new(std::env::current_exe().expect("current test executable"));
         command.args([
@@ -153,6 +165,9 @@ impl ChildProcess {
         command.env(CHILD_ARTICLE_ID, article_id.to_string());
         if let Some(ready_file) = ready_file {
             command.env(CHILD_READY_FILE, ready_file);
+        }
+        if let Some(output_template) = output_template {
+            command.env(CHILD_OUTPUT_TEMPLATE, output_template);
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command
@@ -331,6 +346,14 @@ fn viewer_path(article_id: u64) -> String {
     format!("/viewer?articleId={article_id}&page=1")
 }
 
+const CUSTOM_TEMPLATE: &str = "{artist}/{title} ({id})";
+
+fn custom_final_folder(case: &CrashCase, article_id: u64) -> PathBuf {
+    case.download_root
+        .join("sample artist")
+        .join(format!("Sample Article {article_id} ({article_id})"))
+}
+
 fn assert_complete_folder(folder: &Path, slide_count: u32) {
     let slides = (1..=slide_count)
         .map(|number| format!("{number:03}.webp"))
@@ -370,6 +393,15 @@ fn verified_count(database_path: &Path) -> Option<u32> {
 }
 
 async fn spawn_download_child(case: &CrashCase, site: &TestSite, article_id: u64) -> ChildProcess {
+    spawn_download_child_with_template(case, site, article_id, None).await
+}
+
+async fn spawn_download_child_with_template(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    output_template: Option<&str>,
+) -> ChildProcess {
     let child = ChildProcess::spawn(
         "download",
         site,
@@ -377,6 +409,7 @@ async fn spawn_download_child(case: &CrashCase, site: &TestSite, article_id: u64
         &case.download_root,
         article_id,
         None,
+        output_template,
     );
     child.wait_for_stdout("CHILD_OPENED").await;
     child
@@ -586,7 +619,8 @@ async fn force_termination_after_final_path_record_while_the_move_is_blocked_rep
     let article_id = 9_700_203u64;
     let paths = publish_slides(&site, article_id, 2);
     let gate = site.hold_response(&paths[1]);
-    let mut child = spawn_download_child(&case, &site, article_id).await;
+    let mut child =
+        spawn_download_child_with_template(&case, &site, article_id, Some(CUSTOM_TEMPLATE)).await;
     wait_for_condition("Slide 1 검증 뒤 Slide 2 요청", || {
         request_count(&site, &paths[1]) == 1 && verified_count(&case.database_path()) == Some(1)
     })
@@ -602,6 +636,11 @@ async fn force_termination_after_final_path_record_while_the_move_is_blocked_rep
     let recorded_final = stored_paths(&database, "job-1")
         .1
         .expect("recorded final path");
+    assert_eq!(
+        recorded_final,
+        custom_final_folder(&case, article_id),
+        "the new template's nested final path must be recorded before the move"
+    );
     assert!(
         !recorded_final.exists(),
         "핸들이 이동을 막는 동안에는 최종 폴더가 생기면 안 된다"
@@ -671,7 +710,8 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
 
     // 먼저 [최종 경로 기록 뒤, 폴더 이동 전] 종료 상태를 만든다.
     let gate = site.hold_response(&paths[1]);
-    let mut setup_child = spawn_download_child(&case, &site, article_id).await;
+    let mut setup_child =
+        spawn_download_child_with_template(&case, &site, article_id, Some(CUSTOM_TEMPLATE)).await;
     wait_for_condition("Slide 1 검증 뒤 Slide 2 요청", || {
         request_count(&site, &paths[1]) == 1 && verified_count(&database) == Some(1)
     })
@@ -686,6 +726,11 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
     let recorded_final = stored_paths(&database, "job-1")
         .1
         .expect("recorded final path");
+    assert_eq!(
+        recorded_final,
+        custom_final_folder(&case, article_id),
+        "the reclaimed custom-template folder must use the nested path"
+    );
     assert!(setup_child.kill_and_wait().await);
     drop(handle);
     assert!(!recorded_final.exists());
@@ -705,6 +750,7 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
         &case.download_root,
         article_id,
         Some(&ready),
+        None,
     );
     resume_child.wait_for_stdout("CHILD_OPENED").await;
     let blocker = Connection::open(&database).expect("open blocker connection");

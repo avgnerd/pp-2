@@ -10,6 +10,7 @@
     "allow-list-jobs",
     "allow-get-settings",
     "allow-update-settings",
+    "allow-preview-output-path",
     "allow-pick-download-root",
     "allow-get-clearance-status",
     "allow-open-clearance-window"

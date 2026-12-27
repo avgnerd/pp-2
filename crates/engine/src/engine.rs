@@ -15,6 +15,7 @@ use crate::model::{
     AddedJob, CompletedHistoryRecord, DownloadJob, DuplicateArticle, DuplicateReason,
     EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
 };
+use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::session::SiteOrigin;
 use crate::staging::{
     self, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
@@ -368,13 +369,23 @@ impl DownloaderEngine {
             .clone()
     }
 
+    /// 저장 폴더와 템플릿으로 예시 작품의 최종 폴더 절대 경로를 계산한다.
+    ///
+    /// 실제 저장과 같은 템플릿 검사, 다운로드 루트 절대 경로 검사, UTF-16
+    /// 경로 예산 검사, 이름 계산을 쓴다. 디스크를 읽거나 쓰지 않으며 거부할
+    /// 때는 설정 저장과 같은 오류 코드를 돌려준다.
+    pub fn preview_output_path(settings: &Settings) -> Result<PathBuf, EngineError> {
+        crate::settings::validate_output_settings(settings)?;
+        let example = naming::preview_example_article();
+        naming::resolve_output_folder(&settings.download_root, &settings.output_template, &example)
+    }
+
     /// Validate and save Settings.
     ///
-    /// Validation happens on a blocking thread and really uses the folder:
-    /// a missing folder is created, then a small probe file is written,
-    /// synced and removed. A rejected value leaves the previous setting
-    /// untouched; a database failure leaves both the persisted and active
-    /// setting untouched.
+    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 통과한 뒤에만 blocking
+    /// thread에서 저장 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값은
+    /// 이전 설정을 바꾸지 않고, 데이터베이스 실패도 저장된 설정과 활성 설정을
+    /// 모두 그대로 둔다.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
@@ -996,6 +1007,7 @@ impl Inner {
     }
 
     fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
+        crate::settings::validate_output_settings(&settings)?;
         crate::settings::validate_download_root(&settings.download_root)?;
         let connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
@@ -1159,6 +1171,7 @@ fn load_startup_state(
     let settings = storage::load_settings(&connection, database_path)?.unwrap_or(Settings {
         download_root: fallback_download_root,
         metadata_sidecars: true,
+        output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
     });
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
@@ -1296,6 +1309,8 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
     let record = {
         let job_id = job_id.to_string();
         let root = download_root.clone();
+        let template = captured.output_template.clone();
+        let metadata = current.metadata.clone();
         inner
             .run_db_op(move |inner| {
                 let connection = inner.db.lock();
@@ -1304,7 +1319,8 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
                     inner.db.path(),
                     &job_id,
                     &root,
-                    article_id,
+                    &template,
+                    metadata.as_ref(),
                 )
             })
             .await?
@@ -1424,27 +1440,59 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
             .await?;
     }
 
-    // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼으면
-    // 다음 이름을 골라 다시 기록한다.
+    // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼거나
+    // 다른 작업이 같은 이름을 먼저 기록했으면 다음 이름을 골라 다시 기록한다.
+    // 예약 재확인과 기록은 같은 DB 트랜잭션이며 파일 작업 동안 잠금을 잡지 않는다.
+    let template = captured.output_template.clone();
+    let metadata = inner.job(job_id).and_then(|job| job.metadata).ok_or_else(|| {
+        EngineError::new(
+            ErrorCode::InternalError,
+            format!("Download Job {job_id} has no stored Article metadata for choosing its output folder."),
+        )
+    })?;
     loop {
-        let root_for_choice = download_root.clone();
-        let candidate = inner
-            .run_file_op(move || staging::next_free_final_folder(&root_for_choice, article_id))
-            .await?;
-        if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
-            let candidate_for_db = candidate.path().to_path_buf();
+        let reserved = {
             let job_id_owned = job_id.to_string();
             inner
                 .run_db_op(move |inner| {
                     let connection = inner.db.lock();
-                    storage::record_final_folder(
-                        &connection,
+                    storage::reserved_final_folders(&connection, inner.db.path(), &job_id_owned)
+                })
+                .await?
+        }
+        .iter()
+        .map(|path| naming::path_key(path))
+        .collect::<HashSet<String>>();
+        let root_for_choice = download_root.clone();
+        let template_for_choice = template.clone();
+        let metadata_for_choice = metadata.clone();
+        let candidate = inner
+            .run_file_op(move || {
+                staging::next_free_final_folder(
+                    &root_for_choice,
+                    &template_for_choice,
+                    &metadata_for_choice,
+                    &reserved,
+                )
+            })
+            .await?;
+        if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
+            let candidate_for_db = candidate.path().to_path_buf();
+            let job_id_owned = job_id.to_string();
+            let claimed = inner
+                .run_db_op(move |inner| {
+                    let mut connection = inner.db.lock();
+                    storage::claim_final_folder(
+                        &mut connection,
                         inner.db.path(),
                         &job_id_owned,
                         &candidate_for_db,
                     )
                 })
                 .await?;
+            if !claimed {
+                continue;
+            }
             recorded_final = Some(candidate.clone());
         }
         let staging_for_move = staging_folder.clone();

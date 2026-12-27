@@ -12,6 +12,7 @@ use serde_json::json;
 #[tokio::test]
 async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.use_id_template().await;
     let site = &harness.site;
     let slide_paths = [
         "/cdn/9000001/a1.webp",
@@ -564,6 +565,7 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
 #[tokio::test]
 async fn fails_the_download_job_when_a_slide_response_fails() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.use_id_template().await;
     let article_id = 9_700_001;
     let first = format!("/cdn/{article_id}/1.webp");
     let second = format!("/cdn/{article_id}/2.webp");
@@ -733,6 +735,7 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
 #[tokio::test]
 async fn reports_io_errors_with_the_failing_path() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.use_id_template().await;
     let article_id = 9_800_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
     harness
@@ -858,6 +861,7 @@ async fn reports_unexpected_content_for_non_utf8_documents() {
 #[tokio::test]
 async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge() {
     let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    harness.use_id_template().await;
     let article_id = 9_800_003;
     let slide_path = format!("/cdn/{article_id}/1.webp");
     harness
@@ -1116,6 +1120,7 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
         cases.into_iter().enumerate()
     {
         let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        harness.use_id_template().await;
         let article_id = 9_130_000 + index as u64;
         let mut article = TestArticle::new(article_id);
         for slide_number in 1..=3u32 {
@@ -1269,6 +1274,7 @@ async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
         Duration::from_millis(150),
     )
     .await;
+    harness.use_id_template().await;
     let stalled = RawBodyServer::stall().await;
     let article_id = 9_150_001;
     let mut article = TestArticle::new(article_id);
@@ -1540,6 +1546,7 @@ async fn loopback_override_allows_loopback_slides_on_another_port() {
 #[tokio::test]
 async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
     let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    harness.use_id_template().await;
     let article_id = 9_170_002;
     let article_path = format!("/articles/{article_id}");
     let viewer_path = format!("/viewer?articleId={article_id}&page=1");

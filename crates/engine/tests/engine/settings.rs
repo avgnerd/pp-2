@@ -23,6 +23,7 @@ fn settings_for(path: &Path) -> Settings {
     Settings {
         download_root: path.to_path_buf(),
         metadata_sidecars: true,
+        output_template: "{id}".to_string(),
     }
 }
 
@@ -232,7 +233,7 @@ async fn wait_for_downloading_progress(
 
 #[tokio::test]
 async fn settings_default_to_the_configured_download_root() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
     harness.open().await;
 
     let settings = harness.engine().settings();
@@ -242,16 +243,19 @@ async fn settings_default_to_the_configured_download_root() {
         json!({
             "downloadRoot": harness.default_download_root.to_string_lossy(),
             "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})",
         }),
-        "Settings must be camelCase JSON with downloadRoot and metadataSidecars"
+        "Settings must be camelCase JSON with downloadRoot, metadataSidecars and outputTemplate"
     );
     let parsed: Settings = serde_json::from_value(json!({
         "downloadRoot": r"C:\chosen\folder",
         "metadataSidecars": false,
+        "outputTemplate": "{title}",
     }))
     .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
     assert!(!parsed.metadata_sidecars);
+    assert_eq!(parsed.output_template, "{title}");
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"
@@ -614,7 +618,7 @@ async fn an_unavailable_saved_download_root_does_not_stop_startup() {
 
 #[tokio::test]
 async fn settings_are_not_published_when_the_database_write_fails() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
     harness.open().await;
     assert_eq!(
         harness.engine().settings().download_root,

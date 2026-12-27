@@ -15,6 +15,7 @@ mod error;
 mod intake;
 mod language;
 mod model;
+mod naming;
 mod session;
 mod settings;
 mod sidecar;
