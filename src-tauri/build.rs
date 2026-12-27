@@ -10,6 +10,7 @@ fn main() {
             "list_jobs",
             "get_settings",
             "update_settings",
+            "preview_output_path",
             "pick_download_root",
             "get_clearance_status",
             "open_clearance_window",

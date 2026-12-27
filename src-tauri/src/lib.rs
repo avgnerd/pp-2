@@ -244,6 +244,7 @@ fn start() -> Result<(), StartupError> {
             commands::list_jobs,
             commands::get_settings,
             commands::update_settings,
+            commands::preview_output_path,
             commands::pick_download_root,
             commands::get_clearance_status,
             commands::open_clearance_window

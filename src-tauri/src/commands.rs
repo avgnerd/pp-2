@@ -45,6 +45,15 @@ pub async fn update_settings(
     engine.update_settings(settings).await
 }
 
+/// 저장 폴더와 템플릿으로 예시 작품의 최종 폴더 절대 경로를 돌려준다.
+///
+/// 실제 저장과 같은 검사·이름 계산을 쓰며 디스크를 읽거나 쓰지 않는다.
+/// 거부할 때는 설정 저장과 같은 `EngineError`를 돌려준다.
+#[tauri::command]
+pub fn preview_output_path(settings: Settings) -> Result<String, EngineError> {
+    DownloaderEngine::preview_output_path(&settings).map(|path| path.to_string_lossy().into_owned())
+}
+
 fn picker_error(message: impl Into<String>) -> EngineError {
     EngineError::new(ErrorCode::InternalError, message)
 }
@@ -121,6 +130,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use hentaipaw_engine::{preview_example_article, DEFAULT_OUTPUT_TEMPLATE};
+
     #[test]
     fn cancel_is_the_only_null_picker_result() {
         assert_eq!(
@@ -195,5 +206,57 @@ mod tests {
             finish_picker(receiver.await).expect("valid selection"),
             Some(r"C:\picked\folder".to_string())
         );
+    }
+
+    #[test]
+    fn preview_output_path_returns_the_engine_example_without_touching_disk() {
+        let root = PathBuf::from(r"C:\HentaiPaw Preview Root");
+        let settings = Settings {
+            download_root: root.clone(),
+            metadata_sidecars: true,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+        };
+        let preview = preview_output_path(settings).expect("the example preview resolves");
+        let example = preview_example_article();
+        let expected = root
+            .join(format!(
+                "[{}, {} 외 1명] {} ({})",
+                example.artists[0].name, example.artists[1].name, example.title, example.article_id
+            ))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(preview, expected);
+        assert!(preview.contains(" 외 1명"), "{preview}");
+        assert!(!root.exists(), "preview must not create the download root");
+    }
+
+    #[test]
+    fn preview_output_path_rejects_bad_settings_with_the_save_error_codes() {
+        let root = PathBuf::from(r"C:\HentaiPaw Preview Errors");
+        let settings = |download_root: PathBuf, output_template: &str| Settings {
+            download_root,
+            metadata_sidecars: true,
+            output_template: output_template.to_string(),
+        };
+
+        let error = preview_output_path(settings(PathBuf::new(), "{id}")).expect_err("empty root");
+        assert_eq!(error.code, ErrorCode::DownloadRootNotAbsolute, "{error:?}");
+
+        let error =
+            preview_output_path(settings(root.clone(), "{unknown}")).expect_err("unknown token");
+        assert_eq!(
+            error.code,
+            ErrorCode::OutputTemplateUnknownToken,
+            "{error:?}"
+        );
+
+        let error =
+            preview_output_path(settings(root.clone(), "../{id}")).expect_err("traversal segment");
+        assert_eq!(
+            error.code,
+            ErrorCode::OutputTemplateInvalidPath,
+            "{error:?}"
+        );
+        assert!(!root.exists(), "rejected preview must not touch disk");
     }
 }
