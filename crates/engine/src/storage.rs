@@ -598,27 +598,47 @@ pub(crate) fn load_and_recover_jobs(
             continue;
         }
         let summary = slide_sequence_summary(&transaction, db_path, &loaded_job.job.id)?;
+        let recorded_total = loaded_job.job.progress.total;
+        let has_sequence = summary.has_recorded_staging || summary.row_count > 0;
         loaded_job.job.output_folder = None;
         loaded_job.job.error = None;
-        if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
-            loaded_job.job.status = JobStatus::Queued;
-            loaded_job.job.progress = match summary {
-                Some(summary) => JobProgress {
-                    completed: summary.verified,
-                    total: Some(summary.total),
-                },
-                None => JobProgress::default(),
+        if !has_sequence {
+            // 스키마 1에서 올라온 Slide Sequence 없는 작업은 처음부터 다시 한다.
+            loaded_job.job.progress = JobProgress::default();
+            if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
+                loaded_job.job.status = JobStatus::Queued;
+            } else {
+                loaded_job.job.status = JobStatus::Failed;
+                loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
+            }
+        } else if recorded_total != Some(summary.row_count) {
+            // job_slides 행 수가 기록된 전체 수와 다르면 그 작업만 저장소
+            // 오류로 끝낸다. 진행률의 전체 수는 기록된 값을 그대로 둔다.
+            loaded_job.job.status = JobStatus::Failed;
+            loaded_job.job.error = Some(corrupt_job_error(
+                db_path,
+                &loaded_job.job.id,
+                format!(
+                    "the job_slides row count {} does not match the recorded Slide total {}",
+                    summary.row_count,
+                    recorded_total.map_or_else(|| "none".to_string(), |total| total.to_string())
+                ),
+            ));
+            loaded_job.job.progress = JobProgress {
+                completed: summary.verified,
+                total: recorded_total,
             };
         } else {
-            loaded_job.job.status = JobStatus::Failed;
-            loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
-            loaded_job.job.progress = match summary {
-                Some(summary) => JobProgress {
-                    completed: summary.verified,
-                    total: Some(summary.total),
-                },
-                None => JobProgress::default(),
+            loaded_job.job.progress = JobProgress {
+                completed: summary.verified,
+                total: recorded_total,
             };
+            if newest_by_article.get(&loaded_job.job.article_id) == Some(&index) {
+                loaded_job.job.status = JobStatus::Queued;
+            } else {
+                loaded_job.job.status = JobStatus::Failed;
+                loaded_job.job.error = Some(superseded_recovery_error(db_path, &loaded_job.job.id));
+            }
         }
         update_job_row(&transaction, db_path, &loaded_job.job)?;
     }
@@ -629,17 +649,18 @@ pub(crate) fn load_and_recover_jobs(
 }
 
 struct SequenceSummary {
-    total: u32,
+    row_count: u32,
     verified: u32,
+    has_recorded_staging: bool,
 }
 
-/// 저장된 **Slide Sequence**의 전체 수와 검증된 수. 행이 없으면 `None`이다.
+/// 저장된 **Slide Sequence**의 행 수와 검증된 수, staging 경로 기록 여부.
 fn slide_sequence_summary(
     conn: &Connection,
     db_path: &Path,
     job_id: &str,
-) -> Result<Option<SequenceSummary>, EngineError> {
-    let (total, verified, incomplete): (i64, i64, i64) = conn
+) -> Result<SequenceSummary, EngineError> {
+    let (row_count, verified, incomplete): (i64, i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE WHEN byte_count IS NOT NULL AND crc32 IS NOT NULL THEN 1 ELSE 0 END), 0),
@@ -656,15 +677,23 @@ fn slide_sequence_summary(
             "a Slide verification record has only one of byte count and CRC-32",
         ));
     }
-    if total == 0 {
-        return Ok(None);
-    }
-    let total = u32::try_from(total).map_err(|_| {
+    let row_count = u32::try_from(row_count).map_err(|_| {
         corrupt_job_error(db_path, job_id, "the Slide Sequence is too long to number")
     })?;
     let verified = u32::try_from(verified)
         .map_err(|_| corrupt_job_error(db_path, job_id, "the verified Slide count is invalid"))?;
-    Ok(Some(SequenceSummary { total, verified }))
+    let has_recorded_staging: bool = conn
+        .query_row(
+            "SELECT staging_folder IS NOT NULL FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| path_error(db_path, "read the recorded staging path of", error))?;
+    Ok(SequenceSummary {
+        row_count,
+        verified,
+        has_recorded_staging,
+    })
 }
 
 fn superseded_recovery_error(db_path: &Path, job_id: &str) -> EngineError {

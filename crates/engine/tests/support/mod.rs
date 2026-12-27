@@ -845,6 +845,23 @@ pub fn staging_folder(database_path: &Path, job_id: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("Download Job {job_id} has no recorded staging folder"))
 }
 
+/// SQLite에 저장된 작업의 진행률을 `(completed, total)`로 읽는다.
+pub fn stored_progress(database_path: &Path, job_id: &str) -> (u32, Option<u32>) {
+    let connection = rusqlite::Connection::open(database_path).expect("open observation database");
+    connection
+        .query_row(
+            "SELECT progress_completed, progress_total FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u32,
+                    row.get::<_, Option<i64>>(1)?.map(|value| value as u32),
+                ))
+            },
+        )
+        .unwrap_or_else(|error| panic!("read stored progress for {job_id}: {error}"))
+}
+
 /// 조건이 참이 될 때까지 5ms 간격으로 기다린다. 시간 초과는 시험 실패다.
 pub async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

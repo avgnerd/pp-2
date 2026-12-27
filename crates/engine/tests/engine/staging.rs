@@ -123,6 +123,13 @@ async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
     assert_eq!(facts[2].byte_count, Some(96));
     assert_eq!(facts[2].crc32, Some(0x1b75_1e8a));
     assert!(!staging.exists(), "옮긴 staging 폴더는 남지 않는다");
+    wait_for_condition("완료 기록 뒤 빈 staging 부모 정리", || {
+        !harness
+            .default_download_root
+            .join(".hentaipaw-staging")
+            .exists()
+    })
+    .await;
     assert_eq!(
         list_dir_sorted(&harness.default_download_root),
         vec![article_id.to_string()],
@@ -760,5 +767,79 @@ async fn a_slide_write_refuses_a_staging_folder_replaced_by_a_junction() {
     assert!(failed.output_folder.is_none());
 
     std::fs::remove_dir(&staging).expect("remove junction before cleanup");
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_600_504u64;
+    let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
+    let gate = harness.site.hold_response(&paths[1]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed: 1,
+                    total: Some(2),
+                }
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    wait_for_condition("최종 경로 기록", || {
+        stored_paths(&harness.database_path(), &submitted.id)
+            .1
+            .is_some()
+    })
+    .await;
+    let recorded_final = stored_paths(&harness.database_path(), &submitted.id)
+        .1
+        .expect("recorded final folder");
+    // 첫 이름 바꾸기 시도가 공유 위반으로 막힌 뒤 다음 시도가 시작되기 전에
+    // Slide 2를 지운다.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!recorded_final.exists());
+    std::fs::remove_file(staging.join("002.webp")).expect("remove staged Slide 2 during retry");
+
+    let failed = tokio::time::timeout(
+        Duration::from_secs(8),
+        wait_for_terminal(harness.engine(), &submitted.id),
+    )
+    .await
+    .expect("재시도 중 사라진 Slide는 불일치로 실패해야 한다");
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(staging.join("002.webp").to_string_lossy().as_ref())
+    );
+    assert_eq!(error.slide_index, Some(2));
+    assert!(failed.output_folder.is_none());
+    let facts = slide_facts(&harness.database_path(), &submitted.id);
+    assert_eq!(
+        (facts[1].byte_count, facts[1].crc32),
+        (None, None),
+        "불일치한 Slide 2의 검증 기록을 지워야 한다"
+    );
+    assert_eq!(facts[0].byte_count, Some(VALID_WEBP.len() as u64));
+    assert_eq!(
+        failed.progress,
+        JobProgress {
+            completed: 1,
+            total: Some(2),
+        },
+        "메모리 진행률도 지운 기록에 맞춰야 한다"
+    );
+    assert!(
+        !recorded_final.exists(),
+        "불일치가 발견되면 공개하면 안 된다"
+    );
+    assert_eq!(list_dir_sorted(&staging), vec!["001.webp"]);
+    drop(handle);
     harness.close().await;
 }

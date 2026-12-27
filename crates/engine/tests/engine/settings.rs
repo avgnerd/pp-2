@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, staging_folder, submit_one_article, wait_for_terminal, DurableHarness,
-    TestArticle, TestResponse, VALID_WEBP,
+    list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article,
+    wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Settings};
 
@@ -573,23 +573,20 @@ async fn an_unavailable_saved_download_root_does_not_stop_startup() {
         job.output_folder.is_none(),
         "실패한 Download Job의 outputFolder는 null이어야 한다"
     );
-    let expected_folder = staging_folder(&harness.database_path(), &job.id);
-    assert!(
-        expected_folder.starts_with(&saved_root)
-            && expected_folder
-                .to_string_lossy()
-                .contains(".hentaipaw-staging"),
-        "staging 경로는 사용할 수 없는 download root 아래에 기록된다: {}",
-        expected_folder.display()
-    );
     assert_eq!(
         error.path.as_deref(),
-        Some(expected_folder.to_string_lossy().as_ref())
+        Some(saved_root.to_string_lossy().as_ref()),
+        "staging 경로를 기록하기 전에 download root를 만들지 못한 경로를 실어야 한다"
     );
+    assert!(error.message.contains("download root"), "{}", error.message);
     assert!(
-        error.message.contains("staging folder"),
-        "{}",
-        error.message
+        slide_facts(&harness.database_path(), &job.id).is_empty(),
+        "download root를 만들지 못하면 Slide Sequence를 기록하지 않는다"
+    );
+    assert_eq!(
+        stored_paths(&harness.database_path(), &job.id),
+        (None, None),
+        "staging 경로도 기록하지 않는다"
     );
     assert_eq!(
         std::fs::read(&parent).expect("read blocking parent file"),

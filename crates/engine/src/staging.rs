@@ -78,6 +78,8 @@ pub(crate) enum FolderMove {
     Moved,
     /// 그 사이 같은 이름의 대상이 생겼다. 다음 이름을 골라야 한다.
     TargetExists,
+    /// 이동 시도 직전 크기 재확인에서 찾은 첫 번째 불일치.
+    Mismatch(SlideMismatch),
     Failed(EngineError),
 }
 
@@ -350,6 +352,21 @@ pub(crate) fn ensure_download_root_accessible(download_root: &Path) -> Result<()
         .with_path(download_root.to_string_lossy())),
         Err(error) => Err(io_error(format!(
             "Could not access the download root {}: {error}",
+            download_root.display()
+        ))
+        .with_path(download_root.to_string_lossy())),
+    }
+}
+
+/// download root가 있는지 확인하고 없으면 만든다.
+///
+/// 새 작업은 **Slide Sequence**를 기록하기 전에 이 함수를 거친다. 실패하면
+/// `io_error`(`path` 포함)로 끝나며 Slide Sequence는 기록하지 않는다.
+pub(crate) fn ensure_download_root_exists(download_root: &Path) -> Result<(), EngineError> {
+    match fs::create_dir_all(download_root) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(io_error(format!(
+            "Could not create the download root {}: {error}",
             download_root.display()
         ))
         .with_path(download_root.to_string_lossy())),
@@ -747,14 +764,20 @@ impl OwnedStagingFolder {
     ///
     /// 기존 대상을 덮어쓰지 않는다. `MOVEFILE_WRITE_THROUGH`로 옮기고, 공유
     /// 위반이면 3초까지 재시도한다. 매 이동 시도 직전에 staging 부모와 폴더가
-    /// 연결 폴더가 아닌지 확인한다. 그 사이 대상이 생겼으면
+    /// 연결 폴더가 아닌지, 모든 **Slide** 파일이 기록된 크기로 남아 있는지
+    /// 확인한다. 불일치하면 [`FolderMove::Mismatch`]를 돌려준다. 그 사이
+    /// 대상이 생겼으면
     /// [`FolderMove::TargetExists`]를 돌려주어 호출자가 다음 이름을 고르게 한다.
-    pub(crate) fn publish(&self, target: &OwnedFinalFolder) -> FolderMove {
+    pub(crate) fn publish(&self, target: &OwnedFinalFolder, slides: &[SlideRecord]) -> FolderMove {
         let deadline = Instant::now() + SHARING_RETRY_BUDGET;
         let mut delay = SHARING_RETRY_INITIAL;
         loop {
-            if let Err(error) = self.ensure_not_link() {
-                return FolderMove::Failed(error);
+            // 매 이동 시도 직전에 연결 폴더와 모든 Slide의 존재·크기를 확인한다.
+            // 확인과 이동 사이의 아주 짧은 틈은 받아들인다.
+            match self.check_sizes(slides) {
+                Ok(None) => {}
+                Ok(Some(mismatch)) => return FolderMove::Mismatch(mismatch),
+                Err(error) => return FolderMove::Failed(error),
             }
             match rename_once(&self.path, target.path(), false) {
                 Ok(()) => return FolderMove::Moved,
@@ -1174,7 +1197,7 @@ mod tests {
         let staging = owned_staging(root.path(), "job-1", "job-1-junction");
         let final_folder = next_free_final_folder(root.path(), 123).expect("final candidate");
 
-        let outcome = staging.publish(&final_folder);
+        let outcome = staging.publish(&final_folder, &[]);
 
         match outcome {
             FolderMove::Failed(error) => {
