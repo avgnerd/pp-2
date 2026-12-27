@@ -4,7 +4,7 @@
 - **Parent spec:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
-- **Interface language:** Korean (`<html lang="ko">`), formal polite **`합니다체`** for sentences and short noun-style labels for buttons, headings, and statuses. Never use `해요체` or `-하십시오`. Never place batchim-dependent particles after interpolated values.
+- **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다.
 - **Domain vocabulary:** Uses `GLOSSARY.md` terms in English here and the approved Korean display terms from [main-window.md](./main-window.md#korean-display-terminology-glossary-mapping) on screen (`다운로드 작업`, `완료 기록`, `저장 형식`, `메타데이터 파일`, etc.), plus the approved display term **`저장 폴더`** for download root (`downloadRoot`, distinguishing the configured base folder from an individual **Download Job**'s `저장 위치:` / `outputFolder`).
 
 ---
@@ -102,7 +102,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
    - Exit `picking` and return focus to `찾아보기...`.
 4. **Rejected (OS picker or IPC failure):**
    - Leave `draftDownloadRoot` unchanged.
-   - Exit `picking`, show the inline error callout (`settings.picker.failed`: `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력할 수 있습니다.`) with `role="alert"` on the Korean message and optional secondary technical detail (`lang="en"`) outside the alert, and focus `#settings-download-root-input` so the user can type a path manually. (Do not set `aria-invalid="true"` on the input because the typed path itself was not rejected.)
+   - Exit `picking`, show the inline error callout (`settings.picker.failed`: `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`) with `role="alert"` on the Korean message and optional secondary technical detail (`lang="en"`) outside the alert, and focus `#settings-download-root-input` so the user can type a path manually. (Do not set `aria-invalid="true"` on the input because the typed path itself was not rejected.)
 
 ### Saving (`update_settings`) and every rejection
 
@@ -118,15 +118,15 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
      - `<p key={errorId} id="settings-download-root-error" role="alert">` containing **only** the Korean message mapped from `error.code` (increment `key` on each rejection so repeated identical failures re-announce):
        - `download_root_not_absolute` → `저장 폴더는 전체 경로여야 합니다. (예: C:\Downloads)`
        - `download_root_not_a_folder` → `지정한 경로는 폴더가 아니라 파일입니다.`
-       - `download_root_unavailable` → `지정한 저장 폴더에 접근할 수 없습니다. 드라이브가 연결되어 있지 않거나 경로를 사용할 수 없습니다.`
-       - `download_root_not_writable` → `지정한 저장 폴더에 쓰기 권한이 없어 저장할 수 없습니다.`
-       - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.`
+       - `download_root_unavailable` → `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.`
+       - `download_root_not_writable` → `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.`
+       - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - Unrecognized future `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.`
        - Frontend IPC failure (not an `EngineError`) → `다운로더 서비스가 응답하지 않습니다.`
      - Outside `role="alert"`, when `error.path` is present: `문제 경로:` (`failed.pathLabel`) followed by `<code class="path">` showing `error.path` verbatim.
      - Outside `role="alert"`, secondary technical detail line (`lang="en"`, `text-tech`, `--font-mono`, `--text-muted`, `overflow-wrap: anywhere`): `{code} · {message}` (or raw IPC message when non-empty).
 
-> **Download Job wording for `storage_error`:** Because `storage_error` can also appear on `DownloadJob.error`, add `storage_error` to the shared `ErrorCode` table in [main-window.md](./main-window.md#backend-errorcode-strings-shared-job-codes-plus-unknown-fallbacks) with the job wording: `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` That distinguishes app SQLite/data failures from `io_error` (which refers to the download folder).
+> **Download Job wording for `storage_error`:** Because `storage_error` can also appear on `DownloadJob.error`, add `storage_error` to the shared `ErrorCode` table in [main-window.md](./main-window.md#backend-errorcode-strings-shared-job-codes-plus-unknown-fallbacks) with the job wording: `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` That distinguishes app SQLite/data failures from `io_error` (which refers to the download folder).
 
 ### Unsaved changes when closing
 
@@ -242,6 +242,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.group.storage` | `저장` | Section `<h3>` heading for storage settings |
 | `settings.downloadRoot.label` | `저장 폴더` | Visible `<label>` for the download root field |
 | `settings.downloadRoot.browse` | `찾아보기...` | Native folder picker button |
+| *(셸 폴더 선택 창 제목, `src-tauri/src/commands.rs`)* | `저장 폴더 선택` | 네이티브 Windows 폴더 선택 대화상자 제목 |
 | `settings.downloadRoot.scopeHelp` | `변경한 저장 폴더는 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 저장 폴더를 유지합니다.` | Persistent note explaining new-jobs-only scope |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
@@ -249,7 +250,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.discard.prompt` | `저장하지 않은 변경 사항이 있습니다.` | Inline footer prompt when closing with unsaved edits |
 | `settings.discard.keepEditing` | `계속 편집` | Safe button to return to editing |
 | `settings.discard.confirm` | `저장하지 않고 닫기` | Destructive button to discard edits and close |
-| `settings.picker.failed` | `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력할 수 있습니다.` | Inline alert when `pick_download_root()` rejects |
+| `settings.picker.failed` | `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.` | Inline alert when `pick_download_root()` rejects |
 | `sr.settingsSaved` | `설정이 저장되었습니다.` | Polite live announcement after Settings saves and closes |
 
 ### New `ErrorCode` and Settings error strings
@@ -258,10 +259,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | --- | --- | --- |
 | `download_root_not_absolute` | `저장 폴더는 전체 경로여야 합니다. (예: C:\Downloads)` | Path is relative or lacks drive/UNC root |
 | `download_root_not_a_folder` | `지정한 경로는 폴더가 아니라 파일입니다.` | Path points to an existing file |
-| `download_root_unavailable` | `지정한 저장 폴더에 접근할 수 없습니다. 드라이브가 연결되어 있지 않거나 경로를 사용할 수 없습니다.` | Drive/network path missing or inaccessible |
-| `download_root_not_writable` | `지정한 저장 폴더에 쓰기 권한이 없어 저장할 수 없습니다.` | Directory exists but is read-only / denied |
-| `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | SQLite / app data failure on a **Download Job** |
-| `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | SQLite / app data failure during `get_settings` or `update_settings` |
+| `download_root_unavailable` | `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.` | Drive/network path missing or inaccessible |
+| `download_root_not_writable` | `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.` | Directory exists but probe file could not be written/removed |
+| `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
+| `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
 | `error.settings.loadUnknown` | `알 수 없는 오류로 설정을 불러오지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `get_settings()` |
 | `error.settings.saveUnknown` | `알 수 없는 오류로 설정을 저장하지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `update_settings()` |
 
@@ -312,8 +313,8 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | 적용됩니다. 이미 추가된 작업은 기존 저장 폴더를        |
 | 유지합니다.                                            |
 |                                                        |
-| |! 지정한 저장 폴더에 쓰기 권한이 없어 저장할 수       |
-| |  없습니다.                                           |
+| |! 지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 |
+| |  디스크 공간을 확인해 주세요.                            |
 | |  문제 경로: [Z:\Archive\HentaiPaw]                   |
 | |  download_root_not_writable · directory is read-only |
 +--------------------------------------------------------+
@@ -349,8 +350,8 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | 설정                           [X] |  | 설정                                     [X] |
 +------------------------------------+  +----------------------------------------------+
 |                                    |  | |! 설정을 읽거나 저장하지 못했습니다.        |
-|      설정을 불러오는 중...         |  | |  앱 데이터 폴더의 권한 부족 또는 디스크    |
-|                                    |  | |  공간 부족일 수 있습니다.                  |
+|      설정을 불러오는 중...         |  | |  앱 데이터 폴더의 권한이나 디스크 공간을   |
+|                                    |  | |  확인해 주세요.                              |
 |                                    |  | |  문제 경로: [C:\Users\...\state.sqlite]    |
 |                                    |  | |  storage_error · database is locked        |
 |                                    |  |                                              |
@@ -387,10 +388,10 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 ### Editing, folder picker, and saving
 - [ ] Editing `#settings-download-root-input` to a different non-empty path enables `저장`; reverting to the saved path or clearing to whitespace disables `저장`.
 - [ ] Clicking `찾아보기...` invokes `pickDownloadRoot`, sets `#settings-download-root-input` `readOnly` and disables buttons while pending, and never calls `updateSettings` automatically.
-- [ ] When `pickDownloadRoot` returns a path, updates `#settings-download-root-input`, clears any prior error, moves focus to `#settings-download-root-input`, and enables `저장`; when it returns `null`, leaves the draft and error untouched and returns focus to `찾아보기...`; when it rejects, shows `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력할 수 있습니다.` in `role="alert"` and focuses `#settings-download-root-input`.
+- [ ] When `pickDownloadRoot` returns a path, updates `#settings-download-root-input`, clears any prior error, moves focus to `#settings-download-root-input`, and enables `저장`; when it returns `null`, leaves the draft and error untouched and returns focus to `찾아보기...`; when it rejects, shows `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.` in `role="alert"` and focuses `#settings-download-root-input`.
 - [ ] Clicking `저장` or pressing `Enter` inside `#settings-download-root-input` (when not IME composing) trims the path, sets the input `readOnly`, changes the button to `저장 중...` with `aria-busy="true"`, ignores close triggers while pending, and on success closes the dialog, returns focus to `설정`, and announces `설정이 저장되었습니다.` in the single `role="status"` live region.
 - [ ] Each of the five rejection codes (`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `storage_error`), an unrecognized future code, and an IPC failure keeps the modal open with the draft text and focus in `#settings-download-root-input`, sets `aria-invalid="true"`, renders the exact Korean message in `role="alert"`, keeps the "new jobs only" scope caption visible, renders `문제 경로:` when `error.path` is present, renders `{code} · {message}` (`lang="en"`) outside the alert, and clears the error on `onChange`.
-- [ ] A failed **Download Job** with `error.code === "storage_error"` displays `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` on its queue row.
+- [ ] A failed **Download Job** with `error.code === "storage_error"` displays `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` on its queue row.
 
 ### Unsaved changes, focus trap, keyboard, and shared live region
 - [ ] Attempting to close (`취소`, `×`, `Escape`, or backdrop click) when clean closes immediately and returns focus to `설정`.

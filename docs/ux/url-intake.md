@@ -4,7 +4,7 @@
 - **Parent spec:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here. Coordinates with [settings.md](./settings.md) for modal interaction and the shared live region.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2 with `dragDropEnabled: false`, React, TypeScript, Tailwind CSS)
-- **Interface language:** Korean (`<html lang="ko">`), formal polite **`합니다체`** for sentences and short noun-style labels for buttons, headings, and statuses. Never use `해요체` or `-하십시오`. Never place batchim-dependent particles after interpolated values.
+- **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다.
 - **Domain vocabulary:** Uses `GLOSSARY.md` terms in English here and the approved Korean display terms on screen (`작품` for **Article**, `목록` for **Listing**, `다운로드 작업` for **Download Job**, `이미지` for **Slide**). Never refer to the **Download Job** queue as `목록`.
 
 ---
@@ -124,7 +124,7 @@ Shown only when `dragDepth > 0`, `phase === "ready"`, Settings is closed, `!pend
 | Dragged `dataTransfer.types` | `dropEffect` | Overlay visuals | Centered `--bg-card` copy |
 | --- | --- | --- | --- |
 | Contains `text/uri-list` or `text/plain` *(browser link, address bar URL, selected text, or linked image)* | `"copy"` | Full-window scrim (`--drop-scrim`) + `2px dashed var(--accent)` inset border (`inset: 8px`, `--radius-lg`) + centered opaque `--bg-card` box (`border: 1px solid var(--border-subtle)`, `--radius-lg`, `padding: 20px 24px`, `max-width: 380px`, `text-align: center`). | Heading (`text-row-title`, `--text-primary`): `여기에 놓아 다운로드 작업 추가`<br>Subtext (`text-meta`, `--text-secondary`): `브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.` |
-| Contains `Files` and **neither** `text/uri-list` nor `text/plain` *(local files or raw non-linked images)* | `"none"` | Full-window scrim (`--drop-scrim`) + `2px dashed var(--status-failed-border)` inset border + centered opaque `--bg-card` box. | Heading (`text-row-title`, `--status-failed-text`): `파일이나 이미지는 지원하지 않습니다`<br>Subtext (`text-meta`, `--text-secondary`): `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.` |
+| Contains `Files` and **neither** `text/uri-list` nor `text/plain` *(local files or raw non-linked images)* | `"none"` | Full-window scrim (`--drop-scrim`) + `2px dashed var(--status-failed-border)` inset border + centered opaque `--bg-card` box. | Heading (`text-row-title`, `--status-failed-text`): `파일이나 이미지는 지원하지 않습니다`<br>Subtext (`text-meta`, `--text-secondary`): `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.` |
 | Any other empty/unknown drag types | `"none"` | No overlay shown. | — |
 
 Mark the overlay `aria-hidden="true"` so dragging with a pointer never interrupts screen readers.
@@ -140,7 +140,7 @@ When `dropEffect` is `"none"` at release, the browser treats it as a failed drop
 3. **Drag while a submission is already running (`pending === true`):**
    - Do **not** show the drop overlay and set `dropEffect = "none"` during `dragover`. Do **not** cancel or overlap the in-flight `submit_text`; call `preventDefault()` on `drop` silently without UI.
 4. **Local files or raw non-linked images (`dataTransfer.types` has `"Files"` and neither `"text/uri-list"` nor `"text/plain"`):**
-   - Set `dropEffect = "none"` during `dragover` and display the unsupported-file overlay (`파일이나 이미지는 지원하지 않습니다` / `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.`). Because `dropEffect` is `"none"`, releasing cancels the drag via `dragleave` with zero `submit_text` calls (keep `preventDefault()` on `drop` as a silent safety net without UI).
+   - Set `dropEffect = "none"` during `dragover` and display the unsupported-file overlay (`파일이나 이미지는 지원하지 않습니다` / `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.`). Because `dropEffect` is `"none"`, releasing cancels the drag via `dragleave` with zero `submit_text` calls (keep `preventDefault()` on `drop` as a silent safety net without UI).
 5. **Payload extraction on an accepted drop (`dropEffect === "copy"`):**
    - Read `plain = dataTransfer.getData("text/plain").trim()`.
    - Read `uriList = dataTransfer.getData("text/uri-list")`, split on `\r?\n`, trim each line, and keep non-empty lines not starting with `#` (RFC 2483 comments).
@@ -215,7 +215,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 | `drop.validTitle` | `여기에 놓아 다운로드 작업 추가` | Drag overlay heading for links/text |
 | `drop.validBody` | `브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.` | Drag overlay subtext for links/text |
 | `drop.unsupportedTitle` | `파일이나 이미지는 지원하지 않습니다` | Drag overlay heading for file/image-only drag |
-| `drop.unsupportedBody` | `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.` | Drag overlay subtext for file/image-only drag |
+| `drop.unsupportedBody` | `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.` | Drag overlay subtext for file/image-only drag |
 | `drop.notice.empty` | `끌어다 놓은 항목에 텍스트나 URL이 없습니다.` | Inline notice + polite announcement on empty accepted drop |
 
 *(Backend `EngineError` rejection on `submit_text` reuses `errorTexts` + `error.submit.unknown`, and IPC failure reuses `error.ipc.unavailable`.)*
@@ -325,7 +325,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 ### Drag-and-drop and live-region coordination
 - [ ] Dragging a link or text over the main window sets `dropEffect === "copy"` and displays `여기에 놓아 다운로드 작업 추가`; dropping invokes `submitText` with token-deduplicated `text/uri-list` + `text/plain` (so Chrome/Edge putting the same URL in both types never sends it twice, while a shorter URL such as `.../articles/12` is not dropped when `text/plain` contains `.../articles/123`) and leaves any existing draft text in `#article-url-input` untouched.
-- [ ] Dragging files or raw images without URL/text sets `dropEffect === "none"`, displays `파일이나 이미지는 지원하지 않습니다` and `브라우저의 링크나 텍스트를 끌어다 놓을 수 있습니다.`, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
+- [ ] Dragging files or raw images without URL/text sets `dropEffect === "none"`, displays `파일이나 이미지는 지원하지 않습니다` and `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.`, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
 - [ ] Dropping an accepted drag whose extracted payload is empty makes zero `submitText` calls and shows/announces `끌어다 놓은 항목에 텍스트나 URL이 없습니다.`.
 - [ ] Dragging over the window while a submission is pending sets `dropEffect === "none"`, shows no drop overlay, and makes zero second `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
 - [ ] Dragging over the window while Settings is open (or during `booting`/`startup_error`) sets `dropEffect === "none"`, shows no drop overlay, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
