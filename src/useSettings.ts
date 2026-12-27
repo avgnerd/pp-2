@@ -1,7 +1,7 @@
-import { useEffect, useReducer } from 'react'
+import { useEffect, useEffectEvent, useReducer } from 'react'
 import { type BackendAdapter, type EngineError, isEngineError, type Settings } from './backend'
 import { explain, type Failure } from './failure'
-import { downloadRootErrors, settingsErrorText, text } from './text'
+import { downloadRootErrors, outputTemplateErrors, settingsErrorText, text } from './text'
 
 type Phase =
   | 'loading'
@@ -13,10 +13,26 @@ type Phase =
   | 'confirming_discard'
 
 /** Where the keyboard focus belongs after a change of phase. */
-export type FocusTarget = 'dialog' | 'retry' | 'downloadRoot' | 'browse' | 'save' | 'keepEditing'
+export type FocusTarget =
+  | 'dialog'
+  | 'retry'
+  | 'downloadRoot'
+  | 'browse'
+  | 'outputTemplate'
+  | 'save'
+  | 'keepEditing'
 
-/** 무엇이 실패했는지. `downloadRoot`는 입력한 경로가 거부된 것이다. */
-type FailureSource = 'load' | 'picker' | 'downloadRoot' | 'save'
+/** 엔진이 값을 거부한 입력란. */
+type RefusedField = 'downloadRoot' | 'outputTemplate'
+
+/** 무엇이 실패했는지. */
+type FailureSource = 'load' | 'picker' | RefusedField | 'save'
+
+/** 엔진이 마지막으로 답한 예시 작품의 폴더, 또는 만들지 못한 이유. */
+type Preview = { path: string } | { failure: Failure; refused: RefusedField | null }
+
+/** 입력이 이만큼 멈추면 미리보기를 요청하고, 답이 이만큼 늦으면 계산 중이라고 알린다. */
+const previewDelay = 150
 
 interface State {
   phase: Phase
@@ -24,13 +40,20 @@ interface State {
   saved: Settings
   /** The text in the download root field. */
   downloadRoot: string
+  /** 이름 규칙 입력란의 글. */
+  outputTemplate: string
   /** 체크 상자의 상태. */
   metadataSidecars: boolean
+  /** 새 답이 올 때까지 앞의 답을 둔다. */
+  preview: Preview | null
+  previewSlow: boolean
+  /** 마지막으로 바꾼 것이 타이핑이면 참. 미리보기를 요청하기 전에 잠깐 기다린다. */
+  typing: boolean
   failure: (Failure & { source: FailureSource }) | null
   /** Counts failures, so that repeating one is announced again. */
   failureId: number
   /** A new object each time the focus has to move. */
-  focus: { target: FocusTarget; caretAtEnd?: boolean }
+  focus: { target: FocusTarget; caret?: number }
 }
 
 type Action =
@@ -38,20 +61,27 @@ type Action =
   | { type: 'load_failed'; failure: Failure }
   | { type: 'retry' }
   | { type: 'edited'; downloadRoot: string }
+  | { type: 'template_changed'; outputTemplate: string; caret?: number }
   | { type: 'sidecars_changed'; metadataSidecars: boolean }
   | { type: 'pick' }
   | { type: 'picked'; folder: string | null }
   | { type: 'pick_failed'; failure: Failure }
   | { type: 'save' }
-  | { type: 'save_refused'; failure: Failure; source: 'downloadRoot' | 'save' }
+  | { type: 'save_refused'; failure: Failure; source: RefusedField | 'save' }
+  | { type: 'preview_slow' }
+  | { type: 'previewed'; preview: Preview }
   | { type: 'confirm_discard' }
   | { type: 'keep_editing' }
 
 const initialState: State = {
   phase: 'loading',
-  saved: { downloadRoot: '', metadataSidecars: true },
+  saved: { downloadRoot: '', outputTemplate: '', metadataSidecars: true },
   downloadRoot: '',
+  outputTemplate: '',
   metadataSidecars: true,
+  preview: null,
+  previewSlow: false,
+  typing: false,
   failure: null,
   failureId: 0,
   focus: { target: 'dialog' },
@@ -62,6 +92,7 @@ function reduce(state: State, action: Action): State {
     case 'loaded':
       return {
         ...edit(state, action.settings.downloadRoot),
+        outputTemplate: action.settings.outputTemplate,
         metadataSidecars: action.settings.metadataSidecars,
         saved: action.settings,
         focus: { target: 'downloadRoot' },
@@ -75,13 +106,30 @@ function reduce(state: State, action: Action): State {
     case 'retry':
       return { ...state, phase: 'retrying', focus: { target: 'dialog' } }
     case 'edited':
-      return edit(state, action.downloadRoot)
+      return { ...edit(state, action.downloadRoot), typing: true }
+    case 'template_changed':
+      return {
+        ...state,
+        phase: 'ready',
+        outputTemplate: action.outputTemplate,
+        typing: action.caret === undefined,
+        // 저장 폴더 아래의 오류는 경로를 고칠 때까지 남는다.
+        failure:
+          state.failure?.source === 'save' || state.failure?.source === 'outputTemplate'
+            ? null
+            : state.failure,
+        // 타이핑한 것이 아니면 초점이 누른 버튼에 있다.
+        focus:
+          action.caret === undefined
+            ? state.focus
+            : { target: 'outputTemplate', caret: action.caret },
+      }
     case 'sidecars_changed':
       return {
         ...state,
         phase: 'ready',
         metadataSidecars: action.metadataSidecars,
-        // 저장 폴더 아래의 오류는 경로를 고칠 때까지 남는다.
+        // 입력란 아래의 오류는 그 값을 고칠 때까지 남는다.
         failure: state.failure?.source === 'save' ? null : state.failure,
       }
     case 'pick':
@@ -90,13 +138,17 @@ function reduce(state: State, action: Action): State {
     case 'picked':
       if (action.folder === null) return { ...state, phase: 'ready', focus: { target: 'browse' } }
       // The end of a long path says most about it.
-      return { ...edit(state, action.folder), focus: { target: 'downloadRoot', caretAtEnd: true } }
+      return {
+        ...edit(state, action.folder),
+        focus: { target: 'downloadRoot', caret: action.folder.length },
+      }
     case 'pick_failed':
       return { ...fail(state, action.failure, 'picker'), focus: { target: 'downloadRoot' } }
     case 'save':
       return {
         ...edit(state, state.downloadRoot),
         phase: 'saving',
+        previewSlow: false,
         focus: { target: 'downloadRoot' },
       }
     case 'save_refused':
@@ -104,6 +156,10 @@ function reduce(state: State, action: Action): State {
         ...fail(state, action.failure, action.source),
         focus: { target: action.source },
       }
+    case 'preview_slow':
+      return { ...state, previewSlow: true }
+    case 'previewed':
+      return { ...state, preview: action.preview, previewSlow: false }
     case 'confirm_discard':
       return { ...state, phase: 'confirming_discard', focus: { target: 'keepEditing' } }
     case 'keep_editing':
@@ -113,7 +169,7 @@ function reduce(state: State, action: Action): State {
 
 /** A changed path is no longer the one that was refused. */
 function edit(state: State, downloadRoot: string): State {
-  return { ...state, phase: 'ready', downloadRoot, failure: null }
+  return { ...state, phase: 'ready', downloadRoot, typing: false, failure: null }
 }
 
 function fail(state: State, failure: Failure, source: FailureSource): State {
@@ -131,6 +187,8 @@ export interface SettingsEditor extends State {
   busy: boolean
   retry(): void
   edit(downloadRoot: string): void
+  /** `caret`은 타이핑이 아닌 변경에 주고, 입력란의 그 위치로 초점을 옮긴다. */
+  editTemplate(outputTemplate: string, caret?: number): void
   setMetadataSidecars(metadataSidecars: boolean): void
   pickFolder(): void
   save(): void
@@ -148,13 +206,16 @@ export function useSettings(
 ): SettingsEditor {
   const [state, dispatch] = useReducer(reduce, initialState)
   const downloadRoot = state.downloadRoot.trim()
+  const outputTemplate = state.outputTemplate.trim()
   const busy = state.phase === 'picking' || state.phase === 'saving'
   const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
   const { saved, metadataSidecars } = state
   const dirty =
     editing &&
-    (downloadRoot !== saved.downloadRoot || metadataSidecars !== saved.metadataSidecars)
-  const canSave = dirty && downloadRoot !== ''
+    (downloadRoot !== saved.downloadRoot ||
+      outputTemplate !== saved.outputTemplate ||
+      metadataSidecars !== saved.metadataSidecars)
+  const canSave = dirty && downloadRoot !== '' && outputTemplate !== ''
 
   const [attempt, nextAttempt] = useReducer((count: number) => count + 1, 0)
   useEffect(() => {
@@ -173,6 +234,41 @@ export function useSettings(
     }
   }, [backend, attempt])
 
+  const previewing = (editing || state.phase === 'picking') && downloadRoot !== ''
+  const isTyping = useEffectEvent(() => state.typing)
+  const requestPreview = useEffectEvent(() =>
+    backend.previewOutputPath({ downloadRoot, outputTemplate, metadataSidecars }),
+  )
+  useEffect(() => {
+    if (!previewing) return
+    let active = true
+    let slow: ReturnType<typeof setTimeout> | undefined
+    function settle(preview: Preview) {
+      if (!active) return
+      clearTimeout(slow)
+      dispatch({ type: 'previewed', preview })
+    }
+    function request() {
+      slow = setTimeout(() => dispatch({ type: 'preview_slow' }), previewDelay)
+      requestPreview().then(
+        (path) => settle({ path }),
+        (reason: unknown) =>
+          settle({
+            failure: explain(reason, orElse(text['error.settings.previewUnknown'])),
+            refused: refusedField(reason),
+          }),
+      )
+    }
+    let pause: ReturnType<typeof setTimeout> | undefined
+    if (isTyping()) pause = setTimeout(request, previewDelay)
+    else request()
+    return () => {
+      active = false
+      clearTimeout(pause)
+      clearTimeout(slow)
+    }
+  }, [backend, previewing, downloadRoot, outputTemplate])
+
   return {
     ...state,
     canSave,
@@ -182,6 +278,8 @@ export function useSettings(
       nextAttempt()
     },
     edit: (next) => dispatch({ type: 'edited', downloadRoot: next }),
+    editTemplate: (next, caret) =>
+      dispatch({ type: 'template_changed', outputTemplate: next, caret }),
     setMetadataSidecars: (next) => dispatch({ type: 'sidecars_changed', metadataSidecars: next }),
     async pickFolder() {
       dispatch({ type: 'pick' })
@@ -196,12 +294,10 @@ export function useSettings(
       if (!canSave) return
       dispatch({ type: 'save' })
       try {
-        await backend.updateSettings({ downloadRoot, metadataSidecars })
+        await backend.updateSettings({ downloadRoot, outputTemplate, metadataSidecars })
       } catch (reason) {
         const failure = explain(reason, orElse(text['error.settings.saveUnknown']))
-        const pathRefused = isEngineError(reason) && downloadRootErrors.has(reason.code)
-        const source = pathRefused ? 'downloadRoot' : 'save'
-        return dispatch({ type: 'save_refused', failure, source })
+        return dispatch({ type: 'save_refused', failure, source: refusedField(reason) ?? 'save' })
       }
       onSaved()
     },
@@ -213,6 +309,12 @@ export function useSettings(
     keepEditing: () => dispatch({ type: 'keep_editing' }),
     discard: onClose,
   }
+}
+
+function refusedField(reason: unknown): RefusedField | null {
+  if (!isEngineError(reason)) return null
+  if (downloadRootErrors.has(reason.code)) return 'downloadRoot'
+  return outputTemplateErrors.has(reason.code) ? 'outputTemplate' : null
 }
 
 const orElse = (fallback: string) => (error: EngineError) => settingsErrorText(error, fallback)

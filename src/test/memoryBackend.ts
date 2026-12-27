@@ -1,14 +1,15 @@
-import type {
-  ArticleMetadata,
-  BackendAdapter,
-  ClearanceState,
-  ClearanceStatus,
-  DownloadJob,
-  EngineError,
-  EngineSnapshot,
-  JobStatus,
-  Settings,
-  SubmissionResult,
+import {
+  type ArticleMetadata,
+  type BackendAdapter,
+  type ClearanceState,
+  type ClearanceStatus,
+  type DownloadJob,
+  type EngineError,
+  type EngineSnapshot,
+  type JobStatus,
+  type Settings,
+  type SubmissionResult,
+  defaultOutputTemplate,
 } from '../backend'
 
 type Listing = SubmissionResult['listings'][number]
@@ -17,6 +18,7 @@ type Command =
   | 'submitText'
   | 'getSettings'
   | 'updateSettings'
+  | 'previewOutputPath'
   | 'pickDownloadRoot'
   | 'getClearanceStatus'
   | 'openClearanceWindow'
@@ -37,7 +39,11 @@ export class MemoryBackend implements BackendAdapter {
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
   /** What is saved. Assign it to start from other settings. */
-  settings: Settings = { downloadRoot: 'C:\\Downloads\\HentaiPaw', metadataSidecars: true }
+  settings: Settings = {
+    downloadRoot: 'C:\\Downloads\\HentaiPaw',
+    outputTemplate: defaultOutputTemplate,
+    metadataSidecars: true,
+  }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null
   /** 인증 창을 열거나 앞으로 가져온 횟수. 거부된 호출은 세지 않는다. */
@@ -102,21 +108,18 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   /**
-   * Only refuses paths that are not absolute. Whether a folder can be used is
-   * up to the disk; let `failNext` say so.
+   * 디스크나 길이에 달린 거부는 흉내 내지 않는다. `failNext`로 정한다.
    */
-  async updateSettings({ downloadRoot, metadataSidecars }: Settings): Promise<Settings> {
+  async updateSettings(settings: Settings): Promise<Settings> {
     return this.#answer('updateSettings', () => {
-      if (!/^([a-z]:[\\/]|\\\\[^\\])/i.test(downloadRoot)) {
-        throw {
-          code: 'download_root_not_absolute',
-          message: 'the download root is not an absolute path',
-          path: downloadRoot,
-        } satisfies EngineError
-      }
-      this.settings = { downloadRoot, metadataSidecars }
+      examplePath(settings)
+      this.settings = { ...settings }
       return { ...this.settings }
     })
+  }
+
+  async previewOutputPath(settings: Settings): Promise<string> {
+    return this.#answer('previewOutputPath', () => examplePath(settings))
   }
 
   async pickDownloadRoot(): Promise<string | null> {
@@ -288,6 +291,43 @@ export class MemoryBackend implements BackendAdapter {
 }
 
 const isActive = ({ status }: DownloadJob) => status !== 'completed' && status !== 'failed'
+
+/** 엔진의 예시 작품. 값은 `preview_example_article`과 같다. */
+const exampleValues: Record<string, string> = {
+  '{artist}': '아오이, 사쿠라 외 1명',
+  '{title}': '별빛 아래의 약속',
+  '{id}': '984195',
+  '{group}': '별빛 동인지',
+  '{parody}': '원작 패러디',
+  '{character}': '주인공, 친구 외 1명',
+  '{language}': '한국어',
+  '{category}': 'Hentai CG',
+}
+
+/** 저장과 미리보기가 함께 쓰는 검사와 이름 계산. 자세한 규칙은 엔진에서 시험한다. */
+function examplePath({ downloadRoot, outputTemplate }: Settings): string {
+  if (!/^([a-z]:[\\/]|\\\\[^\\])/i.test(downloadRoot)) {
+    throw {
+      code: 'download_root_not_absolute',
+      message: 'the download root is not an absolute path',
+      path: downloadRoot,
+    } satisfies EngineError
+  }
+  if (/[{}]/.test(outputTemplate.replace(/{[a-z]+}/g, (token) => exampleValues[token] ?? token))) {
+    throw {
+      code: 'output_template_unknown_token',
+      message: 'the output template contains an unknown token',
+    } satisfies EngineError
+  }
+  if (outputTemplate.split('/').includes('')) {
+    throw {
+      code: 'output_template_invalid_path',
+      message: 'the output template has an empty segment',
+    } satisfies EngineError
+  }
+  const folders = outputTemplate.replace(/{[a-z]+}/g, (token) => exampleValues[token]!)
+  return [downloadRoot, ...folders.split('/')].join('\\')
+}
 
 /**
  * Applies `fields`, and whatever else the engine has set once a job is that far.

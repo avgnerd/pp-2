@@ -49,6 +49,8 @@ export async function start(backend: MemoryBackend) {
 export const settingsButton = () => screen.getByRole('button', { name: '설정' })
 export const settingsDialog = () => screen.queryByRole('dialog', { name: '설정' })
 export const rootInput = () => screen.getByRole('textbox', { name: '저장 폴더' })
+export const templateInput = () =>
+  screen.getByRole<HTMLInputElement>('textbox', { name: '저장 경로 이름 규칙' })
 export const sidecarsCheckbox = () =>
   screen.getByRole('checkbox', { name: '메타데이터 파일 저장' })
 export const button = (name: string) => screen.getByRole('button', { name })

@@ -9,6 +9,7 @@ import {
   sidecarsCheckbox,
   start,
   startInSettings,
+  templateInput,
   urlInput,
 } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
@@ -150,6 +151,8 @@ describe('the keyboard in Settings', () => {
   }
   const close = () => button('닫기')
   const browse = () => button('찾아보기...')
+  const reset = () => button('기본값으로 되돌리기')
+  const token = () => button('{artist} 작가')
   const cancel = () => button('취소')
   const save = () => button('저장')
   const retry = () => button('다시 불러오기')
@@ -164,14 +167,26 @@ describe('the keyboard in Settings', () => {
     await goesThrough(user, [cancel, close, retry])
 
     await user.click(retry())
-    await goesThrough(user, [browse, sidecarsCheckbox, cancel, close, rootInput])
+    await goesThrough(user, [browse, templateInput, token, sidecarsCheckbox, cancel, close, rootInput])
 
     await user.keyboard('2')
-    await goesThrough(user, [browse, sidecarsCheckbox, cancel, save, close, rootInput])
-    await goesThrough(user, [close, save, cancel, sidecarsCheckbox, browse, rootInput], { shift: true })
+    const forwards = [browse, templateInput, token, sidecarsCheckbox, cancel, save, close]
+    await goesThrough(user, [...forwards, rootInput])
+    await goesThrough(user, [...forwards.reverse(), rootInput], { shift: true })
 
+    await user.type(templateInput(), '2')
     await user.keyboard('{Escape}')
-    await goesThrough(user, [discard, close, rootInput, browse, sidecarsCheckbox, keepEditing])
+    await goesThrough(user, [
+      discard,
+      close,
+      rootInput,
+      browse,
+      reset,
+      templateInput,
+      token,
+      sidecarsCheckbox,
+      keepEditing,
+    ])
   })
 
   it('starts from either end while the dialog itself has the focus', async () => {
@@ -190,10 +205,8 @@ describe('the keyboard in Settings', () => {
     const user = await edited(backend)
     backend.hold('updateSettings')
     await user.keyboard('{Enter}')
-    await user.tab()
-    expect(rootInput()).toHaveFocus()
-    await user.tab({ shift: true })
-    expect(rootInput()).toHaveFocus()
+    await goesThrough(user, [templateInput, rootInput])
+    await goesThrough(user, [templateInput, rootInput], { shift: true })
   })
 
   it('does not jump to the URL input behind the dialog', async () => {

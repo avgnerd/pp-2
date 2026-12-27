@@ -43,7 +43,7 @@ describe('opening Settings', () => {
   it('메인 창을 가리고 저장된 설정을 보여 준다', async () => {
     const backend = new MemoryBackend()
     backend.addJob()
-    backend.settings = { downloadRoot: 'D:\\Comics', metadataSidecars: false }
+    backend.settings = { ...backend.settings, downloadRoot: 'D:\\Comics', metadataSidecars: false }
     const release = backend.hold('getSettings')
     await startInSettings(backend)
 
@@ -74,14 +74,14 @@ describe('opening Settings', () => {
 
   it('ignores settings that arrive after closing', async () => {
     const backend = new MemoryBackend()
-    backend.settings = { downloadRoot: 'C:\\Old', metadataSidecars: true }
+    backend.settings = { ...backend.settings, downloadRoot: 'C:\\Old', metadataSidecars: true }
     const releaseOld = backend.hold('getSettings')
     const user = await startInSettings(backend)
     await user.click(button('취소'))
     expect(settingsDialog()).toBeNull()
     expect(settingsButton()).toHaveFocus()
 
-    backend.settings = { downloadRoot: 'C:\\New', metadataSidecars: true }
+    backend.settings = { ...backend.settings, downloadRoot: 'C:\\New', metadataSidecars: true }
     const releaseNew = backend.hold('getSettings')
     await user.click(settingsButton())
     await settle(releaseOld)

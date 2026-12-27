@@ -16,6 +16,7 @@ export const tauriBackend: BackendAdapter = {
     listen<EngineSnapshot>('jobs-changed', (event) => listener(event.payload)),
   getSettings: () => invoke<Settings>('get_settings'),
   updateSettings: (settings) => invoke<Settings>('update_settings', { settings }),
+  previewOutputPath: (settings) => invoke<string>('preview_output_path', { settings }),
   pickDownloadRoot: () => invoke<string | null>('pick_download_root'),
   getClearanceStatus: () => invoke<ClearanceStatus>('get_clearance_status'),
   openClearanceWindow: () => invoke<void>('open_clearance_window'),

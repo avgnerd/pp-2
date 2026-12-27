@@ -58,6 +58,24 @@ export const text = {
     '변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.',
   'settings.downloadRoot.label': '저장 폴더',
   'settings.downloadRoot.browse': '찾아보기...',
+  'settings.outputTemplate.label': '저장 경로 이름 규칙',
+  'settings.outputTemplate.help':
+    '아래 항목을 누르면 커서 위치에 들어갑니다. /를 쓰면 하위 폴더로 나뉩니다.',
+  'settings.outputTemplate.reset': '기본값으로 되돌리기',
+  'settings.outputTemplate.tokensAria': '이름에 넣을 항목',
+  'settings.outputTemplate.token.artist': '작가',
+  'settings.outputTemplate.token.title': '제목',
+  'settings.outputTemplate.token.id': '작품 번호',
+  'settings.outputTemplate.token.group': '그룹',
+  'settings.outputTemplate.token.parody': '원작',
+  'settings.outputTemplate.token.character': '캐릭터',
+  'settings.outputTemplate.token.language': '언어',
+  'settings.outputTemplate.token.category': '분류',
+  'settings.outputTemplate.previewLabel': '예시 작품 저장 경로',
+  'settings.outputTemplate.previewCalculating': '계산 중...',
+  'settings.outputTemplate.previewNeedsRoot': '저장 폴더를 입력하면 예시 경로를 표시합니다.',
+  'settings.outputTemplate.previewInvalidRoot':
+    '저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.',
   'settings.metadataSidecars.label': '메타데이터 파일 저장',
   'settings.metadataSidecars.help':
     '완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
@@ -178,6 +196,7 @@ export const text = {
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
   'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
+  'error.settings.previewUnknown': '알 수 없는 오류로 예시 경로를 만들지 못했습니다.',
   'error.clearance.checkUnknown': '알 수 없는 오류로 보안 인증을 확인하지 못했습니다.',
   'error.clearance.openUnknown': '인증 창을 열지 못했습니다.',
   'error.ipc.unavailable': '다운로더 서비스가 응답하지 않습니다.',
@@ -256,6 +275,12 @@ const errorTexts: Required<ErrorTexts> = {
   download_root_unavailable:
     '지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.',
   download_root_not_writable: '지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.',
+  output_template_unknown_token:
+    '사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.',
+  output_template_invalid_path:
+    '폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
+  output_path_too_long:
+    '저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.',
   internal_error: '앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.',
 }
 
@@ -278,13 +303,21 @@ export const downloadRootErrors: ReadonlySet<string> = new Set<ErrorCode>([
   'download_root_not_writable',
 ])
 
+/** 이름 규칙이 잘못되었거나 저장 폴더와 합쳐 너무 길다는 오류 코드. */
+export const outputTemplateErrors: ReadonlySet<string> = new Set<ErrorCode>([
+  'output_template_unknown_token',
+  'output_template_invalid_path',
+  'output_path_too_long',
+])
+
 /**
  * Like `errorText`, for a failed settings command. Codes worded for a Download
  * Job get the fallback.
  */
 export function settingsErrorText(error: EngineError, fallback: string): string {
   if (error.code === 'storage_error') return text['error.settings.storage']
-  return downloadRootErrors.has(error.code) ? errorText(error, fallback) : fallback
+  const aboutField = downloadRootErrors.has(error.code) || outputTemplateErrors.has(error.code)
+  return aboutField ? errorText(error, fallback) : fallback
 }
 
 const clearanceCheckErrors: ErrorTexts = {
