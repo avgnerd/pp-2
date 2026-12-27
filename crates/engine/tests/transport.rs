@@ -2358,7 +2358,8 @@ async fn warm_connections_are_reused_between_requests() {
         "모든 요청이 서버에 도착해야 한다"
     );
     // 본문을 다 읽은 직후 다음 요청을 보내면 hyper-util 0.1.22의 on_idle 작업이
-    // 연결을 풀에 돌려놓기 전이라 새 연결이 열릴 수 있다. 정확히 1개보다 적은지만 본다.
+    // 연결을 풀에 돌려놓기 전이라 새 연결이 열릴 수 있다. 그래서 1개인지가 아니라
+    // 요청 수보다 적은지만 본다.
     let connections = server.connection_count();
     assert!(
         connections < REQUEST_COUNT,
