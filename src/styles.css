@@ -316,7 +316,8 @@
     --focus-ring: Highlight;
   }
   textarea,
-  input,
+  /* 체크 상자는 시스템이 그리는 모양을 그대로 둔다. */
+  input:not([type='checkbox']),
   button,
   .pill,
   .progress {

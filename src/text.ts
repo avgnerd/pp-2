@@ -54,10 +54,13 @@ export const text = {
   'settings.retryLoad': '다시 불러오기',
   'settings.retryingLoad': '불러오는 중...',
   'settings.group.storage': '저장',
+  'settings.storage.scopeHelp':
+    '변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.',
   'settings.downloadRoot.label': '저장 폴더',
   'settings.downloadRoot.browse': '찾아보기...',
-  'settings.downloadRoot.scopeHelp':
-    '변경한 저장 폴더는 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 저장 폴더를 유지합니다.',
+  'settings.metadataSidecars.label': '메타데이터 파일 저장',
+  'settings.metadataSidecars.help':
+    '완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
   'settings.cancel': '취소',
   'settings.save': '저장',
   'settings.saving': '저장 중...',
@@ -267,8 +270,8 @@ function lookUp(texts: ErrorTexts, error: EngineError | null, fallback: string):
   return typeof entry === 'string' ? entry : entry(error)
 }
 
-/** Error codes that are about the settings themselves, not about a job. */
-const settingsErrors: ReadonlySet<string> = new Set<ErrorCode>([
+/** 저장 폴더로 고른 경로가 잘못되었다는 오류 코드. */
+export const downloadRootErrors: ReadonlySet<string> = new Set<ErrorCode>([
   'download_root_not_absolute',
   'download_root_not_a_folder',
   'download_root_unavailable',
@@ -281,7 +284,7 @@ const settingsErrors: ReadonlySet<string> = new Set<ErrorCode>([
  */
 export function settingsErrorText(error: EngineError, fallback: string): string {
   if (error.code === 'storage_error') return text['error.settings.storage']
-  return settingsErrors.has(error.code) ? errorText(error, fallback) : fallback
+  return downloadRootErrors.has(error.code) ? errorText(error, fallback) : fallback
 }
 
 const clearanceCheckErrors: ErrorTexts = {

@@ -10,7 +10,6 @@ import {
 import type { BackendAdapter } from './backend'
 import { dangerButton, primaryButton, secondaryButton } from './buttons'
 import { FailureCallout } from './ErrorDetails'
-import type { Failure } from './failure'
 import { isComposing } from './keyboard'
 import { text } from './text'
 import { type FocusTarget, type SettingsEditor, useSettings } from './useSettings'
@@ -113,6 +112,7 @@ const focusIds: Record<Exclude<FocusTarget, 'dialog'>, string> = {
   retry: 'settings-retry',
   downloadRoot: 'settings-download-root-input',
   browse: 'settings-download-root-browse',
+  save: 'settings-save',
   keepEditing: 'settings-keep-editing',
 }
 
@@ -142,6 +142,7 @@ function Actions({ settings }: { settings: SettingsEditor }) {
         {text['settings.cancel']}
       </button>
       <button
+        id="settings-save"
         type="submit"
         form="settings-form"
         disabled={!settings.canSave}
@@ -225,9 +226,11 @@ function LoadError({ settings }: { settings: SettingsEditor }) {
   )
 }
 
-/** Later settings about saving go into this group, others into groups beside it. */
+/** 저장에 관한 설정은 이 묶음에, 나머지는 옆에 새 묶음으로 넣는다. */
 function StorageGroup({ settings }: { settings: SettingsEditor }) {
-  const { downloadRoot, busy, failure, refused } = settings
+  const { downloadRoot, metadataSidecars, busy, failure } = settings
+  const refused = failure?.source === 'downloadRoot'
+  const besidePath = refused || failure?.source === 'picker'
 
   function handleKey(event: KeyboardEvent) {
     if (event.key !== 'Enter' || isComposing(event.nativeEvent)) return
@@ -237,9 +240,12 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
 
   return (
     <section aria-labelledby="settings-group-storage">
-      <h3 id="settings-group-storage" className="mb-3 text-row-title">
+      <h3 id="settings-group-storage" className="mb-1 text-row-title">
         {text['settings.group.storage']}
       </h3>
+      <p id="settings-storage-scope-help" className="mb-4 text-meta text-secondary">
+        {text['settings.storage.scopeHelp']}
+      </p>
       <form
         id="settings-form"
         noValidate
@@ -248,48 +254,75 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
           event.preventDefault()
           settings.save()
         }}
+        className="flex flex-col gap-4"
       >
-        <label
-          htmlFor="settings-download-root-input"
-          className="mb-1.5 block w-fit text-meta font-medium text-secondary"
-        >
-          {text['settings.downloadRoot.label']}
-        </label>
-        <div className="flex items-center gap-2">
-          <input
-            id="settings-download-root-input"
-            type="text"
-            dir="ltr"
-            spellCheck={false}
-            autoComplete="off"
-            autoCapitalize="off"
-            title={downloadRoot}
-            aria-invalid={refused || undefined}
-            aria-describedby={`${failure ? 'settings-download-root-error ' : ''}settings-download-root-help`}
-            value={downloadRoot}
-            readOnly={busy}
-            onChange={(event) => settings.edit(event.target.value)}
-            onKeyDown={handleKey}
-            className="h-9 min-w-0 flex-1 rounded-md border border-control bg-card px-[11px] font-mono text-body text-primary read-only:text-secondary aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px]"
-          />
-          <button
-            id="settings-download-root-browse"
-            type="button"
-            disabled={busy}
-            onClick={settings.pickFolder}
-            className={`${secondaryButton} min-w-[92px]`}
+        <div>
+          <label
+            htmlFor="settings-download-root-input"
+            className="mb-1.5 block w-fit text-meta font-medium text-secondary"
           >
-            {text['settings.downloadRoot.browse']}
-          </button>
-        </div>
-        <p id="settings-download-root-help" className="mt-1.5 text-meta text-secondary">
-          {text['settings.downloadRoot.scopeHelp']}
-        </p>
-        {failure && (
-          <div className="mt-2">
-            <Callout id="settings-download-root-error" settings={settings} />
+            {text['settings.downloadRoot.label']}
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="settings-download-root-input"
+              type="text"
+              dir="ltr"
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              title={downloadRoot}
+              aria-invalid={refused || undefined}
+              aria-describedby={`${besidePath ? 'settings-download-root-error ' : ''}settings-storage-scope-help`}
+              value={downloadRoot}
+              readOnly={busy}
+              onChange={(event) => settings.edit(event.target.value)}
+              onKeyDown={handleKey}
+              className="h-9 min-w-0 flex-1 rounded-md border border-control bg-card px-[11px] font-mono text-body text-primary read-only:text-secondary aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px]"
+            />
+            <button
+              id="settings-download-root-browse"
+              type="button"
+              disabled={busy}
+              onClick={settings.pickFolder}
+              className={`${secondaryButton} min-w-[92px]`}
+            >
+              {text['settings.downloadRoot.browse']}
+            </button>
           </div>
-        )}
+          {besidePath && (
+            <div className="mt-2">
+              <Callout id="settings-download-root-error" settings={settings} />
+            </div>
+          )}
+        </div>
+        <div className="flex items-start gap-2.5">
+          <input
+            id="settings-metadata-sidecars-input"
+            type="checkbox"
+            aria-describedby="settings-metadata-sidecars-help"
+            checked={metadataSidecars}
+            disabled={busy}
+            onChange={(event) => settings.setMetadataSidecars(event.target.checked)}
+            onKeyDown={(event) => {
+              // 막지 않으면 브라우저가 폼을 제출한다.
+              if (event.key === 'Enter') event.preventDefault()
+            }}
+            className="mt-0.5 size-4 shrink-0 accent-accent"
+          />
+          <div className="min-w-0 flex-1">
+            <label
+              htmlFor="settings-metadata-sidecars-input"
+              className={`block w-fit text-body font-medium ${busy ? 'text-secondary' : 'cursor-pointer text-primary'}`}
+            >
+              {text['settings.metadataSidecars.label']}
+            </label>
+            <p id="settings-metadata-sidecars-help" className="mt-0.5 text-meta text-secondary">
+              {text['settings.metadataSidecars.help']}
+            </p>
+          </div>
+        </div>
+        {failure?.source === 'save' && <Callout id="settings-save-error" settings={settings} />}
       </form>
     </section>
   )
@@ -297,6 +330,6 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
 
 function Callout({ id, settings }: { id: string; settings: SettingsEditor }) {
   return (
-    <FailureCallout id={id} failure={settings.failure as Failure} alertId={settings.failureId} />
+    <FailureCallout id={id} failure={settings.failure!} alertId={settings.failureId} />
   )
 }

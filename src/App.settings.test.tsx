@@ -6,6 +6,7 @@ import {
   rows,
   settingsButton,
   settingsDialog,
+  sidecarsCheckbox,
   settle,
   start,
   startInSettings,
@@ -14,7 +15,7 @@ import {
 import { MemoryBackend } from './test/memoryBackend'
 
 const scopeCaption =
-  '변경한 저장 폴더는 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 저장 폴더를 유지합니다.'
+  '변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.'
 
 describe('the settings button', () => {
   it('waits for the backend', async () => {
@@ -39,10 +40,10 @@ describe('the settings button', () => {
 })
 
 describe('opening Settings', () => {
-  it('covers the main window and shows the saved download root', async () => {
+  it('covers the main window and shows the saved settings', async () => {
     const backend = new MemoryBackend()
     backend.addJob()
-    backend.settings = { downloadRoot: 'D:\\Comics' }
+    backend.settings = { downloadRoot: 'D:\\Comics', metadataSidecars: false }
     const release = backend.hold('getSettings')
     await startInSettings(backend)
 
@@ -63,20 +64,24 @@ describe('opening Settings', () => {
     expect(rootInput()).toHaveFocus()
     expect(rootInput()).toHaveAccessibleDescription(scopeCaption)
     expect(screen.getByText(scopeCaption)).toBeVisible()
+    expect(sidecarsCheckbox()).not.toBeChecked()
+    expect(sidecarsCheckbox()).toHaveAccessibleDescription(
+      '완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
+    )
     expect(screen.queryByText('설정을 불러오는 중...')).not.toBeInTheDocument()
     expect(button('저장')).toBeDisabled()
   })
 
   it('ignores settings that arrive after closing', async () => {
     const backend = new MemoryBackend()
-    backend.settings = { downloadRoot: 'C:\\Old' }
+    backend.settings = { downloadRoot: 'C:\\Old', metadataSidecars: true }
     const releaseOld = backend.hold('getSettings')
     const user = await startInSettings(backend)
     await user.click(button('취소'))
     expect(settingsDialog()).toBeNull()
     expect(settingsButton()).toHaveFocus()
 
-    backend.settings = { downloadRoot: 'C:\\New' }
+    backend.settings = { downloadRoot: 'C:\\New', metadataSidecars: true }
     const releaseNew = backend.hold('getSettings')
     await user.click(settingsButton())
     await settle(releaseOld)

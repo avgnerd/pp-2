@@ -6,6 +6,7 @@ import {
   settingsButton,
   settingsDialog,
   settle,
+  sidecarsCheckbox,
   start,
   startInSettings,
   urlInput,
@@ -46,6 +47,22 @@ describe('closing Settings with unsaved changes', () => {
     await user.clear(rootInput())
     await user.keyboard('{Escape}')
     expect(prompt()).toBeVisible()
+  })
+
+  it('메타데이터 파일 저장만 바꿔도 묻고, 되돌리면 묻기를 그만둔다', async () => {
+    const user = await startInSettings(new MemoryBackend())
+    await user.click(sidecarsCheckbox())
+    await user.keyboard('{Escape}')
+    expect(prompt()).toBeVisible()
+
+    await user.click(button('계속 편집'))
+    expect(sidecarsCheckbox()).not.toBeChecked()
+
+    await user.keyboard('{Escape}')
+    await user.click(sidecarsCheckbox())
+    expect(prompt()).toBeNull()
+    expect(sidecarsCheckbox()).toHaveFocus()
+    expect(button('저장')).toBeDisabled()
   })
 
   it.each(['계속 편집', 'Escape'])('goes back to the draft with %s', async (way) => {
@@ -94,6 +111,7 @@ describe('closing Settings with unsaved changes', () => {
   it('discards the draft on request', async () => {
     const backend = new MemoryBackend()
     const user = await edited(backend)
+    await user.click(sidecarsCheckbox())
     await user.keyboard('{Escape}')
     await user.click(button('저장하지 않고 닫기'))
     expect(settingsDialog()).toBeNull()
@@ -101,6 +119,7 @@ describe('closing Settings with unsaved changes', () => {
 
     await user.click(settingsButton())
     expect(rootInput()).toHaveValue('C:\\Downloads\\HentaiPaw')
+    expect(sidecarsCheckbox()).toBeChecked()
   })
 
   it('leaves an Escape that cancels a Hangul syllable alone', async () => {
@@ -145,14 +164,14 @@ describe('the keyboard in Settings', () => {
     await goesThrough(user, [cancel, close, retry])
 
     await user.click(retry())
-    await goesThrough(user, [browse, cancel, close, rootInput])
+    await goesThrough(user, [browse, sidecarsCheckbox, cancel, close, rootInput])
 
     await user.keyboard('2')
-    await goesThrough(user, [browse, cancel, save, close, rootInput])
-    await goesThrough(user, [close, save, cancel, browse, rootInput], { shift: true })
+    await goesThrough(user, [browse, sidecarsCheckbox, cancel, save, close, rootInput])
+    await goesThrough(user, [close, save, cancel, sidecarsCheckbox, browse, rootInput], { shift: true })
 
     await user.keyboard('{Escape}')
-    await goesThrough(user, [discard, close, rootInput, browse, keepEditing])
+    await goesThrough(user, [discard, close, rootInput, browse, sidecarsCheckbox, keepEditing])
   })
 
   it('starts from either end while the dialog itself has the focus', async () => {

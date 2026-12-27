@@ -7,12 +7,13 @@ import {
   settingsButton,
   settingsDialog,
   settle,
+  sidecarsCheckbox,
   startInSettings,
 } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
 
 const scopeCaption =
-  '변경한 저장 폴더는 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 저장 폴더를 유지합니다.'
+  '변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.'
 const saved = 'C:\\Downloads\\HentaiPaw'
 
 /** Opens Settings and replaces the path in the field. */
@@ -42,6 +43,39 @@ describe('editing the download root', () => {
   })
 })
 
+describe('메타데이터 파일 저장만 바꾸기', () => {
+  it('저장된 값과 다르고 경로가 있을 때만 저장할 수 있다', async () => {
+    const user = await startInSettings(new MemoryBackend())
+    await user.click(sidecarsCheckbox())
+    expect(sidecarsCheckbox()).not.toBeChecked()
+    expect(button('저장')).toBeEnabled()
+
+    await user.keyboard(' ')
+    expect(sidecarsCheckbox()).toBeChecked()
+    expect(button('저장')).toBeDisabled()
+
+    await user.keyboard(' ')
+    await user.clear(rootInput())
+    expect(button('저장')).toBeDisabled()
+  })
+
+  it('경로 입력란의 Enter로는 저장하고 체크 상자의 Enter로는 저장하지 않는다', async () => {
+    const backend = new MemoryBackend()
+    const user = await startInSettings(backend)
+    await user.click(sidecarsCheckbox())
+    // 브라우저는 체크 상자에서 누른 Enter로도 폼을 제출한다. jsdom은 흉내 내지
+    // 않으므로 기본 동작을 막았는지 본다.
+    expect(fireEvent.keyDown(sidecarsCheckbox(), { key: 'Enter' })).toBe(false)
+    expect(sidecarsCheckbox()).not.toBeChecked()
+
+    await user.type(rootInput(), '{Enter}')
+    expect(settingsDialog()).toBeNull()
+    expect(backend.settings).toEqual({ downloadRoot: saved, metadataSidecars: false })
+    await user.click(settingsButton())
+    expect(sidecarsCheckbox()).not.toBeChecked()
+  })
+})
+
 describe('saving', () => {
   it.each(['저장', 'Enter'])('saves the trimmed path with %s and says so', async (way) => {
     const backend = new MemoryBackend()
@@ -57,6 +91,7 @@ describe('saving', () => {
     expect(rootInput()).toHaveFocus()
     expect(rootInput().closest('form')).toHaveAttribute('aria-busy', 'true')
     for (const name of ['닫기', '찾아보기...', '취소']) expect(button(name)).toBeDisabled()
+    expect(sidecarsCheckbox()).toBeDisabled()
     await user.keyboard('{Escape}')
     await user.click(settingsDialog()!.parentElement!)
     expect(settingsDialog()).toBeVisible()
@@ -64,7 +99,7 @@ describe('saving', () => {
     await settle(release)
     expect(settingsDialog()).toBeNull()
     expect(settingsButton()).toHaveFocus()
-    expect(backend.settings).toEqual({ downloadRoot: 'D:\\Comics' })
+    expect(backend.settings).toEqual({ downloadRoot: 'D:\\Comics', metadataSidecars: true })
     await waitFor(() => expect(heard).toEqual(['설정이 저장되었습니다.']))
 
     await user.click(settingsButton())
@@ -94,14 +129,10 @@ describe('saving', () => {
       'download_root_not_writable',
       '지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.',
     ],
-    [
-      'storage_error',
-      '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
-    ],
-    ['brand_new_code', '알 수 없는 오류로 설정을 저장하지 못했습니다.'],
   ])('explains %s and lets the user correct the path', async (code, message) => {
     const backend = new MemoryBackend()
     const user = await edited(backend, 'Z:\\Archive ')
+    await user.click(sidecarsCheckbox())
     backend.failNext('updateSettings', { code, message: 'raw detail', path: 'Z:\\Problem' })
     await user.click(button('저장'))
 
@@ -113,9 +144,15 @@ describe('saving', () => {
     expect(rootInput()).toBeInvalid()
     expect(rootInput()).toHaveAccessibleDescription(`${message} ${scopeCaption}`)
     expect(screen.getByText(scopeCaption)).toBeVisible()
-    expect(backend.settings.downloadRoot).toBe(saved)
+    expect(backend.settings).toEqual({ downloadRoot: saved, metadataSidecars: true })
 
-    await user.keyboard('2')
+    // 경로는 그대로이므로 경로 오류도 남는다.
+    expect(sidecarsCheckbox()).not.toBeChecked()
+    await user.click(sidecarsCheckbox())
+    expect(screen.getByRole('alert').textContent).toBe(message)
+    expect(rootInput()).toBeInvalid()
+
+    await user.type(rootInput(), '2')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(rootInput()).toBeValid()
     expect(rootInput()).toHaveAccessibleDescription(scopeCaption)
@@ -133,18 +170,46 @@ describe('saving', () => {
     expect(screen.getByRole('alert').textContent).toBe(first.textContent)
   })
 
-  it('explains a backend that does not answer', async () => {
+  it.each([
+    [
+      { code: 'storage_error', message: 'database is locked', path: 'C:\\Data\\state.sqlite' },
+      '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+      'storage_error · database is locked',
+    ],
+    [
+      { code: 'brand_new_code', message: 'raw detail' },
+      '알 수 없는 오류로 설정을 저장하지 못했습니다.',
+      'brand_new_code · raw detail',
+    ],
+    [
+      new Error('IPC error: no answer'),
+      '다운로더 서비스가 응답하지 않습니다.',
+      'IPC error: no answer',
+    ],
+  ])('저장 실패 %#: 경로를 탓하지 않고 다시 저장할 수 있게 한다', async (reason, message, detail) => {
     const backend = new MemoryBackend()
-    const user = await edited(backend, 'D:\\Comics')
-    backend.failNext('updateSettings', new Error('IPC error: no answer'))
-    await user.keyboard('{Enter}')
+    const user = await startInSettings(backend)
+    await user.click(sidecarsCheckbox())
+    backend.failNext('updateSettings', reason)
+    await user.click(button('저장'))
 
-    expect(screen.getByRole('alert').textContent).toBe('다운로더 서비스가 응답하지 않습니다.')
-    expect(screen.getByText('IPC error: no answer')).toHaveAttribute('lang', 'en')
-    expect(settingsDialog()).not.toHaveTextContent('문제 경로:')
-    expect(rootInput()).toHaveValue('D:\\Comics')
-    expect(rootInput()).toBeInvalid()
-    expect(rootInput()).toHaveFocus()
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toBe(message)
+    expect(screen.getByText(detail)).toHaveAttribute('lang', 'en')
+    if ('path' in reason) expect(settingsDialog()).toHaveTextContent(`문제 경로: ${reason.path}`)
+    else expect(settingsDialog()).not.toHaveTextContent('문제 경로:')
+    expect(rootInput()).toBeValid()
+    expect(rootInput()).toHaveAccessibleDescription(scopeCaption)
+    expect(sidecarsCheckbox()).not.toBeChecked()
+    expect(button('저장')).toHaveFocus()
+
+    backend.failNext('updateSettings', reason)
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('alert')).not.toBe(alert)
+    expect(button('저장')).toHaveFocus()
+
+    await user.click(sidecarsCheckbox())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })
 
@@ -157,12 +222,14 @@ describe('choosing a folder', () => {
     const user = await edited(backend, 'Comics')
     await user.keyboard('{Enter}')
     expect(screen.getByRole('alert')).toBeVisible()
+    await user.click(sidecarsCheckbox())
 
     const release = backend.hold('pickDownloadRoot')
     await user.click(browse())
     expect(rootInput()).toHaveAttribute('readonly')
     expect(rootInput().closest('form')).toHaveAttribute('aria-busy', 'true')
     for (const name of ['닫기', '찾아보기...', '취소', '저장']) expect(button(name)).toBeDisabled()
+    expect(sidecarsCheckbox()).toBeDisabled()
     await user.keyboard('{Escape}')
     await user.click(settingsDialog()!.parentElement!)
     expect(settingsDialog()).toBeVisible()
@@ -173,8 +240,9 @@ describe('choosing a folder', () => {
     expect((rootInput() as HTMLInputElement).selectionStart).toBe('E:\\보관함\\만화'.length)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(rootInput()).toBeValid()
+    expect(sidecarsCheckbox()).not.toBeChecked()
     expect(button('저장')).toBeEnabled()
-    expect(backend.settings.downloadRoot).toBe(saved)
+    expect(backend.settings).toEqual({ downloadRoot: saved, metadataSidecars: true })
   })
 
   it('changes nothing when the user cancels', async () => {
