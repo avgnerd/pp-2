@@ -219,12 +219,12 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | --- | --- | --- | --- | --- | --- |
 | **`clearanceRequired` (`rejected: false`)** + 창 미열림 (`idle`·`required`·`ready`) | `14×14` 느낌표 삼각형 (`--status-warn-text`) | `--status-warn-bg` / `--status-warn-text` / `--status-warn-border` | `보안 인증 필요` | `사이트에서 보안 인증을 요청해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.` | `인증 창 열기` (`clearance.action.open`) |
 | **`clearanceRequired` (`rejected: false` 또는 `true`)** + **`verifying`** (창 이미 열림) | `14×14` 외부 창 아이콘 (`--status-active-text`) | `--status-active-bg` / `--status-active-text` / `--accent` | `보안 인증 진행 중` | `열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 다운로드가 자동으로 이어집니다.` | `인증 창 앞으로 가져오기` (`clearance.action.focus`) |
-| **`clearanceRequired` (`rejected: false` 또는 `true`)** + **`checking`** (결과 확인 중) | `12×12` `.spinner` (`--status-active-text`, 모션 감소 시 정지) | `--status-active-bg` / `--status-active-text` / `--accent` | `보안 인증 확인 중` | `보안 인증 결과를 확인하는 중입니다. 확인이 끝나면 다운로드가 자동으로 이어집니다.` | `확인 중...` (`clearance.action.checking`, `12px` `.spinner`, `aria-disabled="true"`, `aria-busy="true"`, 클릭 무시) |
+| **`clearanceRequired` (`rejected: false` 또는 `true`)** + **`checking`** (결과 확인 중) | `12×12` `.spinner` (`--status-active-text`, 모션 감소 시 정지) | `--status-active-bg` / `--status-active-text` / `--accent` | `보안 인증 확인 중` | `보안 인증 결과를 확인하는 중입니다. 통과하면 다운로드가 자동으로 이어집니다.` | `확인 중...` (`clearance.action.checking`, `12px` `.spinner`, `aria-disabled="true"`, `aria-busy="true"`, 클릭 무시) |
 | **`clearanceRequired` (`rejected: false`)** + **`failed`** (확인 실패로 보류 유지) | `14×14` `×` 원 아이콘 (`--status-failed-text`) | `--status-failed-bg` / `--status-failed-text` / `--status-failed-border` | `보안 인증 실패` | `보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요. 원인은 오른쪽 위 '보안 인증 실패'에서 확인할 수 있습니다.` | `인증 창 다시 열기` (`clearance.action.reopen`) |
-| **`clearanceRequired` (`rejected: true`)** + 창 미열림 (`idle`·`required`·`failed`·`ready`) | `14×14` `×` 원 아이콘 (`--status-failed-text`) | `--status-failed-bg` / `--status-failed-text` / `--status-failed-border` | `보안 인증 다시 필요` | `보안 인증을 마쳤지만 받아들여지지 않았습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.` | `인증 창 다시 열기` (`clearance.action.reopen`) |
-| **`networkBlocked`** | `14×14` 끊어진 연결 아이콘 (`--status-warn-text`) | `--status-warn-bg` / `--status-warn-text` / `--status-warn-border` | `네트워크 연결 보류` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 15초마다 다시 확인하며, 연결되면 자동으로 이어집니다.` | 없음 (15초 간격 자동 재확인; 수동 재확인 버튼 금지) |
+| **`clearanceRequired` (`rejected: true`)** + 창 미열림 (`idle`·`required`·`failed`·`ready`) | `14×14` `×` 원 아이콘 (`--status-failed-text`) | `--status-failed-bg` / `--status-failed-text` / `--status-failed-border` | `보안 인증 다시 필요` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.` | `인증 창 다시 열기` (`clearance.action.reopen`) |
+| **`networkBlocked`** | `14×14` 끊어진 연결 아이콘 (`--status-warn-text`) | `--status-warn-bg` / `--status-warn-text` / `--status-warn-border` | `서버에 연결할 수 없음` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.` | 없음 (자동 재확인; 수동 재확인 버튼 금지) |
 
-> **네트워크 보류 문구 제약:** 앱에는 아직 프록시 설정(#19)이 없고 Windows 프록시 설정을 자동으로 따른다고 확인되지도 않았으므로, 배너와 알림에서 앱이나 Windows 프록시 설정 변경을 안내하지 않는다. 차단 원인을 단정하지 않고 연결이 계속 실패했다는 사실과 VPN·프록시 연결 확인, 15초 간격 자동 재확인 및 자동 재개만 안내한다.
+> **네트워크 보류 문구 제약:** 앱에는 아직 프록시 설정(#19)이 없고 Windows 프록시 설정을 자동으로 따른다고 확인되지도 않았으므로, 배너와 알림에서 앱이나 Windows 프록시 설정 변경을 안내하지 않는다. 차단 원인을 단정하지 않고, 확인 한 번이 1분 넘게 걸릴 수 있어 재확인 간격도 화면에 적지 않는다. 연결이 계속 실패했다는 사실과 VPN·프록시 연결 확인, 연결 시 자동 재개만 안내한다.
 
 #### 헤더 배지·팝오버와의 역할 분담과 `open_clearance_window` 거부 처리
 
@@ -339,7 +339,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
      - 작업이 `paused`, `cancelled`, `completed`, `failed`에 들어가거나 `start_over_job`으로 진행이 `0`으로 초기화되면 해당 작업의 진행률 기록(`progressLog`)을 비워, 재개·처음부터 다시 받기 뒤 `25%`/`50%`/`75%` 알림이 정상 발화되게 한다.
      - **대기열 보류 걸림·풀림 알림 (Issue #8, `visibleHold` 기준):** 보류 배너 본체(`#queue-hold-banner`)에는 `role="status"`나 `role="alert"`를 붙이지 않고, 아래 전환만 단일 공유 `role="status"`로 1회 알리며 `3초` 진행률 정숙 구간(`QUIET_WINDOW`)을 활성화한다:
        - `null` 또는 `networkBlocked` → `clearanceRequired (rejected: false)`: `sr.holdClearance` (`보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.`)
-       - 그 밖의 상태 → `clearanceRequired (rejected: true)`: `sr.holdClearanceRejected` (`보안 인증을 마쳤지만 받아들여지지 않아 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.`)
+       - 그 밖의 상태 → `clearanceRequired (rejected: true)`: `sr.holdClearanceRejected` (`보안 인증을 마쳤지만 사이트에서 다시 인증을 요청해 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.`)
        - `null` 또는 `clearanceRequired` → `networkBlocked`: `sr.holdNetworkBlocked` (`서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`)
        - `clearanceRequired` → `null` (**실제 보류 해제**: `after.hold === null`이고 `hasActiveJobs`가 참): `sr.holdClearanceCleared` (`보안 인증이 완료되어 다운로드를 이어갑니다.`)
        - `networkBlocked` → `null` (**실제 보류 해제**: `after.hold === null`이고 `hasActiveJobs`가 참): `sr.holdNetworkCleared` (`서버에 다시 연결되어 다운로드를 이어갑니다.`)
@@ -567,7 +567,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `error.jobAction.storage` | `작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | 행 동작 명령이 `storage_error`로 거부되었을 때 행 하단 `.callout` |
 | `error.jobAction.unknown` | `알 수 없는 오류로 요청을 처리하지 못했습니다.` | 행 동작 명령이 알 수 없는 미래 `ErrorCode`로 거부되었을 때 행 하단 `.callout` |
 
-#### 대기열 보류 문구 (Issue #8, 승인 대기)
+#### 대기열 보류 문구 (Issue #8, 2026-12-28 확정)
 
 *(인증 배너 버튼 문구는 [clearance.md 6절](./clearance.md#6-확정-한국어-문구-표-srctextts-반영-기준)의 `clearance.action.*` 5종을, 배너 안 거부 오류 닫기는 `action.errorDismissAria`(`오류 닫기`)를, 거부 사유는 `clearanceOpenErrorText`를 재사용한다.)*
 
@@ -583,15 +583,15 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `hold.clearanceVerifying.title` | `보안 인증 진행 중` | 보안 인증 보류 배너 제목(`clearanceRequired` + `verifying`) |
 | `hold.clearanceVerifying.body` | `열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 다운로드가 자동으로 이어집니다.` | 보안 인증 보류 배너 본문(`clearanceRequired` + `verifying`) |
 | `hold.clearanceChecking.title` | `보안 인증 확인 중` | 보안 인증 보류 배너 제목(`clearanceRequired` + `checking`) |
-| `hold.clearanceChecking.body` | `보안 인증 결과를 확인하는 중입니다. 확인이 끝나면 다운로드가 자동으로 이어집니다.` | 보안 인증 보류 배너 본문(`clearanceRequired` + `checking`) |
+| `hold.clearanceChecking.body` | `보안 인증 결과를 확인하는 중입니다. 통과하면 다운로드가 자동으로 이어집니다.` | 보안 인증 보류 배너 본문(`clearanceRequired` + `checking`) |
 | `hold.clearanceFailed.title` | `보안 인증 실패` | 보안 인증 보류 배너 제목(`clearanceRequired`, `rejected: false`, `ClearanceStatus.state === 'failed'`) |
 | `hold.clearanceFailed.body` | `보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요. 원인은 오른쪽 위 '보안 인증 실패'에서 확인할 수 있습니다.` | 보안 인증 보류 배너 본문(`clearanceRequired`, `rejected: false`, `ClearanceStatus.state === 'failed'`) |
 | `hold.clearanceRejected.title` | `보안 인증 다시 필요` | 보안 인증 재요청 보류 배너 제목(`clearanceRequired`, `rejected: true`, `verifying`·`checking` 아님) |
-| `hold.clearanceRejected.body` | `보안 인증을 마쳤지만 받아들여지지 않았습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.` | 보안 인증 재요청 보류 배너 본문(`clearanceRequired`, `rejected: true`, `verifying`·`checking` 아님) |
-| `hold.network.title` | `네트워크 연결 보류` | 네트워크 보류 배너 제목(`networkBlocked`) |
-| `hold.network.body` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 15초마다 다시 확인하며, 연결되면 자동으로 이어집니다.` | 네트워크 보류 배너 본문(`networkBlocked`) |
+| `hold.clearanceRejected.body` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.` | 보안 인증 재요청 보류 배너 본문(`clearanceRequired`, `rejected: true`, `verifying`·`checking` 아님) |
+| `hold.network.title` | `서버에 연결할 수 없음` | 네트워크 보류 배너 제목(`networkBlocked`) |
+| `hold.network.body` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.` | 네트워크 보류 배너 본문(`networkBlocked`) |
 | `sr.holdClearance` | `보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.` | 공유 `role="status"` (`clearanceRequired`, `rejected: false` 보류 시작) |
-| `sr.holdClearanceRejected` | `보안 인증을 마쳤지만 받아들여지지 않아 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.` | 공유 `role="status"` (`clearanceRequired`, `rejected: true` 보류 시작) |
+| `sr.holdClearanceRejected` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청해 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.` | 공유 `role="status"` (`clearanceRequired`, `rejected: true` 보류 시작) |
 | `sr.holdNetworkBlocked` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.` | 공유 `role="status"` (`networkBlocked` 보류 시작) |
 | `sr.holdClearanceCleared` | `보안 인증이 완료되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`clearanceRequired` 보류가 풀리고 활성 작업이 남아 있을 때) |
 | `sr.holdNetworkCleared` | `서버에 다시 연결되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`networkBlocked` 보류가 풀리고 활성 작업이 남아 있을 때) |
@@ -822,8 +822,9 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 ```text
 +----------------------------------------------------------------------------+
 | (x) 보안 인증 다시 필요                                                    |
-|     보안 인증을 마쳤지만 받아들여지지 않았습니다.         [ 인증 창 다시 열기 ]|
-|     인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.   |
+|     보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다.              |
+|     인증 창을 다시 열어 주세요. 통과하면 다운로드가       [ 인증 창 다시 열기 ]|
+|     자동으로 이어집니다.                                                   |
 |     |! 이 환경에서는 보안 인증 창을 열 수 없습니다.                    [X] |
 |     |  clearance_unavailable · clearance window is unavailable             |
 +----------------------------------------------------------------------------+
@@ -837,13 +838,13 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +----------------------------------------------------------------------------+
 | (o) 보안 인증 확인 중                                                      |
 |     보안 인증 결과를 확인하는 중입니다.                     [ (o) 확인 중... ]|
-|     확인이 끝나면 다운로드가 자동으로 이어집니다.                          |
+|     통과하면 다운로드가 자동으로 이어집니다.                               |
 +----------------------------------------------------------------------------+
 
 +----------------------------------------------------------------------------+
-| (/o) 네트워크 연결 보류                                                    |
+| (/o) 서버에 연결할 수 없음                                                 |
 |      서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을|
-|      확인해 주세요. 15초마다 다시 확인하며, 연결되면 자동으로 이어집니다.  |
+|      확인해 주세요. 연결되면 자동으로 이어집니다.                          |
 +----------------------------------------------------------------------------+
 ```
 
@@ -859,10 +860,10 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 | +-------------------------------------------+ +------------+ |
 | 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나  |
 +--------------------------------------------------------------+
-| (/o) 네트워크 연결 보류                                      |
+| (/o) 서버에 연결할 수 없음                                   |
 |      서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나|
-|      프록시 연결을 확인해 주세요. 15초마다 다시 확인하며,    |
-|      연결되면 자동으로 이어집니다.                           |
+|      프록시 연결을 확인해 주세요. 연결되면 자동으로          |
+|      이어집니다.                                             |
 +--------------------------------------------------------------+
 | 다운로드 작업  2                                 보류 중 2건 |
 | +----------------------------------------------------------+ |
@@ -974,7 +975,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 #### 대기열 보류 (Issue #8)
 - [ ] 대기·진행 중인 작업(`queued`·`resolving`·`downloading`)이 1건 이상이고 `EngineSnapshot.hold`가 비어 있지 않을 때만 입력 영역과 작업 목록 사이에 단일 보류 배너(`#queue-hold-banner`, `role="region"`)를 표시한다. 빈 대기열이거나 모든 작업이 `paused`·`completed`·`failed`·`cancelled`이면 `hold !== null`이어도 배너를 숨긴다.
-- [ ] 세 가지 보류 상태(`clearanceRequired` `rejected: false`, `clearanceRequired` `rejected: true`, `networkBlocked`)를 서로 다른 아이콘·제목·본문과 버튼 유무로 구분해 표시한다. `networkBlocked` 배너에는 바로 다시 확인하는 버튼이 없고, 앱·Windows 프록시 설정 변경이나 차단 원인 단정 없이 `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 15초마다 다시 확인하며, 연결되면 자동으로 이어집니다.`를 표시한다.
+- [ ] 세 가지 보류 상태(`clearanceRequired` `rejected: false`, `clearanceRequired` `rejected: true`, `networkBlocked`)를 서로 다른 아이콘·제목·본문과 버튼 유무로 구분해 표시한다. `networkBlocked` 배너에는 바로 다시 확인하는 버튼이 없고, 앱·Windows 프록시 설정 변경·차단 원인 단정·재확인 간격 안내 없이 `서버에 연결할 수 없음` 제목과 `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`를 표시한다.
 - [ ] `clearanceRequired` 보류에서 `ClearanceStatus.state`에 따라 배너가 정확히 바뀐다: 창 미열림(`idle`·`required`·`ready`)은 `보안 인증 필요`(`rejected: true`는 `보안 인증 다시 필요`) + `인증 창 열기`(`인증 창 다시 열기`), `verifying`은 `보안 인증 진행 중` + `인증 창 앞으로 가져오기`, `checking`은 `보안 인증 확인 중` + `확인 중...`(`aria-disabled="true"`, `aria-busy="true"`, 클릭 무시), `failed`(`rejected: false`)는 `보안 인증 실패` + `인증 창 다시 열기`(영문 기술 상세는 배너에 중복 넣지 않음).
 - [ ] 배너의 동작 버튼을 누르면 `openClearanceWindow()`를 호출하고 대기 중 `창 여는 중...`(`aria-disabled="true"`, `aria-busy="true"`)을 표시한다. 호출이 거부되면 헤더 팝오버를 열지 않고 배너 안 `.callout`(`role="alert"`, `오류 닫기`)에만 1회 표시하며 초점을 배너 버튼에 유지한다(반대로 팝오버 버튼에서 호출해 거부됐으면 팝오버에만 표시한다). `오류 닫기` 클릭 시 배너 동작 버튼으로 초점을 되돌린다.
 - [ ] 보류 배너가 보일 때 대기열 요약 줄은 `진행 중 {count}건` 대신 `보류 중 {count}건`을 표시하고, `resolving`·`downloading` 행은 `보류 중` 배지(중립 회색)와 애니메이션 없는 `.progress.held` 진행 막대를 쓰며 받은 **Slide** 수와 퍼센트를 유지한다(`resolving`은 `작품 정보 확인 대기 중`과 `보류 중`, 수량 있음 `downloading`은 `이미지 {completed} / {total} · {percent}%`와 `progress.ariaHeldKnown`, 수량 미정 `completed > 0`은 `이미지 {completed}장 다운로드됨`과 `progress.ariaHeldUnknown`, 수량 미정 `0`장은 `보류 중`). `paused` 행은 주황색 `일시정지`와 `재개`·`취소`를 그대로 유지하고, 보류 중인 행의 `일시정지`·`취소` 버튼도 즉시 동작한다.
@@ -1020,7 +1021,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | --- | --- | --- | --- |
 | **Header status badges** | #20 *(Header `보안 인증` badge designed in [clearance.md](./clearance.md), #5; Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
 | **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
-| **Queue-level banners** | #8 *(본 문서 3-2절에 명세)* | Dedicated non-scrolling banner slot directly between the Input bar and the Main queue region (shows `보안 인증 필요`, `보안 인증 다시 필요`, `네트워크 연결 보류` holds when active jobs exist). | Keep Input bar and Main queue region as separate flex siblings so the single hold banner inserts cleanly between them without overlapping rows. |
+| **Queue-level banners** | #8 *(본 문서 3-2절에 명세)* | Dedicated non-scrolling banner slot directly between the Input bar and the Main queue region (shows `보안 인증 필요`, `보안 인증 다시 필요`, `서버에 연결할 수 없음` holds when active jobs exist). | Keep Input bar and Main queue region as separate flex siblings so the single hold banner inserts cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #14 | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작(`일시정지`/`재개`, `재시도`/`처음부터 다시 받기`, `취소`)을 넣고, #14는 같은 슬롯의 왼쪽에 `폴더 열기`·`URL 복사`를, 맨 오른쪽에 `작업 제거`를 더한다. #14의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다. | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 썸네일과 #14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
 | **Settings** | #4, #9, #10 *([settings.md](./settings.md)에 명세)*; 후속 항목 #11, #12, #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `메타데이터 파일 저장`(#10)을 두며, 후속 티켓에서 `저장 형식`(#11), `완료 기록 초기화`(#12), 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
