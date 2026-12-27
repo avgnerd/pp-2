@@ -13,6 +13,7 @@ use serde_json::json;
 #[tokio::test]
 async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.use_id_template().await;
     let site = &harness.site;
 
     // Completed Download Job with normalized metadata.

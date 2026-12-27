@@ -380,6 +380,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
         .update_settings(Settings {
             download_root: root.clone(),
             metadata_sidecars: false,
+            output_template: "{id}".to_string(),
         })
         .await
         .expect("turn Metadata Sidecars off");
@@ -411,6 +412,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
         .update_settings(Settings {
             download_root: root.clone(),
             metadata_sidecars: true,
+            output_template: "{id}".to_string(),
         })
         .await
         .expect("turn Metadata Sidecars back on");
@@ -611,7 +613,7 @@ PRAGMA user_version = 2;
 
 #[tokio::test]
 async fn opening_a_schema_two_database_enables_sidecars_and_resumes_existing_jobs() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
     let article_id = 9_900_601u64;
     let mut article = TestArticle::new(article_id);
     article.title = "스키마 2 이어받기".to_string();
@@ -727,6 +729,10 @@ async fn opening_a_schema_two_database_enables_sidecars_and_resumes_existing_job
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read schema version");
-        assert_eq!(version, 3, "schema version must be upgraded to 3");
+        assert_eq!(
+            version,
+            i64::from(hentaipaw_engine::CURRENT_SCHEMA_VERSION),
+            "schema version must be upgraded to the current version"
+        );
     }
 }

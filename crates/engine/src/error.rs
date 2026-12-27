@@ -105,6 +105,12 @@ pub enum ErrorCode {
     DownloadRootUnavailable,
     /// A download root exists but a probe file could not be written and removed there. Carries `path`.
     DownloadRootNotWritable,
+    /// The output naming template has an unknown token or an unmatched brace.
+    OutputTemplateUnknownToken,
+    /// The output naming template is empty or contains an invalid path segment or character.
+    OutputTemplateInvalidPath,
+    /// The download root and output template cannot fit the 240 UTF-16 code-unit path budget.
+    OutputPathTooLong,
     /// SQLite persistence failed. Carries `path` when the database location is known.
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.

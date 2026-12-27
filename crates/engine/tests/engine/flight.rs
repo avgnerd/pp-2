@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use hentaipaw_engine::{
     ClearanceOutcome, DownloadJob, DownloaderEngine, EngineConfig, ErrorCode, JobStatus,
-    ReqwestSiteTransport, ResourceKind, SiteOrigin, SiteRequest, SiteResponse, SiteTransport,
-    TransportError, Url,
+    ReqwestSiteTransport, ResourceKind, Settings, SiteOrigin, SiteRequest, SiteResponse,
+    SiteTransport, TransportError, Url,
 };
 
 use crate::support::{
@@ -360,6 +360,14 @@ impl LocalFixtureEngine {
         )
         .await
         .expect("open fixture engine");
+        engine
+            .update_settings(Settings {
+                download_root: temp.path().join("downloads"),
+                metadata_sidecars: true,
+                output_template: "{id}".to_string(),
+            })
+            .await
+            .expect("save fixture output template");
         Self { site, engine, temp }
     }
 

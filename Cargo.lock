@@ -1433,6 +1433,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "unicode-segmentation",
  "url",
  "windows-sys 0.61.2",
 ]

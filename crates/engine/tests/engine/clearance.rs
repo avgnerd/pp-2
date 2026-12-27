@@ -13,6 +13,7 @@ use hentaipaw_engine::{
 #[tokio::test]
 async fn cross_origin_slide_challenge_fails_without_asking_for_clearance() {
     let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    harness.use_id_template().await;
     let slides = TestSite::start().await;
     let article_id = 9_810_001;
     let article_path = format!("/articles/{article_id}");
@@ -212,6 +213,7 @@ async fn same_origin_challenge_on_a_redirect_hop_passes_the_hop_url_to_the_provi
 #[tokio::test]
 async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inserted() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.use_id_template().await;
     let article_id = 9_820_101;
     let article_path = format!("/articles/{article_id}");
     let viewer_path = format!("/viewer?articleId={article_id}&page=1");

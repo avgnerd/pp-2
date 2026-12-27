@@ -17,14 +17,8 @@ const PROBE_FILE_PREFIX: &str = ".hentaipaw-download-root-probe-";
 static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn validate_download_root(path: &Path) -> Result<(), EngineError> {
+    validate_download_root_absolute(path)?;
     let display = path.to_string_lossy().into_owned();
-    if path.as_os_str().is_empty() || !path.is_absolute() {
-        return Err(root_error(
-            ErrorCode::DownloadRootNotAbsolute,
-            &display,
-            format!("The download folder must be an absolute path, got {display:?}."),
-        ));
-    }
 
     match fs::metadata(path) {
         Ok(metadata) => {
@@ -61,6 +55,19 @@ pub(crate) fn validate_download_root(path: &Path) -> Result<(), EngineError> {
     }
 
     probe_write_access(path, &display)
+}
+
+/// 다운로드 루트가 비어 있지 않은 절대 경로인지만 본다. 디스크는 건드리지 않는다.
+pub(crate) fn validate_download_root_absolute(path: &Path) -> Result<(), EngineError> {
+    let display = path.to_string_lossy().into_owned();
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(root_error(
+            ErrorCode::DownloadRootNotAbsolute,
+            &display,
+            format!("The download folder must be an absolute path, got {display:?}."),
+        ));
+    }
+    Ok(())
 }
 
 /// 다운로드가 실제로 하는 일과 같은 형태로 하위 폴더 생성과 내부 파일 쓰기를

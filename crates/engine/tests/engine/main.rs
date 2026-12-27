@@ -13,6 +13,7 @@ mod durable_queue;
 mod flight;
 mod history;
 mod journal_mode;
+mod naming;
 mod persisted_roots;
 mod persistence;
 mod proxy;
