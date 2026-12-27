@@ -286,7 +286,7 @@ describe('보안 인증 팝오버', () => {
   })
 
   it.each([
-    ['challenge_required', {}, '인증 창에서는 통과했지만, 앱으로 접속하자 사이트에서 보안 인증을 다시 요청했습니다.'],
+    ['challenge_required', {}, '앱으로 접속하자 사이트에서 보안 인증을 다시 요청했습니다.'],
     ['access_denied', {}, '사이트에서 접근을 거부했습니다. 보안 인증 문제가 아닌 접근 차단일 수 있습니다.'],
     [
       'connection_reset_exhausted',
