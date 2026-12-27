@@ -46,6 +46,7 @@ interface State {
   metadataSidecars: boolean
   /** 새 답이 올 때까지 앞의 답을 둔다. */
   preview: Preview | null
+  /** 지금 기다리는 요청의 답이 늦는다. */
   previewSlow: boolean
   /** 마지막으로 바꾼 것이 타이핑이면 참. 미리보기를 요청하기 전에 잠깐 기다린다. */
   typing: boolean
@@ -69,6 +70,7 @@ type Action =
   | { type: 'save' }
   | { type: 'save_refused'; failure: Failure; source: RefusedField | 'save' }
   | { type: 'preview_slow' }
+  | { type: 'preview_dropped' }
   | { type: 'previewed'; preview: Preview }
   | { type: 'confirm_discard' }
   | { type: 'keep_editing' }
@@ -148,7 +150,6 @@ function reduce(state: State, action: Action): State {
       return {
         ...edit(state, state.downloadRoot),
         phase: 'saving',
-        previewSlow: false,
         focus: { target: 'downloadRoot' },
       }
     case 'save_refused':
@@ -158,6 +159,8 @@ function reduce(state: State, action: Action): State {
       }
     case 'preview_slow':
       return { ...state, previewSlow: true }
+    case 'preview_dropped':
+      return { ...state, previewSlow: false }
     case 'previewed':
       return { ...state, preview: action.preview, previewSlow: false }
     case 'confirm_discard':
@@ -266,6 +269,7 @@ export function useSettings(
       active = false
       clearTimeout(pause)
       clearTimeout(slow)
+      dispatch({ type: 'preview_dropped' })
     }
   }, [backend, previewing, downloadRoot, outputTemplate])
 

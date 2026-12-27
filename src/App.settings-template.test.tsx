@@ -44,10 +44,10 @@ describe('저장 경로 이름 규칙 저장', () => {
 const calculating = () => screen.queryByText('계산 중...')
 
 describe('예시 작품 저장 경로', () => {
-  it('열자마자 보여 주고, 입력이 멈추면 새 경로로 바꾼다', async () => {
+  it('열자마자 계산해 보여 준다', async () => {
     const backend = new MemoryBackend()
     const releaseFirst = backend.hold('previewOutputPath')
-    const user = await startInSettings(backend)
+    await startInSettings(backend)
     expect(screen.getByText('예시 작품 저장 경로')).toBeVisible()
     expect(calculating()).toBeVisible()
 
@@ -58,35 +58,40 @@ describe('예시 작품 저장 경로', () => {
     expect(templateInput()).toHaveAccessibleDescription(
       `아래 항목을 누르면 커서 위치에 들어갑니다. /를 쓰면 하위 폴더로 나뉩니다. 예시 작품 저장 경로 ${first}`,
     )
-
-    // 오래 걸리면 알리되, 그동안 앞의 경로를 지우지 않는다.
-    const releaseSecond = backend.hold('previewOutputPath')
-    await user.clear(templateInput())
-    await user.paste('{language}/{title}')
-    expect(calculating()).toBeNull()
-    expect(await screen.findByText('계산 중...')).toBeVisible()
-    expect(screen.getByText(first)).toBeVisible()
-
-    await settle(releaseSecond)
-    expect(screen.getByText(`${saved}\\한국어\\별빛 아래의 약속`)).toBeVisible()
-    expect(screen.queryByText(first)).toBeNull()
-    expect(calculating()).toBeNull()
   })
 
-  it('늦게 온 이전 응답은 새 결과를 덮지 않는다', async () => {
+  it.each([
+    ['경로', '{title}', `${saved}\\별빛 아래의 약속`],
+    ['오류', '{title}/', /^폴더 이름으로 쓸 수 없는 규칙입니다\./],
+  ])('앞의 %s를 둔 채, 지금 요청이 오래 걸릴 때만 계산 중이라고 알린다', async (_, template, before) => {
     const backend = new MemoryBackend()
-    const releaseOld = backend.hold('previewOutputPath')
+    backend.settings = { ...backend.settings, outputTemplate: template }
     const user = await startInSettings(backend)
-    const releaseNew = backend.hold('previewOutputPath')
+    expect(await screen.findByText(before)).toBeVisible()
+
+    const releaseOld = backend.hold('previewOutputPath')
     await user.clear(templateInput())
-    await user.paste('{id}')
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await user.paste('{group}')
+    expect(calculating()).toBeNull()
+    expect(await screen.findByText('계산 중...')).toBeVisible()
+    expect(screen.getByText(before)).toBeVisible()
+
+    // 다시 입력하면 앞 요청은 끝난 것이고, 새 요청은 아직 보내지 않았다.
+    const releaseNew = backend.hold('previewOutputPath')
+    await user.type(templateInput(), '2')
+    expect(calculating()).toBeNull()
+    expect(screen.getByText(before)).toBeVisible()
+    expect(await screen.findByText('계산 중...')).toBeVisible()
+
+    // 늦게 온 앞 요청의 답은 버린다.
+    await settle(releaseOld)
+    expect(calculating()).toBeVisible()
+    expect(screen.getByText(before)).toBeVisible()
 
     await settle(releaseNew)
-    expect(screen.getByText(`${saved}\\984195`)).toBeVisible()
-    await settle(releaseOld)
-    expect(screen.getByText(`${saved}\\984195`)).toBeVisible()
-    expect(screen.queryByText(/별빛 아래의 약속/)).toBeNull()
+    expect(screen.getByText(`${saved}\\별빛 동인지2`)).toBeVisible()
+    expect(screen.queryByText(before)).toBeNull()
+    expect(calculating()).toBeNull()
   })
 
   it('저장 폴더 때문에 만들 수 없으면 이름 규칙을 탓하지 않고 이유를 알린다', async () => {

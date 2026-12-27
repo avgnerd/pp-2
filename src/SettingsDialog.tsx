@@ -415,7 +415,7 @@ function TemplateField({ settings }: { settings: SettingsEditor }) {
       </p>
       <TokenBar disabled={busy} onPick={insert} />
       {/* 경로와 오류를 오갈 때 아래 항목이 움직이지 않게 높이를 지킨다. */}
-      <div className="mt-2 grid min-h-[60px] grid-cols-1">
+      <div className="relative mt-2 grid min-h-[60px] grid-cols-1 [&>.callout]:pr-17">
         {shownFailure ? (
           <FailureCallout
             id="settings-output-template-error"
@@ -423,7 +423,13 @@ function TemplateField({ settings }: { settings: SettingsEditor }) {
             alertId={saveRefused ? settings.failureId : undefined}
           />
         ) : (
-          <PathPreview preview={preview} hasRoot={hasRoot} slow={settings.previewSlow} />
+          <PathPreview preview={preview} hasRoot={hasRoot} />
+        )}
+        {/* 첫 답을 기다릴 때는 경로 자리에 나온다. 오류는 이 자리를 늘 비워 둔다. */}
+        {settings.previewSlow && preview && (
+          <span className="absolute top-[9px] right-2.5 text-meta text-muted">
+            {text['settings.outputTemplate.previewCalculating']}
+          </span>
         )}
       </div>
     </div>
@@ -489,11 +495,9 @@ function TokenBar({ disabled, onPick }: { disabled: boolean; onPick(token: strin
 function PathPreview({
   preview,
   hasRoot,
-  slow,
 }: {
   preview: SettingsEditor['preview']
   hasRoot: boolean
-  slow: boolean
 }) {
   const path = hasRoot && preview && 'path' in preview ? preview.path : null
   const note = !hasRoot
@@ -507,15 +511,7 @@ function PathPreview({
       id="settings-output-template-preview"
       className="rounded-sm border border-divider bg-subtle px-2.5 py-2 text-meta text-muted"
     >
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium text-secondary">
-          {text['settings.outputTemplate.previewLabel']}
-        </span>
-        {/* 첫 답을 기다릴 때는 경로 자리에 나온다. */}
-        {slow && hasRoot && preview && (
-          <span>{text['settings.outputTemplate.previewCalculating']}</span>
-        )}
-      </div>
+      <p className="font-medium text-secondary">{text['settings.outputTemplate.previewLabel']}</p>
       {path === null ? (
         <p className="mt-1">{note}</p>
       ) : (

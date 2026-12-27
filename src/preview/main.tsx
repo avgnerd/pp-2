@@ -240,6 +240,15 @@ const scenarios: Record<string, () => MemoryBackend> = {
     })
     return backend
   },
+  /** 앞의 오류를 둔 채 다시 계산한다. */
+  'settings-template-error-slow'() {
+    const backend = inSettings(() => typeTemplate('{artist}//{title}'))
+    whenShown('#settings-output-template-error', () => {
+      backend.hold('previewOutputPath')
+      typeTemplate('{artist}/{title}')
+    })
+    return backend
+  },
   'settings-discard': () => inSettings(startToDiscard),
   // 보안 인증. 팝오버를 연 채로 상태마다 하나씩 둔다.
   'clearance-idle': () => inClearance('idle'),
