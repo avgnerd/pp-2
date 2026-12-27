@@ -57,3 +57,11 @@ export async function startInSettings(backend: MemoryBackend) {
   await user.click(settingsButton())
   return user
 }
+
+/** 헤더의 배지. 팝오버를 연다. */
+export const badge = () => {
+  const found = document.querySelector<HTMLElement>('[aria-controls="clearance-popover"]')
+  if (!found) throw new Error('보안 인증 배지가 없다')
+  return found
+}
+export const popover = () => document.getElementById('clearance-popover')

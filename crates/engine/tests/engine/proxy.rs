@@ -9,7 +9,8 @@ use crate::support::{
     TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, Url,
+    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
+    Url,
 };
 
 const CHILD_TEST_NAME: &str = "proxy::proxy_child_download";
@@ -52,9 +53,10 @@ async fn run_child_download(case: &str) {
         .parse()
         .expect("numeric child article id");
 
+    let origin = SiteOrigin::from_url(&site_base).expect("valid child site origin");
     let transport = match case {
-        "loopback" => ReqwestSiteTransport::loopback_only(),
-        "normal" => ReqwestSiteTransport::new(),
+        "loopback" => ReqwestSiteTransport::loopback_only(origin.clone()),
+        "normal" => ReqwestSiteTransport::new(origin),
         other => panic!("unknown proxy child case: {other}"),
     }
     .expect("build child transport");

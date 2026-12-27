@@ -8,6 +8,7 @@
 
 This document is the shared baseline for the main window (originally built for Issue #3). Companion specifications extend or supersede specific regions:
 - [settings.md](./settings.md) — **Issue #4** (header `설정` button, Settings modal, download root, and `storage_error` handling).
+- [clearance.md](./clearance.md) — **Issue #5** (헤더 `보안 인증` 배지, 상태 팝오버, 인증 창 규격, `clearance_unavailable`·`challenge_required`·`connection_reset_exhausted` 오류 문구 갱신).
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
 
 Part 2 at the end tracks remaining future layout slots that are not yet designed.
@@ -54,7 +55,7 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 1. **Header bar (fixed height `44px`, non-scrolling).**
    - Background: `--bg-card`. Bottom border: `1px solid var(--border-subtle)`. Reserve the same `scrollbar-gutter: stable` space as the Main queue region so right edges stay aligned.
    - Left side: `<h1>` with text `HentaiPaw Downloader` (`text-title`).
-   - Right side: Right-aligned flex container (`margin-left: auto`) holding the `설정` button ([settings.md](./settings.md), Issue #4), with open space to its left reserved for Part 2 header controls (#5, #20).
+   - Right side: Right-aligned flex container (`margin-left: auto`) holding the `보안 인증` badge button ([clearance.md](./clearance.md), Issue #5) and the `설정` button ([settings.md](./settings.md), Issue #4), with space between them reserved for the Part 2 clipboard toggle (#20).
 2. **Input bar (auto height, non-scrolling).**
    - Background: `--bg-window`. Padding: `12px 16px`. Bottom border: `1px solid var(--border-subtle)`. Reserve `scrollbar-gutter: stable` to align with the Main queue region.
    - Contains the **Article** URL `<form>` with visible label `작품 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
@@ -150,11 +151,12 @@ Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) 
 
 - Set `<html lang="ko">`. Use one `<header>` (`<h1>`), one `<main>`, one `<section aria-label="작품 URL 입력">` containing the submission `<form>`, and one `<section aria-labelledby="queue-heading">` (`<h2 id="queue-heading">`). When the window is in `booting`, `startup_error`, or `empty` states, keep `<h2 id="queue-heading" class="sr-only">다운로드 작업</h2>` in the DOM so heading levels never skip from `h1` to `h3`.
 - **Tab sequence in `empty` and `populated` states (Settings closed):**
-  1. Header `설정` button ([settings.md](./settings.md), skipped when disabled)
-  2. `#article-url-input` (labeled by visible `<label htmlFor="article-url-input">작품 URL</label>`; receives initial focus on app ready)
-  3. `다운로드` button (automatically skipped when disabled)
-  4. Summary `결과 닫기` (`×`) button (present only when a submission summary is visible; see [url-intake.md](./url-intake.md))
-  5. Main queue scroll container (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, present only in `populated` state so keyboard users can scroll long lists with arrow keys, `PageUp`, and `PageDown`)
+  1. Header `보안 인증` badge button ([clearance.md](./clearance.md), skipped when disabled; when its non-modal popover is open, popover controls follow immediately in Tab order)
+  2. Header `설정` button ([settings.md](./settings.md), skipped when disabled)
+  3. `#article-url-input` (labeled by visible `<label htmlFor="article-url-input">작품 URL</label>`; receives initial focus on app ready)
+  4. `다운로드` button (automatically skipped when disabled)
+  5. Summary `결과 닫기` (`×`) button (present only when a submission summary is visible; see [url-intake.md](./url-intake.md))
+  6. Main queue scroll container (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, present only in `populated` state so keyboard users can scroll long lists with arrow keys, `PageUp`, and `PageDown`)
 - **Tab sequence in `startup_error` state:**
   1. `다시 연결` button
 - **Focus indicator:** Never suppress focus outlines. Apply `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }` on inputs and buttons. On the full-bleed Main queue scroll container, draw the focus ring inside its box (`outline-offset: -2px`) so all four edges stay visible inside the viewport.
@@ -165,7 +167,7 @@ Each **Download Job** renders as a `<li role="listitem">` (React key: `job.id`) 
 - On every progress bar (`queued`, `resolving`, `downloading`), set `role="progressbar"` and `aria-label="다운로드 진행률: <title or fallback>"`:
   - **Determinate (`queued` and known-total `downloading`):** set `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, and `aria-valuetext` (`대기 중` when queued; `이미지 {total}장 중 {completed}장 완료, {percent}%` when downloading).
   - **Indeterminate (`resolving` and unknown-total `downloading`):** omit `aria-valuenow`, `aria-valuemin`, and `aria-valuemax`, and set `aria-valuetext` (`작품 확인 중` when resolving; `이미지 {completed}장 다운로드됨, 전체 수량 미정` when downloading with unknown total).
-- **Live region throttling and sharing:** Never put `aria-live` on the **Download Job** list or on visible progress numbers, because `4` to `10 Hz` snapshot updates would flood NVDA and Windows Narrator. Use **one visually hidden polite live region** (`role="status"`, `aria-live="polite"`, `aria-atomic="true"`), mounted outside the `inert` main-window shell so it is shared cleanly with [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements) and [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region):
+- **Live region throttling and sharing:** Never put `aria-live` on the **Download Job** list or on visible progress numbers, because `4` to `10 Hz` snapshot updates would flood NVDA and Windows Narrator. Use **one visually hidden polite live region** (`role="status"`, `aria-live="polite"`, `aria-atomic="true"`), mounted outside the `inert` main-window shell so it is shared cleanly with [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa), and [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region):
   1. **Immediate (never throttled):** Submission summary and empty-drop notice ([url-intake.md](./url-intake.md)), covered in-flight submission failure (`sr.submitFailed`: `URL 추가 실패: {message}`, when `submit_text` rejects while a modal covers the `inert` main window), Settings saved (`sr.settingsSaved`), job enters `completed` (`sr.completedCount` or `sr.completedNoCount`), job enters `failed` (`sr.failed`, reading the Korean error message only, never the raw English detail).
   2. **Throttled known-total progress:** Announce per job only when crossing `25%`, `50%`, or `75%` AND at least `10 seconds` have elapsed since the previous progress announcement for that job (`sr.progressKnown`), suppressed for `3 seconds` after any user-triggered announcement.
   3. **Throttled unknown-total progress:** Announce per job at most once every `15 seconds` when `completed` has increased since the last announcement (`sr.progressUnknown`), suppressed for `3 seconds` after any user-triggered announcement.
@@ -342,10 +344,10 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 | `http_error` (without `status`) | `서버에서 오류 응답을 반환했습니다.` | Server returned an error HTTP response |
 | `http_error` (with `status`) | `서버에서 오류 응답을 반환했습니다. (HTTP {status})` | Server returned HTTP error response with status code |
 | `network_error` | `네트워크 연결 또는 시간 초과로 서버와 통신하지 못했습니다.` | Request failed before HTTP status (connection, timeout, body read) |
-| `challenge_required` | `보안 인증을 갱신한 뒤에도 사이트 인증 요청이 계속되어 중단되었습니다.` | Site continued challenging after Clearance Session renewal |
+| `challenge_required` | `사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가할 수 있습니다.` | Cross-origin host (such as the image host) presented a challenge that the verification window cannot solve |
 | `clearance_rejected` | `보안 인증이 취소되어 다운로드를 진행할 수 없습니다.` | Clearance verification was dismissed by the user |
-| `clearance_unavailable` | `이 환경에서는 보안 인증을 진행할 수 없습니다.` | Clearance verification is unavailable in this environment |
-| `connection_reset_exhausted` | `서버 연결이 반복적으로 재설정되어 접속하지 못했습니다. 네트워크 환경이나 프록시 설정의 영향일 수 있습니다.` | Repeated connection-establishment resets exhausted |
+| `clearance_unavailable` | `보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가할 수 있습니다.` | Site presented a challenge; user must verify via the header badge and re-submit the URL |
+| `connection_reset_exhausted` | `서버에 연결하는 과정에서 연결이 반복적으로 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가할 수 있습니다.` | Repeated connection-establishment resets or timeouts exhausted |
 | `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
 | `site_layout_changed` | `사이트 구조가 변경되어 작품 정보나 이미지 구성을 읽을 수 없습니다.` | Site HTML or Flight layout did not match expected structure |
 | `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한 부족 또는 디스크 공간 부족일 수 있습니다.` | File-system write or access failure |
@@ -369,7 +371,7 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | Key | Korean text | English gloss |
 | --- | --- | --- |
 | `boot.error.title` / `boot.error.body` | `다운로더에 연결할 수 없습니다` / `시작할 때 백그라운드 서비스가 응답하지 않았습니다.` | Initial `list_jobs` IPC failure at startup |
-| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, or `update_settings` IPC failure after startup |
+| `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, `update_settings`, `get_clearance_status`, or `open_clearance_window` IPC failure after startup |
 
 ---
 
@@ -568,7 +570,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 
 | Later feature | Issues | Where it attaches | Structural guardrail for Part 1 |
 | --- | --- | --- | --- |
-| **Header status badges** | #5, #20 *(Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
+| **Header status badges** | #20 *(Header `보안 인증` badge designed in [clearance.md](./clearance.md), #5; Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
 | **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
 | **Queue-level banners** | #8 | Dedicated non-scrolling banner stack directly between the Input bar and the Main queue region (shows `보안 인증 필요` and `네트워크 차단됨` holds). | Keep Input bar and Main queue region as separate flex siblings so banners insert cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |

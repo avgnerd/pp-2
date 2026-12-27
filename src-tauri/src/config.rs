@@ -8,6 +8,8 @@ use thiserror::Error;
 pub const APP_DATA_DIR_NAME: &str = "hentaipaw-downloader";
 /// WebView2 user-data directory inside the data root.
 pub const WEBVIEW_DATA_DIR_NAME: &str = "ui";
+/// 인증 창 전용 WebView2 user-data 디렉터리 이름. 메인 창의 `ui`와 분리한다.
+pub const CLEARANCE_DATA_DIR_NAME: &str = "clearance";
 /// Default folder under the user's Downloads folder for raw Slides.
 pub const DEFAULT_DOWNLOAD_DIR_NAME: &str = "HentaiPaw Downloader";
 pub const DEFAULT_SITE_BASE_URL: &str = "https://hentaipaw.com/";
@@ -105,6 +107,10 @@ pub struct AppConfig {
     pub data_root: PathBuf,
     /// `<data_root>\ui`, passed to the Rust-built main window as WebView2's data directory.
     pub webview_data_dir: PathBuf,
+    /// `<data_root>\clearance`, passed to the clearance window as WebView2's data
+    /// directory. 메인 창의 `ui` 프로필과 분리되어 인증 창의 WebView2 저장소가
+    /// 메인 화면 프로필과 섞이지 않는다.
+    pub clearance_data_dir: PathBuf,
     /// Validated engine configuration (origin shape and download root). A
     /// resolved `AppConfig` is always usable by `DownloaderEngine`.
     pub engine_config: EngineConfig,
@@ -126,6 +132,7 @@ impl AppConfig {
         }
         let data_root = local_app_data.join(APP_DATA_DIR_NAME);
         let webview_data_dir = data_root.join(WEBVIEW_DATA_DIR_NAME);
+        let clearance_data_dir = data_root.join(CLEARANCE_DATA_DIR_NAME);
 
         let download_root = match &inputs.download_root {
             Some(path) => {
@@ -170,6 +177,7 @@ impl AppConfig {
         Ok(Self {
             data_root,
             webview_data_dir,
+            clearance_data_dir,
             engine_config,
             loopback_only,
         })
@@ -237,6 +245,11 @@ mod tests {
         );
         assert_eq!(config.webview_data_dir, config.data_root.join("ui"));
         assert_eq!(
+            config.clearance_data_dir,
+            config.data_root.join("clearance")
+        );
+        assert_ne!(config.clearance_data_dir, config.webview_data_dir);
+        assert_eq!(
             config.engine_config.download_root(),
             downloads_dir.join("HentaiPaw Downloader")
         );
@@ -271,6 +284,10 @@ mod tests {
                     .join("hentaipaw-downloader")
             );
             assert_eq!(config.webview_data_dir, config.data_root.join("ui"));
+            assert_eq!(
+                config.clearance_data_dir,
+                config.data_root.join("clearance")
+            );
         }
     }
 

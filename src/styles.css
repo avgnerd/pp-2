@@ -2,8 +2,8 @@
 @source "./**/*.tsx";
 @source "./buttons.ts";
 
-/* Design tokens: docs/ux/main-window.md, section 6, with the additions of
-   docs/ux/url-intake.md, section 4, and docs/ux/settings.md, section 5. */
+/* 디자인 토큰: docs/ux/main-window.md 6절에 docs/ux/url-intake.md 4절,
+   docs/ux/settings.md 5절, docs/ux/clearance.md 5절의 추가분을 더했다. */
 :root {
   color-scheme: light dark;
 
@@ -28,11 +28,15 @@
   --status-queued-text: #374151;
   --status-active-bg: #e8f2fc;
   --status-active-text: #004b91;
+  --active-hover-bg: #d6e8fa;
   --status-done-bg: #e6f4ea;
   --status-done-text: #136535;
+  --status-done-border: #1b7a43;
+  --done-hover-bg: #d2ecda;
   --status-warn-bg: #fef4e2;
   --status-warn-text: #8a4b00;
   --status-warn-border: #b56200;
+  --warn-hover-bg: #fde9c4;
   --status-failed-bg: #fdecec;
   --status-failed-text: #b42318;
   --status-failed-border: #d92d20;
@@ -70,11 +74,15 @@
     --status-queued-text: #d1d5db;
     --status-active-bg: #1a2b42;
     --status-active-text: #93c5fd;
+    --active-hover-bg: #223856;
     --status-done-bg: #163024;
     --status-done-text: #6ee7a8;
+    --status-done-border: #34d399;
+    --done-hover-bg: #1d3f2f;
     --status-warn-bg: #382914;
     --status-warn-text: #fcd34d;
     --status-warn-border: #f59e0b;
+    --warn-hover-bg: #473419;
     --status-failed-bg: #3b1b1e;
     --status-failed-text: #fca5a5;
     --status-failed-border: #f87171;
@@ -112,11 +120,15 @@
   --color-queued-text: var(--status-queued-text);
   --color-active: var(--status-active-bg);
   --color-active-text: var(--status-active-text);
+  --color-active-hover: var(--active-hover-bg);
   --color-done: var(--status-done-bg);
   --color-done-text: var(--status-done-text);
+  --color-done-border: var(--status-done-border);
+  --color-done-hover: var(--done-hover-bg);
   --color-warn: var(--status-warn-bg);
   --color-warn-text: var(--status-warn-text);
   --color-warn-border: var(--status-warn-border);
+  --color-warn-hover: var(--warn-hover-bg);
   --color-failed: var(--status-failed-bg);
   --color-failed-text: var(--status-failed-text);
   --color-failed-border: var(--status-failed-border);
@@ -320,7 +332,8 @@
   .settings-backdrop {
     background: color-mix(in srgb, Canvas 75%, transparent);
   }
-  .settings-dialog {
+  .settings-dialog,
+  .clearance-popover {
     border: 2px solid CanvasText;
   }
   .discard-prompt {

@@ -5,7 +5,7 @@ use crate::support::{
     submit_one_article, viewer_html_with_payload, wait_for_terminal, EngineHarness, RawBodyServer,
     TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef};
+use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef, Url};
 use serde_json::json;
 
 #[tokio::test]
@@ -358,6 +358,8 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
             "slide" => slide_path.clone(),
             other => unreachable!("unexpected target {other}"),
         };
+        let challenged_url =
+            Url::parse(&harness.site.url(&challenged_path)).expect("valid challenged URL");
         harness.site.challenge_path_next(&challenged_path, 1);
 
         let submitted = submit_one_article(
@@ -377,6 +379,11 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
             harness.clearance.calls(),
             1,
             "{target}: clearance should be requested once"
+        );
+        assert_eq!(
+            harness.clearance.received_urls(),
+            vec![challenged_url],
+            "{target}: the provider must receive exactly the challenged URL"
         );
         let challenged_requests = harness
             .site
@@ -422,6 +429,7 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
         harness.site.publish(&article);
         let article_path = format!("/articles/{article_id}");
         harness.site.challenge_path_next(&article_path, 1);
+        let article_url = Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
 
         let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
@@ -445,6 +453,7 @@ async fn reports_clearance_refusal_without_retrying_or_downloading() {
             error.message
         );
         assert_eq!(harness.clearance.calls(), 1);
+        assert_eq!(harness.clearance.received_urls(), vec![article_url]);
         assert_eq!(
             harness.site.request_paths(),
             vec![article_path],
@@ -807,6 +816,7 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
     harness.site.challenge_path_next(&slide_path, 2);
+    let slide_url = Url::parse(&harness.site.url(&slide_path)).expect("valid Slide URL");
 
     let submitted = submit_one_article(
         &harness.engine,
@@ -826,6 +836,11 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
         harness.clearance.calls(),
         1,
         "retry once, then stop; no looping"
+    );
+    assert_eq!(
+        harness.clearance.received_urls(),
+        vec![slide_url],
+        "the provider must receive the challenged Slide URL"
     );
     assert_eq!(
         harness
@@ -1316,6 +1331,11 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
         "a trimmed, differently-cased challenge value must be recognized"
     );
     assert_eq!(
+        harness.clearance.received_urls(),
+        vec![Url::parse(&harness.site.url(&path)).expect("valid article URL")],
+        "the provider must receive the challenged article URL"
+    );
+    assert_eq!(
         harness
             .site
             .request_paths()
@@ -1358,6 +1378,8 @@ async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
         harness
             .site
             .serve_html(&target_path, article.article_html());
+        let challenged_url =
+            Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
 
         let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
         let job = tokio::time::timeout(
@@ -1376,6 +1398,11 @@ async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
             harness.clearance.calls(),
             1,
             "the provider must be called once"
+        );
+        assert_eq!(
+            harness.clearance.received_urls(),
+            vec![challenged_url],
+            "the provider must receive the URL whose response carried the challenge"
         );
         assert_eq!(
             harness.site.request_paths(),

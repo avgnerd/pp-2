@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use hentaipaw_engine::{
     DownloaderEngine, EngineError, EngineSnapshot, ErrorCode, Settings, SubmissionResult,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
+use crate::clearance::ClearanceCoordinator;
+use crate::clearance_state::ClearanceStatus;
 use crate::instance_lock::InstanceLock;
 
 pub struct AppState {
@@ -91,6 +95,25 @@ pub async fn pick_download_root(app: AppHandle) -> Result<Option<String>, Engine
             let _ = sender.send(selected_folder(folder));
         });
     finish_picker(receiver.await)
+}
+
+/// 현재 Clearance 상태를 돌려준다. 쿠키나 세션 내용은 포함하지 않는다.
+#[tauri::command]
+pub fn get_clearance_status(clearance: State<'_, Arc<ClearanceCoordinator>>) -> ClearanceStatus {
+    clearance.status()
+}
+
+/// 인증 창을 열거나 이미 열려 있으면 앞으로 가져온다.
+///
+/// async 명령이라 동기 명령 스레드(UI 스레드)를 막지 않는다. 데이터 폴더 문제는
+/// `io_error`(경로 포함), 창 생성 실패는 `clearance_unavailable`, 그 밖은
+/// `internal_error`로 거부하며, 거부할 때 상태는 바뀌지 않는다.
+#[tauri::command]
+pub async fn open_clearance_window(
+    clearance: State<'_, Arc<ClearanceCoordinator>>,
+) -> Result<(), EngineError> {
+    let clearance = Arc::clone(clearance.inner());
+    clearance.open_window().await
 }
 
 #[cfg(test)]

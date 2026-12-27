@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef } from 'react'
+import type { Failure } from './failure'
 import { text } from './text'
 
 /** The path an error is about. */
@@ -15,5 +17,46 @@ export function TechnicalDetail({ children }: { children: string }) {
     <p lang="en" className="font-mono text-tech wrap-anywhere text-muted">
       {children}
     </p>
+  )
+}
+
+/** 무엇이 잘못되었는지. `id`는 한국어 문구에 붙는다. */
+export function FailureCallout({
+  id,
+  failure: { message, path, technicalDetail },
+  alertId,
+}: {
+  id: string
+  failure: Failure
+  /**
+   * 있으면 나타날 때 바로 읽고 보이는 곳으로 스크롤한다. 값이 바뀌면 같은
+   * 문구라도 다시 읽는다.
+   */
+  alertId?: number
+}) {
+  const callout = useRef<HTMLDivElement>(null)
+
+  // 안에 초점을 받을 것이 없어 키보드로는 여기까지 스크롤할 수 없다.
+  useLayoutEffect(() => {
+    if (alertId !== undefined) callout.current?.scrollIntoView({ block: 'nearest' })
+  }, [alertId])
+
+  return (
+    <div
+      ref={callout}
+      className="callout space-y-0.5 rounded-sm py-2 pr-2.5 text-meta text-secondary"
+    >
+      {/* 한국어 문구만 읽고 영문 상세는 읽지 않는다. */}
+      <p
+        key={alertId}
+        id={id}
+        role={alertId === undefined ? undefined : 'alert'}
+        className="font-medium text-failed-text"
+      >
+        {message}
+      </p>
+      {path && <ProblemPath path={path} />}
+      {technicalDetail && <TechnicalDetail>{technicalDetail}</TechnicalDetail>}
+    </div>
   )
 }

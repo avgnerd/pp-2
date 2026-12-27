@@ -1,7 +1,9 @@
+use std::fmt;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Url;
 
 /// Invalid [`crate::EngineConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -9,11 +11,15 @@ use thiserror::Error;
 pub struct ConfigError(pub String);
 
 /// Typed failures produced by a [`crate::SiteTransport`] implementation.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Clone, PartialEq, Eq, Error)]
 pub enum TransportError {
-    /// The site answered with `cf-mitigated: challenge`.
+    /// 사이트가 `cf-mitigated: challenge`로 응답했다.
+    ///
+    /// 챌린지를 받은 요청 또는 리다이렉트 홉의 URL을 싣는다. 호출자는 이 URL로
+    /// 설정된 사이트 출처의 챌린지와 다른 출처(예: 이미지 서버)에서 온 챌린지를
+    /// 구분할 수 있다. 이 URL은 [`fmt::Debug`]에 나오지 않는다.
     #[error("the site requires a Clearance Session (challenge response)")]
-    ChallengeRequired,
+    ChallengeRequired(Url),
     /// The site answered HTTP 403 without a challenge header.
     #[error("the site denied access (HTTP 403)")]
     AccessDenied,
@@ -35,6 +41,21 @@ pub enum TransportError {
     /// The request could not be completed (connection, timeout, body read).
     #[error("request failed: {0}")]
     RequestFailed(String),
+}
+
+impl fmt::Debug for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChallengeRequired(_) => f.write_str("ChallengeRequired(<URL redacted>)"),
+            Self::AccessDenied => f.write_str("AccessDenied"),
+            Self::ConnectionResetExhausted => f.write_str("ConnectionResetExhausted"),
+            Self::RateLimited { retry_after } => write!(f, "RateLimited({retry_after:?})"),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::UnexpectedContent(detail) => write!(f, "UnexpectedContent({detail:?})"),
+            Self::HttpError { status } => write!(f, "HttpError {{ status: {status} }}"),
+            Self::RequestFailed(detail) => write!(f, "RequestFailed({detail:?})"),
+        }
+    }
 }
 
 /// The HTTP adapter could not be constructed.
@@ -156,6 +177,72 @@ impl EngineError {
     }
 }
 
+impl TransportError {
+    /// 전송 실패를 화면에 보여 줄 구조화 [`EngineError`]로 바꾼다.
+    ///
+    /// `subject`는 "Article page", "viewer document", "Slide 1 (url)",
+    /// "clearance verification"처럼 요청 대상을 가리키는 관사 없는 명사구다.
+    /// 메시지는 영어이며 쿠키 이름·값·세션 정보는 넣지 않는다. 오류 코드, HTTP
+    /// `status`, `retry_after_seconds` 매핑과 고정 문구는 모두 여기서만 정한다.
+    /// 특정 **Slide**에 대한 오류라면 호출자가 `EngineError::slide_index`를 따로
+    /// 채운다.
+    pub fn into_engine_error(self, subject: &str) -> EngineError {
+        match self {
+            TransportError::ChallengeRequired(_) => EngineError::new(
+                ErrorCode::ChallengeRequired,
+                format!(
+                    "The site requires a Clearance Session for the {subject} (challenge response)."
+                ),
+            ),
+            TransportError::AccessDenied => EngineError::new(
+                ErrorCode::AccessDenied,
+                format!("The site denied access to the {subject} (HTTP 403)."),
+            )
+            .with_status(403),
+            TransportError::ConnectionResetExhausted => EngineError::new(
+                ErrorCode::ConnectionResetExhausted,
+                format!(
+                    "The connection was reset repeatedly while fetching the {subject}. Check your network or proxy and try again."
+                ),
+            ),
+            TransportError::RateLimited { retry_after } => {
+                let message = match retry_after {
+                    Some(delay) => format!(
+                        "The site rate-limited the request for the {subject} (HTTP 429; retry after {}s).",
+                        delay.as_secs()
+                    ),
+                    None => format!(
+                        "The site rate-limited the request for the {subject} (HTTP 429)."
+                    ),
+                };
+                let error = EngineError::new(ErrorCode::RateLimited, message).with_status(429);
+                match retry_after {
+                    Some(delay) => error.with_retry_after_seconds(delay.as_secs()),
+                    None => error,
+                }
+            }
+            TransportError::NotFound => EngineError::new(
+                ErrorCode::NotFound,
+                format!("The {subject} was not found (HTTP 404)."),
+            )
+            .with_status(404),
+            TransportError::UnexpectedContent(detail) => EngineError::new(
+                ErrorCode::UnexpectedContent,
+                format!("Unexpected content for the {subject}: {detail}"),
+            ),
+            TransportError::HttpError { status } => EngineError::new(
+                ErrorCode::HttpError,
+                format!("The site returned HTTP {status} for the {subject}."),
+            )
+            .with_status(status),
+            TransportError::RequestFailed(detail) => EngineError::new(
+                ErrorCode::NetworkError,
+                format!("Could not fetch the {subject}: {detail}"),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]
 pub(crate) struct SiteLayoutError {
@@ -176,5 +263,190 @@ impl SiteLayoutError {
             message: message.into(),
             slide_index: Some(slide_index),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUBJECT: &str = "clearance verification";
+
+    #[test]
+    fn transport_errors_map_to_stable_codes_status_and_retry_hints() {
+        let challenge = TransportError::ChallengeRequired(
+            Url::parse("https://hentaipaw.com/articles/1").expect("valid challenged URL"),
+        )
+        .into_engine_error(SUBJECT);
+        assert_eq!(challenge.code, ErrorCode::ChallengeRequired);
+        assert_eq!(challenge.status, None);
+        assert_eq!(challenge.retry_after_seconds, None);
+
+        let denied = TransportError::AccessDenied.into_engine_error(SUBJECT);
+        assert_eq!(denied.code, ErrorCode::AccessDenied);
+        assert_eq!(denied.status, Some(403));
+        assert_eq!(denied.retry_after_seconds, None);
+
+        let exhausted = TransportError::ConnectionResetExhausted.into_engine_error(SUBJECT);
+        assert_eq!(exhausted.code, ErrorCode::ConnectionResetExhausted);
+        assert_eq!(exhausted.status, None);
+
+        let limited = TransportError::RateLimited {
+            retry_after: Some(Duration::from_secs(7)),
+        }
+        .into_engine_error(SUBJECT);
+        assert_eq!(limited.code, ErrorCode::RateLimited);
+        assert_eq!(limited.status, Some(429));
+        assert_eq!(limited.retry_after_seconds, Some(7));
+        assert!(
+            limited.message.contains("retry after 7s"),
+            "{}",
+            limited.message
+        );
+
+        let limited_without_hint =
+            TransportError::RateLimited { retry_after: None }.into_engine_error(SUBJECT);
+        assert_eq!(limited_without_hint.code, ErrorCode::RateLimited);
+        assert_eq!(limited_without_hint.status, Some(429));
+        assert_eq!(limited_without_hint.retry_after_seconds, None);
+
+        let not_found = TransportError::NotFound.into_engine_error(SUBJECT);
+        assert_eq!(not_found.code, ErrorCode::NotFound);
+        assert_eq!(not_found.status, Some(404));
+
+        let unexpected =
+            TransportError::UnexpectedContent("not HTML".to_string()).into_engine_error(SUBJECT);
+        assert_eq!(unexpected.code, ErrorCode::UnexpectedContent);
+        assert_eq!(unexpected.status, None);
+
+        let http = TransportError::HttpError { status: 503 }.into_engine_error(SUBJECT);
+        assert_eq!(http.code, ErrorCode::HttpError);
+        assert_eq!(http.status, Some(503));
+
+        let network =
+            TransportError::RequestFailed("timed out".to_string()).into_engine_error(SUBJECT);
+        assert_eq!(network.code, ErrorCode::NetworkError);
+        assert_eq!(network.status, None);
+
+        for error in [
+            challenge,
+            denied,
+            exhausted,
+            limited,
+            limited_without_hint,
+            not_found,
+            unexpected,
+            http,
+            network,
+        ] {
+            assert_eq!(error.path, None);
+            assert_eq!(error.slide_index, None);
+            assert!(!error.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn transport_error_messages_use_the_subject_and_never_leak_cookie_material() {
+        let secret = "SECRET_COOKIE_VALUE_123";
+        let challenged_url = Url::parse(&format!(
+            "https://hentaipaw.com/articles/1?cf_clearance={secret}"
+        ))
+        .expect("valid challenged URL");
+        let errors = [
+            TransportError::ChallengeRequired(challenged_url),
+            TransportError::AccessDenied,
+            TransportError::ConnectionResetExhausted,
+            TransportError::RateLimited {
+                retry_after: Some(Duration::from_secs(7)),
+            },
+            TransportError::RateLimited { retry_after: None },
+            TransportError::NotFound,
+            TransportError::UnexpectedContent("the body was not HTML".to_string()),
+            TransportError::HttpError { status: 502 },
+            TransportError::RequestFailed("the connection closed".to_string()),
+        ];
+        for error in errors {
+            let engine = error.into_engine_error("viewer document");
+            let rendered = format!("{engine} {engine:?}");
+            for forbidden in ["cf_clearance", "__cf_bm", secret, "cookie", "Cookie"] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "message leaked cookie material {forbidden:?}: {rendered}"
+                );
+            }
+            assert!(engine.message.is_ascii(), "{}", engine.message);
+        }
+
+        assert_eq!(
+            TransportError::ChallengeRequired(
+                Url::parse("https://hentaipaw.com/articles/1").expect("valid URL")
+            )
+            .into_engine_error(SUBJECT)
+            .message,
+            "The site requires a Clearance Session for the clearance verification (challenge response)."
+        );
+        assert_eq!(
+            TransportError::NotFound
+                .into_engine_error("Article page")
+                .message,
+            "The Article page was not found (HTTP 404)."
+        );
+        assert_eq!(
+            TransportError::UnexpectedContent("not HTML".to_string())
+                .into_engine_error("Article page")
+                .message,
+            "Unexpected content for the Article page: not HTML"
+        );
+        assert_eq!(
+            TransportError::RequestFailed("timed out".to_string())
+                .into_engine_error("Article page")
+                .message,
+            "Could not fetch the Article page: timed out"
+        );
+        assert_eq!(
+            TransportError::AccessDenied
+                .into_engine_error(SUBJECT)
+                .message,
+            "The site denied access to the clearance verification (HTTP 403)."
+        );
+        assert_eq!(
+            TransportError::ConnectionResetExhausted
+                .into_engine_error(SUBJECT)
+                .message,
+            "The connection was reset repeatedly while fetching the clearance verification. Check your network or proxy and try again."
+        );
+        assert_eq!(
+            TransportError::RateLimited {
+                retry_after: Some(Duration::from_secs(7)),
+            }
+            .into_engine_error(SUBJECT)
+            .message,
+            "The site rate-limited the request for the clearance verification (HTTP 429; retry after 7s)."
+        );
+        assert_eq!(
+            TransportError::RateLimited { retry_after: None }
+                .into_engine_error(SUBJECT)
+                .message,
+            "The site rate-limited the request for the clearance verification (HTTP 429)."
+        );
+        assert_eq!(
+            TransportError::HttpError { status: 503 }
+                .into_engine_error(SUBJECT)
+                .message,
+            "The site returned HTTP 503 for the clearance verification."
+        );
+    }
+
+    #[test]
+    fn challenge_error_debug_hides_its_url() {
+        let challenged =
+            Url::parse("https://hentaipaw.com/articles/1?cf_clearance=SECRET_DEBUG_COOKIE")
+                .expect("valid challenged URL");
+        let error = TransportError::ChallengeRequired(challenged.clone());
+        assert_eq!(error, TransportError::ChallengeRequired(challenged));
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains("cf_clearance"), "{rendered}");
+        assert!(!rendered.contains("SECRET_DEBUG_COOKIE"), "{rendered}");
+        assert!(!rendered.contains("https://"), "{rendered}");
     }
 }

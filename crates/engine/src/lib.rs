@@ -15,6 +15,7 @@ mod error;
 mod intake;
 mod language;
 mod model;
+mod session;
 mod settings;
 mod storage;
 mod text;
@@ -30,10 +31,12 @@ pub use model::{
     DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, Settings, SubmissionResult,
     TagRef,
 };
+pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,
 };
 pub use transport::{
-    is_loopback_host, ReqwestSiteTransport, ResourceKind, SiteRequest, SiteResponse, SiteTransport,
+    is_loopback_host, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest, SiteResponse,
+    SiteTransport, VerifiedSession,
 };
 pub use url::Url;

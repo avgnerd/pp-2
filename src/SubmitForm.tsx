@@ -7,7 +7,7 @@ import {
   useRef,
 } from 'react'
 import { primaryButton } from './buttons'
-import { isComposing } from './keyboard'
+import { isComposing, isJumpToInput } from './keyboard'
 import type { Summary } from './submission'
 import { text } from './text'
 import type { Feedback, Intake } from './useIntake'
@@ -33,8 +33,7 @@ export function SubmitForm({
   useEffect(() => {
     if (disabled || covered) return
     function jumpToInput(event: globalThis.KeyboardEvent) {
-      if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return
-      if (event.key.toLowerCase() !== 'l') return
+      if (!isJumpToInput(event)) return
       event.preventDefault()
       input.current?.focus()
       input.current?.select()
