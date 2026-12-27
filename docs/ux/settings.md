@@ -224,7 +224,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
 | 키 | 위치 | 동작 |
 | --- | --- | --- |
 | `Space` | `#settings-metadata-sidecars-input` | 체크 상태를 전환한다(네이티브 체크 상자 동작). `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`나 일반 저장 오류를 해제한다. |
-| `Enter` | `#settings-metadata-sidecars-input` | 아무 동작도 하지 않는다(네이티브 체크 상자 표준. 체크 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
+| `Enter` | `#settings-metadata-sidecars-input` | 아무 동작도 하지 않는다(브라우저 기본 동작인 폼 제출을 막아, 체크 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
 | `Enter` | `#settings-download-root-input` | `canSave`가 참(`메타데이터 파일 저장`만 바꾼 경우 포함)이고 IME 조합 중이 아니면 제출·저장한다. 그 외에는 무시한다. |
 | `Escape` | 대화상자 안 어디서나(`#settings-metadata-sidecars-input` 포함) | `saving`, `picking`, IME 조합 중에는 무시. `confirmingDiscard`이면 확인을 취소하고 `#settings-download-root-input`에 초점. `isDirty`가 참이면 `confirmingDiscard`로 들어가 `계속 편집`에 초점. 그 외에는 닫고 `설정`에 초점. |
 | `Tab` / `Shift+Tab` | 대화상자 안 어디서나 | 대화상자 안 활성 컨트롤 사이를 순환한다(초점 가두기). |
