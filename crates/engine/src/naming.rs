@@ -370,12 +370,12 @@ fn archive_part_path(folder: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// 가장 짧은 가능한 작업 id(`job-1`)의 staging `.part` 경로다. 무작위 이름은
-/// 32자리 16진수, 파일 이름은 가장 긴 **Slide** 파일 이름이다. 이보다 긴 작업
-/// id는 항상 이 경로 이상을 쓰므로, 이 경로조차 예산을 넘으면 어떤 작업도
-/// 저장할 수 없는 조합이다.
+/// 가장 불리한 조건의 staging `.part` 경로다. 작업 id는 SQLite rowid의 최댓값,
+/// 무작위 이름은 32자리 16진수, 파일 이름은 가장 긴 **Slide** 파일 이름이다.
+/// 이보다 긴 작업 id나 파일 이름은 존재할 수 없으므로, 이 경로조차 예산을
+/// 넘으면 어떤 작업도 저장할 수 없는 조합이다.
 fn staging_budget_path(download_root: &Path) -> PathBuf {
-    let job_id = format!("{JOB_ID_PREFIX}1");
+    let job_id = format!("{JOB_ID_PREFIX}{}", i64::MAX);
     let random = "0".repeat(STAGING_RANDOM_HEX_DIGITS);
     let staging = download_root
         .join(STAGING_PARENT_NAME)
