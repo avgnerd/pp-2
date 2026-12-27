@@ -1432,6 +1432,7 @@ async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history(
         .engine()
         .update_settings(hentaipaw_engine::Settings {
             download_root: newer_root.clone(),
+            metadata_sidecars: true,
         })
         .await
         .expect("save the newer download root");

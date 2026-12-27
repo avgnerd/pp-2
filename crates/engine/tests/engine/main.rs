@@ -21,6 +21,7 @@ mod responsiveness;
 mod runtime_handoff;
 mod serialization_contract;
 mod settings;
+mod sidecars;
 mod staging;
 mod submission_queue;
 mod url_intake;

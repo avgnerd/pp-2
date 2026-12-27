@@ -244,9 +244,9 @@ impl Drop for ActiveDbOpGuard {
 struct State {
     revision: u64,
     jobs: Vec<DownloadJob>,
-    /// Download root captured when each job was created. This is deliberately
-    /// not part of `DownloadJob`'s UI contract.
-    job_roots: HashMap<String, PathBuf>,
+    /// 작업을 추가할 때 캡처한 Settings. `DownloadJob`의 UI 계약에는 넣지 않고
+    /// 여기서만 추적한다.
+    job_settings: HashMap<String, Settings>,
     settings: Settings,
 }
 
@@ -255,7 +255,7 @@ struct SubmissionPlan {
     duplicates: Vec<DuplicateArticle>,
     new_specs: Vec<storage::NewJobSpec>,
     claimed_existing: Vec<DownloadJob>,
-    download_root: PathBuf,
+    settings: Settings,
 }
 
 impl DownloaderEngine {
@@ -301,7 +301,7 @@ impl DownloaderEngine {
         let load_path = database_path.clone();
         let StartupState {
             jobs: loaded_jobs,
-            job_roots,
+            job_settings,
             settings,
         } = {
             let database = Arc::clone(&database);
@@ -327,7 +327,7 @@ impl DownloaderEngine {
             state: Mutex::new(State {
                 revision: 0,
                 jobs: loaded_jobs,
-                job_roots,
+                job_settings,
                 settings,
             }),
             snapshot_tx,
@@ -633,14 +633,14 @@ impl Inner {
                 duplicates,
                 new_specs,
                 claimed_existing,
-                download_root: state.settings.download_root.clone(),
+                settings: state.settings.clone(),
             }
         };
 
         let created = storage::persist_submission_jobs(
             &mut connection,
             self.db.path(),
-            &plan.download_root,
+            &plan.settings,
             &plan.claimed_existing,
             &plan.new_specs,
         )?;
@@ -662,8 +662,8 @@ impl Inner {
             }
             for job in &created {
                 state
-                    .job_roots
-                    .insert(job.id.clone(), plan.download_root.clone());
+                    .job_settings
+                    .insert(job.id.clone(), plan.settings.clone());
             }
             state.jobs.extend(created.iter().cloned());
             self.publish_snapshot_locked(&mut state)
@@ -998,7 +998,7 @@ impl Inner {
     fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
         crate::settings::validate_download_root(&settings.download_root)?;
         let connection = self.db.lock();
-        storage::save_download_root(&connection, self.db.path(), &settings.download_root)?;
+        storage::save_settings(&connection, self.db.path(), &settings)?;
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         state.settings = settings.clone();
         Ok(settings)
@@ -1079,11 +1079,11 @@ impl Inner {
             .cloned()
     }
 
-    fn job_download_root(&self, job_id: &str) -> Option<PathBuf> {
+    fn job_settings(&self, job_id: &str) -> Option<Settings> {
         self.state
             .lock()
             .expect("engine state mutex poisoned")
-            .job_roots
+            .job_settings
             .get(job_id)
             .cloned()
     }
@@ -1146,7 +1146,7 @@ impl Inner {
 
 struct StartupState {
     jobs: Vec<DownloadJob>,
-    job_roots: HashMap<String, PathBuf>,
+    job_settings: HashMap<String, Settings>,
     settings: Settings,
 }
 
@@ -1156,20 +1156,24 @@ fn load_startup_state(
     fallback_download_root: PathBuf,
 ) -> Result<StartupState, EngineError> {
     let mut connection = database.lock();
-    let saved_download_root = storage::load_download_root(&connection, database_path)?;
+    let settings = storage::load_settings(&connection, database_path)?.unwrap_or(Settings {
+        download_root: fallback_download_root,
+        metadata_sidecars: true,
+    });
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
-    let settings = Settings {
-        download_root: saved_download_root.unwrap_or(fallback_download_root),
-    };
     let mut jobs = Vec::with_capacity(loaded.len());
-    let mut job_roots = HashMap::with_capacity(loaded.len());
-    for LoadedJob { job, download_root } in loaded {
-        job_roots.insert(job.id.clone(), download_root);
+    let mut job_settings = HashMap::with_capacity(loaded.len());
+    for LoadedJob {
+        job,
+        settings: captured,
+    } in loaded
+    {
+        job_settings.insert(job.id.clone(), captured);
         jobs.push(job);
     }
     Ok(StartupState {
         jobs,
-        job_roots,
+        job_settings,
         settings,
     })
 }
@@ -1282,12 +1286,13 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
         ));
     };
     let article_id = current.article_id;
-    let download_root = inner.job_download_root(job_id).ok_or_else(|| {
+    let captured = inner.job_settings(job_id).ok_or_else(|| {
         EngineError::new(
             ErrorCode::InternalError,
             format!("Download Job {job_id} has no captured download root."),
         )
     })?;
+    let download_root = captured.download_root.clone();
     let record = {
         let job_id = job_id.to_string();
         let root = download_root.clone();
@@ -1313,7 +1318,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
         }
         storage::StoredRecord::Invalid(error) => return Err(error),
     };
-    let (staging_folder, mut slides, mut verified, mut recorded_final) = match prepared {
+    let (staging_folder, mut slides, verified, mut recorded_final) = match prepared {
         PreparedDownload::AlreadyPublished {
             output_folder,
             staging_folder,
@@ -1374,7 +1379,6 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
         // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
         slides[position].byte_count = Some(written.byte_count);
         slides[position].crc32 = Some(written.crc32);
-        verified.insert(index);
         // 이 DB 기록이 커밋된 **Slide**만 진행률에 센다.
         inner.update_progress(job_id, verified_count);
     }
@@ -1389,6 +1393,35 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<CompletedDownlo
     };
     if let Some(mismatch) = mismatch {
         return Err(report_slide_mismatch(inner, job_id, &staging_folder, mismatch).await);
+    }
+
+    // 모든 Slide 검증을 마쳤다. 최종 경로를 기록하기 전에 staging에 Metadata
+    // Sidecar를 새로 쓴다. 설정은 작업을 추가할 때 캡처한 값이다.
+    if captured.metadata_sidecars {
+        let Some(job) = inner.job(job_id) else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {job_id} disappeared before its Metadata Sidecars were written."
+                ),
+            ));
+        };
+        let Some(metadata) = job.metadata else {
+            return Err(EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Download Job {job_id} has no stored Article metadata for its Metadata Sidecars."
+                ),
+            ));
+        };
+        let source_url = job.source_url;
+        let slide_count = u32::try_from(slides.len()).unwrap_or(u32::MAX);
+        let staging_for_sidecars = staging_folder.clone();
+        inner
+            .run_file_op(move || {
+                staging_for_sidecars.write_metadata_sidecars(&metadata, &source_url, slide_count)
+            })
+            .await?;
     }
 
     // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼으면

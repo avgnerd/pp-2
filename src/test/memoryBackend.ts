@@ -37,7 +37,7 @@ export class MemoryBackend implements BackendAdapter {
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
   /** What is saved. Assign it to start from other settings. */
-  settings: Settings = { downloadRoot: 'C:\\Downloads\\HentaiPaw' }
+  settings: Settings = { downloadRoot: 'C:\\Downloads\\HentaiPaw', metadataSidecars: true }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null
   /** 인증 창을 열거나 앞으로 가져온 횟수. 거부된 호출은 세지 않는다. */
@@ -105,7 +105,7 @@ export class MemoryBackend implements BackendAdapter {
    * Only refuses paths that are not absolute. Whether a folder can be used is
    * up to the disk; let `failNext` say so.
    */
-  async updateSettings({ downloadRoot }: Settings): Promise<Settings> {
+  async updateSettings({ downloadRoot, metadataSidecars }: Settings): Promise<Settings> {
     return this.#answer('updateSettings', () => {
       if (!/^([a-z]:[\\/]|\\\\[^\\])/i.test(downloadRoot)) {
         throw {
@@ -114,7 +114,7 @@ export class MemoryBackend implements BackendAdapter {
           path: downloadRoot,
         } satisfies EngineError
       }
-      this.settings = { downloadRoot }
+      this.settings = { downloadRoot, metadataSidecars }
       return { ...this.settings }
     })
   }

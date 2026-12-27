@@ -266,7 +266,7 @@ async fn a_later_completion_replaces_the_articles_history_record() {
     );
     assert_eq!(
         list_dir_sorted(&first_record.output_folder),
-        vec!["001.webp"],
+        vec!["001.webp", "ComicInfo.xml", "info.json"],
         "먼저 완료된 결과물은 그대로 남아야 한다"
     );
     assert_eq!(
@@ -353,7 +353,7 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
     let folder = harness.default_download_root.join(article_id.to_string());
     assert_eq!(
         list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp"],
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "공개된 Slide 파일은 디스크에 남아 있어야 한다"
     );
     let staging = staging_folder(&harness.database_path(), &submitted.id);

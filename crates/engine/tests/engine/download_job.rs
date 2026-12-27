@@ -119,7 +119,13 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     assert_eq!(folder, harness.download_root().join("9000001"));
     assert_eq!(
         list_dir_sorted(&folder),
-        vec!["001.webp", "002.jpg", "003.png"]
+        vec![
+            "001.webp",
+            "002.jpg",
+            "003.png",
+            "ComicInfo.xml",
+            "info.json"
+        ]
     );
     for (name, expected) in [
         ("001.webp", slide_bytes[0]),
@@ -297,7 +303,7 @@ async fn expands_slide_filename_padding_for_a_thousand_slides() {
 
     let folder = job.output_folder.expect("output folder");
     let names = list_dir_sorted(&folder);
-    assert_eq!(names.len(), 1000);
+    assert_eq!(names.len(), 1002, "1000 Slides and two Metadata Sidecars");
     assert_eq!(names[0], "0001.webp");
     assert_eq!(names[1], "0002.webp");
     assert_eq!(names[998], "0999.webp");
@@ -335,7 +341,7 @@ async fn keeps_three_digit_padding_below_one_thousand_slides() {
 
     let folder = job.output_folder.expect("output folder");
     let names = list_dir_sorted(&folder);
-    assert_eq!(names.len(), 999);
+    assert_eq!(names.len(), 1001, "999 Slides and two Metadata Sidecars");
     assert_eq!(names[0], "001.webp");
     assert_eq!(names[998], "999.webp");
     harness.engine.shutdown().await;
@@ -1036,9 +1042,11 @@ async fn accepts_slides_with_webp_jpeg_png_gif_or_avif_signatures() {
     assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     assert_eq!(job.progress.completed, 5);
     let folder = job.output_folder.expect("output folder");
-    let names = ["001.webp", "002.jpg", "003.png", "004.gif", "005.avif"];
-    assert_eq!(list_dir_sorted(&folder), names);
-    for ((_, expected), name) in formats.iter().zip(names) {
+    let slide_names = ["001.webp", "002.jpg", "003.png", "004.gif", "005.avif"];
+    let mut expected_listing = slide_names.to_vec();
+    expected_listing.extend(["ComicInfo.xml", "info.json"]);
+    assert_eq!(list_dir_sorted(&folder), expected_listing);
+    for ((_, expected), name) in formats.iter().zip(slide_names) {
         assert_eq!(
             std::fs::read(folder.join(name))
                 .expect("read saved Slide")

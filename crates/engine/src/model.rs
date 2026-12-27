@@ -90,12 +90,14 @@ pub struct EngineSnapshot {
 
 /// Persistent user Settings.
 ///
-/// Serialized as `{ "downloadRoot": "..." }`; later tickets add fields to this
-/// struct and to the single-row `settings` table.
+/// `{ "downloadRoot": "...", "metadataSidecars": true }` JSON으로 직렬화한다.
+/// `metadataSidecars`의 기본값은 `true`이며, 변경한 값은 이후에 추가하는
+/// **Download Job**부터 적용된다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub download_root: PathBuf,
+    pub metadata_sidecars: bool,
 }
 
 /// One persistent **Completed History** record, keyed by Article id.

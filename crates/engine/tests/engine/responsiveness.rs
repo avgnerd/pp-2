@@ -583,7 +583,7 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
     );
     assert_eq!(
         list_dir_sorted(&ending_final),
-        vec!["001.webp", "002.webp"],
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "완료 기록에 실패해도 공개된 최종 폴더는 남는다"
     );
     assert!(

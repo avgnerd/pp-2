@@ -399,7 +399,16 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
         "Slides must be saved under the Article's download folder"
     );
     let names = list_dir_sorted(&folder);
-    assert_eq!(names, vec!["001.webp", "002.jpg", "003.png"]);
+    assert_eq!(
+        names,
+        vec![
+            "001.webp",
+            "002.jpg",
+            "003.png",
+            "ComicInfo.xml",
+            "info.json"
+        ]
+    );
     for ((_, bytes), name) in slide_specs.iter().zip(&names) {
         assert_eq!(
             std::fs::read(folder.join(name))

@@ -108,6 +108,8 @@ export interface SubmissionResult {
 export interface Settings {
   /** The folder that new Download Jobs are saved under. */
   downloadRoot: string
+  /** 새 Download Job이 **Metadata Sidecar**를 저장하는지. */
+  metadataSidecars: boolean
 }
 
 export type ClearanceState =

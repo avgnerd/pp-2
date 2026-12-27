@@ -247,7 +247,7 @@ async fn reopen_and_assert_bad_job_isolated(
     );
     assert_eq!(
         list_dir_sorted(&pair.good_final),
-        vec!["001.webp", "002.webp"]
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
     );
     for name in ["001.webp", "002.webp"] {
         assert_eq!(
@@ -414,7 +414,10 @@ async fn an_unfinished_job_without_a_slide_sequence_resolves_from_scratch() {
     }
     let folder = completed.output_folder.expect("completed output folder");
     assert_eq!(folder, final_folder(&harness, article_id));
-    assert_eq!(list_dir_sorted(&folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     harness.close().await;
 }
 
@@ -490,7 +493,10 @@ async fn a_schema_one_unfinished_job_starts_from_scratch_and_clears_its_output_f
         std::fs::read(old_folder.join("keep.txt")).expect("read legacy unrelated file"),
         b"legacy unrelated file"
     );
-    assert_eq!(list_dir_sorted(&next), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&next),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert_eq!(request_count(&harness.site, &article_path), 1);
     assert_eq!(
         request_count(
@@ -565,7 +571,13 @@ async fn resumes_from_the_recorded_sequence_and_keeps_verified_slides() {
     let folder = completed.output_folder.expect("output folder");
     assert_eq!(
         list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp", "003.webp"]
+        vec![
+            "001.webp",
+            "002.webp",
+            "003.webp",
+            "ComicInfo.xml",
+            "info.json"
+        ]
     );
     for name in ["001.webp", "002.webp", "003.webp"] {
         assert_eq!(
@@ -616,7 +628,14 @@ async fn recovery_rechecks_crc32_size_and_deletes_only_owned_files() {
     let folder = completed.output_folder.expect("output folder");
     assert_eq!(
         list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp", "003.webp", "notes.txt"]
+        vec![
+            "001.webp",
+            "002.webp",
+            "003.webp",
+            "ComicInfo.xml",
+            "info.json",
+            "notes.txt"
+        ]
     );
     for name in ["001.webp", "002.webp", "003.webp"] {
         assert_eq!(
@@ -688,7 +707,10 @@ async fn a_recorded_final_path_with_staging_republishes_after_rechoosing_a_name(
     );
     assert_eq!(request_count(&harness.site, &paths[0]), 1);
     assert_eq!(request_count(&harness.site, &paths[1]), 2);
-    assert_eq!(list_dir_sorted(&next), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&next),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert!(!staging.exists());
     harness.close().await;
 }
@@ -708,7 +730,10 @@ async fn a_matching_final_folder_without_staging_completes_without_network_reque
     }
     let requests_before = harness.site.request_paths().len();
     let folder = final_folder(&harness, article_id);
-    assert_eq!(list_dir_sorted(&folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     let recorded_staging = staging_folder(&harness.database_path(), "job-1");
     assert!(recorded_staging.starts_with(harness.default_download_root.join(".hentaipaw-staging")));
     assert!(
@@ -824,7 +849,10 @@ async fn a_temporarily_unreadable_final_slide_fails_with_io_error_and_keeps_reco
             total: Some(2),
         }
     );
-    assert_eq!(list_dir_sorted(&folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert_eq!(
         std::fs::read(folder.join("001.webp")).expect("read final Slide 1"),
         VALID_WEBP
@@ -901,7 +929,13 @@ async fn missing_staging_clears_verification_and_redownloads_into_a_new_staging(
     let folder = completed.output_folder.expect("output folder");
     assert_eq!(
         list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp", "003.webp"]
+        vec![
+            "001.webp",
+            "002.webp",
+            "003.webp",
+            "ComicInfo.xml",
+            "info.json"
+        ]
     );
     assert_eq!(
         std::fs::read(harness.default_download_root.join("keep.txt"))
@@ -955,7 +989,13 @@ async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_und
     assert_eq!(completed.output_folder.as_deref(), Some(next.as_path()));
     assert_eq!(
         list_dir_sorted(&old_folder),
-        vec!["001.webp", "002.webp", "keep.txt"],
+        vec![
+            "001.webp",
+            "002.webp",
+            "ComicInfo.xml",
+            "info.json",
+            "keep.txt"
+        ],
         "최종 경로에 있던 것은 지우거나 고치지 않는다"
     );
     assert_eq!(
@@ -966,7 +1006,10 @@ async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_und
         std::fs::read(old_folder.join("keep.txt")).expect("read old final unrelated file"),
         b"old final unrelated file"
     );
-    assert_eq!(list_dir_sorted(&next), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&next),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     for name in ["001.webp", "002.webp"] {
         assert_eq!(
             std::fs::read(next.join(name)).expect("read republished Slide"),
@@ -1354,7 +1397,10 @@ async fn a_failed_completion_record_keeps_the_staging_parent_until_completion_su
     );
     assert!(list_dir_sorted(&staging_parent).is_empty());
     let folder = final_folder(&harness, article_id);
-    assert_eq!(list_dir_sorted(&folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     harness.close().await;
 
     harness.open().await;
@@ -1423,7 +1469,14 @@ async fn recovery_removes_unverified_staging_files_before_downloading_the_next_s
     let folder = completed.output_folder.expect("output folder");
     assert_eq!(
         list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp", "003.webp", "notes.txt"]
+        vec![
+            "001.webp",
+            "002.webp",
+            "003.webp",
+            "ComicInfo.xml",
+            "info.json",
+            "notes.txt"
+        ]
     );
     harness.close().await;
 }
@@ -1572,7 +1625,7 @@ fn damage_record(
             connection
                 .execute(
                     "UPDATE job_slides SET filename = ?1 WHERE job_id = ?2 AND slide_index = 2",
-                    rusqlite::params![format!("../{DAMAGED_ARTICLE}"), bad_job],
+                    rusqlite::params![format!("../../{DAMAGED_ARTICLE}"), bad_job],
                 )
                 .expect("write a traversal filename");
         }

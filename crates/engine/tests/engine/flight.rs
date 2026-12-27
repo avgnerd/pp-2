@@ -225,6 +225,9 @@ fn read_saved_files(_harness: &EngineHarness, job: &DownloadJob) -> Vec<(String,
     let folder = job.output_folder.as_ref().expect("output folder");
     list_dir_sorted(folder)
         .into_iter()
+        // 이 파일의 시험은 Flight 해석 결과로 저장된 Slide만 확인한다.
+        // Metadata Sidecar는 sidecars.rs 시험이 확인한다.
+        .filter(|name| name != "ComicInfo.xml" && name != "info.json")
         .map(|name| {
             let bytes = std::fs::read(folder.join(&name)).expect("read saved Slide");
             (name, bytes)
@@ -403,7 +406,9 @@ async fn decodes_the_sanitized_real_viewer_fixture_end_to_end() {
                 .as_path()
         )
     );
-    assert_eq!(list_dir_sorted(folder), expected_filenames(7));
+    let mut expected_listing = expected_filenames(7);
+    expected_listing.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
+    assert_eq!(list_dir_sorted(folder), expected_listing);
     for (index, name) in expected_filenames(7).iter().enumerate() {
         assert_eq!(
             std::fs::read(folder.join(name)).expect("read fixture Slide"),

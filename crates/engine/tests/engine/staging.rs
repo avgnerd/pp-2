@@ -108,7 +108,13 @@ async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
     );
     assert_eq!(
         list_dir_sorted(&final_folder),
-        vec!["001.webp", "002.webp", "003.webp"]
+        vec![
+            "001.webp",
+            "002.webp",
+            "003.webp",
+            "ComicInfo.xml",
+            "info.json"
+        ]
     );
     for (name, expected) in [
         ("001.webp", VALID_WEBP),
@@ -295,7 +301,10 @@ async fn brief_sharing_violation_during_publication_succeeds_after_release() {
         completed.output_folder.as_deref(),
         Some(final_folder.as_path())
     );
-    assert_eq!(list_dir_sorted(&final_folder), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&final_folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert!(!staging.exists());
     harness.close().await;
 }
@@ -421,7 +430,7 @@ async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() 
     );
     assert_eq!(
         list_dir_sorted(&staging),
-        vec!["001.webp", "002.webp"],
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "실패한 작업의 staging은 남긴다"
     );
     assert!(
@@ -501,7 +510,10 @@ async fn rechooses_and_records_the_next_name_when_a_target_appears_before_the_mo
         b"appeared after recording",
         "그 사이 생긴 대상은 건드리면 안 된다"
     );
-    assert_eq!(list_dir_sorted(&next_name), vec!["001.webp", "002.webp"]);
+    assert_eq!(
+        list_dir_sorted(&next_name),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
     assert!(!staging.exists());
     harness.close().await;
 }
@@ -614,7 +626,7 @@ async fn leaves_a_non_empty_staging_parent_in_place() {
     let final_folder = completed.output_folder.expect("output folder");
     assert_eq!(
         list_dir_sorted(&final_folder),
-        vec!["001.webp"],
+        vec!["001.webp", "ComicInfo.xml", "info.json"],
         "작업 staging 안의 내용은 최종 폴더로 옮긴다"
     );
     harness.close().await;
@@ -842,7 +854,10 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
     );
     match expected_slide_two {
         None => {
-            assert_eq!(list_dir_sorted(&staging), vec!["001.webp"]);
+            assert_eq!(
+                list_dir_sorted(&staging),
+                vec!["001.webp", "ComicInfo.xml", "info.json"]
+            );
             assert!(
                 error.message.contains("could not read the file"),
                 "사라진 파일은 읽지 못한 불일치여야 한다: {}",
@@ -850,7 +865,10 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
             );
         }
         Some(bytes) => {
-            assert_eq!(list_dir_sorted(&staging), vec!["001.webp", "002.webp"]);
+            assert_eq!(
+                list_dir_sorted(&staging),
+                vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+            );
             assert_eq!(
                 std::fs::read(staging.join("002.webp")).expect("read resized Slide 2"),
                 bytes
@@ -909,9 +927,10 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
     // 바꾸기를 공유 위반(오류 5)으로 막는다. 핸들이 없으므로 폴더는 옮길 수 있다.
     let stale_target = staging.join("001.webp");
     std::fs::write(&stale_target, b"stale unverified target").expect("write stale target");
-    let mut permissions = std::fs::metadata(&stale_target)
+    let original_permissions = std::fs::metadata(&stale_target)
         .expect("inspect stale target")
         .permissions();
+    let mut permissions = original_permissions.clone();
     permissions.set_readonly(true);
     std::fs::set_permissions(&stale_target, permissions).expect("make stale target read-only");
 
@@ -981,22 +1000,8 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
         .join(article_id.to_string())
         .exists());
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-
-        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
-
-        let path: Vec<u16> = moved
-            .join("001.webp")
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `path`는 NUL로 끝나는 UTF-16이며 호출 동안 살아 있다.
-        let changed = unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
-        assert!(changed != 0, "make moved target writable for cleanup");
-    }
+    std::fs::set_permissions(moved.join("001.webp"), original_permissions)
+        .expect("restore the original permissions for cleanup");
     std::fs::remove_dir(&staging).expect("remove junction before cleanup");
     harness.close().await;
 }
@@ -1048,7 +1053,7 @@ async fn shutdown_waits_for_an_in_progress_folder_move() {
     );
     assert_eq!(
         list_dir_sorted(&staging),
-        vec!["001.webp", "002.webp"],
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "실패한 작업의 staging은 남아야 한다"
     );
     assert_eq!(
@@ -1086,7 +1091,7 @@ async fn a_download_root_that_is_a_junction_is_allowed() {
     assert_eq!(list_dir_sorted(&target), vec![article_id.to_string()]);
     assert_eq!(
         list_dir_sorted(&target.join(article_id.to_string())),
-        vec!["001.webp"]
+        vec!["001.webp", "ComicInfo.xml", "info.json"]
     );
     assert!(
         std::fs::symlink_metadata(&harness.default_download_root)

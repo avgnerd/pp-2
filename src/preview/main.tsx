@@ -157,7 +157,7 @@ const scenarios: Record<string, () => MemoryBackend> = {
   /** The folder picker answers, and a new path can be saved. */
   'settings-long-path'() {
     const backend = inSettings(() => {})
-    backend.settings = { downloadRoot: longFolder }
+    backend.settings = { ...backend.settings, downloadRoot: longFolder }
     backend.folderToPick = `${longFolder}\\2026`
     return backend
   },
@@ -208,6 +208,20 @@ const scenarios: Record<string, () => MemoryBackend> = {
   'settings-refused': () => refusing('Z:\\Archive\\HentaiPaw', 'download_root_not_writable'),
   /** The longest message, about a long path. */
   'settings-refused-long': () => refusing(longFolder, 'download_root_unavailable'),
+  /** 경로 탓이 아닌 실패. 메타데이터 파일 저장만 바꿨다. */
+  'settings-save-error'() {
+    const backend = inSettings(() => {
+      const checkbox = document.querySelector<HTMLElement>('#settings-metadata-sidecars-input')
+      flushSync(() => checkbox?.click())
+      press('저장')
+    })
+    backend.failNext('updateSettings', {
+      code: 'storage_error',
+      message: 'database is locked',
+      path: 'C:\\Users\\sample\\AppData\\Local\\hentaipaw-downloader\\state.sqlite',
+    })
+    return backend
+  },
   'settings-discard': () => inSettings(startToDiscard),
   // 보안 인증. 팝오버를 연 채로 상태마다 하나씩 둔다.
   'clearance-idle': () => inClearance('idle'),
