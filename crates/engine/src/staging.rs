@@ -842,54 +842,6 @@ impl OwnedStagingFolder {
         }
     }
 
-    /// 최종 폴더로 옮긴 것을 staging으로 되돌린다.
-    ///
-    /// 공개 뒤에 일시정지·취소가 받아들여졌을 때 최종 폴더가 남지 않게 한다.
-    /// 기존 대상을 덮어쓰지 않으며, 공유 위반이면 3초까지 재시도한다.
-    pub(crate) fn unpublish(&self, published: &OwnedFinalFolder) -> Result<(), EngineError> {
-        self.ensure_not_link()?;
-        ensure_not_link(published.path(), "final folder")?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                io_error(format!(
-                    "Could not recreate the staging parent folder {}: {error}",
-                    parent.display()
-                ))
-                .with_path(parent.to_string_lossy())
-            })?;
-        }
-        self.ensure_not_link()?;
-        let outcome = rename_with_retry::<std::convert::Infallible>(
-            published.path(),
-            &self.path,
-            false,
-            || Ok(None),
-            rename_once,
-        );
-        match outcome {
-            RenameOutcome::Moved => Ok(()),
-            RenameOutcome::TargetExists => Err(io_error(format!(
-                "Could not move the final folder {} back to staging because the staging path {} already exists.",
-                published.path().display(),
-                self.path.display()
-            ))
-            .with_path(self.path.to_string_lossy())),
-            RenameOutcome::SharingExhausted(error) => Err(io_error(format!(
-                "Could not move the final folder {} back to staging after retrying Windows sharing violations for {} seconds: {error}",
-                published.path().display(),
-                SHARING_RETRY_BUDGET.as_secs()
-            ))
-            .with_path(published.path().to_string_lossy())),
-            RenameOutcome::Failed(error) => Err(io_error(format!(
-                "Could not move the final folder {} back to staging: {error}",
-                published.path().display()
-            ))
-            .with_path(published.path().to_string_lossy())),
-            RenameOutcome::CheckFailed(error) => Err(error),
-            RenameOutcome::Rejected(never) => match never {},
-        }
-    }
-
     /// `.hentaipaw-staging`이 비었으면 지운다. 비어 있지 않거나 지우지 못하면 그대로 둔다.
     ///
     /// 부모 폴더를 지우기 직전에 연결 폴더가 아닌지 확인한다. 연결 폴더이면

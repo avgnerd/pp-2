@@ -1,41 +1,22 @@
 //! 이슈 #7의 **Download Job** 제어, 이어받기 **Slide Sequence** 비교,
 //! 처음부터 다시 받기 시험.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
 use crate::support::{
-    list_dir_sorted, open_handle_blocking_rename, request_count, slide_facts, staging_folder,
-    stored_paths, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
-    DurableHarness, EngineHarness, TestArticle, TestResponse, TestSite, VALID_PNG, VALID_WEBP,
+    article_url, list_dir_sorted, open_handle_blocking_rename, publish_article, request_count,
+    slide_facts, staging_folder, stored_paths, submit_one_article, viewer_path, wait_for_condition,
+    wait_for_job, wait_for_terminal, DurableHarness, EngineHarness, StoredSlideFact, TestArticle,
+    TestResponse, TestSite, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus,
-    RetryPolicy, Settings, Url,
+    ClearanceOutcome, DownloadJob, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress,
+    JobStatus, RetryPolicy, Settings, Url,
 };
-
-fn publish_article(site: &TestSite, article_id: u64, slide_count: u32) -> Vec<String> {
-    let mut article = TestArticle::new(article_id);
-    let mut paths = Vec::new();
-    for number in 1..=slide_count {
-        let path = format!("/cdn/{article_id}/{number}.webp");
-        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
-        article.slide_urls.push(site.url(&path));
-        paths.push(path);
-    }
-    site.publish(&article);
-    paths
-}
-
-fn article_url(site: &TestSite, article_id: u64) -> String {
-    site.url(&format!("/articles/{article_id}"))
-}
-
-fn viewer_path(article_id: u64) -> String {
-    format!("/viewer?articleId={article_id}&page=1")
-}
 
 fn status_of(snapshot: &EngineSnapshot, job_id: &str) -> JobStatus {
     snapshot
@@ -84,10 +65,79 @@ fn job_id_for(snapshot: &EngineSnapshot, article_id: u64) -> String {
         .clone()
 }
 
-#[tokio::test]
-async fn control_commands_only_apply_in_their_states_and_unknown_jobs_are_noops() {
+async fn id_harness() -> EngineHarness {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
     harness.use_id_template().await;
+    harness
+}
+
+async fn wait_for_downloading(
+    engine: &DownloaderEngine,
+    job_id: &str,
+    completed: u32,
+    total: u32,
+) -> DownloadJob {
+    wait_for_job(engine, job_id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed,
+                    total: Some(total),
+                }
+    })
+    .await
+}
+
+async fn wait_for_article_changed(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
+    wait_for_job(engine, job_id, |job| {
+        job.status == JobStatus::Failed
+            && job
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == ErrorCode::ArticleChanged)
+    })
+    .await
+}
+
+async fn retry_expecting_article_changed(
+    harness: &DurableHarness,
+    job_id: &str,
+    article_id: u64,
+    staging: &Path,
+    facts: &[StoredSlideFact],
+    expected_views: usize,
+    final_parent: &Path,
+) -> DownloadJob {
+    harness.engine().retry_job(job_id).await.unwrap();
+    let changed = wait_for_article_changed(harness.engine(), job_id).await;
+    let error = changed.error.as_ref().expect("article changed error");
+    assert!(
+        error.message.contains("Slide Sequence"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.slide_index, None);
+    assert!(changed.output_folder.is_none());
+    assert_eq!(
+        changed.progress,
+        JobProgress {
+            completed: 1,
+            total: Some(3),
+        }
+    );
+    assert_eq!(slide_facts(&harness.database_path(), job_id), facts);
+    assert!(staging.join("001.webp").is_file());
+    assert!(!final_parent.exists(), "최종 폴더를 만들지 않는다");
+    assert_eq!(
+        request_count(&harness.site, &viewer_path(article_id)),
+        expected_views
+    );
+    changed
+}
+
+#[tokio::test]
+async fn control_commands_only_apply_in_their_states_and_unknown_jobs_are_noops() {
+    let harness = id_harness().await;
     let site = &harness.site;
     let engine = &harness.engine;
     let (a, b, c, e) = (9_800_001u64, 9_800_002u64, 9_800_003u64, 9_800_005u64);
@@ -105,14 +155,8 @@ async fn control_commands_only_apply_in_their_states_and_unknown_jobs_are_noops(
         job_id_for(&snapshot, c),
         job_id_for(&snapshot, e),
     );
-    wait_for_job(engine, &a_id, |job| {
-        job.status == JobStatus::Downloading && job.progress.total == Some(1)
-    })
-    .await;
-    wait_for_job(engine, &b_id, |job| {
-        job.status == JobStatus::Downloading && job.progress.total == Some(1)
-    })
-    .await;
+    wait_for_downloading(engine, &a_id, 0, 1).await;
+    wait_for_downloading(engine, &b_id, 0, 1).await;
     assert_eq!(status_of(&engine.snapshot(), &c_id), JobStatus::Queued);
     assert_eq!(status_of(&engine.snapshot(), &e_id), JobStatus::Queued);
 
@@ -197,8 +241,7 @@ async fn control_commands_only_apply_in_their_states_and_unknown_jobs_are_noops(
 
 #[tokio::test]
 async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_verified_slides() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let site = &harness.site;
     let engine = &harness.engine;
     let (a, b, c) = (9_800_101u64, 9_800_102u64, 9_800_103u64);
@@ -214,15 +257,7 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
         job_id_for(&snapshot, b),
         job_id_for(&snapshot, c),
     );
-    wait_for_job(engine, &a_id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
-    })
-    .await;
+    wait_for_downloading(engine, &a_id, 1, 3).await;
     wait_for_condition("paused job's pending Slide 2 request", || {
         request_count(site, &a_paths[1]) == 1
     })
@@ -304,22 +339,9 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
             total: Some(3),
         }
     );
-    assert_eq!(request_count(site, &a_paths[0]), 1);
-    assert_eq!(request_count(site, &a_paths[1]), 2);
-    assert_eq!(request_count(site, &a_paths[2]), 1);
-    assert_eq!(request_count(site, &format!("/articles/{a}")), 1);
-    assert_eq!(request_count(site, &viewer_path(a)), 2);
+    assert_resumed_three_slide_requests(site, a, &a_paths);
     let folder = completed.output_folder.expect("output folder");
-    assert_eq!(
-        list_dir_sorted(&folder),
-        vec![
-            "001.webp",
-            "002.webp",
-            "003.webp",
-            "ComicInfo.xml",
-            "info.json"
-        ]
-    );
+    assert_complete_folder(&folder, &["001.webp", "002.webp", "003.webp"]);
     // 작업 B와 C도 정상 완료된다.
     let completed_b = wait_for_terminal(engine, &b_id).await;
     assert_eq!(completed_b.status, JobStatus::Completed);
@@ -336,15 +358,7 @@ async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
     let gate = harness.site.hold_response(&paths[1]);
     let submitted =
         submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
-    wait_for_job(harness.engine(), &submitted.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
-    })
-    .await;
+    wait_for_downloading(harness.engine(), &submitted.id, 1, 3).await;
     wait_for_condition("first pending Slide 2 request", || {
         request_count(&harness.site, &paths[1]) == 1
     })
@@ -393,27 +407,10 @@ async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
             total: Some(3),
         }
     );
-    assert_eq!(request_count(&harness.site, &paths[0]), 1);
-    assert_eq!(request_count(&harness.site, &paths[1]), 2);
-    assert_eq!(request_count(&harness.site, &paths[2]), 1);
-    assert_eq!(
-        request_count(&harness.site, &format!("/articles/{article_id}")),
-        1
-    );
-    assert_eq!(
-        request_count(&harness.site, &viewer_path(article_id)),
-        2,
-        "재개한 작업은 viewer를 다시 읽어 저장된 Slide Sequence와 비교한다"
-    );
-    assert_eq!(
-        list_dir_sorted(completed.output_folder.as_ref().expect("output folder")),
-        vec![
-            "001.webp",
-            "002.webp",
-            "003.webp",
-            "ComicInfo.xml",
-            "info.json"
-        ]
+    assert_resumed_three_slide_requests(&harness.site, article_id, &paths);
+    assert_complete_folder(
+        completed.output_folder.as_ref().expect("output folder"),
+        &["001.webp", "002.webp", "003.webp"],
     );
     harness.close().await;
 }
@@ -435,15 +432,7 @@ async fn cancel_deletes_only_its_temp_files_and_it_can_be_added_again_after_rest
     let a_id = job_id_for(&snapshot, a);
     let b_id = job_id_for(&snapshot, b);
     for (id, paths) in [(&a_id, &a_paths), (&b_id, &b_paths)] {
-        wait_for_job(harness.engine(), id, |job| {
-            job.status == JobStatus::Downloading
-                && job.progress
-                    == JobProgress {
-                        completed: 1,
-                        total: Some(2),
-                    }
-        })
-        .await;
+        wait_for_downloading(harness.engine(), id, 1, 2).await;
         wait_for_condition("pending Slide 2 request", || {
             request_count(&harness.site, &paths[1]) == 1
         })
@@ -512,209 +501,308 @@ async fn cancel_deletes_only_its_temp_files_and_it_can_be_added_again_after_rest
         completed_a.error
     );
     let folder = completed_a.output_folder.expect("output folder");
-    assert_eq!(
-        list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
-    );
+    assert_complete_folder(&folder, &["001.webp", "002.webp"]);
     assert_eq!(request_count(&harness.site, &a_paths[0]), 2);
     assert_eq!(request_count(&harness.site, &a_paths[1]), 2);
     assert_eq!(std::fs::read(&keep).expect("read user file"), b"user file");
     harness.close().await;
 }
 
-#[tokio::test]
-async fn pause_during_the_final_move_wins_without_a_final_folder_and_resume_republishes() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
-    let article_id = 9_800_401u64;
-    let paths = publish_article(&harness.site, article_id, 2);
-    let gate = harness.site.hold_response(&paths[1]);
-    let submitted =
-        submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    let staging = staging_folder(&harness.database_path(), &submitted.id);
-    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
-    gate.release();
-    wait_for_condition("final folder recorded before the move", || {
-        stored_paths(&harness.database_path(), &submitted.id)
-            .1
-            .is_some()
-    })
-    .await;
+#[derive(Clone, Copy, Debug)]
+enum MoveControl {
+    Pause,
+    Cancel,
+}
 
-    let pause_engine = harness.engine.clone();
-    let pause_job_id = submitted.id.clone();
-    let pause_task = tokio::spawn(async move { pause_engine.pause_job(&pause_job_id).await });
-    let paused = wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Paused
-    })
-    .await;
-    assert_eq!(
-        paused.progress,
-        JobProgress {
-            completed: 2,
-            total: Some(2),
+impl MoveControl {
+    async fn send(self, engine: &DownloaderEngine, job_id: &str) -> EngineSnapshot {
+        match self {
+            Self::Pause => engine.pause_job(job_id).await,
+            Self::Cancel => engine.cancel_job(job_id).await,
         }
-    );
-    drop(handle);
-    let snapshot = pause_task
-        .await
-        .expect("join pause task")
-        .expect("pause succeeds");
-    assert_eq!(status_of(&snapshot, &submitted.id), JobStatus::Paused);
-    let final_folder = harness.download_root().join(article_id.to_string());
-    assert!(
-        !final_folder.exists(),
-        "최종 폴더로 옮기는 중에 받아들인 일시정지는 최종 폴더 없이 끝난다"
-    );
-    assert_eq!(
-        list_dir_sorted(&staging),
-        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
-        "최종 폴더는 staging으로 되돌아와야 한다"
-    );
+        .expect("control command succeeds")
+    }
+}
 
-    harness.engine.resume_job(&submitted.id).await.unwrap();
-    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+/// 최종 폴더로 옮기기가 시작됐지만 staging 파일의 공유 잠금 때문에 멈춰 있는
+/// 작업. `nested/{id}` 템플릿을 써서 옮기기 시작 전에 만드는 `nested` 부모
+/// 폴더가 생기는 것으로 공개 시작을 확실히 관찰한다.
+struct BlockedFinalMove {
+    harness: EngineHarness,
+    job_id: String,
+    paths: Vec<String>,
+    staging: PathBuf,
+    final_folder: PathBuf,
+    handle: Option<File>,
+}
+
+impl BlockedFinalMove {
+    async fn start(article_id: u64) -> Self {
+        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        harness
+            .engine
+            .update_settings(Settings {
+                download_root: harness.download_root(),
+                metadata_sidecars: true,
+                output_template: "nested/{id}".to_string(),
+            })
+            .await
+            .expect("save the nested output template");
+        let paths = publish_article(&harness.site, article_id, 2);
+        let gate = harness.site.hold_response(&paths[1]);
+        let submitted =
+            submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
+        wait_for_downloading(&harness.engine, &submitted.id, 1, 2).await;
+        let staging = staging_folder(&harness.database_path(), &submitted.id);
+        let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+        gate.release();
+        let final_folder = harness
+            .download_root()
+            .join("nested")
+            .join(article_id.to_string());
+        wait_for_condition("final move started", || {
+            final_folder.parent().is_some_and(Path::exists)
+        })
+        .await;
+        Self {
+            harness,
+            job_id: submitted.id,
+            paths,
+            staging,
+            final_folder,
+            handle: Some(handle),
+        }
+    }
+
+    fn release_move(&mut self) {
+        drop(self.handle.take().expect("blocking move handle"));
+    }
+
+    fn job<'a>(&self, snapshot: &'a EngineSnapshot) -> &'a hentaipaw_engine::DownloadJob {
+        snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == self.job_id)
+            .expect("controlled job in snapshot")
+    }
+}
+
+fn assert_complete_folder(folder: &Path, slides: &[&str]) {
+    let mut expected = slides
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
+    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
+    assert_eq!(list_dir_sorted(folder), expected);
+}
+
+fn assert_resumed_three_slide_requests(site: &TestSite, article_id: u64, paths: &[String]) {
+    assert_eq!(request_count(site, &paths[0]), 1);
+    assert_eq!(request_count(site, &paths[1]), 2);
+    assert_eq!(request_count(site, &paths[2]), 1);
+    assert_eq!(request_count(site, &format!("/articles/{article_id}")), 1);
     assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "{:?}",
-        completed.error
+        request_count(site, &viewer_path(article_id)),
+        2,
+        "재개한 작업은 viewer를 다시 읽어 저장된 Slide Sequence와 비교한다"
     );
-    assert_eq!(
-        completed.output_folder.as_deref(),
-        Some(final_folder.as_path())
-    );
-    assert_eq!(
-        list_dir_sorted(&final_folder),
-        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
-    );
-    assert_eq!(request_count(&harness.site, &paths[0]), 1);
-    assert_eq!(request_count(&harness.site, &paths[1]), 1);
-    assert_eq!(
-        request_count(&harness.site, &viewer_path(article_id)),
-        1,
-        "모든 Slide가 이미 검증됐으면 재개할 때 요청하지 않는다"
-    );
-    assert_eq!(
-        request_count(&harness.site, &format!("/articles/{article_id}")),
-        1
-    );
-    assert!(!staging.exists());
-    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
-async fn cancel_during_the_final_move_leaves_no_final_folder_and_cleans_the_staging() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
-    let article_id = 9_800_501u64;
-    let paths = publish_article(&harness.site, article_id, 2);
-    let gate = harness.site.hold_response(&paths[1]);
-    let submitted =
-        submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    let staging = staging_folder(&harness.database_path(), &submitted.id);
-    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
-    gate.release();
-    wait_for_condition("final folder recorded before the move", || {
-        stored_paths(&harness.database_path(), &submitted.id)
-            .1
-            .is_some()
-    })
-    .await;
-
-    let cancel_engine = harness.engine.clone();
-    let cancel_job_id = submitted.id.clone();
-    let cancel_task = tokio::spawn(async move { cancel_engine.cancel_job(&cancel_job_id).await });
-    wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Cancelled
-    })
-    .await;
-    drop(handle);
-    let snapshot = cancel_task
-        .await
-        .expect("join cancel task")
-        .expect("cancel succeeds");
-    assert_eq!(status_of(&snapshot, &submitted.id), JobStatus::Cancelled);
-    let final_folder = harness.download_root().join(article_id.to_string());
-    assert!(
-        !final_folder.exists(),
-        "최종 폴더로 옮기는 중에 받아들인 취소는 최종 폴더 없이 끝난다"
-    );
-    assert!(
-        !staging.exists(),
-        "취소한 작업의 staging과 임시 파일은 지워진다"
-    );
-    assert_eq!(request_count(&harness.site, &paths[0]), 1);
-    assert_eq!(request_count(&harness.site, &paths[1]), 1);
-    assert_eq!(
-        harness
+async fn pause_and_cancel_after_the_final_move_starts_wait_for_an_intact_completion() {
+    for (offset, control) in [MoveControl::Pause, MoveControl::Cancel]
+        .into_iter()
+        .enumerate()
+    {
+        let mut blocked = BlockedFinalMove::start(9_800_401 + offset as u64).await;
+        let engine = blocked.harness.engine.clone();
+        let job_id = blocked.job_id.clone();
+        let mut task = tokio::spawn(async move { control.send(&engine, &job_id).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut task)
+                .await
+                .is_err(),
+            "{control:?}는 옮기기가 끝날 때까지 기다려야 한다"
+        );
+        blocked.release_move();
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .expect("옮기가 끝나면 제어 명령이 돌아온다")
+            .expect("join control task");
+        let job = blocked.job(&snapshot);
+        assert_eq!(
+            job.status,
+            JobStatus::Completed,
+            "{control:?}: {:?}",
+            job.error
+        );
+        assert_eq!(
+            job.output_folder.as_deref(),
+            Some(blocked.final_folder.as_path())
+        );
+        assert_complete_folder(&blocked.final_folder, &["001.webp", "002.webp"]);
+        assert!(!blocked.staging.exists());
+        assert_eq!(request_count(&blocked.harness.site, &blocked.paths[0]), 1);
+        assert_eq!(request_count(&blocked.harness.site, &blocked.paths[1]), 1);
+        assert_eq!(
+            request_count(
+                &blocked.harness.site,
+                &format!("/articles/{}", job.article_id)
+            ),
+            1
+        );
+        assert_eq!(
+            request_count(&blocked.harness.site, &viewer_path(job.article_id)),
+            1
+        );
+        let history = blocked
+            .harness
             .engine
             .completed_history()
             .await
-            .expect("read history")
-            .len(),
-        0
-    );
-    harness.engine.shutdown().await;
+            .expect("read history");
+        assert_eq!(history.len(), 1);
+        blocked.harness.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn pause_and_cancel_during_a_failed_final_move_keep_the_failure_and_retry_succeeds() {
+    for (offset, control) in [MoveControl::Pause, MoveControl::Cancel]
+        .into_iter()
+        .enumerate()
+    {
+        let article_id = 9_800_451 + offset as u64;
+        let mut blocked = BlockedFinalMove::start(article_id).await;
+        let engine = blocked.harness.engine.clone();
+        let job_id = blocked.job_id.clone();
+        let mut task = tokio::spawn(async move { control.send(&engine, &job_id).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut task)
+                .await
+                .is_err(),
+            "{control:?}는 옮기기 결과를 기다려야 한다"
+        );
+        let snapshot = tokio::time::timeout(Duration::from_secs(8), &mut task)
+            .await
+            .expect("옮기기가 실패로 끝나면 제어 명령이 돌아온다")
+            .expect("join control task");
+        let job = blocked.job(&snapshot);
+        assert_eq!(job.status, JobStatus::Failed, "{control:?}");
+        let error = job.error.as_ref().expect("move failure");
+        assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+        assert!(job.output_folder.is_none());
+        assert!(!blocked.final_folder.exists());
+        assert_complete_folder(&blocked.staging, &["001.webp", "002.webp"]);
+
+        blocked.release_move();
+        blocked
+            .harness
+            .engine
+            .retry_job(&blocked.job_id)
+            .await
+            .unwrap();
+        let completed = wait_for_terminal(&blocked.harness.engine, &blocked.job_id).await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{control:?}: {:?}",
+            completed.error
+        );
+        assert_eq!(
+            completed.output_folder.as_deref(),
+            Some(blocked.final_folder.as_path())
+        );
+        assert_complete_folder(&blocked.final_folder, &["001.webp", "002.webp"]);
+        assert!(!blocked.staging.exists());
+        assert_eq!(
+            request_count(&blocked.harness.site, &format!("/articles/{article_id}")),
+            1,
+            "재시도는 Article을 다시 읽지 않는다"
+        );
+        assert_eq!(
+            request_count(&blocked.harness.site, &viewer_path(article_id)),
+            1,
+            "모든 Slide가 검증돼 재시도는 viewer를 다시 읽지 않는다"
+        );
+        blocked.harness.engine.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_and_cancel_waiting_for_the_final_move_do_not_block_shutdown() {
+    for (offset, control) in [MoveControl::Pause, MoveControl::Cancel]
+        .into_iter()
+        .enumerate()
+    {
+        let mut blocked = BlockedFinalMove::start(9_800_501 + offset as u64).await;
+        let engine = blocked.harness.engine.clone();
+        let job_id = blocked.job_id.clone();
+        let mut control_task = tokio::spawn(async move { control.send(&engine, &job_id).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut control_task)
+                .await
+                .is_err(),
+            "{control:?}가 옮기기 끝을 기다리고 있어야 한다"
+        );
+        let shutdown_engine = blocked.harness.engine.clone();
+        let mut shutdown_task = tokio::spawn(async move { shutdown_engine.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        blocked.release_move();
+        tokio::time::timeout(Duration::from_secs(4), &mut shutdown_task)
+            .await
+            .expect("옮기를 기다리는 제어 명령이 종료를 막으면 안 된다")
+            .expect("join shutdown task");
+        tokio::time::timeout(Duration::from_secs(2), &mut control_task)
+            .await
+            .expect("종료가 시도를 중단하면 기다리던 제어 명령도 풀려야 한다")
+            .expect("join control task");
+        assert_complete_folder(&blocked.final_folder, &["001.webp", "002.webp"]);
+    }
 }
 
 #[tokio::test]
 async fn pause_then_immediate_resume_never_runs_the_same_job_twice() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let article_id = 9_800_601u64;
     let paths = publish_article(&harness.site, article_id, 2);
-    let gate = harness.site.hold_response(&paths[1]);
+    let gate = harness.site.hold_response(&paths[0]);
     let submitted =
         submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
+    wait_for_downloading(&harness.engine, &submitted.id, 0, 2).await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
+    wait_for_condition("staging folder created", || staging.is_dir()).await;
+    std::fs::write(staging.join("001.webp"), VALID_WEBP).expect("create a slide being written");
     let handle = open_handle_blocking_rename(&staging.join("001.webp"));
     gate.release();
-    wait_for_condition("final folder recorded before the move", || {
-        stored_paths(&harness.database_path(), &submitted.id)
-            .1
-            .is_some()
+    wait_for_condition("Slide 1 write blocked at rename", || {
+        staging.join("001.webp.part").exists()
     })
     .await;
 
     let pause_engine = harness.engine.clone();
     let pause_job_id = submitted.id.clone();
-    let pause_task = tokio::spawn(async move { pause_engine.pause_job(&pause_job_id).await });
+    let mut pause_task = tokio::spawn(async move { pause_engine.pause_job(&pause_job_id).await });
     wait_for_job(&harness.engine, &submitted.id, |job| {
         job.status == JobStatus::Paused
     })
     .await;
-    // 이전 시도가 아직 공개를 되돌리느라 살아 있다. 이때 재개하면 새 시도는
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pause_task)
+            .await
+            .is_err(),
+        "일시정지 명령은 이전 시도가 파일 쓰기를 끝내고 멈출 때까지 기다린다"
+    );
+    // 이전 시도가 아직 파일 쓰기에서 멈춰 있다. 이때 재개하면 새 시도는
     // 이전 시도가 완전히 끝난 뒤에만 시작해야 한다.
     let resumed = harness.engine.resume_job(&submitted.id).await.unwrap();
     assert_eq!(status_of(&resumed, &submitted.id), JobStatus::Queued);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        status_of(&harness.engine.snapshot(), &submitted.id),
+        JobStatus::Queued,
+        "이전 시도가 끝나기 전에 새 시도가 시작되면 안 된다"
+    );
     drop(handle);
     pause_task
         .await
@@ -729,13 +817,10 @@ async fn pause_then_immediate_resume_never_runs_the_same_job_twice() {
         completed.error
     );
     let folder = completed.output_folder.expect("output folder");
-    assert_eq!(
-        list_dir_sorted(&folder),
-        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
-    );
-    assert_eq!(request_count(&harness.site, &paths[0]), 1);
+    assert_complete_folder(&folder, &["001.webp", "002.webp"]);
+    assert_eq!(request_count(&harness.site, &paths[0]), 2);
     assert_eq!(request_count(&harness.site, &paths[1]), 1);
-    assert_eq!(request_count(&harness.site, &viewer_path(article_id)), 1);
+    assert_eq!(request_count(&harness.site, &viewer_path(article_id)), 2);
     let history = harness
         .engine
         .completed_history()
@@ -748,8 +833,7 @@ async fn pause_then_immediate_resume_never_runs_the_same_job_twice() {
 
 #[tokio::test]
 async fn retry_with_44_of_45_verified_requests_only_the_missing_slide_with_refreshed_urls() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let site = &harness.site;
     let article_id = 9_800_701u64;
     let old_paths = publish_article(site, article_id, 45);
@@ -905,6 +989,47 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
     assert_eq!(facts_before[1].byte_count, None);
     let views_before = request_count(&harness.site, &viewer_path(article_id));
     assert_eq!(views_before, 1);
+    let final_parent = root.join("captured");
+
+    // 같은 Slide 수와 경로지만 순서가 다르면 article_changed.
+    let mut reordered = TestArticle::new(article_id);
+    reordered.slide_urls = vec![
+        harness.site.url(&old_paths[0]),
+        harness.site.url(&old_paths[2]),
+        harness.site.url(&old_paths[1]),
+    ];
+    harness.site.publish(&reordered);
+    retry_expecting_article_changed(
+        &harness,
+        &submitted.id,
+        article_id,
+        &old_staging,
+        &facts_before,
+        views_before + 1,
+        &final_parent,
+    )
+    .await;
+
+    // 같은 수와 순서지만 경로 하나가 다르면 article_changed.
+    let moved_path = format!("/cdn/{article_id}/moved/2.webp");
+    let mut moved = TestArticle::new(article_id);
+    moved.slide_urls = vec![
+        harness.site.url(&old_paths[0]),
+        harness.site.url(&moved_path),
+        harness.site.url(&old_paths[2]),
+    ];
+    harness.site.publish(&moved);
+    retry_expecting_article_changed(
+        &harness,
+        &submitted.id,
+        article_id,
+        &old_staging,
+        &facts_before,
+        views_before + 2,
+        &final_parent,
+    )
+    .await;
+    assert_eq!(request_count(&harness.site, &moved_path), 0);
 
     // 새 리비전: Slide 수와 경로, 작품 정보가 모두 바뀌었다.
     let new_paths = [
@@ -926,50 +1051,25 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
     harness.site.publish(&new_article);
 
     // 재시도는 viewer를 다시 읽고 저장된 Slide Sequence와 다르면 article_changed로 끝난다.
-    harness.engine().retry_job(&submitted.id).await.unwrap();
-    let changed = wait_for_job(harness.engine(), &submitted.id, |job| {
-        job.status == JobStatus::Failed
-            && job
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == ErrorCode::ArticleChanged)
-    })
+    retry_expecting_article_changed(
+        &harness,
+        &submitted.id,
+        article_id,
+        &old_staging,
+        &facts_before,
+        views_before + 3,
+        &final_parent,
+    )
     .await;
-    assert!(changed.output_folder.is_none());
-    assert_eq!(
-        changed.progress,
-        JobProgress {
-            completed: 1,
-            total: Some(3),
-        }
-    );
-    let changed_error = changed.error.expect("article changed error");
-    assert!(
-        changed_error.message.contains("Slide Sequence"),
-        "{}",
-        changed_error.message
-    );
-    assert_eq!(changed_error.slide_index, None);
     assert_eq!(
         request_count(&harness.site, &format!("/articles/{article_id}")),
         1,
         "재시도는 Article을 다시 읽지 않는다"
     );
     assert_eq!(
-        request_count(&harness.site, &viewer_path(article_id)),
-        views_before + 1
-    );
-    assert!(!root.join("captured").exists(), "최종 폴더를 만들지 않는다");
-    assert_eq!(
         stored_paths(&harness.database_path(), &submitted.id).0,
         Some(old_staging.clone()),
         "받아 둔 기록은 그대로 남는다"
-    );
-    assert!(old_staging.join("001.webp").is_file());
-    assert_eq!(
-        slide_facts(&harness.database_path(), &submitted.id),
-        facts_before,
-        "받아 둔 검증 기록은 그대로 남는다"
     );
     for path in &new_paths {
         assert_eq!(request_count(&harness.site, path), 0);
@@ -1056,10 +1156,11 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
     );
     assert_eq!(
         request_count(&harness.site, &viewer_path(article_id)),
-        views_before + 2,
+        views_before + 4,
         "처음부터 다시 받기는 viewer의 Slide Sequence를 새로 읽는다"
     );
     assert_eq!(request_count(&harness.site, &old_paths[0]), 1);
+    assert_eq!(request_count(&harness.site, &old_paths[1]), 4);
     assert_eq!(request_count(&harness.site, &old_paths[2]), 0);
     assert_eq!(request_count(&harness.site, &new_paths[0]), 1);
     assert_eq!(request_count(&harness.site, &new_paths[1]), 1);
@@ -1068,8 +1169,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
 
 #[tokio::test]
 async fn viewer_read_failure_keeps_progress_and_a_later_retry_recovers() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let site = &harness.site;
     let article_id = 9_800_901u64;
     let paths = publish_article(site, article_id, 3);
@@ -1159,8 +1259,7 @@ async fn viewer_read_failure_keeps_progress_and_a_later_retry_recovers() {
 
 #[tokio::test]
 async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let site = &harness.site;
     let engine = &harness.engine;
     let ids = [9_801_001u64, 9_801_002, 9_801_003, 9_801_004];
@@ -1179,10 +1278,7 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
         .map(|id| job_id_for(&snapshot, *id))
         .collect::<Vec<_>>();
     for job_id in job_ids.iter().take(2) {
-        wait_for_job(engine, job_id, |job| {
-            job.status == JobStatus::Downloading && job.progress.total == Some(1)
-        })
-        .await;
+        wait_for_downloading(engine, job_id, 0, 1).await;
     }
     assert_eq!(
         status_of(&engine.snapshot(), &job_ids[2]),
@@ -1195,10 +1291,7 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
 
     // A를 일시정지하면 C가, B를 일시정지하면 D가 빈 자리를 쓴다.
     engine.pause_job(&job_ids[0]).await.unwrap();
-    wait_for_job(engine, &job_ids[2], |job| {
-        job.status == JobStatus::Downloading && job.progress.total == Some(1)
-    })
-    .await;
+    wait_for_downloading(engine, &job_ids[2], 0, 1).await;
     assert_eq!(
         status_of(&engine.snapshot(), &job_ids[3]),
         JobStatus::Queued
@@ -1206,10 +1299,7 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
     gates[0].take().expect("A gate").release();
 
     engine.pause_job(&job_ids[1]).await.unwrap();
-    wait_for_job(engine, &job_ids[3], |job| {
-        job.status == JobStatus::Downloading && job.progress.total == Some(1)
-    })
-    .await;
+    wait_for_downloading(engine, &job_ids[3], 0, 1).await;
     gates[1].take().expect("B gate").release();
 
     // 재개한 A와 B는 원래 추가한 순서대로 대기열에 돌아가고, 두 슬롯이
@@ -1233,10 +1323,7 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
         request_count(site, &paths[0][0]) == 2
     })
     .await;
-    wait_for_job(engine, &job_ids[0], |job| {
-        job.status == JobStatus::Downloading && job.progress.total == Some(1)
-    })
-    .await;
+    wait_for_downloading(engine, &job_ids[0], 0, 1).await;
     let after_c = engine.snapshot();
     assert_eq!(status_of(&after_c, &job_ids[2]), JobStatus::Completed);
     assert_eq!(status_of(&after_c, &job_ids[3]), JobStatus::Downloading);
@@ -1253,10 +1340,7 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
         request_count(site, &paths[1][0]) == 2
     })
     .await;
-    wait_for_job(engine, &job_ids[1], |job| {
-        job.status == JobStatus::Downloading && job.progress.total == Some(1)
-    })
-    .await;
+    wait_for_downloading(engine, &job_ids[1], 0, 1).await;
 
     gates[0].take().expect("new A gate").release();
     gates[1].take().expect("new B gate").release();
@@ -1285,22 +1369,13 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
 #[tokio::test]
 async fn transition_storage_failure_keeps_the_original_state_and_a_later_attempt_succeeds() {
     // 일시정지 상태 저장 실패.
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let site = &harness.site;
     let article_id = 9_801_101u64;
     let paths = publish_article(site, article_id, 2);
     let gate = site.hold_response(&paths[1]);
     let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
-    wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
+    wait_for_downloading(&harness.engine, &submitted.id, 1, 2).await;
     install_trigger(
         &harness.database_path(),
         "CREATE TRIGGER refuse_pause BEFORE UPDATE ON jobs
@@ -1332,8 +1407,7 @@ async fn transition_storage_failure_keeps_the_original_state_and_a_later_attempt
     harness.engine.shutdown().await;
 
     // 처음부터 다시 받기 상태 저장 실패.
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
+    let harness = id_harness().await;
     let site = &harness.site;
     let article_id = 9_801_102u64;
     let paths = publish_article(site, article_id, 2);
@@ -1393,108 +1467,14 @@ async fn transition_storage_failure_keeps_the_original_state_and_a_later_attempt
     harness.engine.shutdown().await;
 }
 
-#[tokio::test]
-async fn reordered_or_changed_slide_paths_fail_as_article_changed_without_touching_progress() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-    harness.use_id_template().await;
-    let site = &harness.site;
-    let article_id = 9_802_401u64;
-    let paths = publish_article(site, article_id, 3);
-    site.serve(&paths[1], TestResponse::status(404));
-    let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
-    let failed = wait_for_terminal(&harness.engine, &submitted.id).await;
-    assert_eq!(failed.status, JobStatus::Failed);
-    assert_eq!(failed.error.unwrap().code, ErrorCode::NotFound);
-    let staging = staging_folder(&harness.database_path(), &submitted.id);
-    let facts = slide_facts(&harness.database_path(), &submitted.id);
-
-    // 같은 Slide 수와 경로지만 순서가 다르면 article_changed.
-    let mut reordered = TestArticle::new(article_id);
-    reordered.slide_urls = vec![
-        site.url(&paths[0]),
-        site.url(&paths[2]),
-        site.url(&paths[1]),
-    ];
-    site.publish(&reordered);
-    harness.engine.retry_job(&submitted.id).await.unwrap();
-    let changed_order = wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Failed
-            && job
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == ErrorCode::ArticleChanged)
-    })
-    .await;
-    assert_eq!(
-        changed_order.progress,
-        JobProgress {
-            completed: 1,
-            total: Some(3),
-        }
-    );
-    assert_eq!(slide_facts(&harness.database_path(), &submitted.id), facts);
-    assert!(staging.join("001.webp").is_file());
-    assert!(!harness
-        .download_root()
-        .join(article_id.to_string())
-        .exists());
-    assert_eq!(
-        request_count(site, &viewer_path(article_id)),
-        2,
-        "순서 비교를 위해 viewer를 다시 읽는다"
-    );
-
-    // 같은 수와 순서지만 경로 하나가 다르면 article_changed.
-    let mut moved = TestArticle::new(article_id);
-    moved.slide_urls = vec![
-        site.url(&paths[0]),
-        site.url(&format!("/cdn/{article_id}/moved/2.webp")),
-        site.url(&paths[2]),
-    ];
-    site.publish(&moved);
-    harness.engine.retry_job(&submitted.id).await.unwrap();
-    let changed_path = wait_for_job(&harness.engine, &submitted.id, |job| {
-        job.status == JobStatus::Failed
-            && job
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == ErrorCode::ArticleChanged)
-    })
-    .await;
-    assert_eq!(
-        changed_path
-            .error
-            .as_ref()
-            .and_then(|error| error.slide_index),
-        None
-    );
-    assert_eq!(
-        changed_path.progress,
-        JobProgress {
-            completed: 1,
-            total: Some(3),
-        }
-    );
-    assert_eq!(slide_facts(&harness.database_path(), &submitted.id), facts);
-    assert!(staging.join("001.webp").is_file());
-    assert_eq!(
-        request_count(site, &viewer_path(article_id)),
-        3,
-        "경로 비교를 위해 viewer를 다시 읽는다"
-    );
-    assert_eq!(request_count(site, &paths[2]), 0);
-    harness.engine.shutdown().await;
-}
-
 fn retry_wait_policy() -> RetryPolicy {
     RetryPolicy {
         response_retry_initial_delay: Duration::from_secs(3),
-        response_retry_max_delay: Duration::from_secs(6),
         ..RetryPolicy::default()
     }
 }
 
-async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, u64) {
+async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, DownloadJob) {
     let harness = EngineHarness::start_with_policy(
         ClearanceOutcome::Unavailable,
         Duration::from_secs(5),
@@ -1507,21 +1487,32 @@ async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, u64) {
         &format!("/articles/{article_id}"),
         vec![TestResponse::status(503)],
     );
-    (harness, article_id)
+    let submitted =
+        submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
+    wait_for_condition("first attempt before retry wait", || {
+        request_count(&harness.site, &format!("/articles/{article_id}")) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    (harness, submitted)
+}
+
+async fn assert_no_retry(site: &TestSite, article_id: u64, message: &str) {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        request_count(site, &format!("/articles/{article_id}")),
+        1,
+        "{message}"
+    );
 }
 
 #[tokio::test]
 async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
     // 일시정지 뒤 재개.
-    let (harness, article_id) = start_waiting_on_retry(9_802_301u64).await;
+    let article_id = 9_802_301u64;
+    let (harness, submitted) = start_waiting_on_retry(article_id).await;
     let site = &harness.site;
     let engine = &harness.engine;
-    let submitted = submit_one_article(engine, &article_url(site, article_id)).await;
-    wait_for_condition("first attempt before retry wait", || {
-        request_count(site, &format!("/articles/{article_id}")) == 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
     let started = Instant::now();
     let paused = engine.pause_job(&submitted.id).await.unwrap();
     assert_eq!(status_of(&paused, &submitted.id), JobStatus::Paused);
@@ -1530,12 +1521,7 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
         "재시도 대기 중 일시정지는 바로 통한다: {:?}",
         started.elapsed()
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(
-        request_count(site, &format!("/articles/{article_id}")),
-        1,
-        "일시정지 뒤 자동 재시도를 보내지 않는다"
-    );
+    assert_no_retry(site, article_id, "일시정지 뒤 자동 재시도를 보내지 않는다").await;
     engine.resume_job(&submitted.id).await.unwrap();
     let completed = wait_for_terminal(engine, &submitted.id).await;
     assert_eq!(
@@ -1548,15 +1534,9 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
     engine.shutdown().await;
 
     // 취소.
-    let (harness, article_id) = start_waiting_on_retry(9_802_302u64).await;
+    let (harness, submitted) = start_waiting_on_retry(9_802_302u64).await;
     let site = &harness.site;
     let engine = &harness.engine;
-    let submitted = submit_one_article(engine, &article_url(site, article_id)).await;
-    wait_for_condition("first attempt before retry wait", || {
-        request_count(site, &format!("/articles/{article_id}")) == 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
     let started = Instant::now();
     let cancelled = engine.cancel_job(&submitted.id).await.unwrap();
     assert_eq!(status_of(&cancelled, &submitted.id), JobStatus::Cancelled);
@@ -1565,12 +1545,7 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
         "재시도 대기 중 취소는 바로 통한다: {:?}",
         started.elapsed()
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(
-        request_count(site, &format!("/articles/{article_id}")),
-        1,
-        "취소 뒤 자동 재시도를 보내지 않는다"
-    );
+    assert_no_retry(site, 9_802_302, "취소 뒤 자동 재시도를 보내지 않는다").await;
     assert_eq!(
         status_of(&engine.snapshot(), &submitted.id),
         JobStatus::Cancelled
@@ -1578,14 +1553,8 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
     engine.shutdown().await;
 
     // 앱 종료.
-    let (harness, article_id) = start_waiting_on_retry(9_802_303u64).await;
+    let (harness, _submitted) = start_waiting_on_retry(9_802_303u64).await;
     let site = &harness.site;
-    let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
-    wait_for_condition("first attempt before retry wait", || {
-        request_count(site, &format!("/articles/{article_id}")) == 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(1), harness.engine.shutdown())
         .await
@@ -1595,11 +1564,5 @@ async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
         "shutdown waited for the retry backoff: {:?}",
         started.elapsed()
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(
-        request_count(site, &format!("/articles/{article_id}")),
-        1,
-        "종료 뒤 자동 재시도를 보내지 않는다"
-    );
-    let _ = submitted;
+    assert_no_retry(site, 9_802_303, "종료 뒤 자동 재시도를 보내지 않는다").await;
 }

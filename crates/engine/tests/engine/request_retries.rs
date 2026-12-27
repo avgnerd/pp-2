@@ -3,37 +3,15 @@
 use std::time::{Duration, Instant};
 
 use crate::support::{
-    request_count, submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse,
-    TestSite, VALID_WEBP,
+    article_url, publish_article, request_count, submit_one_article, viewer_path,
+    wait_for_terminal, EngineHarness, TestResponse,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus, RetryPolicy};
-
-fn publish_article(site: &TestSite, article_id: u64, slide_count: u32) -> Vec<String> {
-    let mut article = TestArticle::new(article_id);
-    let mut paths = Vec::new();
-    for number in 1..=slide_count {
-        let path = format!("/cdn/{article_id}/{number}.webp");
-        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
-        article.slide_urls.push(site.url(&path));
-        paths.push(path);
-    }
-    site.publish(&article);
-    paths
-}
-
-fn article_url(site: &TestSite, article_id: u64) -> String {
-    site.url(&format!("/articles/{article_id}"))
-}
-
-fn viewer_path(article_id: u64) -> String {
-    format!("/viewer?articleId={article_id}&page=1")
-}
 
 #[tokio::test]
 async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
     let retry = RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(20),
-        response_retry_max_delay: Duration::from_millis(80),
         ..RetryPolicy::default()
     };
     let harness = EngineHarness::start_with_policy(
@@ -115,7 +93,6 @@ async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
 async fn honors_short_retry_after_and_does_not_retry_non_retryable_failures() {
     let retry = RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(10),
-        response_retry_max_delay: Duration::from_millis(20),
         ..RetryPolicy::default()
     };
     let harness = EngineHarness::start_with_policy(
@@ -218,7 +195,6 @@ async fn honors_short_retry_after_and_does_not_retry_non_retryable_failures() {
 async fn response_retry_backoff_grows_and_exhausts_after_four_attempts() {
     let retry = RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(80),
-        response_retry_max_delay: Duration::from_secs(2),
         ..RetryPolicy::default()
     };
     let harness = EngineHarness::start_with_policy(
@@ -240,12 +216,13 @@ async fn response_retry_backoff_grows_and_exhausts_after_four_attempts() {
     assert_eq!(failed.status, JobStatus::Failed);
     assert_eq!(request_count(site, &format!("/articles/{article_id}")), 4);
     // 80ms의 80~100% + 160ms의 80~100% + 320ms의 80~100% = 최소 448ms.
+    // 기본값(1초 시작)을 쓰면 5.6초 이상이므로, 부하가 있어도 4초 안에 끝나야 한다.
     assert!(
         elapsed >= Duration::from_millis(400),
         "재시도 대기 시간은 갈수록 늘어난다: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(1600),
+        elapsed < Duration::from_secs(4),
         "재시도 대기 시간은 정책에 맞게 제한된다: {elapsed:?}"
     );
     harness.engine.shutdown().await;
