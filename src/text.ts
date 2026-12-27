@@ -6,7 +6,7 @@
  * 치환 값 뒤에는 앞 글자에 따라 달라지는 조사(은/는, 을/를 등)를 붙이지 않는다.
  * 고칠 때도 지킨다.
  */
-import type { EngineError, ErrorCode, JobStatus } from './backend'
+import type { EngineError, ErrorCode, JobCommand, JobStatus } from './backend'
 
 export const text = {
   'app.title': 'HentaiPaw Downloader',
@@ -32,16 +32,16 @@ export const text = {
   'clearance.body.idle':
     '아직 사이트에서 보안 인증을 요청하지 않았습니다. 필요하면 인증 창을 미리 열어 사이트 접속을 확인할 수 있습니다.',
   'clearance.body.required':
-    '사이트에서 보안 인증을 요청해 다운로드 작업이 중단되었습니다. 인증 창에서 인증을 마친 뒤 실패한 작품의 URL을 다시 추가해 주세요.',
+    "사이트에서 보안 인증을 요청해 다운로드 작업이 중단되었습니다. 인증 창에서 인증을 마친 뒤 실패한 작업의 '재시도'를 눌러 주세요.",
   'clearance.body.verifying': '열린 인증 창에서 보안 인증을 마쳐 주세요. 그다음 앱이 결과를 확인합니다.',
   'clearance.body.verifyingHint':
     '인증 요청으로 열린 창은 통과하면 자동으로 닫힙니다. 직접 연 창은 인증을 마친 뒤 닫아 주세요.',
   'clearance.body.checking':
     '사이트에 정상적으로 접속할 수 있는지 확인하는 중입니다. 네트워크 상태에 따라 시간이 조금 걸릴 수 있습니다.',
   'clearance.body.ready':
-    '이제 사이트에 접속할 수 있습니다. 실패한 작품이 있으면 URL을 다시 추가해 주세요.',
+    "이제 사이트에 접속할 수 있습니다. 실패한 작업이 있으면 '재시도'를 눌러 주세요.",
   'clearance.body.failedNext':
-    '인증 창을 다시 열어 보안 인증을 마친 뒤 실패한 작품의 URL을 다시 추가해 주세요.',
+    "인증 창을 다시 열어 보안 인증을 마친 뒤 실패한 작업의 '재시도'를 눌러 주세요.",
   'clearance.action.open': '인증 창 열기',
   'clearance.action.focus': '인증 창 앞으로 가져오기',
   'clearance.action.reopen': '인증 창 다시 열기',
@@ -100,7 +100,7 @@ export const text = {
   'intake.summary.none': '추가할 수 있는 작품 URL을 찾지 못했습니다.',
   'intake.summary.added': (added: number) => `작품 ${added}건을 추가했습니다.`,
   'intake.summary.dupOnly': (duplicates: number) =>
-    `이미 대기·진행 중인 작품 ${duplicates}건은 중복으로 건너뛰었습니다.`,
+    `이미 대기·진행·일시정지 중인 작품 ${duplicates}건은 중복으로 건너뛰었습니다.`,
   'intake.summary.listingsOnly': (listings: number) =>
     `목록 URL ${listings}개는 아직 지원하지 않습니다.`,
   'intake.summary.addedAndDup': (added: number, duplicates: number) =>
@@ -130,15 +130,19 @@ export const text = {
 
   'queue.heading': '다운로드 작업',
   'queue.summaryActive': (count: number) => `진행 중 ${count}건`,
+  'queue.summaryPaused': (count: number) => `일시정지 ${count}건`,
   'queue.summaryCompleted': (count: number) => `완료 ${count}건`,
   'queue.summaryFailed': (count: number) => `실패 ${count}건`,
+  'queue.summaryCancelled': (count: number) => `취소 ${count}건`,
   'queue.listAriaLabel': '다운로드 작업 영역',
 
   'status.queued': '대기 중',
   'status.resolving': '확인 중',
   'status.downloading': '다운로드 중',
+  'status.paused': '일시정지',
   'status.completed': '완료',
   'status.failed': '실패',
+  'status.cancelled': '취소',
 
   'row.articleIdFallback': (articleId: number) => `작품 #${articleId}`,
   'row.queuedMeta': '작품 정보 확인 대기 중',
@@ -163,6 +167,11 @@ export const text = {
     `이미지 ${total}장 중 ${completed}장 완료, ${percent}%`,
   'progress.ariaUnknown': (completed: number) =>
     `이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
+  'progress.paused': '일시정지됨',
+  'progress.ariaPausedKnown': (completed: number, total: number, percent: number) =>
+    `일시정지됨, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%`,
+  'progress.ariaPausedUnknown': (completed: number) =>
+    `일시정지됨, 이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
 
   'completed.savedLabel': '저장 위치:',
   'completed.slideCount': (count: number) => `이미지 ${count}장`,
@@ -173,6 +182,25 @@ export const text = {
     `이미지 ${total}장 중 ${completed}장 저장 후 중단됨`,
   'failed.stoppedUnknown': (completed: number) => `이미지 ${completed}장 저장 후 중단됨`,
 
+  'cancelled.note': '취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.',
+
+  'action.ariaLabel': (label: string, title: string) => `${label}: ${title}`,
+  'action.pause': '일시정지',
+  'action.pausing': '일시정지 중...',
+  'action.resume': '재개',
+  'action.resuming': '재개 중...',
+  'action.cancel': '취소',
+  'action.cancelling': '취소 중...',
+  'action.retry': '재시도',
+  'action.retrying': '재시도 중...',
+  'action.startOver': '처음부터 다시 받기',
+  'action.startingOver': '다시 시작 중...',
+  'action.cancelConfirm.prompt':
+    '취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.',
+  'action.cancelConfirm.keep': '작업 유지',
+  'action.cancelConfirm.confirm': '이미지 지우고 취소',
+  'action.errorDismissAria': '오류 닫기',
+
   'sr.progressKnown': (title: string, completed: number, total: number, percent: number) =>
     `진행 상황: ${title}, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%.`,
   'sr.progressUnknown': (title: string, completed: number) =>
@@ -181,10 +209,17 @@ export const text = {
     `다운로드 완료: ${title}, 이미지 ${count}장 저장됨.`,
   'sr.completedNoCount': (title: string) => `다운로드 완료: ${title}.`,
   'sr.failed': (title: string, message: string) => `다운로드 실패: ${title}. ${message}`,
+  'sr.jobPaused': (title: string) => `일시정지됨: ${title}.`,
+  'sr.jobResumed': (title: string) => `재개됨: ${title}.`,
+  'sr.jobCancelled': (title: string) => `취소됨: ${title}.`,
+  'sr.jobRetried': (title: string) => `재시도 시작: ${title}.`,
+  'sr.jobStartedOver': (title: string) => `처음부터 다시 시작: ${title}.`,
+  'sr.jobActionFailed': (title: string, message: string) =>
+    `작업 제어 실패: ${title}. ${message}`,
   'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
   'sr.clearanceReady':
-    '보안 인증이 완료되었습니다. 실패한 작품이 있으면 URL을 다시 추가해 주세요.',
+    "보안 인증이 완료되었습니다. 실패한 작업이 있으면 '재시도'를 눌러 주세요.",
   'sr.clearanceFailed': (message: string) => `보안 인증 확인 실패: ${message}`,
   'sr.clearanceIncomplete':
     "보안 인증이 완료되지 않았습니다. '보안 인증 필요' 버튼에서 인증 창을 다시 열어 주세요.",
@@ -192,6 +227,9 @@ export const text = {
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
+  'error.jobAction.storage':
+    '작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.jobAction.unknown': '알 수 없는 오류로 요청을 처리하지 못했습니다.',
   'error.settings.storage':
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
@@ -206,8 +244,19 @@ export const statusText: Record<JobStatus, string> = {
   queued: text['status.queued'],
   resolving: text['status.resolving'],
   downloading: text['status.downloading'],
+  paused: text['status.paused'],
   completed: text['status.completed'],
   failed: text['status.failed'],
+  cancelled: text['status.cancelled'],
+}
+
+/** 명령마다 버튼에 쓰는 문구와, 응답을 기다리는 동안의 문구. */
+export const commandText: Record<JobCommand, { label: string; pending: string }> = {
+  pause_job: { label: text['action.pause'], pending: text['action.pausing'] },
+  resume_job: { label: text['action.resume'], pending: text['action.resuming'] },
+  cancel_job: { label: text['action.cancel'], pending: text['action.cancelling'] },
+  retry_job: { label: text['action.retry'], pending: text['action.retrying'] },
+  start_over_job: { label: text['action.startOver'], pending: text['action.startingOver'] },
 }
 
 /** `lang.*`: the BCP 47 codes the engine maps site labels to. */
@@ -254,16 +303,18 @@ const errorTexts: Required<ErrorTexts> = {
       : '서버가 오류로 응답했습니다.',
   network_error: '네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.',
   challenge_required:
-    '사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가해 주세요.',
+    "사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 '재시도'를 눌러 주세요.",
   clearance_rejected: '보안 인증이 취소되어 다운로드를 진행할 수 없습니다.',
   clearance_unavailable:
-    "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.",
+    "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 '재시도'를 눌러 주세요.",
   connection_reset_exhausted:
-    '서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.',
+    "서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 '재시도'를 눌러 주세요.",
   unexpected_content:
     '서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.',
   site_layout_changed:
     '작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.',
+  article_changed:
+    "사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.",
   io_error:
     '파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   configuration_error:
@@ -318,6 +369,12 @@ export function settingsErrorText(error: EngineError, fallback: string): string 
   if (error.code === 'storage_error') return text['error.settings.storage']
   const aboutField = downloadRootErrors.has(error.code) || outputTemplateErrors.has(error.code)
   return aboutField ? errorText(error, fallback) : fallback
+}
+
+/** 작업을 제어하는 명령이 거부된 이유. */
+export function jobActionErrorText(error: EngineError): string {
+  const texts: ErrorTexts = { storage_error: text['error.jobAction.storage'] }
+  return lookUp(texts, error, text['error.jobAction.unknown'])
 }
 
 const clearanceCheckErrors: ErrorTexts = {

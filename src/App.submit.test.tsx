@@ -174,7 +174,7 @@ describe('submitting text', () => {
     {
       found: 'active Articles',
       lines: [active],
-      says: '이미 대기·진행 중인 작품 1건은 중복으로 건너뛰었습니다.',
+      says: '이미 대기·진행·일시정지 중인 작품 1건은 중복으로 건너뛰었습니다.',
     },
     { found: 'Listings', lines: [listing], says: '목록 URL 1개는 아직 지원하지 않습니다.', keeps: true },
     {

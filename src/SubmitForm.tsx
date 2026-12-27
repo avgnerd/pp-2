@@ -2,11 +2,12 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useEffect,
-  useEffectEvent,
   useLayoutEffect,
   useRef,
 } from 'react'
 import { primaryButton } from './buttons'
+import { CloseIcon } from './CloseIcon'
+import { useFocusLoss } from './focus'
 import { isComposing, isJumpToInput } from './keyboard'
 import type { Summary } from './submission'
 import { text } from './text'
@@ -190,14 +191,7 @@ function DismissButton({
   onFocusLost(): void
 }) {
   const button = useRef<HTMLButtonElement>(null)
-  const focusLost = useEffectEvent(onFocusLost)
-  useLayoutEffect(() => {
-    const element = button.current
-    // Runs just before the button is removed, while it can still have the focus.
-    return () => {
-      if (element && element === document.activeElement) focusLost()
-    }
-  }, [])
+  useFocusLoss(button, onFocusLost)
 
   return (
     <button
@@ -208,9 +202,7 @@ function DismissButton({
       onClick={onDismiss}
       className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-current/10"
     >
-      <svg aria-hidden="true" width="10" height="10" stroke="currentColor" strokeWidth="1.5">
-        <path d="M1 1l8 8M9 1l-8 8" />
-      </svg>
+      <CloseIcon />
     </button>
   )
 }

@@ -5,7 +5,14 @@
  * `crates/engine/tests/engine/serialization_contract.rs`.
  */
 
-export type JobStatus = 'queued' | 'resolving' | 'downloading' | 'completed' | 'failed'
+export type JobStatus =
+  | 'queued'
+  | 'resolving'
+  | 'downloading'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
 
 export type ErrorCode =
   | 'not_found'
@@ -19,6 +26,7 @@ export type ErrorCode =
   | 'connection_reset_exhausted'
   | 'unexpected_content'
   | 'site_layout_changed'
+  | 'article_changed'
   | 'io_error'
   | 'configuration_error'
   | 'storage_error'
@@ -137,6 +145,14 @@ export interface ClearanceStatus {
   error?: EngineError
 }
 
+/** Download Job 하나를 제어하는 명령. */
+export type JobCommand =
+  | 'pause_job'
+  | 'resume_job'
+  | 'cancel_job'
+  | 'retry_job'
+  | 'start_over_job'
+
 export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
@@ -146,6 +162,12 @@ export interface BackendAdapter {
    * engine fails, and with anything else when the backend cannot be reached.
    */
   submitText(input: string): Promise<SubmissionResult>
+  /**
+   * 최신 스냅샷으로 이행한다. 그사이 상태가 바뀌어 통하지 않는 명령은 아무것도
+   * 바꾸지 않는다. 거부되는 두 가지 경우는 `submitText`와 같고, 거부되면 작업은
+   * 원래 상태로 남는다.
+   */
+  controlJob(command: JobCommand, jobId: string): Promise<EngineSnapshot>
   /**
    * Resolves once listening. Snapshots published earlier are lost, so listen
    * before calling `listJobs`.

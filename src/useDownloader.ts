@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useReducer } from 'react'
-import { announceChanges, type ProgressLog } from './announcements'
+import { announceChanges, commandOutcome, type ProgressLog } from './announcements'
 import type {
   BackendAdapter,
   DownloadJob,
   EngineSnapshot,
+  JobCommand,
   SubmissionResult,
 } from './backend'
 import { describe } from './failure'
@@ -24,8 +25,11 @@ interface State {
   additionCount: number
   /** What a screen reader should say next, and what it was last given. */
   unspoken: string[]
-  /** Job endings to report once a dialog closes, or `null` while none is open. */
-  deferred: string[] | null
+  /**
+   * 대화상자가 닫히면 알릴 작업 소식. 열려 있지 않으면 `null`이다. `answered`는
+   * 그중에 사용자가 보낸 명령의 결과가 있는지를 뜻한다.
+   */
+  deferred: { messages: string[]; answered: boolean } | null
   progressLog: ProgressLog
   /** When the user was last told what came of their own action. */
   userAnnouncementAt: number
@@ -44,9 +48,18 @@ type Action =
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
   | { type: 'submitted'; result: SubmissionResult; now: number }
+  | {
+      type: 'controlled'
+      command: JobCommand
+      /** 명령을 보낼 때의 작업. */
+      job: DownloadJob
+      snapshot: EngineSnapshot
+      now: number
+    }
   | { type: 'told'; message: string; now: number }
+  | { type: 'told_about_job'; message: string; now: number }
   | { type: 'pause_job_news' }
-  | { type: 'resume_job_news' }
+  | { type: 'resume_job_news'; now: number }
   | { type: 'speak' }
 
 const initialState: State = {
@@ -80,15 +93,27 @@ function reduce(state: State, action: Action): State {
         action.result.snapshot,
         action.now,
       )
+    case 'controlled': {
+      const { jobs } = newer(state.snapshot, action.snapshot)
+      const outcome = commandOutcome(action.command, action.job, jobs)
+      return receive(
+        outcome ? tellAboutJob(state, outcome, action.now) : state,
+        action.snapshot,
+        action.now,
+      )
+    }
     case 'told':
       return tellUser(state, action.message, action.now)
+    case 'told_about_job':
+      return tellAboutJob(state, action.message, action.now)
     case 'pause_job_news':
-      return { ...state, deferred: state.deferred ?? [] }
+      return { ...state, deferred: state.deferred ?? { messages: [], answered: false } }
     case 'resume_job_news':
       return {
         ...state,
-        unspoken: [...state.unspoken, ...(state.deferred ?? [])],
+        unspoken: [...state.unspoken, ...(state.deferred?.messages ?? [])],
         deferred: null,
+        userAnnouncementAt: state.deferred?.answered ? action.now : state.userAnnouncementAt,
       }
     case 'speak':
       return {
@@ -102,6 +127,13 @@ function reduce(state: State, action: Action): State {
 /** Queues the answer to something the user did, and keeps progress off it. */
 function tellUser(state: State, message: string, now: number): State {
   return { ...state, unspoken: [...state.unspoken, message], userAnnouncementAt: now }
+}
+
+/** `tellUser`와 같지만, 대화상자가 열려 있으면 다른 작업 소식과 함께 미룬다. */
+function tellAboutJob(state: State, message: string, now: number): State {
+  if (!state.deferred) return tellUser(state, message, now)
+  const messages = [...state.deferred.messages, message]
+  return { ...state, deferred: { messages, answered: true } }
 }
 
 function receive(state: State, incoming: EngineSnapshot, now: number): State {
@@ -119,7 +151,12 @@ function receive(state: State, incoming: EngineSnapshot, now: number): State {
     ...state,
     snapshot,
     ...(state.deferred
-      ? { deferred: [...state.deferred, ...messages] }
+      ? {
+          deferred: {
+            ...state.deferred,
+            messages: [...state.deferred.messages, ...messages],
+          },
+        }
       : { unspoken: [...state.unspoken, ...messages] }),
     progressLog: log,
   }
@@ -140,11 +177,15 @@ export interface Downloader {
   reconnect(): void
   /** Settles like `BackendAdapter.submitText`. */
   submit(input: string): Promise<SubmissionResult>
+  /** `BackendAdapter.controlJob`과 같이 끝난다. 뜻대로 되었으면 결과를 알린다. */
+  control(command: JobCommand, job: DownloadJob): Promise<void>
+  /** 작업 하나에 관해 `message`를 알린다. 대화상자가 열려 있으면 닫힌 뒤에 알린다. */
+  tellAboutJob(message: string): void
   /** Has a screen reader say `message`, an answer to something the user did. */
   tell(message: string): void
   /**
    * Keeps job announcements from talking over a dialog. Progress is dropped
-   * until `resumeJobNews`, which then reports the endings.
+   * until `resumeJobNews`, which then reports the endings and `tellAboutJob`.
    */
   pauseJobNews(): void
   resumeJobNews(): void
@@ -198,13 +239,27 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     [backend],
   )
 
+  const control = useCallback(
+    async (command: JobCommand, job: DownloadJob) => {
+      const snapshot = await backend.controlJob(command, job.id)
+      dispatch({ type: 'controlled', command, job, snapshot, now: performance.now() })
+    },
+    [backend],
+  )
+
+  const tellAboutJob = useCallback(
+    (message: string) =>
+      dispatch({ type: 'told_about_job', message, now: performance.now() }),
+    [],
+  )
+
   const tell = useCallback(
     (message: string) => dispatch({ type: 'told', message, now: performance.now() }),
     [],
   )
 
   const pauseJobNews = useCallback(() => dispatch({ type: 'pause_job_news' }), [])
-  const resumeJobNews = useCallback(() => dispatch({ type: 'resume_job_news' }), [])
+  const resumeJobNews = useCallback(() => dispatch({ type: 'resume_job_news', now: performance.now() }), [])
 
   // Several changes can land in one render; they are spoken together so that
   // none of them replaces another unheard.
@@ -221,6 +276,8 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     announcement: state.announcement,
     reconnect,
     submit,
+    control,
+    tellAboutJob,
     tell,
     pauseJobNews,
     resumeJobNews,

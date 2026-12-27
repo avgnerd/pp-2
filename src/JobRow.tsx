@@ -1,28 +1,58 @@
 import type { ArticleMetadata, DownloadJob, JobStatus, Language, TagRef } from './backend'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
 import { jobTitle, knownProgress } from './job'
+import { CancelConfirm, JobActions, RefusedAction } from './JobControls'
 import { errorText, languageText, statusText, text } from './text'
+import { type ControlSink, useJobControl } from './useJobControl'
 
 /**
- * One Download Job: its Article, its status, and either its progress or how it
- * ended. The text column is one flex child so that a thumbnail and row actions
- * can later sit beside it.
+ * Download Job 하나: 작품, 상태, 할 수 있는 동작, 그리고 진행률이나 결과. 나중에
+ * 썸네일이 옆에 놓일 수 있도록 글은 모두 flex 자식 하나에 담는다.
  */
-export function JobRow({ job }: { job: DownloadJob }) {
+export function JobRow({
+  job,
+  downloader,
+  confirming,
+  onConfirming,
+  covered,
+  popoverOpen,
+}: {
+  job: DownloadJob
+  downloader: ControlSink
+  /** 이 작업을 취소해도 되는지 묻는 중이다. */
+  confirming: boolean
+  onConfirming(confirming: boolean): void
+  /** 대화상자가 메인 창을 덮고 있다. */
+  covered: boolean
+  popoverOpen: boolean
+}) {
   const { metadata } = job
+  const title = jobTitle(job)
+  const asksFirst = job.progress.completed > 0
+  const control = useJobControl(job, downloader, {
+    covered,
+    onSettled: () => onConfirming(false),
+  })
   const siteTitle = metadata?.title.trim() ? metadata.title : null
 
   return (
-    <li role="listitem" className="flex px-4 py-3">
+    <li
+      ref={control.row}
+      role="listitem"
+      tabIndex={-1}
+      className="flex px-4 py-3 -outline-offset-2"
+    >
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-3">
           <p
             dir="auto"
             lang={metadata?.language.kind === 'mapped' ? metadata.language.code : undefined}
             title={siteTitle ?? job.sourceUrl}
-            className="site-text line-clamp-2 min-w-0 flex-1 text-row-title"
+            className={`site-text line-clamp-2 min-w-0 flex-1 text-row-title ${
+              job.status === 'cancelled' ? 'text-secondary' : ''
+            }`}
           >
-            {jobTitle(job)}
+            {title}
           </p>
           <span
             className={`pill mt-0.5 shrink-0 rounded-sm px-2 text-badge whitespace-nowrap ${badgeColors[job.status]}`}
@@ -30,16 +60,40 @@ export function JobRow({ job }: { job: DownloadJob }) {
             {statusText[job.status]}
           </span>
         </div>
-        <div className="mt-1 text-meta text-secondary">
-          {metadata ? (
-            <MetadataLine metadata={metadata} articleId={job.articleId} />
-          ) : (
-            <PendingMetadata job={job} />
-          )}
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-meta text-secondary">
+          <div className="min-w-0 flex-auto">
+            {metadata ? (
+              <MetadataLine metadata={metadata} articleId={job.articleId} />
+            ) : (
+              <PendingMetadata job={job} />
+            )}
+          </div>
+          <JobActions
+            title={title}
+            control={control}
+            confirming={asksFirst ? confirming : undefined}
+            onMain={() => {
+              onConfirming(false)
+              control.run(control.main!)
+            }}
+            onCancel={() => {
+              if (asksFirst) onConfirming(!confirming)
+              else control.run('cancel_job')
+            }}
+          />
         </div>
         <div className="mt-2 text-meta">
           <Outcome job={job} />
         </div>
+        {confirming && (
+          <CancelConfirm
+            title={title}
+            control={control}
+            popoverOpen={popoverOpen}
+            onKeep={() => onConfirming(false)}
+          />
+        )}
+        {control.refusal && <RefusedAction title={title} control={control} />}
       </div>
     </li>
   )
@@ -49,8 +103,10 @@ const badgeColors: Record<JobStatus, string> = {
   queued: 'bg-queued text-queued-text',
   resolving: 'bg-active text-active-text',
   downloading: 'bg-active text-active-text',
+  paused: 'bg-warn text-warn-text',
   completed: 'bg-done text-done-text',
   failed: 'bg-failed text-failed-text',
+  cancelled: 'border border-divider bg-subtle text-muted',
 }
 
 /** Stands in for the metadata line until the Article page has been read. */
@@ -60,7 +116,9 @@ function PendingMetadata({ job }: { job: DownloadJob }) {
       return <p className="text-muted">{text['row.queuedMeta']}</p>
     case 'resolving':
       return <p>{text['row.resolvingMeta']}</p>
+    case 'paused':
     case 'failed':
+    case 'cancelled':
       return <p className="font-mono break-all text-muted">{job.sourceUrl}</p>
     case 'downloading':
     case 'completed':
@@ -156,6 +214,9 @@ function Outcome({ job }: { job: DownloadJob }) {
     )
   }
   if (job.status === 'failed') return <Failure job={job} />
+  if (job.status === 'cancelled') {
+    return <p className="text-muted">{text['cancelled.note']}</p>
+  }
   return <Progress job={job} />
 }
 
@@ -177,6 +238,8 @@ function SavedLocation({ folder, onCallout }: { folder: string; onCallout?: bool
 function Progress({ job }: { job: DownloadJob }) {
   const known = knownProgress(job)
   const saved = job.progress.completed
+  const paused = job.status === 'paused'
+  const pausedEarly = paused && !known && saved === 0
   let readout: string
   let spoken: string
   /** `null` while there is nothing to measure against. */
@@ -191,11 +254,18 @@ function Progress({ job }: { job: DownloadJob }) {
     measured = null
   } else if (known) {
     readout = text['progress.knownCount'](known.completed, known.total, known.percent)
-    spoken = text['progress.ariaKnown'](known.completed, known.total, known.percent)
+    spoken = text[paused ? 'progress.ariaPausedKnown' : 'progress.ariaKnown'](
+      known.completed,
+      known.total,
+      known.percent,
+    )
     measured = known
+  } else if (pausedEarly) {
+    readout = spoken = text['progress.paused']
+    measured = { completed: 0, total: 100, percent: 0 }
   } else {
     readout = saved > 0 ? text['progress.unknownCount'](saved) : text['progress.starting']
-    spoken = text['progress.ariaUnknown'](saved)
+    spoken = text[paused ? 'progress.ariaPausedUnknown' : 'progress.ariaUnknown'](saved)
     measured = null
   }
 
@@ -210,17 +280,17 @@ function Progress({ job }: { job: DownloadJob }) {
           'aria-valuemax': measured.total,
           'aria-valuenow': measured.completed,
         })}
-        className="progress min-w-[160px] flex-1"
+        className={`progress min-w-[160px] flex-1 ${paused ? 'paused' : ''}`}
       >
         {measured ? (
           <div style={{ width: `${measured.percent}%` }} />
         ) : (
-          <div className="indeterminate" />
+          <div className={paused ? 'striped' : 'indeterminate'} />
         )}
       </div>
       <span
         className={`min-w-[164px] text-right whitespace-nowrap ${
-          job.status === 'queued' ? 'text-muted' : 'text-secondary'
+          job.status === 'queued' || pausedEarly ? 'text-muted' : 'text-secondary'
         }`}
       >
         {readout}

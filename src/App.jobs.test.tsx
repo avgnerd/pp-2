@@ -105,7 +105,52 @@ describe('a Download Job', () => {
     expect(screen.getByText('진행 중 2건, 실패 1건')).toBeVisible()
 
     await settle(() => backend.updateJob(second, { status: 'completed' }))
-    expect(screen.getByText('진행 중 1건, 완료 1건, 실패 1건')).toBeVisible()
+    backend.addJob({ status: 'cancelled' })
+    await settle(() => backend.addJob({ status: 'paused' }))
+    expect(
+      screen.getByText('진행 중 1건, 일시정지 1건, 완료 1건, 실패 1건, 취소 1건'),
+    ).toBeVisible()
+  })
+})
+
+describe('일시정지하거나 취소한 작업', () => {
+  it('일시정지한 작업은 받은 만큼을 멈춘 진행률로 보여 준다', async () => {
+    const { row, update } = await rowOf({ status: 'paused', articleId: 7 })
+    const bar = () => within(row).getByRole('progressbar')
+    expect(within(row).getByText('일시정지')).toBeVisible()
+    expect(row).toHaveTextContent('https://hentaipaw.com/articles/7')
+    expect(row).toHaveTextContent('일시정지됨')
+    expect(bar()).toHaveAttribute('aria-valuenow', '0')
+    expect(bar()).toHaveAttribute('aria-valuetext', '일시정지됨')
+
+    await update({ progress: { completed: 7, total: null } })
+    expect(row).toHaveTextContent('이미지 7장 다운로드됨')
+    expect(bar()).not.toHaveAttribute('aria-valuenow')
+    expect(bar()).toHaveAttribute(
+      'aria-valuetext',
+      '일시정지됨, 이미지 7장 다운로드됨, 전체 수량 미정',
+    )
+
+    await update({ progress: { completed: 12, total: 45 } })
+    expect(row).toHaveTextContent('이미지 12 / 45 · 26%')
+    expect(bar()).toHaveAttribute('aria-valuenow', '12')
+    expect(bar()).toHaveAttribute(
+      'aria-valuetext',
+      '일시정지됨, 이미지 45장 중 12장 완료, 26%',
+    )
+  })
+
+  it('취소한 작업은 진행률 없이 다시 받는 방법을 알려 준다', async () => {
+    const { row } = await rowOf({
+      status: 'cancelled',
+      articleId: 7,
+      progress: { completed: 12, total: 45 },
+    })
+    expect(within(row).getByText('취소')).toBeVisible()
+    expect(row).toHaveTextContent('https://hentaipaw.com/articles/7')
+    expect(row).toHaveTextContent('취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.')
+    expect(row).not.toHaveTextContent('이미지 12')
+    expect(within(row).queryByRole('progressbar')).toBeNull()
   })
 })
 
@@ -145,22 +190,26 @@ describe('a failed Download Job', () => {
     ['network_error', '네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.'],
     [
       'challenge_required',
-      '사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가해 주세요.',
+      "사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 '재시도'를 눌러 주세요.",
     ],
     ['clearance_rejected', '보안 인증이 취소되어 다운로드를 진행할 수 없습니다.'],
     [
       'clearance_unavailable',
-      "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.",
+      "보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 '재시도'를 눌러 주세요.",
     ],
     [
       'connection_reset_exhausted',
-      '서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.',
+      "서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 '재시도'를 눌러 주세요.",
     ],
     [
       'unexpected_content',
       '서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.',
     ],
     ['site_layout_changed', '작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.'],
+    [
+      'article_changed',
+      "사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.",
+    ],
     [
       'io_error',
       '파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.',
@@ -203,7 +252,6 @@ describe('a failed Download Job', () => {
     expect(within(row).getByText('C:\\Out')).toBeVisible()
     expect(row).toHaveTextContent('문제 경로:')
     expect(within(row).getByText('C:\\Out\\013.webp')).toBeVisible()
-    expect(within(row).queryByRole('button')).not.toBeInTheDocument()
   })
 
   it('does not point at a folder when nothing was saved', async () => {

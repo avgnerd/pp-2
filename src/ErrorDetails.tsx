@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react'
+import { type ReactNode, useLayoutEffect, useRef } from 'react'
 import type { Failure } from './failure'
 import { text } from './text'
 
@@ -25,14 +25,17 @@ export function FailureCallout({
   id,
   failure: { message, path, technicalDetail },
   alertId,
+  children,
 }: {
-  id: string
+  id?: string
   failure: Failure
   /**
    * 있으면 나타날 때 바로 읽고 보이는 곳으로 스크롤한다. 값이 바뀌면 같은
    * 문구라도 다시 읽는다.
    */
   alertId?: number
+  /** 오른쪽 위에 놓이는 버튼. */
+  children?: ReactNode
 }) {
   const callout = useRef<HTMLDivElement>(null)
 
@@ -44,19 +47,22 @@ export function FailureCallout({
   return (
     <div
       ref={callout}
-      className="callout space-y-0.5 rounded-sm py-2 pr-2.5 text-meta text-secondary"
+      className="callout flex items-start gap-2 rounded-sm py-2 pr-2.5 text-meta text-secondary"
     >
-      {/* 한국어 문구만 읽고 영문 상세는 읽지 않는다. */}
-      <p
-        key={alertId}
-        id={id}
-        role={alertId === undefined ? undefined : 'alert'}
-        className="font-medium text-failed-text"
-      >
-        {message}
-      </p>
-      {path && <ProblemPath path={path} />}
-      {technicalDetail && <TechnicalDetail>{technicalDetail}</TechnicalDetail>}
+      <div className="min-w-0 flex-1 space-y-0.5">
+        {/* 한국어 문구만 읽고 영문 상세는 읽지 않는다. */}
+        <p
+          key={alertId}
+          id={id}
+          role={alertId === undefined ? undefined : 'alert'}
+          className="font-medium text-failed-text"
+        >
+          {message}
+        </p>
+        {path && <ProblemPath path={path} />}
+        {technicalDetail && <TechnicalDetail>{technicalDetail}</TechnicalDetail>}
+      </div>
+      {children}
     </div>
   )
 }

@@ -1,5 +1,5 @@
-import type { DownloadJob } from './backend'
-import { jobTitle, knownProgress } from './job'
+import type { DownloadJob, JobCommand, JobStatus } from './backend'
+import { isActive, jobTitle, knownProgress } from './job'
 import { errorText, text } from './text'
 
 /** The last progress announcement of each running job, by job id. */
@@ -27,8 +27,9 @@ export function announceChanges(
 
   for (const job of after) {
     const earlier = previous.get(job.id)
+    // 다시 받기 시작하면 간격을 새로 센다.
+    if (job.status !== 'downloading') nextLog.delete(job.id)
     if (job.status === 'completed' || job.status === 'failed') {
-      nextLog.delete(job.id)
       if (earlier?.status !== job.status) messages.push(ending(job))
     } else if (job.status === 'downloading' && !quiet) {
       const message = progress(job, earlier, log.get(job.id), now)
@@ -39,6 +40,31 @@ export function announceChanges(
     }
   }
   return { messages, log: nextLog }
+}
+
+const outcomes: Record<
+  JobCommand,
+  { reached(status: JobStatus): boolean; say(title: string): string }
+> = {
+  pause_job: { reached: (status) => status === 'paused', say: text['sr.jobPaused'] },
+  resume_job: { reached: isActive, say: text['sr.jobResumed'] },
+  cancel_job: { reached: (status) => status === 'cancelled', say: text['sr.jobCancelled'] },
+  retry_job: { reached: isActive, say: text['sr.jobRetried'] },
+  start_over_job: { reached: isActive, say: text['sr.jobStartedOver'] },
+}
+
+/**
+ * `job`에 보낸 명령이 뜻대로 되어 `after` 목록이 되었을 때 읽을 글. 그사이 작업이
+ * 완료되거나 실패했으면 그 소식으로 충분하므로 `null`이다.
+ */
+export function commandOutcome(
+  command: JobCommand,
+  job: DownloadJob,
+  after: DownloadJob[],
+): string | null {
+  const { reached, say } = outcomes[command]
+  const succeeded = after.some(({ id, status }) => id === job.id && reached(status))
+  return succeeded ? say(jobTitle(job)) : null
 }
 
 function ending(job: DownloadJob): string {
