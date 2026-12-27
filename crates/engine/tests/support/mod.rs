@@ -31,7 +31,6 @@ pub const VALID_AVIF: &[u8] = include_bytes!("../fixtures/images/slide.avif");
 pub fn fast_response_retry_policy() -> RetryPolicy {
     RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(2),
-        response_retry_max_delay: Duration::from_millis(10),
         ..RetryPolicy::default()
     }
 }
@@ -178,6 +177,29 @@ pub fn viewer_html_with_payload(payload: &str) -> String {
 
 pub fn viewer_html_for(article_id: u64, slide_urls: &[String]) -> String {
     viewer_html_with_payload(&viewer_payload(article_id, slide_urls))
+}
+
+/// 작품 문서와 viewer를 게시하고 Slide 응답을 모두 준비한 뒤, 만든 Slide 경로를
+/// `article.slide_urls` 순서대로 돌려준다.
+pub fn publish_article(site: &TestSite, article_id: u64, slide_count: u32) -> Vec<String> {
+    let mut article = TestArticle::new(article_id);
+    let mut paths = Vec::new();
+    for number in 1..=slide_count {
+        let path = format!("/cdn/{article_id}/{number}.webp");
+        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        article.slide_urls.push(site.url(&path));
+        paths.push(path);
+    }
+    site.publish(&article);
+    paths
+}
+
+pub fn article_url(site: &TestSite, article_id: u64) -> String {
+    site.url(&format!("/articles/{article_id}"))
+}
+
+pub fn viewer_path(article_id: u64) -> String {
+    format!("/viewer?articleId={article_id}&page=1")
 }
 
 #[derive(Clone)]

@@ -38,7 +38,10 @@ pub enum TransportError {
     /// Any other non-success HTTP status.
     #[error("the site returned HTTP {status}")]
     HttpError { status: u16 },
-    /// The request could not be completed (connection, timeout, body read).
+    /// 응답을 기다리다 시간 초과됐다. 응답 자동 재시도 대상이다.
+    #[error("request timed out: {0}")]
+    ResponseTimeout(String),
+    /// The request could not be completed (connection, body read).
     #[error("request failed: {0}")]
     RequestFailed(String),
 }
@@ -53,6 +56,7 @@ impl fmt::Debug for TransportError {
             Self::NotFound => f.write_str("NotFound"),
             Self::UnexpectedContent(detail) => write!(f, "UnexpectedContent({detail:?})"),
             Self::HttpError { status } => write!(f, "HttpError {{ status: {status} }}"),
+            Self::ResponseTimeout(detail) => write!(f, "ResponseTimeout({detail:?})"),
             Self::RequestFailed(detail) => write!(f, "RequestFailed({detail:?})"),
         }
     }
@@ -243,6 +247,10 @@ impl TransportError {
                 format!("The site returned HTTP {status} for the {subject}."),
             )
             .with_status(status),
+            TransportError::ResponseTimeout(detail) => EngineError::new(
+                ErrorCode::NetworkError,
+                format!("Could not fetch the {subject}: request timed out: {detail}"),
+            ),
             TransportError::RequestFailed(detail) => EngineError::new(
                 ErrorCode::NetworkError,
                 format!("Could not fetch the {subject}: {detail}"),
@@ -336,6 +344,15 @@ mod tests {
         assert_eq!(network.code, ErrorCode::NetworkError);
         assert_eq!(network.status, None);
 
+        let response_timeout = TransportError::ResponseTimeout("connection closed".to_string())
+            .into_engine_error(SUBJECT);
+        assert_eq!(response_timeout.code, ErrorCode::NetworkError);
+        assert_eq!(response_timeout.status, None);
+        assert_eq!(
+            response_timeout.message,
+            "Could not fetch the clearance verification: request timed out: connection closed"
+        );
+
         for error in [
             challenge,
             denied,
@@ -346,6 +363,7 @@ mod tests {
             unexpected,
             http,
             network,
+            response_timeout,
         ] {
             assert_eq!(error.path, None);
             assert_eq!(error.slide_index, None);
@@ -371,6 +389,7 @@ mod tests {
             TransportError::NotFound,
             TransportError::UnexpectedContent("the body was not HTML".to_string()),
             TransportError::HttpError { status: 502 },
+            TransportError::ResponseTimeout("the response stalled".to_string()),
             TransportError::RequestFailed("the connection closed".to_string()),
         ];
         for error in errors {

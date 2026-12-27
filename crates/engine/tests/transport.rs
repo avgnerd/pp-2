@@ -1090,7 +1090,6 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
         Duration::from_secs(30),
         RetryPolicy {
             response_retry_initial_delay: Duration::ZERO,
-            response_retry_max_delay: Duration::ZERO,
             ..RetryPolicy::default()
         },
     )
@@ -1915,7 +1914,6 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         Duration::from_secs(30),
         RetryPolicy {
             response_retry_initial_delay: Duration::ZERO,
-            response_retry_max_delay: Duration::ZERO,
             ..RetryPolicy::default()
         },
     )
@@ -2314,7 +2312,6 @@ async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_ti
         Duration::from_millis(150),
         RetryPolicy {
             response_retry_initial_delay: Duration::from_millis(10),
-            response_retry_max_delay: Duration::from_millis(20),
             ..RetryPolicy::new(
                 Duration::from_millis(900),
                 Duration::from_millis(20),
@@ -2344,8 +2341,8 @@ async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_ti
         .await
         .expect_err("a delayed response times out");
     assert!(
-        matches!(slow, TransportError::RequestFailed(_)),
-        "response timeout must be RequestFailed, got {slow:?}"
+        matches!(slow, TransportError::ResponseTimeout(_)),
+        "response timeout must be ResponseTimeout, got {slow:?}"
     );
     assert!(
         started.elapsed() < Duration::from_secs(3),
