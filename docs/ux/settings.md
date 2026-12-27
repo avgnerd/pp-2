@@ -102,8 +102,8 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
    - `#settings-download-root-input`과 같은 크기와 테두리 규칙(`width: 100%`, `min-width: 0`, `height: 36px`, `--font-mono`, `text-body`, `padding: 0 11px`, `border: 1px solid var(--border-control)`, `--radius-md`; `aria-invalid="true"`일 때 `border: 2px solid var(--status-failed-border)`, `padding: 0 10px`).
    - 기본값 버튼을 입력 행 옆이 아니라 레이블 행에 두어, `520px` 모달에서도 입력란이 가로 전체 폭(`469–486px`)을 써서 긴 규칙과 하위 폴더(`/`)가 덜 잘리게 한다.
 3. **도움말 (`#settings-output-template-help`):** 입력란 바로 아래(`margin-top: 6px`, `text-meta`, `--text-secondary`).
-   - 문구: `토큰을 누르면 커서 위치에 들어가며, /를 넣으면 하위 폴더를 만듭니다.`
-4. **토큰 삽입 막대 (`role="toolbar"`, `aria-label="토큰 삽입"`):** 도움말 바로 아래(`margin-top: 8px`), 8개 토큰을 `display: flex; flex-wrap: wrap; gap: 6px`로 두 줄 안팎에 간결하게 배치한다.
+   - 문구: `아래 항목을 누르면 커서 위치에 들어갑니다. /를 쓰면 하위 폴더로 나뉩니다.`
+4. **토큰 삽입 막대 (`role="toolbar"`, `aria-label="이름에 넣을 항목"`):** 도움말 바로 아래(`margin-top: 8px`), 8개 토큰을 `display: flex; flex-wrap: wrap; gap: 6px`로 두 줄 안팎에 간결하게 배치한다.
    - 각 항목은 `<button type="button">` 칩(`height: 26px`, `padding: 0 8px`, `--radius-sm`, `background: var(--bg-subtle)`, `border: 1px solid var(--border-control)`, 호버 `background: var(--bg-hover)`, 비활성 `--disabled-bg`·`--disabled-text`·`--border-subtle`, `white-space: nowrap`, `display: inline-flex; align-items: center; gap: 4px`)이며, 왼쪽에 고정폭 토큰(`<code dir="ltr" class="font-mono text-meta text-primary">`), 오른쪽에 한국어 뜻(`<span class="text-meta text-secondary">`)을 나란히 보여 준다.
 
    | 순서 | 토큰 | 한국어 뜻 | 순서 | 토큰 | 한국어 뜻 |
@@ -122,7 +122,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
      - 본문 행(`margin-top: 4px`): 엔진이 돌려준 최종 폴더 경로를 `<code dir="ltr" class="path block text-meta text-primary">`로 표시한다. `.path`의 `word-break: break-all; overflow-wrap: anywhere; user-select: all`로 긴 경로도 가로 스크롤 없이 여러 줄로 접히고 한 번 클릭해 복사할 수 있다. (엔진 계약상 미리보기는 디스크를 읽지 않으므로 겹치는 이름의 접미사는 표시하지 않는다.)
    - **깜박임과 높이 튐 방지:**
      - **디바운스와 즉시 갱신:** `저장 폴더`나 `저장 경로 이름 규칙`을 키보드로 타이핑할 때는 `150ms` 디바운스 뒤에 미리보기를 요청한다. 반면 초기 `get_settings()` 완료, `pick_download_root()` 경로 반환, 토큰 삽입, `기본값으로 되돌리기`에서는 디바운스 없이 즉시 요청한다.
-     - **이전 결과 유지:** 새 미리보기를 계산하는 동안 직전에 표시하던 경로(또는 오류)를 빈 상자로 비우지 않고 유지한다. 아직 표시할 결과가 없는 최초 계산 중에만 본문 행에 `예시 경로를 계산하는 중...`(`--text-muted`)을 둔다.
+     - **이전 결과 유지:** 새 미리보기를 계산하는 동안 직전에 표시하던 경로(또는 오류)를 빈 상자로 비우지 않고 유지한다. 아직 표시할 결과가 없는 최초 계산 중에만 본문 행에 `계산 중...`(`--text-muted`)을 둔다.
      - **지연 상태 표시:** 보통 수 밀리초 안에 끝나는 로컬 호출에서 `계산 중...`이 깜박이지 않도록, 요청 시작 후 `150ms`가 지날 때까지 응답이 없을 때만 상단 오른쪽에 `계산 중...`을 표시한다.
      - **최소 높이 고정:** `.path-preview`에 `min-height: 60px`를 두어 최초 대기·1줄 경로·오류 상자 사이를 오갈 때 아래 `메타데이터 파일 저장` 항목이 위아래로 튀지 않게 한다(2줄 이상 경로에서는 자연스럽게 늘어난다).
      - **늦은 응답 차단과 중복 요청 생략:** 미리보기 요청마다 단조 증가하는 `previewRequestId`를 붙이고, 최신 `previewRequestId`와 같고 대화상자가 열려 있을 때만 결과를 반영한다. `draftDownloadRoot.trim()`과 `draftOutputTemplate.trim()`의 쌍이 직전 요청과 같으면(`메타데이터 파일 저장` 전환 등) 다시 호출하지 않는다.
@@ -213,11 +213,11 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `download_root_not_a_folder` → `지정한 경로는 폴더가 아니라 파일입니다.`
        - `download_root_unavailable` → `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.`
        - `download_root_not_writable` → `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.`
-       - `output_template_unknown_token` → `지원하지 않는 토큰이 있거나 중괄호({}) 짝이 맞지 않습니다. 사용 가능한 토큰을 확인해 주세요.`
-       - `output_template_invalid_path` → `규칙이 비어 있거나 폴더 경로로 쓸 수 없는 형식이 들어 있습니다. 빈 구간, '.', '..', 드라이브 표기, 쓸 수 없는 문자를 확인해 주세요.`
-       - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 저장 폴더를 더 짧은 경로로 바꾸거나 이름 규칙을 줄여 주세요.`
+       - `output_template_unknown_token` → `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.`
+       - `output_template_invalid_path` → `폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
+       - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
-       - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 저장 경로 미리보기를 만들지 못했습니다.`)
+       - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
        - 프런트엔드 IPC 실패(`EngineError` 아님) → `다운로더 서비스가 응답하지 않습니다.`
      - `role="alert"` 바깥: `error.path`가 있으면 `문제 경로:`(`failed.pathLabel`)와 `<code class="path">`로 `error.path` 원문을 표시한다.
      - `role="alert"` 바깥: 보조 영문 기술 상세 줄(`lang="en"`, `text-tech`, `--font-mono`, `--text-muted`, `overflow-wrap: anywhere`): `{code} · {message}`(또는 비어 있지 않은 원시 IPC 메시지).
@@ -253,7 +253,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   - `#settings-download-root-input`: `<label htmlFor="settings-download-root-input">저장 폴더</label>`로 이름 연결. `aria-describedby`는 기본 `"settings-storage-scope-help"`, `#settings-download-root-error`가 보일 때는 `"settings-download-root-error settings-storage-scope-help"`로 설정해 대화상자가 열릴 때 묶음 공통 범위 안내가 바로 읽히게 한다.
   - `#settings-output-template-input`: `<label htmlFor="settings-output-template-input">저장 경로 이름 규칙</label>`로 이름 연결. `aria-describedby`는 미리보기 상자가 보일 때 `"settings-output-template-help settings-output-template-preview"`, 규칙·길이 오류 상자가 보일 때 `"settings-output-template-error settings-output-template-help"`로 설정한다(묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다).
   - **미리보기 상자와 입력 중 오류의 화면 낭독기 침묵 규칙:** `#settings-output-template-preview`와 입력 중 미리보기 오류(`.callout`)에는 `aria-live`, `role="status"`, `role="alert"`를 절대 붙이지 않는다. 타이핑이나 디바운스마다 긴 파일 경로와 중간 문법 오류가 반복 낭독되는 것을 막고, 사용자가 `저장`을 눌러 거부되었을 때만 `role="alert"`로 한 번 알린다.
-  - **토큰 삽입 막대 (`role="toolbar"`, `aria-label="토큰 삽입"`):** 8개 토큰 버튼이 Tab 순서를 길게 늘이지 않도록 **roving `tabindex`**를 쓴다. 활성 토큰 버튼 1개만 `tabIndex={0}`이고 나머지 7개는 `tabIndex={-1}`이어서, 막대 전체가 Tab 순서에서 정류장 1개만 차지한다.
+  - **토큰 삽입 막대 (`role="toolbar"`, `aria-label="이름에 넣을 항목"`):** 8개 토큰 버튼이 Tab 순서를 길게 늘이지 않도록 **roving `tabindex`**를 쓴다. 활성 토큰 버튼 1개만 `tabIndex={0}`이고 나머지 7개는 `tabIndex={-1}`이어서, 막대 전체가 Tab 순서에서 정류장 1개만 차지한다.
   - `#settings-metadata-sidecars-input`: 네이티브 `<input type="checkbox">`와 `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>`을 연결해 화면 읽기 프로그램에 역할(`체크 상자`), 접근 가능한 이름(`메타데이터 파일 저장`), 상태(`선택됨` / `선택 안 됨`, `busy` 중 `사용 불가`)를 전달한다. `aria-describedby="settings-metadata-sidecars-help"`로 짧은 설명(`ComicInfo.xml`, `info.json` 안내)을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
@@ -367,8 +367,8 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | *(셸 폴더 선택 창 제목, `src-tauri/src/commands.rs`)* | `저장 폴더 선택` | 네이티브 Windows 폴더 선택 대화상자 제목 |
 | `settings.outputTemplate.label` | `저장 경로 이름 규칙` | 이름 규칙 입력란 `<label>` |
 | `settings.outputTemplate.reset` | `기본값으로 되돌리기` | 이름 규칙을 기본값 `[{artist}] {title} ({id})`로 되돌리는 보조 버튼 |
-| `settings.outputTemplate.help` | `토큰을 누르면 커서 위치에 들어가며, /를 넣으면 하위 폴더를 만듭니다.` | 이름 규칙 입력란 아래 도움말(`aria-describedby`) |
-| `settings.outputTemplate.tokensAria` | `토큰 삽입` | 8개 토큰 삽입 막대(`role="toolbar"`)의 `aria-label` |
+| `settings.outputTemplate.help` | `아래 항목을 누르면 커서 위치에 들어갑니다. /를 쓰면 하위 폴더로 나뉩니다.` | 이름 규칙 입력란 아래 도움말(`aria-describedby`) |
+| `settings.outputTemplate.tokensAria` | `이름에 넣을 항목` | 8개 토큰 삽입 막대(`role="toolbar"`)의 `aria-label` |
 | `settings.outputTemplate.token.artist` | `작가` | `{artist}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.title` | `제목` | `{title}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.id` | `작품 번호` | `{id}` 토큰 버튼의 한국어 뜻 |
@@ -378,8 +378,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.outputTemplate.token.language` | `언어` | `{language}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.category` | `분류` | `{category}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.previewLabel` | `예시 작품 저장 경로` | 미리보기 상자 제목(예시 작품 기준 최종 폴더 경로임을 표시) |
-| `settings.outputTemplate.previewCalculating` | `계산 중...` | 미리보기 계산이 `150ms` 이상 걸릴 때 상단 오른쪽 보조 표시 |
-| `settings.outputTemplate.previewInitial` | `예시 경로를 계산하는 중...` | 이전 결과가 없는 최초 미리보기 계산 중 본문 문구 |
+| `settings.outputTemplate.previewCalculating` | `계산 중...` | 이전 결과가 없는 최초 계산 중 본문 문구 및 재계산이 `150ms` 이상 걸릴 때 상단 오른쪽 보조 표시 |
 | `settings.outputTemplate.previewNeedsRoot` | `저장 폴더를 입력하면 예시 경로를 표시합니다.` | `저장 폴더`가 비어 있어 미리보기를 만들 수 없을 때 |
 | `settings.outputTemplate.previewInvalidRoot` | `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.` | `저장 폴더` 오류(`download_root_*`)로 미리보기를 만들 수 없을 때 |
 | `settings.metadataSidecars.label` | `메타데이터 파일 저장` | **Metadata Sidecar** 체크 상자 `<label>` |
@@ -401,14 +400,14 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `download_root_not_a_folder` | `지정한 경로는 폴더가 아니라 파일입니다.` | Path points to an existing file |
 | `download_root_unavailable` | `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.` | Drive/network path missing or inaccessible |
 | `download_root_not_writable` | `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.` | Directory exists but probe file could not be written/removed |
-| `output_template_unknown_token` | `지원하지 않는 토큰이 있거나 중괄호({}) 짝이 맞지 않습니다. 사용 가능한 토큰을 확인해 주세요.` | 모르는 토큰 또는 짝이 맞지 않는 `{` `}`로 미리보기·저장이 거부될 때 |
-| `output_template_invalid_path` | `규칙이 비어 있거나 폴더 경로로 쓸 수 없는 형식이 들어 있습니다. 빈 구간, '.', '..', 드라이브 표기, 쓸 수 없는 문자를 확인해 주세요.` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
-| `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 저장 폴더를 더 짧은 경로로 바꾸거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
+| `output_template_unknown_token` | `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.` | 모르는 토큰 또는 짝이 맞지 않는 `{` `}`로 미리보기·저장이 거부될 때 |
+| `output_template_invalid_path` | `폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
+| `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
 | `error.settings.loadUnknown` | `알 수 없는 오류로 설정을 불러오지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `get_settings()` |
 | `error.settings.saveUnknown` | `알 수 없는 오류로 설정을 저장하지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `update_settings()` |
-| `error.settings.previewUnknown` | `알 수 없는 오류로 저장 경로 미리보기를 만들지 못했습니다.` | 미리보기 명령이 인식하지 못한 미래 `ErrorCode`로 거부될 때 |
+| `error.settings.previewUnknown` | `알 수 없는 오류로 예시 경로를 만들지 못했습니다.` | 미리보기 명령이 인식하지 못한 미래 `ErrorCode`로 거부될 때 |
 
 *(Frontend IPC failures in `get_settings()`, `update_settings()`, and the path preview command reuse `error.ipc.unavailable`: `다운로더 서비스가 응답하지 않습니다.`)*
 
@@ -439,8 +438,8 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         | +----------------------------------------------------+ |         |
 |         | | [{artist}] {title} ({id})                          | |         |
 |         | +----------------------------------------------------+ |         |
-|         | 토큰을 누르면 커서 위치에 들어가며, /를 넣으면 하위    |         |
-|         | 폴더를 만듭니다.                                       |         |
+|         | 아래 항목을 누르면 커서 위치에 들어갑니다. /를 쓰면    |         |
+|         | 하위 폴더로 나뉩니다.                                  |         |
 |         | [{artist} 작가] [{title} 제목] [{id} 작품 번호]        |         |
 |         | [{group} 그룹] [{parody} 원작] [{character} 캐릭터]    |         |
 |         | [{language} 언어] [{category} 분류]                    |         |
@@ -469,16 +468,17 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | +==============================================+ |  | +==============================+ +-------------+ |
 | | [{artist}] {unknown} ({id})                  | |  | | Downloads\HentaiPaw          | | 찾아보기... | |
 | +==============================================+ |  | +==============================+ +-------------+ |
-| 토큰을 누르면 커서 위치에 들어가며, /를 넣으면   |  | |! 저장 폴더는 전체 경로여야 합니다.             |
-| 하위 폴더를 만듭니다.                            |  | |  (예: C:\Downloads)                            |
+| 아래 항목을 누르면 커서 위치에 들어갑니다.       |  | |! 저장 폴더는 전체 경로여야 합니다.             |
+| /를 쓰면 하위 폴더로 나뉩니다.                   |  | |  (예: C:\Downloads)                            |
 | [{artist} 작가] [{title} 제목] ...               |  | |  download_root_not_absolute · ...              |
-| |! 지원하지 않는 토큰이 있거나 중괄호({}) 짝이   |  |                                                  |
-| |  맞지 않습니다. 사용 가능한 토큰을 확인해      |  | 저장 경로 이름 규칙          기본값으로 되돌리기 |
-| |  주세요.                                       |  | +----------------------------------------------+ |
-| |  output_template_unknown_token · ...           |  | | [{artist}] {title} ({id})                    | |
-|                                                  |  | +----------------------------------------------+ |
+| |! 사용할 수 없는 항목이 있거나 중괄호 { }의     |  |                                                  |
+| |  짝이 맞지 않습니다. 위 항목만 사용해 주세요.  |  | 저장 경로 이름 규칙          기본값으로 되돌리기 |
+| |  output_template_unknown_token · ...           |  | +----------------------------------------------+ |
+|                                                  |  | | [{artist}] {title} ({id})                    | |
 | (입력 중에는 role="alert" 없음, 저장 거부 시     |  | +----------------------------------------------+ |
-|  바로 이 한 자리에 role="alert"로 교체)          |  | | 예시 작품 저장 경로                          | |
+|  바로 이 한 자리에 role="alert"로 교체)          |  |                                                  |
+|                                                  |  | +----------------------------------------------+ |
+|                                                  |  | | 예시 작품 저장 경로                          | |
 |                                                  |  | | 저장 폴더가 올바르지 않아 예시 경로를 표시할 | |
 |                                                  |  | | 수 없습니다.                                 | |
 |                                                  |  | +----------------------------------------------+ |
@@ -592,7 +592,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 ### 편집, 폴더 선택, 저장
 - [ ] Editing `#settings-download-root-input` or `#settings-output-template-input` to a different non-empty value enables `저장`; reverting all fields to saved values or clearing either field to whitespace disables `저장`.
-- [ ] `저장 경로 이름 규칙`은 8개 토큰(`{artist}` `작가`, `{title}` `제목`, `{id}` `작품 번호`, `{group}` `그룹`, `{parody}` `원작`, `{character}` `캐릭터`, `{language}` `언어`, `{category}` `분류`)을 `role="toolbar"`(`토큰 삽입`)에 roving `tabindex`로 표시한다. 토큰을 클릭하거나 화살표·`Enter`/`Space`로 실행하면 `#settings-output-template-input`의 마지막 커서·선택 위치(입력란을 건드리지 않았으면 끝)에 토큰을 삽입하고 입력란으로 초점을 옮기며 즉시 미리보기를 갱신한다.
+- [ ] `저장 경로 이름 규칙`은 8개 토큰(`{artist}` `작가`, `{title}` `제목`, `{id}` `작품 번호`, `{group}` `그룹`, `{parody}` `원작`, `{character}` `캐릭터`, `{language}` `언어`, `{category}` `분류`)을 `role="toolbar"`(`이름에 넣을 항목`)에 roving `tabindex`로 표시한다. 토큰을 클릭하거나 화살표·`Enter`/`Space`로 실행하면 `#settings-output-template-input`의 마지막 커서·선택 위치(입력란을 건드리지 않았으면 끝)에 토큰을 삽입하고 입력란으로 초점을 옮기며 즉시 미리보기를 갱신한다.
 - [ ] `기본값으로 되돌리기`는 입력값이 `[{artist}] {title} ({id})`일 때 비활성이고, 다른 값일 때 누르면 저장하지 않고 임시 값만 기본값으로 되돌린 뒤 즉시 미리보기를 갱신하고 `#settings-output-template-input` 끝으로 초점을 옮긴다.
 - [ ] `저장 폴더`나 `저장 경로 이름 규칙`을 입력하면 `150ms` 디바운스 뒤에 미리보기 명령을 호출해 `예시 작품 저장 경로` 상자에 결과를 표시한다. 계산 중 이전 결과를 비우지 않으며, `150ms` 이상 지연될 때만 `계산 중...`을 표시하고, 늦게 온 이전 응답은 새 결과를 덮지 않는다. `메타데이터 파일 저장`만 전환할 때는 미리보기를 다시 호출하지 않는다.
 - [ ] `저장 폴더`가 비어 있으면 미리보기 명령을 부르지 않고 `저장 폴더를 입력하면 예시 경로를 표시합니다.`를, 미리보기가 `download_root_*`로 거부되면 `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.`를 중립 상자에 표시하며 `#settings-output-template-input`에 `aria-invalid`를 설정하지 않는다.
