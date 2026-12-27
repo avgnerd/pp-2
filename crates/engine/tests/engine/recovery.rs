@@ -5,9 +5,9 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    list_dir_sorted, open_handle_denying_read, request_count, slide_facts, staging_folder,
-    stored_paths, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
-    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    create_directory_junction, list_dir_sorted, open_handle_denying_read, request_count,
+    slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_condition,
+    wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus};
 
@@ -810,4 +810,313 @@ async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verificatio
     );
     harness.close().await;
     std::fs::rename(&detached, &old_root).expect("reattach the download root for cleanup");
+}
+
+#[tokio::test]
+async fn recovery_rejects_recorded_staging_folders_that_are_not_owned_by_the_job() {
+    #[derive(Clone, Copy)]
+    enum BadStaging {
+        WrongParent,
+        WrongPrefix,
+        Nested,
+    }
+    for (case_index, case) in [
+        BadStaging::WrongParent,
+        BadStaging::WrongPrefix,
+        BadStaging::Nested,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        harness.open().await;
+        let article_id = 9_610_201 + case_index as u64;
+        let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
+        let recorded_staging = staging_folder(&harness.database_path(), "job-1");
+        let root = harness.default_download_root.clone();
+        let tampered = match case {
+            BadStaging::WrongParent => root.join("other-staging").join("job-1-x"),
+            BadStaging::WrongPrefix => root.join(".hentaipaw-staging").join("other-job-x"),
+            BadStaging::Nested => root
+                .join(".hentaipaw-staging")
+                .join("nested")
+                .join("job-1-x"),
+        };
+        std::fs::create_dir_all(&tampered).expect("create tampered staging folder");
+        std::fs::write(tampered.join("001.webp"), VALID_WEBP).expect("write valid looking Slide");
+        std::fs::write(tampered.join("keep.txt"), b"do not touch").expect("write sentinel");
+        {
+            let connection = Connection::open(harness.database_path()).expect("open database");
+            connection
+                .execute(
+                    "UPDATE jobs SET staging_folder = ?1 WHERE id = 'job-1'",
+                    rusqlite::params![tampered.to_string_lossy().into_owned()],
+                )
+                .expect("tamper the recorded staging path");
+        }
+        let facts_before = slide_facts(&harness.database_path(), "job-1");
+        let requests_before = harness.site.request_paths().len();
+
+        harness.open().await;
+        let failed = wait_for_terminal(harness.engine(), "job-1").await;
+        assert_eq!(failed.status, JobStatus::Failed, "case {case_index}");
+        let error = failed.error.expect("explicit storage_error");
+        assert_eq!(
+            error.code,
+            ErrorCode::StorageError,
+            "case {case_index}: {error:?}"
+        );
+        assert!(failed.output_folder.is_none());
+        assert_eq!(
+            harness.site.request_paths().len(),
+            requests_before,
+            "case {case_index}: 소유권이 없는 staging으로 복구를 시작하면 안 된다"
+        );
+        assert_eq!(
+            slide_facts(&harness.database_path(), "job-1"),
+            facts_before,
+            "case {case_index}: 검증 기록은 그대로 남아야 한다"
+        );
+        assert_eq!(
+            stored_paths(&harness.database_path(), "job-1").0,
+            Some(tampered.clone()),
+            "case {case_index}: 기록된 staging 경로를 바꾸면 안 된다"
+        );
+        assert_eq!(
+            list_dir_sorted(&tampered),
+            vec!["001.webp", "keep.txt"],
+            "case {case_index}: 소유권이 없는 폴더를 건드리면 안 된다"
+        );
+        assert_eq!(
+            std::fs::read(tampered.join("001.webp")).expect("read tampered Slide"),
+            VALID_WEBP
+        );
+        assert_eq!(
+            std::fs::read(tampered.join("keep.txt")).expect("read sentinel"),
+            b"do not touch"
+        );
+        assert_eq!(
+            list_dir_sorted(&recorded_staging),
+            vec!["001.webp"],
+            "case {case_index}: 원래 staging도 그대로여야 한다"
+        );
+        assert!(
+            !final_folder(&harness, article_id).exists(),
+            "case {case_index}"
+        );
+        {
+            let connection = Connection::open(harness.database_path()).expect("open database");
+            connection
+                .execute(
+                    "UPDATE jobs SET staging_folder = ?1 WHERE id = 'job-1'",
+                    rusqlite::params![recorded_staging.to_string_lossy().into_owned()],
+                )
+                .expect("restore the recorded staging path");
+        }
+        harness.close().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_rejects_recorded_final_folders_that_are_not_owned_by_the_job() {
+    #[derive(Clone, Copy)]
+    enum BadFinal {
+        NumberedOne,
+        OutsideRoot,
+    }
+    for (case_index, case) in [BadFinal::NumberedOne, BadFinal::OutsideRoot]
+        .into_iter()
+        .enumerate()
+    {
+        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        harness.open().await;
+        let article_id = 9_610_220 + case_index as u64;
+        let (_, _) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
+        let valid = final_folder(&harness, article_id);
+        let tampered = match case {
+            BadFinal::NumberedOne => harness
+                .default_download_root
+                .join(format!("{article_id} (1)")),
+            BadFinal::OutsideRoot => harness
+                .default_download_root
+                .with_file_name("outside-final"),
+        };
+        std::fs::rename(&valid, &tampered).expect("move published folder to unowned path");
+        {
+            let connection = Connection::open(harness.database_path()).expect("open database");
+            connection
+                .execute(
+                    "UPDATE jobs SET final_folder = ?1 WHERE id = 'job-1'",
+                    rusqlite::params![tampered.to_string_lossy().into_owned()],
+                )
+                .expect("tamper the recorded final path");
+        }
+        let facts_before = slide_facts(&harness.database_path(), "job-1");
+        let requests_before = harness.site.request_paths().len();
+        harness.close().await;
+
+        harness.open().await;
+        let failed = wait_for_terminal(harness.engine(), "job-1").await;
+        assert_eq!(failed.status, JobStatus::Failed, "case {case_index}");
+        let error = failed.error.expect("explicit storage_error");
+        assert_eq!(
+            error.code,
+            ErrorCode::StorageError,
+            "case {case_index}: {error:?}"
+        );
+        assert!(failed.output_folder.is_none());
+        assert_eq!(
+            harness.site.request_paths().len(),
+            requests_before,
+            "case {case_index}: 소유권이 없는 최종 폴더로 복구를 시작하면 안 된다"
+        );
+        assert_eq!(
+            slide_facts(&harness.database_path(), "job-1"),
+            facts_before,
+            "case {case_index}: 검증 기록은 그대로 남아야 한다"
+        );
+        assert_eq!(
+            stored_paths(&harness.database_path(), "job-1").1,
+            Some(tampered.clone()),
+            "case {case_index}: 기록된 최종 경로를 바꾸면 안 된다"
+        );
+        assert_eq!(
+            list_dir_sorted(&tampered),
+            vec!["001.webp", "002.webp"],
+            "case {case_index}: 소유권이 없는 최종 폴더를 건드리면 안 된다"
+        );
+        assert_eq!(
+            std::fs::read(tampered.join("001.webp")).expect("read Slide 1"),
+            VALID_WEBP
+        );
+        assert_eq!(
+            std::fs::read(tampered.join("002.webp")).expect("read Slide 2"),
+            VALID_WEBP
+        );
+        assert!(
+            !harness
+                .default_download_root
+                .join(format!("{article_id} (2)"))
+                .exists(),
+            "case {case_index}: 소유권이 없는 경로를 대신할 새 폴더를 만들면 안 된다"
+        );
+        harness.close().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_refuses_a_staging_folder_that_is_a_junction() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_610_230u64;
+    let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
+    let recorded_staging = staging_folder(&harness.database_path(), "job-1");
+    let target = harness
+        .default_download_root
+        .with_file_name("recovery-junction-target");
+    std::fs::rename(&recorded_staging, &target).expect("move staging aside");
+    create_directory_junction(&recorded_staging, &target);
+    let facts_before = slide_facts(&harness.database_path(), "job-1");
+    let requests_before = harness.site.request_paths().len();
+
+    harness.open().await;
+    let failed = wait_for_terminal(harness.engine(), "job-1").await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(recorded_staging.to_string_lossy().as_ref()),
+        "junction인 staging 폴더 경로를 실어야 한다"
+    );
+    assert!(failed.output_folder.is_none());
+    assert_eq!(harness.site.request_paths().len(), requests_before);
+    assert_eq!(slide_facts(&harness.database_path(), "job-1"), facts_before);
+    assert_eq!(
+        stored_paths(&harness.database_path(), "job-1").0,
+        Some(recorded_staging.clone())
+    );
+    assert_eq!(
+        list_dir_sorted(&target),
+        vec!["001.webp"],
+        "junction 대상의 파일을 지우거나 쓰면 안 된다"
+    );
+    assert!(
+        std::fs::symlink_metadata(&recorded_staging)
+            .expect("inspect junction")
+            .file_type()
+            .is_symlink(),
+        "junction 자체는 지우지 않는다"
+    );
+    assert!(!final_folder(&harness, article_id).exists());
+
+    std::fs::remove_dir(&recorded_staging).expect("remove junction before cleanup");
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn recovery_refuses_a_staging_parent_that_is_a_junction_without_resetting_records() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_610_231u64;
+    let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
+    let staging_parent = harness.default_download_root.join(".hentaipaw-staging");
+    let recorded_staging = staging_folder(&harness.database_path(), "job-1");
+    let saved = harness
+        .default_download_root
+        .with_file_name("saved-staging-parent");
+    std::fs::rename(&staging_parent, &saved).expect("move staging parent aside");
+    let target = harness
+        .default_download_root
+        .with_file_name("recovery-parent-junction-target");
+    std::fs::create_dir_all(&target).expect("create junction target");
+    create_directory_junction(&staging_parent, &target);
+    let facts_before = slide_facts(&harness.database_path(), "job-1");
+    let requests_before = harness.site.request_paths().len();
+
+    harness.open().await;
+    let failed = wait_for_terminal(harness.engine(), "job-1").await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(staging_parent.to_string_lossy().as_ref()),
+        "junction인 staging 부모 경로를 실어야 한다"
+    );
+    assert!(failed.output_folder.is_none());
+    assert_eq!(harness.site.request_paths().len(), requests_before);
+    assert_eq!(
+        slide_facts(&harness.database_path(), "job-1"),
+        facts_before,
+        "junction 부모에서 기록을 지우면 안 된다"
+    );
+    assert_eq!(
+        stored_paths(&harness.database_path(), "job-1").0,
+        Some(recorded_staging.clone()),
+        "새 staging 경로로 기록을 바꾸면 안 된다"
+    );
+    assert!(
+        list_dir_sorted(&target).is_empty(),
+        "junction 대상 안에 새 staging을 만들면 안 된다"
+    );
+    let saved_staging = saved.join(
+        recorded_staging
+            .file_name()
+            .expect("recorded staging has a file name"),
+    );
+    assert!(
+        saved_staging.join("001.webp").is_file(),
+        "옮겨 둔 원래 staging은 그대로여야 한다"
+    );
+    assert!(
+        std::fs::symlink_metadata(&staging_parent)
+            .expect("inspect junction")
+            .file_type()
+            .is_symlink(),
+        "junction 자체는 지우지 않는다"
+    );
+
+    std::fs::remove_dir(&staging_parent).expect("remove junction before cleanup");
+    harness.close().await;
 }

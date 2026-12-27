@@ -940,6 +940,48 @@ pub fn open_handle_denying_read(path: &Path) -> File {
     }
 }
 
+/// 관리자 권한 없이 디렉터리 junction을 만든다.
+///
+/// `mklink /J`는 Windows에서 관리자 권한 없이 동작한다. 만든 경로가 Rust의
+/// `symlink_metadata().file_type().is_symlink()`로 연결 폴더로 보이는지도
+/// 확인한다.
+#[cfg(windows)]
+pub fn create_directory_junction(link: &Path, target: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run mklink /J");
+    assert!(
+        status.success(),
+        "mklink /J {} -> {} failed: {status}",
+        link.display(),
+        target.display()
+    );
+    assert!(
+        std::fs::symlink_metadata(link)
+            .unwrap_or_else(|error| panic!("inspect junction {}: {error}", link.display()))
+            .file_type()
+            .is_symlink(),
+        "{} must be reported as a symlink or junction",
+        link.display()
+    );
+}
+
+#[cfg(not(windows))]
+pub fn create_directory_junction(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap_or_else(|error| {
+        panic!(
+            "symlink {} -> {}: {error}",
+            link.display(),
+            target.display()
+        )
+    });
+}
+
 #[derive(Clone)]
 enum RawBodyMode {
     Stall,

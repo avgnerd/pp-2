@@ -16,7 +16,7 @@ use crate::model::{
     EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
 };
 use crate::session::SiteOrigin;
-use crate::staging::{self, FolderMove, SlideRecord};
+use crate::staging::{self, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideRecord};
 use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
 use crate::viewer::parse_slide_sequence;
@@ -172,9 +172,9 @@ struct Inner {
     /// was queued on the blocking pool but not yet started when a task was
     /// aborted.
     db_ops: Arc<ActiveDbOps>,
-    /// Tracks blocking file closures with the same shutdown contract as
-    /// [`Self::db_ops`]: a worker task can be aborted while a file operation is
-    /// queued or running, and the next `open` must not race it.
+    /// [`Self::db_ops`]와 같은 shutdown 계약으로 blocking 파일 closure를
+    /// 추적한다. worker task가 abort되어도 큐에 있거나 실행 중인 파일 작업은
+    /// 계속될 수 있고, 다음 `open`이 그것과 겹치면 안 된다.
     file_ops: Arc<ActiveDbOps>,
     handles: AtomicUsize,
     /// Set as soon as `shutdown()` is called, before it waits for in-flight
@@ -1231,14 +1231,14 @@ async fn run_job(inner: Arc<Inner>, job_id: String) {
 enum PreparedDownload {
     /// 공개할 준비가 된 staging과 검증된 **Slide** 집합.
     Ready {
-        staging_folder: PathBuf,
+        staging_folder: OwnedStagingFolder,
         slides: Vec<SlideRecord>,
         verified: HashSet<u32>,
-        recorded_final: Option<PathBuf>,
+        recorded_final: Option<OwnedFinalFolder>,
     },
     /// 최종 폴더가 이미 모든 **Slide**를 검증된 상태로 갖고 있어 네트워크
     /// 요청 없이 완료만 기록하면 되는 경우.
-    AlreadyPublished(PathBuf),
+    AlreadyPublished(OwnedFinalFolder),
 }
 
 async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, EngineError> {
@@ -1267,10 +1267,10 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
     let prepared = if stored.slides.is_empty() {
         prepare_fresh_download(inner, job_id, current, article_id, &download_root).await?
     } else {
-        prepare_resumed_download(inner, job_id, &download_root, stored).await?
+        prepare_resumed_download(inner, job_id, article_id, &download_root, stored).await?
     };
     let (staging_folder, slides, mut verified, mut recorded_final) = match prepared {
-        PreparedDownload::AlreadyPublished(folder) => return Ok(folder),
+        PreparedDownload::AlreadyPublished(folder) => return Ok(folder.path().to_path_buf()),
         PreparedDownload::Ready {
             staging_folder,
             slides,
@@ -1295,7 +1295,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
         // 파일 쓰기·sync·이름 바꾸기는 DB 연결 잠금이나 상태 잠금 없이
         // blocking thread에서 끝낸다.
         let written = inner
-            .run_file_op(move || staging::write_slide(&staging_for_write, index, &filename, &bytes))
+            .run_file_op(move || staging_for_write.write_slide(index, &filename, &bytes))
             .await?;
         let job_id_owned = job_id.to_string();
         let verified_count = inner
@@ -1327,14 +1327,13 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
             .await?
     };
     let slides = reloaded.slides;
-    let staging_folder = reloaded.staging_folder.unwrap_or(staging_folder);
 
     // 모든 **Slide**가 검증되면 staging에 파일이 모두 있고 크기가 맞는지 다시 본다.
     let mismatch = {
         let staging_for_check = staging_folder.clone();
         let slides_for_check = slides.clone();
         inner
-            .run_file_op(move || staging::check_staged_sizes(&staging_for_check, &slides_for_check))
+            .run_file_op(move || staging_for_check.check_sizes(&slides_for_check))
             .await?
     };
     if let Some(mismatch) = mismatch {
@@ -1355,7 +1354,7 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
         return Err(io_error(format!(
             "Slide {} in the staging folder {} is missing or has the wrong size: {}.",
             mismatch.index,
-            staging_folder.display(),
+            staging_folder.path().display(),
             mismatch.detail
         ))
         .with_path(mismatch.path.to_string_lossy())
@@ -1369,8 +1368,8 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
         let candidate = inner
             .run_file_op(move || staging::next_free_final_folder(&root_for_choice, article_id))
             .await?;
-        if recorded_final.as_deref() != Some(candidate.as_path()) {
-            let candidate_for_db = candidate.clone();
+        if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
+            let candidate_for_db = candidate.path().to_path_buf();
             let job_id_owned = job_id.to_string();
             inner
                 .run_db_op(move |inner| {
@@ -1388,25 +1387,20 @@ async fn execute_job(inner: &Arc<Inner>, job_id: &str) -> Result<PathBuf, Engine
         let staging_for_move = staging_folder.clone();
         let target_for_move = candidate.clone();
         let outcome = inner
-            .run_file_op(move || {
-                Ok(staging::publish_staging_folder(
-                    &staging_for_move,
-                    &target_for_move,
-                ))
-            })
+            .run_file_op(move || Ok(staging_for_move.publish(&target_for_move)))
             .await?;
         match outcome {
             FolderMove::Moved => {
                 // `.hentaipaw-staging`이 비었으면 지운다. 비어 있지 않거나
                 // 지우지 못하면 그대로 둔다.
-                let root_for_cleanup = download_root.clone();
+                let staging_for_cleanup = staging_folder.clone();
                 let _ = inner
                     .run_file_op(move || {
-                        staging::remove_staging_parent_if_empty(&root_for_cleanup);
+                        let _ = staging_for_cleanup.remove_parent_if_empty();
                         Ok(())
                     })
                     .await;
-                return Ok(candidate);
+                return Ok(candidate.path().to_path_buf());
             }
             FolderMove::TargetExists => continue,
             FolderMove::Failed(error) => return Err(error),
@@ -1478,7 +1472,7 @@ async fn prepare_fresh_download(
         .collect::<Vec<_>>();
     {
         let job = current.clone();
-        let staging_for_db = staging_folder.clone();
+        let staging_for_db = staging_folder.path().to_path_buf();
         let plan_for_db = plan.clone();
         inner
             .run_db_op(move |inner| inner.save_sequence_blocking(job, staging_for_db, plan_for_db))
@@ -1487,7 +1481,7 @@ async fn prepare_fresh_download(
     // staging 경로는 폴더를 만들기 전에 이미 DB에 기록됐다.
     let staging_for_create = staging_folder.clone();
     inner
-        .run_file_op(move || staging::create_staging_folder(&staging_for_create))
+        .run_file_op(move || staging_for_create.create())
         .await?;
     let slides = plan
         .into_iter()
@@ -1512,6 +1506,7 @@ async fn prepare_fresh_download(
 async fn prepare_resumed_download(
     inner: &Arc<Inner>,
     job_id: &str,
+    article_id: u64,
     download_root: &Path,
     stored: storage::StoredSequence,
 ) -> Result<PreparedDownload, EngineError> {
@@ -1522,34 +1517,55 @@ async fn prepare_resumed_download(
         .run_file_op(move || staging::ensure_download_root_accessible(&root_for_check))
         .await?;
 
-    let old_staging = stored.staging_folder.clone().ok_or_else(|| {
+    let recorded_staging = stored.staging_folder.clone().ok_or_else(|| {
         EngineError::new(
             ErrorCode::InternalError,
             format!("Download Job {job_id} has a Slide Sequence without a staging folder."),
         )
     })?;
+    // 기록된 경로가 이 작업 소유인지, staging 부모와 폴더가 연결 폴더가
+    // 아닌지 파일을 하나라도 바꾸기 전에 확인한다.
+    let recovered = {
+        let root = download_root.to_path_buf();
+        let job_id_owned = job_id.to_string();
+        let recorded_final = stored.final_folder.clone();
+        inner
+            .run_file_op(move || {
+                staging::recover_recorded_paths(
+                    &root,
+                    &job_id_owned,
+                    article_id,
+                    &recorded_staging,
+                    recorded_final.as_deref(),
+                )
+            })
+            .await?
+    };
+    let staging::RecoveredPaths {
+        staging_folder: old_staging,
+        final_folder: recorded_final,
+    } = recovered;
+
     let staging_present = {
         let staging_for_check = old_staging.clone();
         inner
-            .run_file_op(move || staging::staging_folder_exists(&staging_for_check))
+            .run_file_op(move || staging_for_check.exists())
             .await?
     };
     if !staging_present {
         // [최종 경로 있음 | staging 없음] 최종 폴더가 기록된 크기와 CRC-32까지
         // 모두 맞으면 네트워크 요청 없이 완료만 기록한다.
-        if let Some(final_folder) = stored.final_folder.clone() {
+        if let Some(final_folder) = recorded_final.clone() {
             let folder_for_check = final_folder.clone();
             let slides_for_check = stored.slides.clone();
             let matches = inner
-                .run_file_op(move || {
-                    staging::final_folder_matches(&folder_for_check, &slides_for_check)
-                })
+                .run_file_op(move || folder_for_check.matches(&slides_for_check))
                 .await?;
             if matches {
-                let root_for_cleanup = download_root.to_path_buf();
+                let staging_for_cleanup = old_staging.clone();
                 let _ = inner
                     .run_file_op(move || {
-                        staging::remove_staging_parent_if_empty(&root_for_cleanup);
+                        let _ = staging_for_cleanup.remove_parent_if_empty();
                         Ok(())
                     })
                     .await;
@@ -1561,7 +1577,7 @@ async fn prepare_resumed_download(
         // Sequence로 새 staging에서 다시 받는다. 최종 경로의 것은 건드리지 않는다.
         let new_staging = staging::allocate_staging_folder(download_root, job_id);
         let job_id_owned = job_id.to_string();
-        let staging_for_db = new_staging.clone();
+        let staging_for_db = new_staging.path().to_path_buf();
         inner
             .run_db_op(move |inner| {
                 let mut connection = inner.db.lock();
@@ -1575,7 +1591,7 @@ async fn prepare_resumed_download(
             .await?;
         let staging_for_create = new_staging.clone();
         inner
-            .run_file_op(move || staging::create_staging_folder(&staging_for_create))
+            .run_file_op(move || staging_for_create.create())
             .await?;
         let slides = stored
             .slides
@@ -1603,9 +1619,7 @@ async fn prepare_resumed_download(
         let staging_for_validation = old_staging.clone();
         let slides_for_validation = stored.slides.clone();
         inner
-            .run_file_op(move || {
-                staging::validate_staging(&staging_for_validation, &slides_for_validation)
-            })
+            .run_file_op(move || staging_for_validation.validate(&slides_for_validation))
             .await?
     };
     let verified = validation.verified.iter().copied().collect::<HashSet<_>>();
@@ -1634,11 +1648,8 @@ async fn prepare_resumed_download(
         let verified_for_cleanup = verified.clone();
         inner
             .run_file_op(move || {
-                staging::remove_unverified_files(
-                    &staging_for_cleanup,
-                    &slides_for_cleanup,
-                    &verified_for_cleanup,
-                )
+                staging_for_cleanup
+                    .remove_unverified_files(&slides_for_cleanup, &verified_for_cleanup)
             })
             .await?;
     }
@@ -1660,7 +1671,7 @@ async fn prepare_resumed_download(
         staging_folder: old_staging,
         slides,
         verified,
-        recorded_final: stored.final_folder,
+        recorded_final,
     })
 }
 

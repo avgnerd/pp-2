@@ -3,9 +3,10 @@
 use std::time::{Duration, Instant};
 
 use crate::support::{
-    list_dir_sorted, open_handle_blocking_rename, slide_facts, staging_folder, stored_paths,
-    submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness,
-    TestArticle, TestResponse, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    create_directory_junction, list_dir_sorted, open_handle_blocking_rename, request_count,
+    slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_condition,
+    wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_JPEG,
+    VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus};
 
@@ -612,5 +613,152 @@ async fn leaves_a_non_empty_staging_parent_in_place() {
         vec!["001.webp"],
         "작업 staging 안의 내용은 최종 폴더로 옮긴다"
     );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_junction_staging_parent_blocks_a_fresh_job_without_touching_its_target() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    std::fs::create_dir_all(&harness.default_download_root).expect("create download root");
+    let target = harness
+        .default_download_root
+        .with_file_name("junction-staging-target");
+    std::fs::create_dir_all(&target).expect("create junction target");
+    let link = harness.default_download_root.join(".hentaipaw-staging");
+    create_directory_junction(&link, &target);
+    harness.open().await;
+
+    let article_id = 9_600_501u64;
+    publish_slides(&harness, article_id, &[VALID_WEBP]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    let failed = wait_for_terminal(harness.engine(), &submitted.id).await;
+
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(link.to_string_lossy().as_ref()),
+        "거부한 연결 폴더 경로를 실어야 한다"
+    );
+    assert!(failed.output_folder.is_none());
+    assert!(
+        list_dir_sorted(&target).is_empty(),
+        "연결 폴더 대상 안에 staging 폴더를 만들면 안 된다"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("inspect junction")
+            .file_type()
+            .is_symlink(),
+        "연결 폴더 자체는 지우지 않는다"
+    );
+    assert!(!harness
+        .default_download_root
+        .join(article_id.to_string())
+        .exists());
+    assert_eq!(
+        request_count(&harness.site, &format!("/cdn/{article_id}/1.webp")),
+        0,
+        "연결 폴더를 거부하면 Slide를 요청하지 않는다"
+    );
+
+    std::fs::remove_dir(&link).expect("remove junction before cleanup");
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn writing_a_slide_does_not_modify_a_hard_linked_part_file() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_600_502u64;
+    let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
+    let gate = harness.site.hold_response(&paths[0]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.total == Some(1)
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    wait_for_condition("staging 폴더 생성", || staging.is_dir()).await;
+
+    let victim = harness
+        .default_download_root
+        .with_file_name("hard-link-victim.bin");
+    std::fs::write(&victim, b"unrelated file through a hard link").expect("write victim");
+    std::fs::hard_link(&victim, staging.join("001.webp.part"))
+        .expect("create hard link at part path");
+
+    gate.release();
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read victim"),
+        b"unrelated file through a hard link",
+        "남아 있는 .part를 새 파일로 만들지 않으면 하드 링크 너머의 파일 내용이 바뀐다"
+    );
+    let folder = completed.output_folder.expect("output folder");
+    assert_eq!(
+        std::fs::read(folder.join("001.webp")).expect("read published Slide"),
+        VALID_WEBP
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn a_slide_write_refuses_a_staging_folder_replaced_by_a_junction() {
+    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    harness.open().await;
+    let article_id = 9_600_503u64;
+    let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
+    let gate = harness.site.hold_response(&paths[0]);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.total == Some(1)
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    wait_for_condition("staging 폴더 생성", || staging.is_dir()).await;
+
+    let moved = harness
+        .default_download_root
+        .with_file_name("moved-staging");
+    std::fs::rename(&staging, &moved).expect("move staging folder aside");
+    let target = harness
+        .default_download_root
+        .with_file_name("junction-write-target");
+    std::fs::create_dir_all(&target).expect("create junction target");
+    create_directory_junction(&staging, &target);
+
+    gate.release();
+    let failed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(staging.to_string_lossy().as_ref()),
+        "Slide를 쓰기 직전에 거부한 staging 경로를 실어야 한다"
+    );
+    assert!(
+        list_dir_sorted(&target).is_empty(),
+        "연결 폴더 대상 안에 Slide를 쓰면 안 된다"
+    );
+    assert!(
+        std::fs::symlink_metadata(&staging)
+            .expect("inspect junction")
+            .file_type()
+            .is_symlink(),
+        "연결 폴더 자체는 지우지 않는다"
+    );
+    assert!(list_dir_sorted(&moved).is_empty());
+    assert!(failed.output_folder.is_none());
+
+    std::fs::remove_dir(&staging).expect("remove junction before cleanup");
     harness.close().await;
 }
