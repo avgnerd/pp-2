@@ -40,7 +40,7 @@ describe('the settings button', () => {
 })
 
 describe('opening Settings', () => {
-  it('covers the main window and shows the saved settings', async () => {
+  it('메인 창을 가리고 저장된 설정을 보여 준다', async () => {
     const backend = new MemoryBackend()
     backend.addJob()
     backend.settings = { downloadRoot: 'D:\\Comics', metadataSidecars: false }
