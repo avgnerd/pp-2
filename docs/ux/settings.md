@@ -178,7 +178,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 1. Clicking `찾아보기...` enters `picking` state and invokes `pick_download_root()`. It does **not** save anything.
 2. **Resolved with a path (`string`):**
    - `draftDownloadRoot`만 반환된 경로로 바꾸고, `draftOutputTemplate`과 `draftMetadataSidecars`는 사용자가 바꿔 둔 값을 그대로 유지한다.
-   - Clear any existing save/picker error, `aria-invalid`, and `confirmingDiscard`, and immediately request a fresh preview for the new `downloadRoot` + current `draftOutputTemplate`.
+   - 표시 중인 저장·폴더 선택 오류, `aria-invalid`, `confirmingDiscard`를 지우고, 새 `downloadRoot`와 현재 `draftOutputTemplate`으로 미리보기를 즉시 다시 요청한다.
    - Exit `picking`, focus `#settings-download-root-input`, and scroll the input caret to the end. (Moving focus to the input lets screen readers immediately read the newly selected path and lets keyboard users press `Enter` to save.)
 3. **Resolved with `null` (user cancelled the OS dialog):**
    - Leave `draftDownloadRoot`, dirty state, and any existing error untouched.
@@ -306,7 +306,7 @@ Keep **exactly one** visually hidden polite live region (`<div role="status" ari
 
 - **Windows 고대비 (`@media (forced-colors: active)`):**
   - Backdrop uses `background: Canvas; opacity: 0.75` (or solid scrim behind dialog) and dialog surface sets `border: 2px solid CanvasText` so modal boundaries stay unmistakable.
-  - All buttons (`설정`, `×`, `찾아보기...`, `기본값으로 되돌리기`, 토큰 버튼 8개, `취소`, `저장`, `계속 편집`, `저장하지 않고 닫기`) keep `1px solid ButtonText`, and `:focus-visible` uses `2px solid Highlight`.
+  - 모든 버튼(`설정`, `×`, `찾아보기...`, `기본값으로 되돌리기`, 토큰 버튼 8개, `취소`, `저장`, `계속 편집`, `저장하지 않고 닫기`)은 `1px solid ButtonText`를 유지하고, `:focus-visible`은 `2px solid Highlight`를 쓴다.
   - `.path-preview` 상자는 `border: 1px solid CanvasText`를 유지해 미리보기 경계가 분명히 보이게 한다.
   - `#settings-metadata-sidecars-input`은 네이티브 `<input type="checkbox">`이므로 Windows 고대비 시스템 색(`ButtonText` / `Highlight`)과 체크 표시를 그대로 따른다(강제 테두리로 네이티브 체크 표시를 가리지 않도록 주의한다).
   - Inline discard confirmation bar uses `border-top: 2px solid CanvasText` and `background: Canvas`.
@@ -339,7 +339,7 @@ Reuse every base token from [main-window.md Section 6](./main-window.md#6-visual
 
 **체크 상자 (`메타데이터 파일 저장`, Issue #10)와 `저장 경로 이름 규칙` (Issue #9):**
 - 새 CSS 색 토큰을 추가하지 않는다. 기존 밝은·어두운 테마 토큰을 그대로 쓰며 WCAG 2.1 AA 대비 기준(일반 텍스트 `>= 4.5:1`, 비텍스트 테두리 `>= 3.0:1`)을 만족한다.
-  - `기본값으로 되돌리기`: 글자 `--accent` on `--bg-card`(`6.31:1` / `6.19:1`), 호버 `--bg-hover`(`5.57:1` / `5.13:1`), 비활성 `--disabled-text` on `--bg-card`(`5.98:1` / `5.81:1`).
+  - `기본값으로 되돌리기`: 글자 `--accent`(`--bg-card` 위 `6.31:1` / `6.19:1`), 호버 `--bg-hover`(`5.57:1` / `5.13:1`), 비활성 `--disabled-text`(`--bg-card` 위 `5.98:1` / `5.81:1`).
   - 토큰 삽입 버튼: 배경 `--bg-subtle`, 테두리 `--border-control`(`--bg-card` 대비 `3.31:1` / `3.34:1`), 토큰 `--text-primary`(`16.84:1` / `13.06:1`), 한국어 뜻 `--text-secondary`(`7.17:1` / `7.83:1`), 호버 `--bg-hover`(`--text-secondary` `6.67:1` / `7.10:1`), 비활성 `--disabled-bg` / `--disabled-text`(`4.83:1` / `4.89:1`).
   - 미리보기 상자(`.path-preview`): 배경 `--bg-subtle`, 테두리 `--border-subtle`, 제목 `--text-secondary`(`7.17:1` / `7.83:1`), 경로 `--text-primary`(`16.84:1` / `13.06:1`), 계산 중·중립 안내 `--text-muted`(`5.79:1` / `5.24:1`).
   - 체크 상자: `--accent`(`6.31:1` / `6.19:1`), `--text-primary`(`17.74:1` / `14.29:1`), `--text-secondary`(`7.56:1` / `8.57:1`), `--focus-ring`.
@@ -409,7 +409,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `error.settings.saveUnknown` | `알 수 없는 오류로 설정을 저장하지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `update_settings()` |
 | `error.settings.previewUnknown` | `알 수 없는 오류로 예시 경로를 만들지 못했습니다.` | 미리보기 명령이 인식하지 못한 미래 `ErrorCode`로 거부될 때 |
 
-*(Frontend IPC failures in `get_settings()`, `update_settings()`, and the path preview command reuse `error.ipc.unavailable`: `다운로더 서비스가 응답하지 않습니다.`)*
+*(프런트엔드 IPC 실패(`get_settings()`, `update_settings()`, 경로 미리보기 명령)는 `error.ipc.unavailable` 문구 `다운로더 서비스가 응답하지 않습니다.`를 공통으로 쓴다.)*
 
 ---
 
@@ -591,7 +591,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] When `getSettings` rejects with `storage_error` (including optional `path`) or an IPC error, displays the Korean error inside `role="alert"`, renders `문제 경로:` and `{code} · {message}` (`lang="en"`) outside the alert, focuses `다시 불러오기`, and retries `getSettings` (showing `불러오는 중...`) when clicked.
 
 ### 편집, 폴더 선택, 저장
-- [ ] Editing `#settings-download-root-input` or `#settings-output-template-input` to a different non-empty value enables `저장`; reverting all fields to saved values or clearing either field to whitespace disables `저장`.
+- [ ] `#settings-download-root-input`이나 `#settings-output-template-input`을 비어 있지 않은 다른 값으로 바꾸면 `저장`이 활성화되고, 모든 항목을 저장된 값으로 되돌리거나 두 입력란 중 하나를 공백으로 비우면 `저장`이 비활성화된다.
 - [ ] `저장 경로 이름 규칙`은 8개 토큰(`{artist}` `작가`, `{title}` `제목`, `{id}` `작품 번호`, `{group}` `그룹`, `{parody}` `원작`, `{character}` `캐릭터`, `{language}` `언어`, `{category}` `분류`)을 `role="toolbar"`(`이름에 넣을 항목`)에 roving `tabindex`로 표시한다. 토큰을 클릭하거나 화살표·`Enter`/`Space`로 실행하면 `#settings-output-template-input`의 마지막 커서·선택 위치(입력란을 건드리지 않았으면 끝)에 토큰을 삽입하고 입력란으로 초점을 옮기며 즉시 미리보기를 갱신한다.
 - [ ] `기본값으로 되돌리기`는 입력값이 `[{artist}] {title} ({id})`일 때 비활성이고, 다른 값일 때 누르면 저장하지 않고 임시 값만 기본값으로 되돌린 뒤 즉시 미리보기를 갱신하고 `#settings-output-template-input` 끝으로 초점을 옮긴다.
 - [ ] `저장 폴더`나 `저장 경로 이름 규칙`을 입력하면 `150ms` 디바운스 뒤에 미리보기 명령을 호출해 `예시 작품 저장 경로` 상자에 결과를 표시한다. 계산 중 이전 결과를 비우지 않으며, `150ms` 이상 지연될 때만 `계산 중...`을 표시하고, 늦게 온 이전 응답은 새 결과를 덮지 않는다. `메타데이터 파일 저장`만 전환할 때는 미리보기를 다시 호출하지 않는다.
@@ -600,7 +600,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] `메타데이터 파일 저장` 체크 상자는 접근 가능한 이름 `메타데이터 파일 저장`과 `aria-describedby` 설명(`완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`)을 노출한다.
 - [ ] `메타데이터 파일 저장`만 바꿨을 때(`Space` 또는 클릭): `저장`이 활성화되고, 다시 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 체크 상자를 바꿔도 `저장`은 비활성이다.
 - [ ] `메타데이터 파일 저장` 체크 상자에 초점이 있을 때 `Enter`를 눌러도 체크 상태가 바뀌거나 저장되지 않는다. 반대로 어느 항목이든 바꾼 뒤 `#settings-download-root-input`이나 `#settings-output-template-input`에서 `Enter`를 누르면(IME 비조합, `canSave` 참) 세 필드를 함께 저장한다.
-- [ ] Clicking `찾아보기...` invokes `pickDownloadRoot`, sets `#settings-download-root-input` and `#settings-output-template-input` `readOnly` and disables buttons, token chips, and `#settings-metadata-sidecars-input` while pending, and never calls `updateSettings` automatically.
+- [ ] `찾아보기...`를 누르면 `pickDownloadRoot`를 호출하고, 대기 중 `#settings-download-root-input`과 `#settings-output-template-input`을 `readOnly`로 두며 버튼·토큰 칩·`#settings-metadata-sidecars-input`을 비활성화한다. `updateSettings`는 자동으로 호출하지 않는다.
 - [ ] `pickDownloadRoot`가 경로를 돌려주면 `#settings-download-root-input`을 갱신하면서 사용자가 바꿔 둔 `outputTemplate`과 `metadataSidecars` 임시 값은 그대로 유지하고, 이전 오류를 지우며 즉시 미리보기를 갱신하고 `#settings-download-root-input`으로 초점을 옮기고 `저장`을 활성화한다. `null`을 돌려주면 입력값·체크 상태·오류를 그대로 두고 `찾아보기...`로 초점을 되돌린다. 거부되면 `role="alert"` 안에 `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`를 표시하고 `#settings-download-root-input`으로 초점을 옮긴다.
 - [ ] `저장` 클릭 또는 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`(IME 비조합)로 저장하면 `downloadRoot`와 `outputTemplate`을 `trim()`하고 세 필드를 함께 `updateSettings`로 보내며, 대기 중 두 입력란은 `readOnly`, 버튼·토큰·체크 상자는 `disabled`, 폼은 `aria-busy="true"`, 닫기 입력은 무시한다. 성공 시 모달을 닫고 `설정`으로 초점을 되돌리며 단일 `role="status"`로 `설정이 저장되었습니다.`를 알린다. 다시 열면 저장된 `outputTemplate`과 `metadataSidecars`가 반영되어 있다.
 - [ ] `download_root_*` 4종 거부 시 모달을 열고 세 필드의 임시 값을 모두 유지하며, `#settings-download-root-input`에 `aria-invalid="true"`와 초점을 두고 `role="alert"`에 한국어 문구, 바깥에 `문제 경로:`(있을 때)와 `{code} · {message}`(`lang="en"`)를 표시한다. 묶음 공통 범위 안내는 그대로 유지된다. `저장 경로 이름 규칙`을 편집하거나 `메타데이터 파일 저장`을 전환해도 이 경로 오류는 유지되고, `#settings-download-root-input`을 편집하면 지워진다.
