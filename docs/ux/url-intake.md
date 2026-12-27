@@ -167,7 +167,7 @@ Drag-and-drop is strictly an optional pointer shortcut; every intake capability 
 - `Ctrl+V` pastes a single URL or multi-line chat message; `Shift+Enter` inserts manual line breaks.
 - `Enter`, `Ctrl+Enter`, or `Tab` → `다운로드` invokes `submit_text({ input })`.
 - `Escape` dismisses the summary or error banner without clearing typed text.
-- **Tab order in main window (`ready`):** Header `설정` button → `#article-url-input` → `다운로드` (skipped when disabled) → `결과 닫기` (`×`, only when summary is visible) → Main queue scroll container (`populated` only). Initial focus on app ready remains `#article-url-input`.
+- **메인 창 `Tab` 순서:** 전체 순서는 [main-window.md 5절](./main-window.md#5-accessibility-wcag-21-aa)을 따른다. URL 입력 영역 안에서는 `#article-url-input`(앱 준비 완료 시 초기 초점 유지) → `다운로드`(비활성일 때 건너뜀) → `결과 닫기`(`×`, 요약이 보일 때만) 순으로 이동한다.
 
 ### Sharing the single polite live region without talking over job updates
 

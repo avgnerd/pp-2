@@ -38,7 +38,7 @@ Map every glossary term that appears on screen to one consistent Korean display 
 
 ## Part 1: Build now (Issue #3)
 
-The user pastes one **Article** URL, submits it, watches the **Download Job** progress, and learns where the **Slides** were saved. Do not display cover images, site imagery, pause, retry, cancel, remove, settings, or history controls in this part.
+사용자가 **Article** URL이나 텍스트를 입력해 **Download Job**을 추가하고, 진행 상황 확인·작업별 제어(3-1절)·저장 위치 확인을 수행한다. 표지 이미지, 사이트 이미지, 작업 제거, **Completed History** 제어는 아직 표시하지 않는다.
 
 ### 1. Window geometry and regions
 
