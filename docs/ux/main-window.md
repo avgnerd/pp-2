@@ -375,7 +375,7 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 
 #### 셸 시작 실패 대화상자 문구 (`src-tauri/src/lib.rs`)
 
-Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Windows 오류 대화상자를 표시한다. 창 제목은 `HentaiPaw Downloader`를 그대로 쓴다.
+Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Windows 오류 대화상자를 표시한다. 창 제목은 `HentaiPaw Downloader`를 그대로 쓴다. 단, 같은 데이터 폴더로 앱이 이미 실행 중이거나 시작 설정이 거부된 경우에는 대화상자를 띄우지 않고 바로 종료한다.
 
 | 상황 | 한국어 문구 | 용도 |
 | --- | --- | --- |

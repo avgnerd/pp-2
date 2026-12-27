@@ -102,7 +102,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
    - Exit `picking` and return focus to `찾아보기...`.
 4. **Rejected (OS picker or IPC failure):**
    - Leave `draftDownloadRoot` unchanged.
-   - Exit `picking`, show the inline error callout (`settings.picker.failed`: `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`) with `role="alert"` on the Korean message and optional secondary technical detail (`lang="en"`) outside the alert, and focus `#settings-download-root-input` so the user can type a path manually. (Do not set `aria-invalid="true"` on the input because the typed path itself was not rejected.)
+   - `picking` 상태를 끝내고 인라인 오류 상자(`settings.picker.failed`: `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`)를 표시한다. 한국어 문구에만 `role="alert"`를 붙이고 선택적 영문 기술 상세(`lang="en"`)는 alert 바깥에 두며, 사용자가 경로를 직접 입력할 수 있도록 `#settings-download-root-input`으로 초점을 옮긴다. (입력한 경로 자체가 거부된 것은 아니므로 입력란에 `aria-invalid="true"`를 설정하지 않는다.)
 
 ### Saving (`update_settings`) and every rejection
 
@@ -126,7 +126,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
      - Outside `role="alert"`, when `error.path` is present: `문제 경로:` (`failed.pathLabel`) followed by `<code class="path">` showing `error.path` verbatim.
      - Outside `role="alert"`, secondary technical detail line (`lang="en"`, `text-tech`, `--font-mono`, `--text-muted`, `overflow-wrap: anywhere`): `{code} · {message}` (or raw IPC message when non-empty).
 
-> **Download Job wording for `storage_error`:** Because `storage_error` can also appear on `DownloadJob.error`, add `storage_error` to the shared `ErrorCode` table in [main-window.md](./main-window.md#backend-errorcode-strings-shared-job-codes-plus-unknown-fallbacks) with the job wording: `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` That distinguishes app SQLite/data failures from `io_error` (which refers to the download folder).
+> **Download Job의 `storage_error` 문구:** `storage_error`는 `DownloadJob.error`에도 나타날 수 있으므로, [main-window.md](./main-window.md#backend-errorcode-strings-shared-job-codes-plus-unknown-fallbacks)의 공통 `ErrorCode` 표에 작업용 문구 `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`를 넣는다. 이렇게 하면 앱 SQLite·데이터 오류를 저장 폴더 오류인 `io_error`와 구분할 수 있다.
 
 ### Unsaved changes when closing
 
@@ -388,10 +388,10 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 ### Editing, folder picker, and saving
 - [ ] Editing `#settings-download-root-input` to a different non-empty path enables `저장`; reverting to the saved path or clearing to whitespace disables `저장`.
 - [ ] Clicking `찾아보기...` invokes `pickDownloadRoot`, sets `#settings-download-root-input` `readOnly` and disables buttons while pending, and never calls `updateSettings` automatically.
-- [ ] When `pickDownloadRoot` returns a path, updates `#settings-download-root-input`, clears any prior error, moves focus to `#settings-download-root-input`, and enables `저장`; when it returns `null`, leaves the draft and error untouched and returns focus to `찾아보기...`; when it rejects, shows `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.` in `role="alert"` and focuses `#settings-download-root-input`.
+- [ ] `pickDownloadRoot`가 경로를 돌려주면 `#settings-download-root-input`을 갱신하고 이전 오류를 지우며 `#settings-download-root-input`으로 초점을 옮기고 `저장`을 활성화한다. `null`을 돌려주면 입력값과 오류를 그대로 두고 `찾아보기...`로 초점을 되돌린다. 거부되면 `role="alert"` 안에 `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`를 표시하고 `#settings-download-root-input`으로 초점을 옮긴다.
 - [ ] Clicking `저장` or pressing `Enter` inside `#settings-download-root-input` (when not IME composing) trims the path, sets the input `readOnly`, changes the button to `저장 중...` with `aria-busy="true"`, ignores close triggers while pending, and on success closes the dialog, returns focus to `설정`, and announces `설정이 저장되었습니다.` in the single `role="status"` live region.
 - [ ] Each of the five rejection codes (`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `storage_error`), an unrecognized future code, and an IPC failure keeps the modal open with the draft text and focus in `#settings-download-root-input`, sets `aria-invalid="true"`, renders the exact Korean message in `role="alert"`, keeps the "new jobs only" scope caption visible, renders `문제 경로:` when `error.path` is present, renders `{code} · {message}` (`lang="en"`) outside the alert, and clears the error on `onChange`.
-- [ ] A failed **Download Job** with `error.code === "storage_error"` displays `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` on its queue row.
+- [ ] `error.code === "storage_error"`로 실패한 **Download Job**은 대기열 행에 `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`를 표시한다.
 
 ### Unsaved changes, focus trap, keyboard, and shared live region
 - [ ] Attempting to close (`취소`, `×`, `Escape`, or backdrop click) when clean closes immediately and returns focus to `설정`.

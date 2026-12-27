@@ -140,7 +140,7 @@ When `dropEffect` is `"none"` at release, the browser treats it as a failed drop
 3. **Drag while a submission is already running (`pending === true`):**
    - Do **not** show the drop overlay and set `dropEffect = "none"` during `dragover`. Do **not** cancel or overlap the in-flight `submit_text`; call `preventDefault()` on `drop` silently without UI.
 4. **Local files or raw non-linked images (`dataTransfer.types` has `"Files"` and neither `"text/uri-list"` nor `"text/plain"`):**
-   - Set `dropEffect = "none"` during `dragover` and display the unsupported-file overlay (`파일이나 이미지는 지원하지 않습니다` / `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.`). Because `dropEffect` is `"none"`, releasing cancels the drag via `dragleave` with zero `submit_text` calls (keep `preventDefault()` on `drop` as a silent safety net without UI).
+   - `dragover` 중 `dropEffect = "none"`을 설정하고 미지원 파일 오버레이(`파일이나 이미지는 지원하지 않습니다` / `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.`)를 표시한다. `dropEffect`가 `"none"`이므로 놓았을 때 `dragleave`로 드래그가 취소되며 `submit_text`를 호출하지 않는다(`drop`에서는 UI 없이 조용한 안전장치로 `preventDefault()`를 유지한다).
 5. **Payload extraction on an accepted drop (`dropEffect === "copy"`):**
    - Read `plain = dataTransfer.getData("text/plain").trim()`.
    - Read `uriList = dataTransfer.getData("text/uri-list")`, split on `\r?\n`, trim each line, and keep non-empty lines not starting with `#` (RFC 2483 comments).
@@ -325,7 +325,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 ### Drag-and-drop and live-region coordination
 - [ ] Dragging a link or text over the main window sets `dropEffect === "copy"` and displays `여기에 놓아 다운로드 작업 추가`; dropping invokes `submitText` with token-deduplicated `text/uri-list` + `text/plain` (so Chrome/Edge putting the same URL in both types never sends it twice, while a shorter URL such as `.../articles/12` is not dropped when `text/plain` contains `.../articles/123`) and leaves any existing draft text in `#article-url-input` untouched.
-- [ ] Dragging files or raw images without URL/text sets `dropEffect === "none"`, displays `파일이나 이미지는 지원하지 않습니다` and `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.`, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
+- [ ] URL이나 텍스트가 없는 파일·원본 이미지를 끌어올리면 `dropEffect === "none"`을 설정하고 `파일이나 이미지는 지원하지 않습니다`와 `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.`를 표시하며, `submitText`를 호출하지 않는다(`drop`에서는 조용한 안전장치로 `preventDefault()`를 호출한다).
 - [ ] Dropping an accepted drag whose extracted payload is empty makes zero `submitText` calls and shows/announces `끌어다 놓은 항목에 텍스트나 URL이 없습니다.`.
 - [ ] Dragging over the window while a submission is pending sets `dropEffect === "none"`, shows no drop overlay, and makes zero second `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
 - [ ] Dragging over the window while Settings is open (or during `booting`/`startup_error`) sets `dropEffect === "none"`, shows no drop overlay, and makes zero `submitText` calls (with `preventDefault()` on `drop` as a silent safety net).
