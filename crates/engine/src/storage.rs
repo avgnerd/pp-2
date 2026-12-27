@@ -510,12 +510,11 @@ ALTER TABLE jobs ADD COLUMN metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (
 ALTER TABLE settings ADD COLUMN metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1));
 "#;
 
-/// One persisted Download Job together with the download root captured when it
-/// was created.
+/// One persisted Download Job together with the Settings captured when it was
+/// created.
 pub(crate) struct LoadedJob {
     pub(crate) job: DownloadJob,
-    pub(crate) download_root: PathBuf,
-    pub(crate) metadata_sidecars: bool,
+    pub(crate) settings: Settings,
 }
 
 struct RawJobRow {
@@ -612,7 +611,7 @@ pub(crate) fn load_and_recover_jobs(
             &transaction,
             db_path,
             &loaded_job.job.id,
-            &loaded_job.download_root,
+            &loaded_job.settings.download_root,
             loaded_job.job.article_id,
         )?;
         let newest = newest_by_article.get(&loaded_job.job.article_id) == Some(&index);
@@ -764,8 +763,10 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             output_folder: raw.output_folder.map(PathBuf::from),
             error,
         },
-        download_root,
-        metadata_sidecars: raw.metadata_sidecars,
+        settings: Settings {
+            download_root,
+            metadata_sidecars: raw.metadata_sidecars,
+        },
     })
 }
 
@@ -1009,17 +1010,16 @@ fn insert_job_row(
     db_path: &Path,
     article_id: u64,
     source_url: &Url,
-    download_root: &Path,
     status: JobStatus,
-    metadata_sidecars: bool,
-) -> Result<(DownloadJob, PathBuf), EngineError> {
+    settings: &Settings,
+) -> Result<DownloadJob, EngineError> {
     let article_id_sql = i64::try_from(article_id).map_err(|_| {
         storage_error(format!(
             "Article id {article_id} is too large to store in SQLite."
         ))
         .with_path(db_path.to_string_lossy())
     })?;
-    let download_root_sql = download_root.to_string_lossy().into_owned();
+    let download_root_sql = settings.download_root.to_string_lossy().into_owned();
     conn.execute(
         "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
                            progress_total, metadata_json, output_folder, error_json,
@@ -1030,7 +1030,7 @@ fn insert_job_row(
             source_url.as_str(),
             status_as_str(status),
             download_root_sql,
-            metadata_sidecars
+            settings.metadata_sidecars
         ],
     )
     .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
@@ -1041,7 +1041,7 @@ fn insert_job_row(
         rusqlite::params![id, sequence],
     )
     .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
-    let job = DownloadJob {
+    Ok(DownloadJob {
         id,
         article_id,
         source_url: source_url.clone(),
@@ -1050,8 +1050,7 @@ fn insert_job_row(
         metadata: None,
         output_folder: None,
         error: None,
-    };
-    Ok((job, download_root.to_path_buf()))
+    })
 }
 
 /// One new Download Job to insert as part of a submission batch. Its initial
@@ -1071,8 +1070,7 @@ pub(crate) struct NewJobSpec {
 pub(crate) fn persist_submission_jobs(
     conn: &mut Connection,
     db_path: &Path,
-    download_root: &Path,
-    metadata_sidecars: bool,
+    settings: &Settings,
     claimed_existing: &[DownloadJob],
     new_jobs: &[NewJobSpec],
 ) -> Result<Vec<DownloadJob>, EngineError> {
@@ -1084,14 +1082,13 @@ pub(crate) fn persist_submission_jobs(
     }
     let mut created = Vec::with_capacity(new_jobs.len());
     for spec in new_jobs {
-        let (job, _root) = insert_job_row(
+        let job = insert_job_row(
             &transaction,
             db_path,
             spec.article_id,
             &spec.source_url,
-            download_root,
             spec.status,
-            metadata_sidecars,
+            settings,
         )?;
         created.push(job);
     }
@@ -1442,18 +1439,11 @@ fn update_job_row_typed(
     Ok(())
 }
 
-/// 저장된 Settings. 행이 없으면 사용자가 아직 저장하지 않은 것이므로 호출자가
-/// 기본값을 쓴다.
-pub(crate) struct StoredSettings {
-    pub(crate) download_root: PathBuf,
-    pub(crate) metadata_sidecars: bool,
-}
-
 /// 저장된 Settings를 읽는다. `None`은 아직 저장한 적이 없다는 뜻이다.
 pub(crate) fn load_settings(
     conn: &Connection,
     db_path: &Path,
-) -> Result<Option<StoredSettings>, EngineError> {
+) -> Result<Option<Settings>, EngineError> {
     let saved = conn
         .query_row(
             "SELECT download_root, metadata_sidecars FROM settings WHERE id = 1",
@@ -1465,7 +1455,7 @@ pub(crate) fn load_settings(
     match saved {
         None => Ok(None),
         Some((raw, metadata_sidecars)) => match parse_persisted_download_root(&raw) {
-            Some(download_root) => Ok(Some(StoredSettings {
+            Some(download_root) => Ok(Some(Settings {
                 download_root,
                 metadata_sidecars,
             })),

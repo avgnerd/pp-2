@@ -77,29 +77,26 @@ pub(crate) fn comic_info_xml(
 /// 쉼표를 포함한 원래 이름은 그대로 남긴다.
 pub(crate) fn info_json(metadata: &ArticleMetadata, source_url: &Url, slide_count: u32) -> Vec<u8> {
     let language = match &metadata.language {
-        Language::Mapped { name, code } if !name.is_empty() => Some(InfoLanguage {
-            name,
-            code: (!code.is_empty()).then_some(code.as_str()),
+        Language::Mapped { name, code } => Some(InfoLanguage {
+            name: name.as_str(),
+            code: Some(code.as_str()),
         }),
-        Language::Unrecognized { name } if !name.is_empty() => {
-            Some(InfoLanguage { name, code: None })
-        }
-        _ => None,
+        Language::Unrecognized { name } => Some(InfoLanguage {
+            name: name.as_str(),
+            code: None,
+        }),
+        Language::Missing => None,
     };
     let document = InfoDocument {
         article_id: metadata.article_id,
-        title: (!metadata.title.is_empty()).then_some(metadata.title.as_str()),
+        title: metadata.title.as_str(),
         artists: names(&metadata.artists),
         groups: names(&metadata.groups),
         parodies: names(&metadata.parodies),
         characters: names(&metadata.characters),
         tags: names(&metadata.tags),
         language,
-        category: metadata
-            .category
-            .as_ref()
-            .map(|tag| tag.name.as_str())
-            .filter(|name| !name.is_empty()),
+        category: metadata.category.as_ref().map(|tag| tag.name.as_str()),
         source_url: source_url.as_str(),
         slide_count,
     };
@@ -113,8 +110,7 @@ pub(crate) fn info_json(metadata: &ArticleMetadata, source_url: &Url, slide_coun
 #[serde(rename_all = "camelCase")]
 struct InfoDocument<'a> {
     article_id: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<&'a str>,
+    title: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artists: Vec<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::support::{
     list_dir_sorted, request_count, slide_facts, staging_folder, stored_paths, submit_one_article,
     wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, EngineHarness,
-    TestArticle, TestResponse, TestSite, VALID_WEBP,
+    ResponseGate, TestArticle, TestResponse, TestSite, VALID_WEBP,
 };
 
 fn publish_slides(site: &TestSite, article: &mut TestArticle, slide_count: u32) -> Vec<String> {
@@ -85,6 +85,69 @@ fn completed_folder(job: &DownloadJob) -> PathBuf {
     job.output_folder
         .clone()
         .expect("a completed Download Job has an output folder")
+}
+
+struct PausedDownload {
+    job_id: String,
+    paths: Vec<String>,
+    staging: PathBuf,
+}
+
+/// 두 번째 Slide 응답을 붙잡아 첫 Slide까지만 검증한 상태로 멈춘다.
+async fn pause_after_first_slide(
+    harness: &DurableHarness,
+    article: &mut TestArticle,
+) -> (PausedDownload, ResponseGate) {
+    let paths = publish_slides(&harness.site, article, 2);
+    let gate = harness.site.hold_response(&paths[1]);
+    let submitted =
+        submit_one_article(harness.engine(), &article_url(&harness.site, article.id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed: 1,
+                    total: Some(2),
+                }
+    })
+    .await;
+    wait_for_condition("두 번째 Slide 요청", || {
+        request_count(&harness.site, &paths[1]) >= 1
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    (
+        PausedDownload {
+            job_id: submitted.id,
+            paths,
+            staging,
+        },
+        gate,
+    )
+}
+
+/// 닫힌 엔진을 다시 열어 첫 Slide 뒤에서 멈춘 작업을 이어받게 하고, 다시 두 번째
+/// Slide 응답을 붙잡아 둔다.
+async fn resume_after_first_slide(
+    harness: &mut DurableHarness,
+    paused: &PausedDownload,
+) -> ResponseGate {
+    let gate = harness.site.hold_response(&paused.paths[1]);
+    harness.open().await;
+    wait_for_job(harness.engine(), &paused.job_id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress
+                == JobProgress {
+                    completed: 1,
+                    total: Some(2),
+                }
+    })
+    .await;
+    wait_for_condition("재시작 뒤 두 번째 Slide 요청", || {
+        request_count(&harness.site, &paused.paths[1]) >= 2
+    })
+    .await;
+    gate
 }
 
 #[tokio::test]
@@ -184,191 +247,73 @@ async fn completed_folder_contains_both_sidecars_with_contract_values() {
     harness.engine.shutdown().await;
 }
 
-struct TextCase {
-    label: &'static str,
-    article_id: u64,
-    title: &'static str,
-    artists: &'static [&'static str],
-    groups: &'static [&'static str],
-    parodies: &'static [&'static str],
-    characters: &'static [&'static str],
-    tags: &'static [&'static str],
-    category: &'static str,
-    expected_title: &'static str,
-    expected_writer: &'static str,
-    expected_publisher: &'static str,
-    expected_genre: &'static str,
-    expected_tags: &'static str,
-    expected_characters: &'static str,
-    expected_json_title: &'static str,
-    expected_json_artists: &'static [&'static str],
-    expected_json_groups: &'static [&'static str],
-    expected_json_parodies: &'static [&'static str],
-    expected_json_characters: &'static [&'static str],
-    expected_json_tags: &'static [&'static str],
-    expected_json_category: &'static str,
-}
-
 #[tokio::test]
 async fn xml_text_handles_special_characters_invalid_controls_and_commas() {
-    let cases = [
-        TextCase {
-            label: "XML 특수 문자",
-            article_id: 9_900_101,
-            title: r#"Tom & Jerry <3 > "quotes" 'apos'"#,
-            artists: &["A & B", "<Artist>"],
-            groups: &["G > H & I"],
-            parodies: &["P & Q <R>"],
-            characters: &["C \"D\" 'E'"],
-            tags: &["T < U", "V & W"],
-            category: "G & <Genre>",
-            expected_title: r#"Tom & Jerry <3 > "quotes" 'apos'"#,
-            expected_writer: "A & B, <Artist>",
-            expected_publisher: "G > H & I",
-            expected_genre: "G & <Genre>",
-            expected_tags: "T < U, V & W, parody:P & Q <R>",
-            expected_characters: "C \"D\" 'E'",
-            expected_json_title: r#"Tom & Jerry <3 > "quotes" 'apos'"#,
-            expected_json_artists: &["A & B", "<Artist>"],
-            expected_json_groups: &["G > H & I"],
-            expected_json_parodies: &["P & Q <R>"],
-            expected_json_characters: &["C \"D\" 'E'"],
-            expected_json_tags: &["T < U", "V & W"],
-            expected_json_category: "G & <Genre>",
-        },
-        TextCase {
-            label: "XML 1.0에서 쓸 수 없는 제어 문자",
-            article_id: 9_900_102,
-            title: "A\u{0001}B\u{0008}C\u{000E}D\u{001F}E\u{FFFE}F\u{FFFF}G",
-            artists: &["W\u{0001}X", "Y\u{001F}Z"],
-            groups: &["G\u{0008}H"],
-            parodies: &["P\u{FFFE}Q"],
-            characters: &["C\u{000E}D"],
-            tags: &["T\u{0001}U"],
-            category: "K\u{001F}L",
-            expected_title: "ABCDEFG",
-            expected_writer: "WX, YZ",
-            expected_publisher: "GH",
-            expected_genre: "KL",
-            expected_tags: "TU, parody:PQ",
-            expected_characters: "CD",
-            expected_json_title: "A\u{0001}B\u{0008}C\u{000E}D\u{001F}E\u{FFFE}F\u{FFFF}G",
-            expected_json_artists: &["W\u{0001}X", "Y\u{001F}Z"],
-            expected_json_groups: &["G\u{0008}H"],
-            expected_json_parodies: &["P\u{FFFE}Q"],
-            expected_json_characters: &["C\u{000E}D"],
-            expected_json_tags: &["T\u{0001}U"],
-            expected_json_category: "K\u{001F}L",
-        },
-        TextCase {
-            label: "이름 안의 쉼표",
-            article_id: 9_900_103,
-            title: "Title, with comma",
-            artists: &["Alpha, Beta", "Gamma"],
-            groups: &["Group, One"],
-            parodies: &["Parody, One"],
-            characters: &["Hero, One"],
-            tags: &["Tag, One", "Tag Two"],
-            category: "Category, One",
-            expected_title: "Title, with comma",
-            expected_writer: "Alpha  Beta, Gamma",
-            expected_publisher: "Group  One",
-            expected_genre: "Category  One",
-            expected_tags: "Tag  One, Tag Two, parody:Parody  One",
-            expected_characters: "Hero  One",
-            expected_json_title: "Title, with comma",
-            expected_json_artists: &["Alpha, Beta", "Gamma"],
-            expected_json_groups: &["Group, One"],
-            expected_json_parodies: &["Parody, One"],
-            expected_json_characters: &["Hero, One"],
-            expected_json_tags: &["Tag, One", "Tag Two"],
-            expected_json_category: "Category, One",
-        },
-    ];
+    let article_id = 9_900_101u64;
+    let title = r#"Tom & Jerry <3 > "quotes" 'apos'"#;
+    let artists = ["Alpha, Beta", "Gamma"];
+    let groups = ["G\u{0001}\u{FFFE}H"];
+    let parodies = ["P & Q <R>"];
+    let characters = ["C\u{000E}D"];
+    let tags = ["T < U", "Tag, One"];
+    let category = "Category, & <One>";
+    let mut article = TestArticle::new(article_id);
+    article.title = title.to_string();
+    article.artists = tag_refs(100, &artists);
+    article.groups = tag_refs(200, &groups);
+    article.parodies = tag_refs(300, &parodies);
+    article.characters = tag_refs(400, &characters);
+    article.tags = tag_refs(500, &tags);
+    article.category = Some((600, category.to_string()));
+    article.language = Some("日本語".to_string());
+    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    publish_slides(&harness.site, &mut article, 1);
 
-    for case in cases {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
-        let mut article = TestArticle::new(case.article_id);
-        article.title = case.title.to_string();
-        article.artists = tag_refs(100, case.artists);
-        article.groups = tag_refs(200, case.groups);
-        article.parodies = tag_refs(300, case.parodies);
-        article.characters = tag_refs(400, case.characters);
-        article.tags = tag_refs(500, case.tags);
-        article.category = Some((600, case.category.to_string()));
-        article.language = Some("日本語".to_string());
-        publish_slides(&harness.site, &mut article, 1);
+    let source_url = article_url(&harness.site, article_id);
+    let submitted = submit_one_article(&harness.engine, &source_url).await;
+    let folder = completed_folder(&wait_for_terminal(&harness.engine, &submitted.id).await);
 
-        let source_url = article_url(&harness.site, case.article_id);
-        let submitted = submit_one_article(&harness.engine, &source_url).await;
-        let folder = completed_folder(&wait_for_terminal(&harness.engine, &submitted.id).await);
-
-        let (_, children) = parse_xml(&folder);
-        assert_eq!(
-            xml_value(&children, "Title"),
-            Some(case.expected_title),
-            "{}: Title",
-            case.label
-        );
-        assert_eq!(
-            xml_value(&children, "Writer"),
-            Some(case.expected_writer),
-            "{}: Writer",
-            case.label
-        );
-        assert_eq!(
-            xml_value(&children, "Publisher"),
-            Some(case.expected_publisher),
-            "{}: Publisher",
-            case.label
-        );
-        assert_eq!(
-            xml_value(&children, "Genre"),
-            Some(case.expected_genre),
-            "{}: Genre",
-            case.label
-        );
-        assert_eq!(
-            xml_value(&children, "Tags"),
-            Some(case.expected_tags),
-            "{}: Tags",
-            case.label
-        );
-        assert_eq!(
-            xml_value(&children, "Characters"),
-            Some(case.expected_characters),
-            "{}: Characters",
-            case.label
-        );
-
-        let (_, info) = read_info_json(&folder);
-        assert_eq!(
-            info,
-            json!({
-                "articleId": case.article_id,
-                "title": case.expected_json_title,
-                "artists": case.expected_json_artists,
-                "groups": case.expected_json_groups,
-                "parodies": case.expected_json_parodies,
-                "characters": case.expected_json_characters,
-                "tags": case.expected_json_tags,
-                "language": {"name": "日本語", "code": "ja"},
-                "category": case.expected_json_category,
-                "sourceUrl": source_url.as_str(),
-                "slideCount": 1,
-            }),
-            "{}: info.json",
-            case.label
-        );
-        harness.engine.shutdown().await;
+    let (_, children) = parse_xml(&folder);
+    for (element, expected) in [
+        ("Title", title),
+        ("Writer", "Alpha  Beta, Gamma"),
+        ("Publisher", "GH"),
+        ("Genre", "Category  & <One>"),
+        ("Tags", "T < U, Tag  One, parody:P & Q <R>"),
+        ("Characters", "CD"),
+    ] {
+        assert_eq!(xml_value(&children, element), Some(expected), "{element}");
     }
+
+    let (_, info) = read_info_json(&folder);
+    assert_eq!(
+        info,
+        json!({
+            "articleId": article_id,
+            "title": title,
+            "artists": artists,
+            "groups": groups,
+            "parodies": parodies,
+            "characters": characters,
+            "tags": tags,
+            "language": {"name": "日本語", "code": "ja"},
+            "category": category,
+            "sourceUrl": source_url.as_str(),
+            "slideCount": 1,
+        })
+    );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn omits_absent_fields_empty_lists_and_unknown_language_codes() {
     let cases = [
-        (9_900_201u64, Some("Klingon"), json!({"name": "Klingon"})),
-        (9_900_202u64, None, Value::Null),
+        (
+            9_900_201u64,
+            Some("Klingon"),
+            Some(json!({"name": "Klingon"})),
+        ),
+        (9_900_202u64, None, None),
     ];
     for (article_id, language, expected_language) in cases {
         let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
@@ -405,34 +350,10 @@ async fn omits_absent_fields_empty_lists_and_unknown_language_codes() {
             "sourceUrl": source_url.as_str(),
             "slideCount": 1,
         });
-        if expected_language != Value::Null {
-            expected["language"] = expected_language;
+        if let Some(language) = expected_language {
+            expected["language"] = language;
         }
         assert_eq!(info, expected, "language: {language:?}");
-        for key in [
-            "artists",
-            "groups",
-            "parodies",
-            "characters",
-            "tags",
-            "category",
-        ] {
-            assert!(
-                info.get(key).is_none(),
-                "{key} must be omitted: {info} (language: {language:?})"
-            );
-        }
-        if language.is_some() {
-            assert!(
-                info["language"].get("code").is_none(),
-                "an unknown language has no code: {info}"
-            );
-        } else {
-            assert!(
-                info.get("language").is_none(),
-                "a missing language is omitted: {info}"
-            );
-        }
         harness.engine.shutdown().await;
     }
 }
@@ -441,60 +362,35 @@ async fn omits_absent_fields_empty_lists_and_unknown_language_codes() {
 async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
     let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
     harness.open().await;
-    assert!(harness.engine().settings().metadata_sidecars);
     let root = harness.default_download_root.clone();
+    harness
+        .engine()
+        .update_settings(Settings {
+            download_root: root.clone(),
+            metadata_sidecars: true,
+        })
+        .await
+        .expect("persist the on setting");
 
-    // A는 설정이 켜져 있을 때 추가하고 두 번째 Slide를 기다리는 중에 끈다.
+    // 켠 채 추가한 작업 A는 첫 Slide를 검증한 뒤 중단한다.
     let article_a_id = 9_900_301u64;
     let mut article_a = TestArticle::new(article_a_id);
     article_a.title = "A: 설정을 끄기 전에 추가".to_string();
-    let paths_a = publish_slides(&harness.site, &mut article_a, 2);
-    let gate_a = harness.site.hold_response(&paths_a[1]);
-    let submitted_a =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_a_id)).await;
-    wait_for_job(harness.engine(), &submitted_a.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    wait_for_condition("A의 두 번째 Slide 요청", || {
-        request_count(&harness.site, &paths_a[1]) >= 1
-    })
-    .await;
-    let staging_a = staging_folder(&harness.database_path(), &submitted_a.id);
-    assert!(staging_a.join("001.webp").is_file());
+    let (paused_a, gate_a) = pause_after_first_slide(&harness, &mut article_a).await;
     assert!(
-        !staging_a.join("ComicInfo.xml").exists(),
+        !paused_a.staging.join("ComicInfo.xml").exists(),
         "sidecars are written only after every Slide is verified"
     );
     harness.close().await;
     gate_a.release();
 
-    // 재시작해 A를 이어받는 중에 설정을 끈다.
-    let resume_gate_a = harness.site.hold_response(&paths_a[1]);
-    harness.open().await;
+    // 재시작하면 저장한 설정이 그대로다. 이어받는 중에 설정을 끄고 완료한다.
+    let resume_gate_a = resume_after_first_slide(&mut harness, &paused_a).await;
     assert!(
         harness.engine().settings().metadata_sidecars,
-        "the setting stays on after restart"
+        "the on setting survives restart"
     );
-    wait_for_job(harness.engine(), &submitted_a.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    wait_for_condition("재시작 뒤 A의 두 번째 Slide 요청", || {
-        request_count(&harness.site, &paths_a[1]) >= 2
-    })
-    .await;
-    let saved = harness
+    harness
         .engine()
         .update_settings(Settings {
             download_root: root.clone(),
@@ -502,85 +398,28 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
         })
         .await
         .expect("turn Metadata Sidecars off");
-    assert!(!saved.metadata_sidecars);
-    assert!(!harness.engine().settings().metadata_sidecars);
-
-    // B는 설정을 끈 뒤에 추가한다.
-    let article_b_id = 9_900_302u64;
-    let mut article_b = TestArticle::new(article_b_id);
-    article_b.title = "B: 설정을 끈 뒤 추가".to_string();
-    publish_slides(&harness.site, &mut article_b, 1);
-    let submitted_b =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_b_id)).await;
-    let folder_b = completed_folder(&wait_for_terminal(harness.engine(), &submitted_b.id).await);
-    assert_eq!(
-        list_dir_sorted(&folder_b),
-        vec!["001.webp"],
-        "a job added after turning the setting off has no sidecars"
-    );
-
-    // 설정을 끄기 전에 추가한 A는 이어받아 완료해도 사이드카를 쓴다.
     resume_gate_a.release();
-    let folder_a = completed_folder(&wait_for_terminal(harness.engine(), &submitted_a.id).await);
+    let folder_a = completed_folder(&wait_for_terminal(harness.engine(), &paused_a.job_id).await);
     assert_eq!(
         list_dir_sorted(&folder_a),
         vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
         "the job added while the setting was on keeps its sidecars"
     );
 
-    // 꺼진 설정은 재시작 뒤에도 유지된다.
+    // 끈 채 추가한 작업 C도 첫 Slide를 검증한 뒤 중단한다.
+    let article_c_id = 9_900_303u64;
+    let mut article_c = TestArticle::new(article_c_id);
+    article_c.title = "C: 설정이 꺼진 채 이어받기".to_string();
+    let (paused_c, gate_c) = pause_after_first_slide(&harness, &mut article_c).await;
     harness.close().await;
-    harness.open().await;
+    gate_c.release();
+
+    // 재시작하면 꺼 둔 설정이 그대로다. 이어받는 중에 설정을 켜고 완료한다.
+    let resume_gate_c = resume_after_first_slide(&mut harness, &paused_c).await;
     assert!(
         !harness.engine().settings().metadata_sidecars,
         "the off setting survives restart"
     );
-    assert!(folder_a.join("ComicInfo.xml").is_file());
-    assert!(!folder_b.join("ComicInfo.xml").exists());
-
-    // C는 설정이 꺼진 채 추가해 중단하고, 재시작해 이어받는 중에 설정을 켠다.
-    let article_c_id = 9_900_303u64;
-    let mut article_c = TestArticle::new(article_c_id);
-    article_c.title = "C: 설정이 꺼진 채 이어받기".to_string();
-    let paths_c = publish_slides(&harness.site, &mut article_c, 2);
-    let gate_c = harness.site.hold_response(&paths_c[1]);
-    let submitted_c =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_c_id)).await;
-    wait_for_job(harness.engine(), &submitted_c.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    wait_for_condition("C의 두 번째 Slide 요청", || {
-        request_count(&harness.site, &paths_c[1]) >= 1
-    })
-    .await;
-    harness.close().await;
-    gate_c.release();
-
-    let resume_gate_c = harness.site.hold_response(&paths_c[1]);
-    harness.open().await;
-    assert!(
-        !harness.engine().settings().metadata_sidecars,
-        "the off setting still persists across the next restart"
-    );
-    wait_for_job(harness.engine(), &submitted_c.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    wait_for_condition("재시작 뒤 C의 두 번째 Slide 요청", || {
-        request_count(&harness.site, &paths_c[1]) >= 2
-    })
-    .await;
     harness
         .engine()
         .update_settings(Settings {
@@ -590,36 +429,12 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
         .await
         .expect("turn Metadata Sidecars back on");
     resume_gate_c.release();
-    let folder_c = completed_folder(&wait_for_terminal(harness.engine(), &submitted_c.id).await);
+    let folder_c = completed_folder(&wait_for_terminal(harness.engine(), &paused_c.job_id).await);
     assert_eq!(
         list_dir_sorted(&folder_c),
         vec!["001.webp", "002.webp"],
         "the job added while off stays without sidecars after the setting is turned back on"
     );
-
-    // D는 설정을 다시 켠 뒤에 추가한다.
-    let article_d_id = 9_900_304u64;
-    let mut article_d = TestArticle::new(article_d_id);
-    article_d.title = "D: 다시 켠 뒤 추가".to_string();
-    publish_slides(&harness.site, &mut article_d, 1);
-    let submitted_d =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_d_id)).await;
-    let folder_d = completed_folder(&wait_for_terminal(harness.engine(), &submitted_d.id).await);
-    assert_eq!(
-        list_dir_sorted(&folder_d),
-        vec!["001.webp", "ComicInfo.xml", "info.json"]
-    );
-
-    harness.close().await;
-    harness.open().await;
-    assert!(
-        harness.engine().settings().metadata_sidecars,
-        "the on setting survives restart"
-    );
-    assert!(folder_a.join("ComicInfo.xml").is_file());
-    assert!(!folder_b.join("ComicInfo.xml").exists());
-    assert!(!folder_c.join("ComicInfo.xml").exists());
-    assert!(folder_d.join("ComicInfo.xml").is_file());
     harness.close().await;
 }
 
@@ -632,26 +447,10 @@ async fn resumed_job_rewrites_both_sidecars_from_scratch() {
     article.title = "이어받은 작업의 사이드카".to_string();
     article.artists = vec![(1, "다시 쓰는 작가".to_string())];
     article.language = Some("한국어".to_string());
-    let paths = publish_slides(&harness.site, &mut article, 2);
-    let gate = harness.site.hold_response(&paths[1]);
-    let submitted =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
-    wait_for_job(harness.engine(), &submitted.id, |job| {
-        job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
-    })
-    .await;
-    wait_for_condition("두 번째 Slide 요청", || {
-        request_count(&harness.site, &paths[1]) >= 1
-    })
-    .await;
-    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    let (paused, gate) = pause_after_first_slide(&harness, &mut article).await;
     harness.close().await;
     gate.release();
+    let staging = paused.staging;
 
     // 쓰다 만 사이드카가 staging에 남아 있는 상태를 만든다. 최종 내용보다 길게 둔다.
     let stale_xml = format!(
@@ -664,7 +463,7 @@ async fn resumed_job_rewrites_both_sidecars_from_scratch() {
     std::fs::write(staging.join("info.json"), stale_json).expect("leave a partial info.json");
 
     harness.open().await;
-    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    let completed = wait_for_terminal(harness.engine(), &paused.job_id).await;
     let folder = completed_folder(&completed);
     assert_eq!(
         list_dir_sorted(&folder),
@@ -708,41 +507,25 @@ async fn resumed_job_rewrites_both_sidecars_from_scratch() {
         1
     );
     assert_eq!(request_count(&harness.site, &viewer_path(article_id)), 1);
-    assert_eq!(request_count(&harness.site, &paths[0]), 1);
-    assert_eq!(request_count(&harness.site, &paths[1]), 2);
+    assert_eq!(request_count(&harness.site, &paused.paths[0]), 1);
+    assert_eq!(request_count(&harness.site, &paused.paths[1]), 2);
     harness.close().await;
 }
 
 #[tokio::test]
 async fn sidecar_write_failure_ends_the_job_with_io_error_and_publishes_nothing() {
     for blocked in ["ComicInfo.xml", "info.json"] {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        harness.open().await;
         let article_id = 9_900_501u64;
         let mut article = TestArticle::new(article_id);
         article.title = "쓰기 실패 시험".to_string();
-        let paths = publish_slides(&harness.site, &mut article, 2);
-        let gate = harness.site.hold_response(&paths[1]);
-        let submitted =
-            submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-        wait_for_job(&harness.engine, &submitted.id, |job| {
-            job.status == JobStatus::Downloading
-                && job.progress
-                    == JobProgress {
-                        completed: 1,
-                        total: Some(2),
-                    }
-        })
-        .await;
-        wait_for_condition("두 번째 Slide 요청", || {
-            request_count(&harness.site, &paths[1]) >= 1
-        })
-        .await;
-        let staging = staging_folder(&harness.database_path(), &submitted.id);
-        std::fs::create_dir(staging.join(blocked))
+        let (paused, gate) = pause_after_first_slide(&harness, &mut article).await;
+        std::fs::create_dir(paused.staging.join(blocked))
             .expect("block the sidecar path with a directory");
         gate.release();
 
-        let failed = wait_for_terminal(&harness.engine, &submitted.id).await;
+        let failed = wait_for_terminal(harness.engine(), &paused.job_id).await;
         assert_eq!(failed.status, JobStatus::Failed, "blocked {blocked}");
         let error = failed
             .error
@@ -752,7 +535,7 @@ async fn sidecar_write_failure_ends_the_job_with_io_error_and_publishes_nothing(
             ErrorCode::IoError,
             "blocked {blocked}: {error:?}"
         );
-        let expected_path = staging.join(blocked).to_string_lossy().into_owned();
+        let expected_path = paused.staging.join(blocked).to_string_lossy().into_owned();
         assert_eq!(
             error.path.as_deref(),
             Some(expected_path.as_str()),
@@ -763,31 +546,31 @@ async fn sidecar_write_failure_ends_the_job_with_io_error_and_publishes_nothing(
             "a sidecar failure is not a Slide failure"
         );
         assert!(failed.output_folder.is_none());
-        let final_folder = harness.download_root().join(article_id.to_string());
+        let final_folder = harness.default_download_root.join(article_id.to_string());
         assert!(
             !final_folder.exists(),
             "blocked {blocked}: the final folder must not be created"
         );
         assert_eq!(
-            stored_paths(&harness.database_path(), &submitted.id),
-            (Some(staging.clone()), None),
+            stored_paths(&harness.database_path(), &paused.job_id),
+            (Some(paused.staging.clone()), None),
             "blocked {blocked}: the final path is recorded only after sidecars are written"
         );
         for name in ["001.webp", "002.webp"] {
             assert_eq!(
-                std::fs::read(staging.join(name)).expect("read verified Slide in staging"),
+                std::fs::read(paused.staging.join(name)).expect("read verified Slide in staging"),
                 VALID_WEBP,
                 "blocked {blocked}: verified Slides stay in staging"
             );
         }
-        let facts = slide_facts(&harness.database_path(), &submitted.id);
+        let facts = slide_facts(&harness.database_path(), &paused.job_id);
         assert!(
             facts
                 .iter()
                 .all(|slide| slide.byte_count.is_some() && slide.crc32.is_some()),
             "blocked {blocked}: every Slide stays verified"
         );
-        harness.engine.shutdown().await;
+        harness.close().await;
     }
 }
 

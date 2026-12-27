@@ -245,13 +245,13 @@ async fn settings_default_to_the_configured_download_root() {
         }),
         "Settings must be camelCase JSON with downloadRoot and metadataSidecars"
     );
-    let parsed: Settings = serde_json::from_value(json!({"downloadRoot": r"C:\chosen\folder"}))
-        .expect("parse Settings");
+    let parsed: Settings = serde_json::from_value(json!({
+        "downloadRoot": r"C:\chosen\folder",
+        "metadataSidecars": false,
+    }))
+    .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
-    assert!(
-        parsed.metadata_sidecars,
-        "omitted metadataSidecars must default to true"
-    );
+    assert!(!parsed.metadata_sidecars);
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"

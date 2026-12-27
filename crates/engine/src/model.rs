@@ -97,12 +97,7 @@ pub struct EngineSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub download_root: PathBuf,
-    #[serde(default = "default_metadata_sidecars")]
     pub metadata_sidecars: bool,
-}
-
-fn default_metadata_sidecars() -> bool {
-    true
 }
 
 /// One persistent **Completed History** record, keyed by Article id.
