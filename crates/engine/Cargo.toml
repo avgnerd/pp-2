@@ -9,6 +9,7 @@ description = "Tauri-independent download engine for HentaiPaw Downloader"
 async-trait.workspace = true
 base64 = "0.23"
 crc32fast = "1"
+httpdate.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true

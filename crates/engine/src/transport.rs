@@ -19,8 +19,6 @@ use reqwest::header::{
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use time::format_description::well_known::Rfc2822;
-use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
@@ -739,12 +737,12 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
-    let retry_at = OffsetDateTime::parse(value, &Rfc2822).ok()?;
-    let now = OffsetDateTime::now_utc();
-    if retry_at <= now {
-        return Some(Duration::ZERO);
-    }
-    Some((retry_at - now).unsigned_abs())
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    Some(
+        retry_at
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 /// 원인 사슬에서 `std::io::Error`의 종류와 OS 오류 코드를 재귀적으로 모은다.

@@ -2397,8 +2397,13 @@ async fn a_stalled_response_body_times_out_and_is_retried_three_more_times() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
     let server = TestServer::start(|request| match request.path.as_str() {
-        "/dated" => HttpReply::text(429, "slow down")
-            .with_header("retry-after", "Wed, 21 Oct 2037 07:28:00 GMT"),
+        "/imf-fixdate" => HttpReply::text(429, "slow down")
+            .with_header("retry-after", "Thu, 01 Jan 2060 00:00:00 GMT"),
+        "/rfc850" => HttpReply::text(429, "slow down")
+            .with_header("retry-after", "Thursday, 01-Jan-60 00:00:00 GMT"),
+        "/asctime" => {
+            HttpReply::text(429, "slow down").with_header("retry-after", "Thu Jan  1 00:00:00 2060")
+        }
         _ => HttpReply::text(404, "missing"),
     })
     .await;
@@ -2413,20 +2418,26 @@ async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
     .expect("build transport");
 
     let started = Instant::now();
-    let error = transport
-        .fetch(SiteRequest::document(server.url("/dated")))
-        .await
-        .expect_err("a Retry-After HTTP date beyond 60 seconds must fail");
-    assert!(
-        matches!(
-            error,
-            TransportError::RateLimited {
-                retry_after: Some(retry_after)
-            } if retry_after > Duration::from_secs(60)
-        ),
-        "a far-future HTTP date must carry its retry-after, got {error:?}"
-    );
-    assert_eq!(server.requests_for("/dated").len(), 1);
+    for path in ["/imf-fixdate", "/rfc850", "/asctime"] {
+        let error = transport
+            .fetch(SiteRequest::document(server.url(path)))
+            .await
+            .expect_err("a Retry-After HTTP date beyond 60 seconds must fail");
+        assert!(
+            matches!(
+                error,
+                TransportError::RateLimited {
+                    retry_after: Some(retry_after)
+                } if retry_after > Duration::from_secs(60)
+            ),
+            "{path}: a far-future HTTP date must carry its retry-after, got {error:?}"
+        );
+        assert_eq!(
+            server.requests_for(path).len(),
+            1,
+            "{path}: a Retry-After over 60 seconds must not be retried"
+        );
+    }
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "a Retry-After over 60 seconds must not be waited for"
