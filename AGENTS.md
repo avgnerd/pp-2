@@ -28,7 +28,11 @@ Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/
 - **작업 시작 전**: `codebase-memory-mcp`의 `index_repository`를 현재 작업 폴더의 절대 경로로 실행한다. 인덱스가 없으면 새로 만들어지고, 있으면 갱신된다. 다른 worktree의 인덱스는 쓰지 않는다.
 - **위임할 때**: 오케스트레이터가 새 세션을 만들기 직전에 해당 worktree를 갱신하고, 지시문에 프로젝트 이름을 적는다. 이때 하위 에이전트는 다시 갱신하지 않는다.
 - **결과 사용**: 인덱스로 위치와 호출 관계를 찾고, 고치거나 지적하기 전에 실제 파일을 읽어 확인한다.
-- **실패할 때**: MCP를 쓸 수 없거나 갱신에 실패하면 `Grep`과 파일 읽기로 진행하고, 보고에 그 사실을 적는다.
+- **호출 순서와 폴백**:
+  1. `codebase-memory-mcp` MCP 도구를 먼저 쓴다.
+  2. MCP가 없거나 실패하면 CLI로 시도한다: `codebase-memory-mcp cli --quiet <tool_name> '<json_args>'` (Windows PowerShell 5.1에서는 JSON 내부 `"`를 `\"`로 이스케이프). 오케스트레이터가 프로젝트 이름을 넘긴 하위 에이전트는 CLI에서도 `index_repository`를 다시 실행하지 않고 조회만 한다.
+  3. CLI도 없거나 실행·조회에 실패하면 설치나 복구를 시도하지 않고 즉시 텍스트 검색(`Grep` 도구, `rg`, `git grep` 등 사용 가능한 도구)과 파일 읽기로 진행한다.
+  - 한 단계가 실패하면 같은 세션에서 반복 재시도하지 않고 다음 단계로 내리며, 최종 보고에 대체한 수단과 이유를 한 줄 남긴다.
 - **정리**: 워크스페이스를 보관하면 오케스트레이터가 그 worktree의 인덱스만 `delete_project`로 지운다.
 
 ## 구현과 리뷰 기준
