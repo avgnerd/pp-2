@@ -1277,8 +1277,14 @@ async fn resumed_jobs_rejoin_the_queue_in_original_order_within_the_active_limit
         .iter()
         .map(|id| job_id_for(&snapshot, *id))
         .collect::<Vec<_>>();
-    for job_id in job_ids.iter().take(2) {
+    // `downloading`은 첫 Slide 요청보다 먼저 보인다. 요청 전에 일시정지하면 아래에서
+    // 세는 요청 수가 달라지므로 요청이 온 것까지 기다린다.
+    for (job_id, path) in job_ids.iter().zip(&paths).take(2) {
         wait_for_downloading(engine, job_id, 0, 1).await;
+        wait_for_condition("the first Slide request before pausing", || {
+            request_count(site, &path[0]) == 1
+        })
+        .await;
     }
     assert_eq!(
         status_of(&engine.snapshot(), &job_ids[2]),
