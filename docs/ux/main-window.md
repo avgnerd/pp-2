@@ -122,7 +122,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | **`paused`** | `일시정지` (`--status-warn-bg` / `--status-warn-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `재개`, `취소`. | **움직이지 않는 정지 상태** `4px` 진행 막대(채움 색 `--status-warn-border`, 고대비 `ButtonText`).<br>• **전체 수량 있음(`total > 0`):** `{percent}%` 확정 채움 + 오른쪽 `이미지 {completed} / {total} · {percent}%` (`--text-secondary`).<br>• **전체 수량 미정 + `completed > 0`:** 정지된 `45deg` 대각선 줄무늬(`--status-warn-border` / `--progress-track`, 애니메이션 없음) + 오른쪽 `이미지 {completed}장 다운로드됨` (`--text-secondary`).<br>• **전체 수량 미정 + `completed === 0`:** 빈 `0%` 트랙 + 오른쪽 `일시정지됨` (`--text-muted`).<br>앱을 다시 켜도 `paused` 상태와 받아 둔 이미지 수가 그대로 유지된다. | `재개`로 이어받거나 `취소`. |
 | **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: 없음(#7 범위). | 진행 막대 제거. `outputFolder`가 있으면 왼쪽(`flex: 1; min-width: 0`)에 `저장 위치:` + `<code class="path">` 원문 경로(클릭 시 전체 선택), 없으면 생략. 오른쪽(`flex-shrink: 0`): `이미지 {count}장` (`--text-secondary`). | 경로를 클릭해 `Ctrl+C`로 복사. |
 | **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `error?.code === 'article_changed'`이면 **`처음부터 다시 받기`**, 그 외에는 **`재시도`**. | 인라인 오류 상자(`.callout`, `--status-failed-bg`, 왼쪽 직선 `3px` `--status-failed-border`): (1) 7절 표에서 `error.code`로 찾은 한국어 문구(`--status-failed-text`, weight `500`), (2) 선택적 한국어 맥락 줄(`--text-secondary`): `error.slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `progress.completed > 0`이면 ` · `로 이어 부분 진행(`이미지 {total}장 중 {completed}장 저장 후 중단됨` 또는 `이미지 {completed}장 저장 후 중단됨`), `progress.completed > 0`이고 `outputFolder`가 있으면 `저장 위치:` 줄(`article_changed` 등 공개 전 실패는 `outputFolder === null`이므로 생략), `error.path`가 있으면 `문제 경로:` 줄, (3) 보조 영문 기술 상세(`text-tech`, `--font-mono`, `--text-muted`, `lang="en"`): `{code} · {message}`. | 오류를 확인한 뒤 `재시도`(이어받기) 또는 `article_changed`일 때 `처음부터 다시 받기`. |
-| **`cancelled`** | `취소` (`--bg-subtle` / `--text-muted`, `1px solid var(--border-subtle)`) | `metadata.title` 원문 또는 `작품 #{articleId}` (`--text-secondary`). | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: 없음(#7 범위). | 진행 막대와 받은 이미지 수를 표시하지 않는다(임시 파일이 삭제됨). 차분한 1줄 안내(`--text-muted`): `취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.` | 필요하면 상단 입력란에 같은 작품 URL을 다시 추가. |
+| **`cancelled`** | `취소` (`--bg-subtle` / `--text-muted`, `1px solid var(--border-subtle)`) | `metadata.title` 원문 또는 `작품 #{articleId}` (`--text-secondary`). | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: 없음(#7 범위). | 진행 막대와 받은 이미지 수를 표시하지 않는다(임시 파일이 삭제됨). 차분한 1줄 안내(`--text-muted`): `취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.` | 필요하면 상단 입력란에 같은 작품 URL을 다시 추가. |
 
 ### 3-1. 작업별 제어 동작 (Issue #7)
 
@@ -152,7 +152,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
   - **`job.progress.completed === 0`:** 확인 없이 즉시 `cancel_job({ jobId })`를 호출한다.
   - **`job.progress.completed > 0`:** 즉시 취소하지 않고 해당 행의 `confirmingCancel` 상태를 연다(작업을 임의로 일시정지하지 않는다). 화면 전체에서 `confirmingCancel`은 한 번에 최대 한 행만 연다(다른 행의 `취소`를 누르면 이전 행의 확인 막대는 닫힌다).
 - **모양과 배치:** 해당 행의 Row 3 바로 아래(`margin-top: 8px`)에 인라인 경고 막대(`.cancel-confirm`, `background: var(--status-warn-bg)`, `border: 1px solid var(--status-warn-border)`, `border-radius: var(--radius-sm)`, `padding: 8px 10px`, `display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px`)를 표시한다.
-  - **왼쪽 경고 문구:** `<p role="alert" class="text-meta font-medium text-warn-text">취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수 없습니다.</p>`
+  - **왼쪽 경고 문구:** `<p role="alert" class="text-meta font-medium text-warn-text">취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.</p>`
     - 진행 중인 작업은 확인 막대가 열린 동안에도 초당 여러 번 `progress.completed`가 증가한다. 경고 문구에 실시간 수치를 넣으면 매 틱마다 `role="alert"`가 반복 낭독되므로 수치를 넣지 않는다(정확한 실시간 이미지 수는 바로 위 Row 3에서 보인다).
   - **오른쪽 버튼 묶음(`display: flex; gap: 8px; flex-shrink: 0; margin-left: auto;`):**
     1. 보조 버튼 **`작업 유지`** (`height: 28px`, `padding: 0 10px`, `--bg-card`, `--text-primary`, `1px solid var(--border-control)`) — 확인 막대가 열리면 즉시 이 버튼으로 초점을 옮긴다(안전 기본값).
@@ -427,7 +427,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `lang.it` | `이탈리아어` | Core BCP 47 language label (`it`) |
 | `lang.de` | `독일어` | Core BCP 47 language label (`de`) |
 
-#### 작업별 제어 신규 문구 (Issue #7, 사용자 확인 대기)
+#### 작업별 제어 문구 (Issue #7, 2026-12-27 확정)
 
 | Key | Korean text | 나오는 때 |
 | --- | --- | --- |
@@ -438,7 +438,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `progress.paused` | `일시정지됨` | `paused`이면서 전체 수량 미정·`completed === 0`일 때 Row 3 문구와 `aria-valuetext` |
 | `progress.ariaPausedKnown` | `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%` | `paused`이면서 전체 수량 있음일 때 진행 막대 `aria-valuetext` |
 | `progress.ariaPausedUnknown` | `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정` | `paused`이면서 전체 수량 미정·`completed > 0`일 때 진행 막대 `aria-valuetext` |
-| `cancelled.note` | `취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.` | `cancelled` 행 Row 3 안내 문구 |
+| `cancelled.note` | `취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.` | `cancelled` 행 Row 3 안내 문구 |
 | `action.ariaLabel` | `{label}: {title}` | 모든 행 동작 버튼·취소 확인 버튼·오류 닫기 버튼의 `aria-label` (대기 중에도 현재 버튼 문구로 조합) |
 | `action.pause` | `일시정지` | `queued`·`resolving`·`downloading` 행의 일시정지 버튼 |
 | `action.pausing` | `일시정지 중...` | `pause_job` 응답 대기 중 버튼 |
@@ -450,7 +450,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `action.retrying` | `재시도 중...` | `retry_job` 응답 대기 중 버튼 |
 | `action.startOver` | `처음부터 다시 받기` | `article_changed` `failed` 행의 처음부터 다시 받기 버튼 |
 | `action.startingOver` | `다시 시작 중...` | `start_over_job` 응답 대기 중 버튼 |
-| `action.cancelConfirm.prompt` | `취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수 없습니다.` | `progress.completed > 0`인 작업에서 `취소`를 눌렀을 때 인라인 확인 막대 경고 문구 (`role="alert"`) |
+| `action.cancelConfirm.prompt` | `취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.` | `progress.completed > 0`인 작업에서 `취소`를 눌렀을 때 인라인 확인 막대 경고 문구 (`role="alert"`) |
 | `action.cancelConfirm.keep` | `작업 유지` | 취소 확인 막대의 안전 기본 버튼(초점 받음) |
 | `action.cancelConfirm.confirm` | `이미지 지우고 취소` | 취소 확인 막대의 파괴적 확인 버튼 |
 | `action.errorDismissAria` | `오류 닫기` | 행 동작 거부 오류 상자의 `×` 버튼 `title` 및 `action.ariaLabel`의 `{label}` |
@@ -476,13 +476,13 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 | `http_error` (without `status`) | `서버가 오류로 응답했습니다.` | Server returned an error HTTP response |
 | `http_error` (with `status`) | `서버가 오류로 응답했습니다. (HTTP {status})` | Server returned HTTP error response with status code |
 | `network_error` | `네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.` | Request failed before HTTP status (connection, timeout, body read) |
-| `challenge_required` | `사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 URL을 다시 추가해 주세요.` | Cross-origin host (such as the image host) presented a challenge that the verification window cannot solve |
+| `challenge_required` | `사이트와 다른 서버(예: 이미지 서버)에서 보안 인증을 요청해 인증 창으로 처리할 수 없습니다. 잠시 후 '재시도'를 눌러 주세요.` | 사이트와 다른 출처 서버가 보안 인증을 요청해 인증 창으로 처리할 수 없음 (`재시도` 안내) |
 | `clearance_rejected` | `보안 인증이 취소되어 다운로드를 진행할 수 없습니다.` | Clearance verification was dismissed by the user |
-| `clearance_unavailable` | `보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 URL을 다시 추가해 주세요.` | Site presented a challenge; user must verify via the header badge and re-submit the URL |
-| `connection_reset_exhausted` | `서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 URL을 다시 추가해 주세요.` | Repeated connection-establishment resets or timeouts exhausted |
+| `clearance_unavailable` | `보안 인증이 필요합니다. 오른쪽 위 '보안 인증' 버튼에서 인증을 마친 뒤 '재시도'를 눌러 주세요.` | 사이트가 보안 인증을 요청해 중단됨. 헤더 '보안 인증' 버튼에서 인증을 마친 뒤 `재시도` 안내 |
+| `connection_reset_exhausted` | `서버 연결이 계속 끊어져 접속하지 못했습니다. 잠시 후 '재시도'를 눌러 주세요.` | 연결 수립 재시도가 소진됨 (`재시도` 안내) |
 | `unexpected_content` | `서버에서 예상과 다른 형식의 응답을 받았습니다. 손상되었거나 차단된 응답일 수 있습니다.` | Response body was not usable content (such as non-UTF-8 document) |
 | `site_layout_changed` | `작품 정보나 이미지 구성을 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` | Site HTML or Flight layout did not match expected structure |
-| `article_changed` *(Issue #7 신규, 확인 대기)* | `사이트에서 작품의 이미지 구성이 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 버리고 새로 받습니다.` | 이어받기 전 비교에서 **Slide Sequence**가 달라져 중단됨 (`처음부터 다시 받기` 안내) |
+| `article_changed` | `사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.` | 이어받기 전 비교에서 **Slide Sequence**가 달라져 중단됨 (`처음부터 다시 받기` 안내) |
 | `io_error` | `파일을 저장하지 못했습니다. 저장 폴더의 권한이나 디스크 공간을 확인해 주세요.` | File-system write or access failure |
 | `storage_error` | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data persistence failure on a **Download Job** |
 | `configuration_error` | `앱의 사이트 주소 설정이 올바르지 않아 사이트에 접속할 수 없습니다.` | Engine could not build a request URL from configured site base URL |
@@ -607,8 +607,8 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 | | 작가 미상 · [한국어] · #984188                    [ 일시정지 ] [ 취소 ] | |
 | | [##################........................]  이미지 18 / 45 · 40%    | |
 | | +------------------------------------------------------------------+ | |
-| | | 취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수         | | |
-| | | 없습니다.                      [ 작업 유지 ] [ 이미지 지우고 취소 ] | | |
+| | | 취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.    | | |
+| | |                                [ 작업 유지 ] [ 이미지 지우고 취소 ] | | |
 | | +------------------------------------------------------------------+ | |
 | +----------------------------------------------------------------------+ |
 | | 夜のスケッチ集 (Japanese Title Verbatim)                  [ 일시정지 ] | |
@@ -620,8 +620,8 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 | +----------------------------------------------------------------------+ |
 | | Revised Sketchbook                                          [ 실패 ] | |
 | | Artist D · [일본어] · #984050                 [ 처음부터 다시 받기 ] | |
-| | |! 사이트에서 작품의 이미지 구성이 바뀌어 이어받을 수 없습니다.      | |
-| | |  '처음부터 다시 받기'를 누르면 받아 둔 이미지를 버리고 새로 받습니다.| |
+| | |! 사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다.        | |
+| | |  '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.| |
 | | |  이미지 45장 중 12장 저장 후 중단됨                                | |
 | | |  article_changed · slide sequence changed                          | |
 | +----------------------------------------------------------------------+ |
@@ -633,7 +633,7 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 | +----------------------------------------------------------------------+ |
 | | Cancelled Sketchbook                                        [ 취소 ] | |
 | | Artist E · [영어] · #984010                                          | |
-| | 취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.| |
+| | 취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.           | |
 | +----------------------------------------------------------------------+ |
 ```
 
@@ -734,9 +734,9 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 
 #### 작업별 제어 (Issue #7)
 - [ ] 상태에 맞는 동작만 표시한다: `queued`·`resolving`·`downloading`은 `일시정지`·`취소`, `paused`는 `재개`·`취소`, 일반 `failed`는 `재시도`, `article_changed` `failed`는 `처음부터 다시 받기`, `completed`·`cancelled`는 동작 버튼 없음. 모든 행 버튼의 `aria-label`이 `{버튼 문구}: {title}` 형식이다.
-- [ ] `paused` 행은 `일시정지` 배지와 움직이지 않는 진행 막대(수량 있음 `이미지 {completed} / {total} · {percent}%`, 수량 미정 `completed > 0` `이미지 {completed}장 다운로드됨`, 수량 미정 `0`장 `일시정지됨`)를 표시하고, `cancelled` 행은 `취소` 배지와 `취소된 작업입니다. 필요하면 같은 작품의 URL을 다시 추가할 수 있습니다.`만 표시하며 진행 막대와 이미지 수를 숨긴다. 대기열 요약 줄은 `진행 중`(`paused` 제외), `일시정지`, `완료`, `실패`, `취소` 건수 중 `0`보다 큰 항목만 `, `로 이어 표시한다.
-- [ ] `progress.completed === 0`인 작업에서 `취소`를 누르면 확인 없이 즉시 `cancel_job`을 호출하고, `progress.completed > 0`이면 인라인 확인 막대(`취소하면 임시로 받아 둔 이미지가 모두 지워지며 되돌릴 수 없습니다.`, `작업 유지`, `이미지 지우고 취소`)를 열어 `작업 유지`로 초점을 옮긴다. 확인 막대가 열린 동안 작업이 `completed`·`failed`·`cancelled`로 바뀌면 즉시 확인 막대를 닫고 초점을 잃지 않게 복구한다.
-- [ ] `article_changed` 실패는 `사이트에서 작품의 이미지 구성이 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 버리고 새로 받습니다.`를 표시하고 `재시도` 대신 `처음부터 다시 받기`로 `start_over_job`을 호출한다.
+- [ ] `paused` 행은 `일시정지` 배지와 움직이지 않는 진행 막대(수량 있음 `이미지 {completed} / {total} · {percent}%`, 수량 미정 `completed > 0` `이미지 {completed}장 다운로드됨`, 수량 미정 `0`장 `일시정지됨`)를 표시하고, `cancelled` 행은 `취소` 배지와 `취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.`만 표시하며 진행 막대와 이미지 수를 숨긴다. 대기열 요약 줄은 `진행 중`(`paused` 제외), `일시정지`, `완료`, `실패`, `취소` 건수 중 `0`보다 큰 항목만 `, `로 이어 표시한다.
+- [ ] `progress.completed === 0`인 작업에서 `취소`를 누르면 확인 없이 즉시 `cancel_job`을 호출하고, `progress.completed > 0`이면 인라인 확인 막대(`취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.`, `작업 유지`, `이미지 지우고 취소`)를 열어 `작업 유지`로 초점을 옮긴다. 확인 막대가 열린 동안 작업이 `completed`·`failed`·`cancelled`로 바뀌면 즉시 확인 막대를 닫고 초점을 잃지 않게 복구한다.
+- [ ] `article_changed` 실패는 `사이트에서 이 작품의 이미지가 바뀌어 이어받을 수 없습니다. '처음부터 다시 받기'를 누르면 받아 둔 이미지를 지우고 새로 받습니다.`를 표시하고 `재시도` 대신 `처음부터 다시 받기`로 `start_over_job`을 호출한다.
 - [ ] 명령 응답을 기다리는 동안 누른 버튼은 대기 문구와 `aria-disabled="true"`·`aria-busy="true"`로 바뀌고 같은 행의 다른 버튼은 `disabled`되지만, 다른 행의 버튼은 계속 사용할 수 있다. `storage_error`나 IPC 오류로 거부되면 해당 행 아래 `.callout`(`role="alert"`, `오류 닫기`)에 이유를 표시하고 초점을 유지·복구한다.
 - [ ] 버튼 실행으로 상태가 바뀌어 누른 버튼이 사라지면 초점을 대체 버튼(`일시정지`↔`재개`, `재시도`/`처음부터 다시 받기`→`일시정지`) 또는 남은 버튼이 없을 때 해당 행 `<li tabIndex={-1}>`로 옮긴다. `Escape`는 열린 취소 확인 막대를 닫고 초점이 안에 있었으면 `취소` 버튼으로 되돌린다.
 - [ ] 사용자가 누른 동작 결과(`일시정지됨`, `재개됨`, `취소됨`, `재시도 시작`, `처음부터 다시 시작`)는 공유 `role="status"`로 1회 알리고 3초간 진행률 알림을 억제한다. 누르는 사이 `completed`·`failed`로 끝난 경합이나 초기 `list_jobs`에 이미 있던 `paused`·`cancelled` 작업에서는 중복 알림을 내지 않는다.

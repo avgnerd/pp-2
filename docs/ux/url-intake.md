@@ -70,7 +70,7 @@ Every sentence uses formal polite `합니다체`, approved Glossary terms (`작�
 | --- | --- | --- | --- | --- |
 | **`0, 0, 0`** *(none found)* | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | Warning (`--status-warn-*`) | **Keep** text (normal result; **no** `aria-invalid`) | Unchanged |
 | **`A > 0, 0, 0`** *(added only)* | `작품 {A}건을 추가했습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
-| **`0, D > 0, 0`** *(duplicates only)* | `이미 대기·진행 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
+| **`0, D > 0, 0`** *(duplicates only)* | `이미 대기·진행·일시정지 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
 | **`0, 0, L > 0`** *(unsupported listings only)* | `목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Keep** text (**no** `aria-invalid`) | Unchanged |
 | **`A > 0, D > 0, 0`** *(added + duplicates)* | `작품 {A}건을 추가했습니다. 중복 {D}건은 건너뛰었습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
 | **`A > 0, 0, L > 0`** *(added + listings)* | `작품 {A}건을 추가했습니다. 목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
@@ -206,7 +206,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 | `intake.dismissAria` | `결과 닫기` | Accessible label and tooltip for summary `×` button |
 | `intake.summary.none` | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | `A = 0, D = 0, L = 0` |
 | `intake.summary.added` | `작품 {added}건을 추가했습니다.` | `A > 0, D = 0, L = 0` |
-| `intake.summary.dupOnly` | `이미 대기·진행 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0, L = 0` |
+| `intake.summary.dupOnly` | `이미 대기·진행·일시정지 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0, L = 0` |
 | `intake.summary.listingsOnly` | `목록 URL {listings}개는 아직 지원하지 않습니다.` | `A = 0, D = 0, L > 0` |
 | `intake.summary.addedAndDup` | `작품 {added}건을 추가했습니다. 중복 {duplicates}건은 건너뛰었습니다.` | `A > 0, D > 0, L = 0` |
 | `intake.summary.addedAndListings` | `작품 {added}건을 추가했습니다. 목록 URL {listings}개는 아직 지원하지 않습니다.` | `A > 0, D = 0, L > 0` |
