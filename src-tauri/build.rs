@@ -8,6 +8,11 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "submit_text",
             "list_jobs",
+            "pause_job",
+            "resume_job",
+            "cancel_job",
+            "retry_job",
+            "start_over_job",
             "get_settings",
             "update_settings",
             "preview_output_path",

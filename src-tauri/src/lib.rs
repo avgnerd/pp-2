@@ -242,6 +242,11 @@ fn start() -> Result<(), StartupError> {
         .invoke_handler(tauri::generate_handler![
             commands::submit_text,
             commands::list_jobs,
+            commands::pause_job,
+            commands::resume_job,
+            commands::cancel_job,
+            commands::retry_job,
+            commands::start_over_job,
             commands::get_settings,
             commands::update_settings,
             commands::preview_output_path,

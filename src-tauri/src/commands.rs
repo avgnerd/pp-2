@@ -32,6 +32,51 @@ pub fn list_jobs(state: State<'_, AppState>) -> EngineSnapshot {
 }
 
 #[tauri::command]
+pub async fn pause_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.pause_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn resume_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.resume_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn cancel_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.cancel_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn retry_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.retry_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn start_over_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.start_over_job(&job_id).await
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()
 }
