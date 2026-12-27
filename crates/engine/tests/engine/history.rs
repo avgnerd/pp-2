@@ -5,8 +5,8 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::support::{
-    collect_states_until_terminal, list_dir_sorted, submit_one_article, wait_for_terminal,
-    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    collect_states_until_terminal, list_dir_sorted, staging_folder, submit_one_article,
+    wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus};
 
@@ -246,9 +246,12 @@ async fn a_later_completion_replaces_the_articles_history_record() {
         updated.source_url, first_record.source_url,
         "the source URL stays the Article URL"
     );
+    let second_folder = harness
+        .default_download_root
+        .join(format!("{article_id} (2)"));
     assert_eq!(
-        updated.output_folder, first_record.output_folder,
-        "the output folder stays the Article output folder"
+        updated.output_folder, second_folder,
+        "이미 있는 최종 폴더는 건드리지 않고 다음 이름을 쓴다"
     );
     assert_eq!(updated.slide_count, 2);
     assert!(
@@ -260,6 +263,19 @@ async fn a_later_completion_replaces_the_articles_history_record() {
     assert_eq!(
         std::fs::read(updated.output_folder.join("002.webp")).expect("read updated Slide"),
         VALID_WEBP
+    );
+    assert_eq!(
+        list_dir_sorted(&first_record.output_folder),
+        vec!["001.webp"],
+        "먼저 완료된 결과물은 그대로 남아야 한다"
+    );
+    assert_eq!(
+        std::fs::read(first_record.output_folder.join("001.webp")).expect("read first Slide"),
+        VALID_WEBP
+    );
+    assert!(
+        !first_record.output_folder.join("002.webp").exists(),
+        "두 번째 완료가 첫 번째 결과물에 파일을 더하면 안 된다"
     );
 
     harness.reopen().await;
@@ -330,11 +346,20 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
             .is_empty(),
         "no Completed History record may exist after the rolled-back transaction"
     );
-    let folder = job.output_folder.clone().expect("output folder recorded");
+    assert!(
+        job.output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
+    let folder = harness.default_download_root.join(article_id.to_string());
     assert_eq!(
         list_dir_sorted(&folder),
         vec!["001.webp", "002.webp"],
-        "the Slide files already saved remain on disk"
+        "공개된 Slide 파일은 디스크에 남아 있어야 한다"
+    );
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    assert!(
+        !staging.exists(),
+        "최종 폴더로 옮긴 staging 폴더는 남지 않는다"
     );
 
     // terminal 스냅샷과 그 결과를 확인했다. shutdown이 worker와 데이터베이스
@@ -432,9 +457,10 @@ async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_wit
         "the unfinished row must be recovered once writes succeed again: {:?}",
         recovered.error
     );
-    assert!(
-        harness.site.request_paths().len() > requests_before_reopen,
-        "the recovered job should run again"
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_reopen,
+        "최종 폴더가 모든 Slide를 검증된 상태로 갖고 있으면 네트워크 요청 없이 완료만 기록한다"
     );
     let history = harness
         .engine()

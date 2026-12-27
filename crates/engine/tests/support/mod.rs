@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -587,6 +588,14 @@ impl EngineHarness {
     pub fn download_root(&self) -> PathBuf {
         self.downloads.path().join("downloads")
     }
+
+    pub fn data_root(&self) -> PathBuf {
+        self.downloads.path().join("data")
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        hentaipaw_engine::database_path(&self.data_root())
+    }
 }
 
 /// A test harness that can close an engine and reopen one on the same data root,
@@ -772,6 +781,143 @@ pub fn list_dir_sorted(path: &std::path::Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+/// SQLite에서 작업의 기록된 staging 폴더와 최종 경로를 읽는다.
+///
+/// 공개 인터페이스가 노출하지 않는 영속 사실(소유한 staging 경로, 이름
+/// 바꾸기 직전에 기록한 최종 경로)을 계약 시험에서 확인할 때 쓴다.
+pub fn stored_paths(database_path: &Path, job_id: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let connection = rusqlite::Connection::open(database_path).expect("open observation database");
+    let (staging, final_folder) = connection
+        .query_row(
+            "SELECT staging_folder, final_folder FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .unwrap_or_else(|error| panic!("read stored paths for {job_id}: {error}"));
+    (staging.map(PathBuf::from), final_folder.map(PathBuf::from))
+}
+
+/// SQLite에 저장된 **Slide** 검증 사실 한 행.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSlideFact {
+    pub index: u32,
+    pub filename: String,
+    pub url: String,
+    pub byte_count: Option<u64>,
+    pub crc32: Option<u32>,
+}
+
+/// 작업의 저장된 **Slide Sequence**와 검증 기록을 순서대로 읽는다.
+pub fn slide_facts(database_path: &Path, job_id: &str) -> Vec<StoredSlideFact> {
+    let connection = rusqlite::Connection::open(database_path).expect("open observation database");
+    let mut statement = connection
+        .prepare(
+            "SELECT slide_index, filename, url, byte_count, crc32
+             FROM job_slides WHERE job_id = ?1 ORDER BY slide_index",
+        )
+        .expect("prepare observation query");
+    let rows = statement
+        .query_map([job_id], |row| {
+            Ok(StoredSlideFact {
+                index: row.get::<_, i64>(0)? as u32,
+                filename: row.get(1)?,
+                url: row.get(2)?,
+                byte_count: row.get::<_, Option<i64>>(3)?.map(|value| value as u64),
+                crc32: row.get::<_, Option<i64>>(4)?.map(|value| value as u32),
+            })
+        })
+        .expect("query stored Slides");
+    rows.map(|row| row.expect("stored Slide row"))
+        .collect::<Vec<_>>()
+}
+
+/// 기록된 staging 폴더 경로를 읽는다. 기록이 없으면 시험 실패다.
+pub fn staging_folder(database_path: &Path, job_id: &str) -> PathBuf {
+    stored_paths(database_path, job_id)
+        .0
+        .unwrap_or_else(|| panic!("Download Job {job_id} has no recorded staging folder"))
+}
+
+/// 조건이 참이 될 때까지 5ms 간격으로 기다린다. 시간 초과는 시험 실패다.
+pub async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if condition() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 스냅샷을 받아 조건을 만족하는 첫 Download Job 상태를 기다린다.
+pub async fn wait_for_job<F>(
+    engine: &DownloaderEngine,
+    job_id: &str,
+    mut predicate: F,
+) -> DownloadJob
+where
+    F: FnMut(&DownloadJob) -> bool,
+{
+    let mut receiver = engine.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = receiver.borrow_and_update().clone();
+        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
+            if predicate(job) {
+                return job.clone();
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for Download Job {job_id} to match"
+        );
+        tokio::time::timeout(remaining, receiver.changed())
+            .await
+            .expect("timed out waiting for a snapshot")
+            .expect("snapshot channel closed");
+    }
+}
+
+/// 로컬 시험 서버가 그 경로에 대해 받은 요청 수.
+pub fn request_count(site: &TestSite, path: &str) -> usize {
+    site.request_paths()
+        .iter()
+        .filter(|requested| requested.as_str() == path)
+        .count()
+}
+
+/// 이 파일 핸들이 열려 있는 동안 폴더 이름 바꾸기를 막는다.
+///
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE`만 허용하고 `FILE_SHARE_DELETE`를
+/// 빼므로 읽기는 계속 되지만 삭제·이름 바꾸기는 Windows 공유 위반(오류 5)으로
+/// 실패한다. 핸들을 떨어뜨리면 막힘이 풀린다.
+pub fn open_handle_blocking_rename(path: &Path) -> File {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open blocking handle for {}: {error}", path.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path).unwrap_or_else(|error| panic!("open {}: {error}", path.display()))
+    }
 }
 
 #[derive(Clone)]

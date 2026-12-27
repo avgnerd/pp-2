@@ -7,9 +7,9 @@ use hentaipaw_engine::{
 };
 use serde_json::json;
 
-/// Locks the camelCase JSON contract the Tauri commands and `jobs-changed`
-/// event expose to the UI. The snapshot includes a completed Download Job and a
-/// partially downloaded Download Job that failed.
+/// Tauri 명령과 `jobs-changed` 이벤트가 UI에 노출하는 camelCase JSON 계약을
+/// 고정한다. 스냅샷에는 완료된 Download Job과 **Slide** 일부만 받은 뒤 실패한
+/// Download Job이 들어 있다. 실패한 작업의 `outputFolder`는 `null`이어야 한다.
 #[tokio::test]
 async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job() {
     let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
@@ -116,13 +116,9 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         json!({"kind": "unrecognized", "name": "Klingon"})
     );
     assert_eq!(
-        failed["outputFolder"]
-            .as_str()
-            .expect("outputFolder string"),
-        harness
-            .download_root()
-            .join(failed_id.to_string())
-            .to_string_lossy()
+        failed["outputFolder"],
+        json!(null),
+        "실패한 Download Job은 최종 폴더가 생겼더라도 outputFolder가 null이어야 한다"
     );
     assert_eq!(failed["error"]["code"], "http_error");
     assert_eq!(failed["error"]["status"], 500);

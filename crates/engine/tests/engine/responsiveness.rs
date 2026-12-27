@@ -1,10 +1,15 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
-use crate::support::{wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP};
+use crate::support::{
+    list_dir_sorted, open_handle_blocking_rename, slide_facts, staging_folder, stored_paths,
+    wait_for_condition, wait_for_terminal, DurableHarness, ResponseGate, TestArticle, TestResponse,
+    VALID_WEBP,
+};
 use hentaipaw_engine::{
     ClearanceOutcome, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus,
     SubmissionResult,
@@ -78,27 +83,48 @@ async fn wait_until_all_terminal(
     .await
 }
 
-async fn wait_for_file(path: &std::path::Path) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if path.is_file() {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {}",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 fn job<'a>(snapshot: &'a EngineSnapshot, id: &str) -> &'a hentaipaw_engine::DownloadJob {
     snapshot
         .jobs
         .iter()
         .find(|job| job.id == id)
         .unwrap_or_else(|| panic!("job {id} missing from snapshot"))
+}
+
+/// 마지막 **Slide** 응답을 풀기 전에 staging 파일 핸들을 쥐어 최종 폴더 이동을
+/// 막고, 최종 경로 기록이 끝나면 SQLite writer lock을 쥔 뒤 핸들을 풀어 폴더를
+/// 공개한다. 그 결과 완료 기록 트랜잭션만 DB 잠금에 막힌 상태가 된다.
+async fn block_completion_transaction(
+    harness: &DurableHarness,
+    job_id: &str,
+    gate: ResponseGate,
+    staging_verified_file: &str,
+    expected_files: &[&str],
+) -> (Connection, PathBuf) {
+    let staging = staging_folder(&harness.database_path(), job_id);
+    let handle = open_handle_blocking_rename(&staging.join(staging_verified_file));
+    gate.release();
+    wait_for_condition("최종 경로 기록 뒤 공유 위반 재시도", || {
+        stored_paths(&harness.database_path(), job_id).1.is_some()
+    })
+    .await;
+    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold SQLite writer lock");
+    drop(handle);
+    let final_folder = stored_paths(&harness.database_path(), job_id)
+        .1
+        .expect("recorded final folder");
+    let expected = expected_files
+        .iter()
+        .map(|name| final_folder.join(name))
+        .collect::<Vec<_>>();
+    wait_for_condition("최종 폴더 공개", || {
+        expected.iter().all(|path| path.is_file())
+    })
+    .await;
+    (blocker, final_folder)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -127,7 +153,12 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
                 }
     })
     .await;
-    let before_submission = engine.snapshot();
+    let active_staging = staging_folder(&harness.database_path(), &active_job_id);
+    assert!(active_staging.join("001.webp").is_file());
+    assert!(!harness
+        .default_download_root
+        .join(active_id.to_string())
+        .exists());
 
     // 외부에서 SQLite writer lock을 잡아 제출이 데이터베이스 트랜잭션 안에서
     // 기다리게 한다.
@@ -155,25 +186,42 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
     });
     let settings_while_locked =
         tokio::time::timeout(Duration::from_millis(600), settings_call).await;
-    let snapshot_while_locked = engine.snapshot();
+    let snapshot_before_slide = tokio::time::timeout(Duration::from_secs(2), async {
+        gate_two.release();
+        wait_for_condition("Slide 2 파일이 staging에 쓰인 상태", || {
+            active_staging.join("002.webp").is_file()
+        })
+        .await;
+        engine.snapshot()
+    })
+    .await
+    .expect("Slide 2 파일이 staging에 쓰이기를 기다리다 시간 초과");
 
-    gate_two.release();
-    let progress_while_locked = tokio::time::timeout(
-        Duration::from_secs(2),
-        wait_for_snapshot(
-            &engine,
-            "active job at 2/3 while submission waits",
-            |snapshot| {
-                job(snapshot, &active_job_id).status == JobStatus::Downloading
-                    && job(snapshot, &active_job_id).progress
-                        == JobProgress {
-                            completed: 2,
-                            total: Some(3),
-                        }
-            },
-        ),
-    )
-    .await;
+    // Slide 2 파일은 이미 이름이 바뀌었지만, 검증 기록은 writer lock 때문에
+    // 커밋되지 않았다. 계약상 커밋된 기록만 진행률에 센다.
+    assert_eq!(
+        job(&snapshot_before_slide, &active_job_id).progress,
+        JobProgress {
+            completed: 1,
+            total: Some(3),
+        },
+        "검증 기록이 커밋되기 전에는 진행률을 세지 않는다"
+    );
+    assert_eq!(snapshot_before_slide.jobs.len(), 1);
+    let facts_while_locked = slide_facts(&harness.database_path(), &active_job_id);
+    assert_eq!(
+        facts_while_locked[0].byte_count,
+        Some(VALID_WEBP.len() as u64)
+    );
+    assert_eq!(facts_while_locked[1].byte_count, None);
+    assert_eq!(facts_while_locked[1].crc32, None);
+    assert!(
+        !harness
+            .default_download_root
+            .join(active_id.to_string())
+            .exists(),
+        "내려받는 중에는 최종 폴더가 없어야 한다"
+    );
 
     blocker
         .execute_batch("ROLLBACK;")
@@ -185,6 +233,19 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
         .expect("join submission")
         .expect("submit new Article");
     assert_eq!(submission_result.added.len(), 1);
+    wait_for_snapshot(
+        &engine,
+        "active job at 2/3 after the lock was released",
+        |snapshot| {
+            job(snapshot, &active_job_id).status == JobStatus::Downloading
+                && job(snapshot, &active_job_id).progress
+                    == JobProgress {
+                        completed: 2,
+                        total: Some(3),
+                    }
+        },
+    )
+    .await;
     let after_submission = engine.snapshot();
     let active_after_submission = job(&after_submission, &active_job_id).clone();
     assert_eq!(
@@ -193,9 +254,10 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
             completed: 2,
             total: Some(3),
         },
-        "a progress update made during the blocked submission must survive its snapshot"
+        "blocked submission이 스냅샷을 발행해도 먼저 커밋된 진행률을 잃지 않는다"
     );
     assert_eq!(active_after_submission.status, JobStatus::Downloading);
+    assert!(active_after_submission.output_folder.is_none());
 
     gate_three.release();
     let final_snapshot =
@@ -231,13 +293,10 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
         settings_elapsed < Duration::from_millis(600),
         "settings() took {settings_elapsed:?} during the blocked submission"
     );
+    assert_eq!(snapshot_before_slide.jobs.len(), 1);
     assert_eq!(
-        snapshot_while_locked, before_submission,
-        "snapshot() must stay responsive and unchanged while the submission waits on SQLite"
-    );
-    assert!(
-        progress_while_locked.is_ok(),
-        "a running job's progress update was blocked while the submission waited on SQLite"
+        job(&snapshot_before_slide, &active_job_id).status,
+        JobStatus::Downloading
     );
     harness.close().await;
 }
@@ -248,14 +307,12 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
     harness.open().await;
     let ending_id = 9_710_010u64;
     let active_id = 9_710_011u64;
-    publish_article(&harness, ending_id, 1);
+    publish_article(&harness, ending_id, 2);
     publish_article(&harness, active_id, 3);
-    let ending_slide = format!("/cdn/{ending_id}/1.webp");
-    let active_slide_two = format!("/cdn/{active_id}/2.webp");
-    let active_slide_three = format!("/cdn/{active_id}/3.webp");
-    let ending_gate = harness.site.hold_response(&ending_slide);
-    let active_gate_two = harness.site.hold_response(&active_slide_two);
-    let active_gate_three = harness.site.hold_response(&active_slide_three);
+    let ending_last_slide = format!("/cdn/{ending_id}/2.webp");
+    let active_last_slide = format!("/cdn/{active_id}/3.webp");
+    let ending_gate = harness.site.hold_response(&ending_last_slide);
+    let active_gate = harness.site.hold_response(&active_last_slide);
 
     let input = format!(
         "{} {}",
@@ -267,33 +324,46 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
     let ending_job_id = result.added[0].job_id.clone();
     let active_job_id = result.added[1].job_id.clone();
     let engine = harness.engine().clone();
-    wait_for_snapshot(&engine, "active job at 1/3", |snapshot| {
-        job(snapshot, &active_job_id).status == JobStatus::Downloading
-            && job(snapshot, &active_job_id).progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
-    })
-    .await;
-
-    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
-    blocker
-        .execute_batch("BEGIN IMMEDIATE;")
-        .expect("hold SQLite writer lock");
-    ending_gate.release();
-    // 슬라이드 쓰기 성공은 작업이 종료 트랜잭션에 들어가기 직전의 관찰 가능한
-    // 단계다.
-    wait_for_file(
-        &harness
-            .default_download_root
-            .join(ending_id.to_string())
-            .join("001.webp"),
+    wait_for_snapshot(
+        &engine,
+        "두 작업이 각자의 마지막 Slide를 기다리는 상태",
+        |snapshot| {
+            snapshot.jobs.len() == 2
+                && job(snapshot, &ending_job_id).status == JobStatus::Downloading
+                && job(snapshot, &ending_job_id).progress
+                    == JobProgress {
+                        completed: 1,
+                        total: Some(2),
+                    }
+                && job(snapshot, &active_job_id).status == JobStatus::Downloading
+                && job(snapshot, &active_job_id).progress
+                    == JobProgress {
+                        completed: 2,
+                        total: Some(3),
+                    }
+        },
     )
     .await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let active_staging = staging_folder(&harness.database_path(), &active_job_id);
+    assert!(active_staging.join("002.webp").is_file());
+    assert!(
+        !harness
+            .default_download_root
+            .join(ending_id.to_string())
+            .exists(),
+        "최종 폴더는 공개 전까지 없어야 한다"
+    );
+
+    // ending 작업의 검증된 파일 핸들을 쥐어 이동을 막고, 최종 경로가 기록된 뒤
+    // DB writer lock을 쥐어 완료 기록을 막는다.
+    let (blocker, ending_final) = block_completion_transaction(
+        &harness,
+        &ending_job_id,
+        ending_gate,
+        "001.webp",
+        &["001.webp", "002.webp"],
+    )
+    .await;
 
     let settings_engine = engine.clone();
     let settings_call = tokio::task::spawn_blocking(move || {
@@ -307,26 +377,37 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
     assert_eq!(
         job(&snapshot_while_locked, &ending_job_id).status,
         JobStatus::Downloading,
-        "the ending must still be blocked in SQLite while the writer lock is held"
+        "완료 기록이 DB 잠금에 막혀 있는 동안 ending은 아직 Downloading이어야 한다"
+    );
+    assert!(
+        job(&snapshot_while_locked, &ending_job_id)
+            .output_folder
+            .is_none(),
+        "완료되기 전에는 outputFolder가 null이어야 한다"
+    );
+    assert_eq!(
+        job(&snapshot_while_locked, &active_job_id).progress,
+        JobProgress {
+            completed: 2,
+            total: Some(3),
+        }
     );
 
-    active_gate_two.release();
-    let progress_while_locked = tokio::time::timeout(
-        Duration::from_secs(2),
-        wait_for_snapshot(
-            &engine,
-            "active job at 2/3 while ending waits",
-            |snapshot| {
-                job(snapshot, &active_job_id).status == JobStatus::Downloading
-                    && job(snapshot, &active_job_id).progress
-                        == JobProgress {
-                            completed: 2,
-                            total: Some(3),
-                        }
-            },
-        ),
-    )
+    // active의 마지막 Slide도 파일은 쓰이지만 DB 기록은 잠금 때문에 기다린다.
+    active_gate.release();
+    wait_for_condition("active Slide 3 파일이 staging에 쓰인 상태", || {
+        active_staging.join("003.webp").is_file()
+    })
     .await;
+    let snapshot_while_both_blocked = engine.snapshot();
+    assert_eq!(
+        job(&snapshot_while_both_blocked, &active_job_id).progress,
+        JobProgress {
+            completed: 2,
+            total: Some(3),
+        },
+        "writer lock 동안에는 Slide 3이 진행률에 세지지 않는다"
+    );
 
     blocker
         .execute_batch("ROLLBACK;")
@@ -334,14 +415,10 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
     drop(blocker);
     let after_ending = wait_for_snapshot(
         &engine,
-        "the ending to commit while the other job stays at 2/3",
+        "ending이 완료되면서 active 진행률이 보존되는 상태",
         |snapshot| {
             job(snapshot, &ending_job_id).status == JobStatus::Completed
-                && job(snapshot, &active_job_id).progress
-                    == JobProgress {
-                        completed: 2,
-                        total: Some(3),
-                    }
+                && job(snapshot, &active_job_id).progress.completed >= 2
         },
     )
     .await;
@@ -350,18 +427,27 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
         JobStatus::Completed
     );
     assert_eq!(
-        job(&after_ending, &active_job_id).status,
-        JobStatus::Downloading,
-        "progress made during the blocked ending must not be lost by applying a stale job list"
+        job(&after_ending, &ending_job_id).output_folder.as_deref(),
+        Some(ending_final.as_path())
+    );
+    assert!(
+        job(&after_ending, &active_job_id).progress.completed >= 2,
+        "ending 완료 스냅샷이 다른 작업의 진행률을 되돌리면 안 된다"
     );
 
-    active_gate_three.release();
     let final_snapshot =
         wait_until_all_terminal(&engine, 2, "both jobs after the blocked ending").await;
     assert!(final_snapshot
         .jobs
         .iter()
         .all(|job| job.status == JobStatus::Completed));
+    assert_eq!(
+        job(&final_snapshot, &active_job_id).progress,
+        JobProgress {
+            completed: 3,
+            total: Some(3),
+        }
+    );
 
     let (settings_returned, settings_elapsed) = match settings_while_locked {
         Ok(Ok(returned)) => returned,
@@ -378,10 +464,6 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
         settings_elapsed < Duration::from_millis(600),
         "settings() took {settings_elapsed:?} during the blocked ending"
     );
-    assert!(
-        progress_while_locked.is_ok(),
-        "another job's progress update was blocked while the ending waited on SQLite"
-    );
     harness.close().await;
 }
 
@@ -392,12 +474,12 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
     let ending_id = 9_710_020u64;
     let gated_id = 9_710_021u64;
     let waiting_id = 9_710_022u64;
-    publish_article(&harness, ending_id, 1);
+    publish_article(&harness, ending_id, 2);
     publish_article(&harness, gated_id, 1);
     publish_article(&harness, waiting_id, 1);
-    let ending_slide = format!("/cdn/{ending_id}/1.webp");
+    let ending_last_slide = format!("/cdn/{ending_id}/2.webp");
     let gated_article = format!("/articles/{gated_id}");
-    let ending_gate = harness.site.hold_response(&ending_slide);
+    let ending_gate = harness.site.hold_response(&ending_last_slide);
     let gated_gate = harness.site.hold_response(&gated_article);
     let input = format!(
         "{} {} {}",
@@ -408,38 +490,44 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
     let result = submit(&harness, &input).await;
     assert_eq!(result.added.len(), 3);
     let ending_job_id = result.added[0].job_id.clone();
+    let gated_job_id = result.added[1].job_id.clone();
     let waiting_job_id = result.added[2].job_id.clone();
     let engine = harness.engine().clone();
     wait_for_snapshot(
         &engine,
-        "the ending job to reach its gated last Slide",
+        "ending 작업이 마지막 Slide를 기다리는 상태",
         |snapshot| {
             snapshot.jobs.len() == 3
                 && job(snapshot, &ending_job_id).status == JobStatus::Downloading
                 && job(snapshot, &ending_job_id).progress
                     == JobProgress {
-                        completed: 0,
-                        total: Some(1),
+                        completed: 1,
+                        total: Some(2),
                     }
-                && snapshot.jobs.iter().any(|job| {
-                    job.id == result.added[1].job_id && job.status == JobStatus::Resolving
-                })
+                && snapshot
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == gated_job_id && job.status == JobStatus::Resolving)
                 && snapshot.jobs[2].status == JobStatus::Queued
         },
     )
     .await;
 
-    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
-    blocker
-        .execute_batch("BEGIN IMMEDIATE;")
-        .expect("hold SQLite writer lock");
+    // 최종 폴더가 공개된 뒤 완료 기록만 SQLite writer lock에 막힌 상태로 만든다.
+    let (blocker, ending_final) = block_completion_transaction(
+        &harness,
+        &ending_job_id,
+        ending_gate,
+        "001.webp",
+        &["001.webp", "002.webp"],
+    )
+    .await;
     let started = Instant::now();
-    ending_gate.release();
     let busy_result = tokio::time::timeout(
         Duration::from_secs(8),
         wait_for_snapshot(
             &engine,
-            "busy ending to free its slot from memory",
+            "busy ending이 한 번의 busy timeout 뒤 슬롯을 비우는 상태",
             |snapshot| {
                 snapshot.jobs.len() == 3
                     && job(snapshot, &ending_job_id).status == JobStatus::Failed
@@ -461,7 +549,7 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
         .expect("release SQLite writer lock");
     drop(blocker);
     gated_gate.release();
-    let gated_job = wait_for_terminal(&engine, &result.added[1].job_id).await;
+    let gated_job = wait_for_terminal(&engine, &gated_job_id).await;
     assert_eq!(
         gated_job.status,
         JobStatus::Completed,
@@ -481,6 +569,27 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
         panic!("a busy ending did not release its slot after one busy timeout; elapsed {elapsed:?}")
     });
     assert_eq!(job(&snapshot, &ending_job_id).status, JobStatus::Failed);
+    assert!(
+        job(&snapshot, &ending_job_id).output_folder.is_none(),
+        "실패한 작업의 outputFolder는 null이어야 한다"
+    );
+    assert_eq!(
+        job(&snapshot, &ending_job_id).progress,
+        JobProgress {
+            completed: 2,
+            total: Some(2),
+        },
+        "완료 직전까지 검증된 Slide 수는 유지된다"
+    );
+    assert_eq!(
+        list_dir_sorted(&ending_final),
+        vec!["001.webp", "002.webp"],
+        "완료 기록에 실패해도 공개된 최종 폴더는 남는다"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "busy 완료 기록은 한 번의 5초 busy timeout을 기다려야 한다; elapsed {elapsed:?}"
+    );
     assert!(
         elapsed < Duration::from_secs(8),
         "a busy ending must stop after one 5 s busy timeout, not multiply it; elapsed {elapsed:?}"

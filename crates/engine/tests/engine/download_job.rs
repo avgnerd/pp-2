@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use crate::support::{
     collect_states_until_terminal, collect_states_until_terminal_with, list_dir_sorted,
-    submit_one_article, viewer_html_with_payload, wait_for_terminal, EngineHarness, RawBodyServer,
-    TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    slide_facts, staging_folder, submit_one_article, viewer_html_with_payload, wait_for_terminal,
+    EngineHarness, RawBodyServer, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF,
+    VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef, Url};
 use serde_json::json;
@@ -592,12 +593,29 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     assert!(error.message.contains("500"), "{}", error.message);
     assert_eq!(job.progress.completed, 1);
     assert_eq!(job.progress.total, Some(2));
-    let folder = job.output_folder.expect("output folder recorded");
+    assert!(
+        job.output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
+    let folder = staging_folder(&harness.database_path(), &submitted.id);
     assert_eq!(list_dir_sorted(&folder), vec!["001.webp"]);
     assert_eq!(
         std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
         VALID_WEBP
     );
+    assert!(
+        !harness
+            .download_root()
+            .join(article_id.to_string())
+            .exists(),
+        "실패한 작업은 최종 폴더를 만들면 안 된다"
+    );
+    let facts = slide_facts(&harness.database_path(), &submitted.id);
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0].byte_count, Some(VALID_WEBP.len() as u64));
+    assert_eq!(facts[0].crc32, Some(0xe2b4_8d03));
+    assert_eq!(facts[1].byte_count, None);
+    assert_eq!(facts[1].crc32, None);
 }
 
 #[tokio::test]
@@ -718,11 +736,11 @@ async fn reports_io_errors_with_the_failing_path() {
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
 
-    // A plain file where the Article output folder must be created makes
-    // create_dir_all fail before any Slide is downloaded.
-    let folder = harness.download_root().join(article_id.to_string());
+    // staging 부모 자리에 일반 파일이 있어 staging 폴더를 만들 수 없게 한다.
+    // **Slide Sequence**는 이미 기록됐으므로 실패한 경로는 기록된 staging 폴더다.
+    let staging_parent = harness.download_root().join(".hentaipaw-staging");
     std::fs::create_dir_all(harness.download_root()).expect("create download root");
-    std::fs::write(&folder, b"not a directory").expect("create blocking file");
+    std::fs::write(&staging_parent, b"not a directory").expect("create blocking file");
 
     let submitted = submit_one_article(
         &harness.engine,
@@ -734,13 +752,40 @@ async fn reports_io_errors_with_the_failing_path() {
     assert_eq!(job.status, JobStatus::Failed);
     let error = job.error.expect("explicit job failure");
     assert_eq!(error.code, ErrorCode::IoError);
-    let expected_path = folder.to_string_lossy().into_owned();
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    let expected_path = staging.to_string_lossy().into_owned();
     assert_eq!(error.path.as_deref(), Some(expected_path.as_str()));
     assert_eq!(error.slide_index, None);
     assert_eq!(error.status, None);
     assert_eq!(error.retry_after_seconds, None);
-    assert!(error.message.contains("output folder"), "{}", error.message);
+    assert!(
+        error.message.contains("staging folder"),
+        "{}",
+        error.message
+    );
     assert!(job.output_folder.is_none());
+    assert_eq!(
+        std::fs::read(&staging_parent).expect("read blocking file"),
+        b"not a directory",
+        "staging 부모 자리의 관계없는 파일은 건드리면 안 된다"
+    );
+    assert!(
+        !harness
+            .download_root()
+            .join(article_id.to_string())
+            .exists(),
+        "staging을 만들지 못한 작업은 최종 폴더도 만들면 안 된다"
+    );
+    assert_eq!(
+        harness
+            .site
+            .request_paths()
+            .iter()
+            .filter(|path| path.starts_with("/cdn/"))
+            .count(),
+        0,
+        "staging 폴더를 만들기 전에는 Slide를 요청하지 않는다"
+    );
     harness.engine.shutdown().await;
 }
 
@@ -853,9 +898,21 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
         "the challenged Slide request should be attempted exactly twice"
     );
     assert!(job.metadata.is_some());
-    assert_eq!(
-        job.output_folder,
-        Some(harness.download_root().join(article_id.to_string()))
+    assert!(
+        job.output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    assert!(
+        list_dir_sorted(&staging).is_empty(),
+        "챌린지로 거절된 Slide는 staging에 파일을 남기면 안 된다"
+    );
+    assert!(
+        !harness
+            .download_root()
+            .join(article_id.to_string())
+            .exists(),
+        "챌린지로 실패한 작업은 최종 폴더를 만들면 안 된다"
     );
     harness.engine.shutdown().await;
 }
@@ -1090,7 +1147,11 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
         );
         assert_eq!(job.progress.completed, invalid_slide - 1, "{label}");
         assert_eq!(job.progress.total, Some(3), "{label}");
-        let folder = job.output_folder.expect("output folder recorded");
+        assert!(
+            job.output_folder.is_none(),
+            "{label}: 실패한 작업의 outputFolder는 null이어야 한다"
+        );
+        let folder = staging_folder(&harness.database_path(), &submitted.id);
         assert_eq!(
             list_dir_sorted(&folder),
             expected_files,
@@ -1108,6 +1169,19 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
         assert!(
             !folder.join(format!("{invalid_slide:03}.webp")).exists(),
             "{label}: no file may exist for the rejected Slide"
+        );
+        assert!(
+            !folder
+                .join(format!("{invalid_slide:03}.webp.part"))
+                .exists(),
+            "{label}: 거절된 Slide는 .part 파일도 남기면 안 된다"
+        );
+        assert!(
+            !harness
+                .download_root()
+                .join(article_id.to_string())
+                .exists(),
+            "{label}: 실패한 작업은 최종 폴더를 만들면 안 된다"
         );
         assert_eq!(
             harness
@@ -1219,10 +1293,18 @@ async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
         error.message
     );
     assert_eq!(job.progress.completed, 0);
-    let folder = job.output_folder.expect("output folder was created");
+    assert!(job.output_folder.is_none());
+    let folder = staging_folder(&harness.database_path(), &submitted.id);
     assert!(
         list_dir_sorted(&folder).is_empty(),
         "a stalled Slide must not leave a file"
+    );
+    assert!(
+        !harness
+            .download_root()
+            .join(article_id.to_string())
+            .exists(),
+        "stalled Slide로 실패한 작업은 최종 폴더를 만들면 안 된다"
     );
     harness.engine.shutdown().await;
 }
@@ -1483,8 +1565,19 @@ async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
     );
     assert_eq!(job.progress.completed, 0);
     assert_eq!(job.progress.total, Some(1));
-    let folder = job.output_folder.expect("folder created before Slides");
+    assert!(
+        job.output_folder.is_none(),
+        "실패한 Download Job의 outputFolder는 null이어야 한다"
+    );
+    let folder = staging_folder(&harness.database_path(), &submitted.id);
     assert!(list_dir_sorted(&folder).is_empty());
+    assert!(
+        !harness
+            .download_root()
+            .join(article_id.to_string())
+            .exists(),
+        "실패한 작업은 최종 폴더를 만들면 안 된다"
+    );
     assert_eq!(
         harness.site.request_paths(),
         vec![article_path, viewer_path],
