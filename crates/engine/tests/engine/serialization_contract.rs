@@ -89,6 +89,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         site.url(&format!("/articles/{completed_id}"))
     );
     assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["isReplacement"], false);
     assert_eq!(completed["progress"], json!({"completed": 2, "total": 2}));
     assert_eq!(completed["error"], json!(null));
     assert_eq!(
@@ -118,6 +119,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     assert_eq!(failed["id"], failed_job.id);
     assert_eq!(failed["articleId"], failed_id);
     assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["isReplacement"], false);
     assert_eq!(failed["progress"], json!({"completed": 1, "total": 2}));
     assert_eq!(
         failed["metadata"]["language"],
@@ -187,6 +189,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
             "articleId",
             "error",
             "id",
+            "isReplacement",
             "metadata",
             "outputArchive",
             "outputFolder",
@@ -297,6 +300,11 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
         ),
         (ErrorCode::StorageError, "storage_error"),
         (ErrorCode::InternalError, "internal_error"),
+        (
+            ErrorCode::ReplacementBackupRemaining,
+            "replacement_backup_remaining",
+        ),
+        (ErrorCode::ReplacementFailed, "replacement_failed"),
     ] {
         assert_eq!(
             serde_json::to_value(code).expect("serialize error code"),
@@ -340,7 +348,13 @@ async fn serializes_the_submission_result_contract() {
     top_level_keys.sort_unstable();
     assert_eq!(
         top_level_keys,
-        vec!["added", "duplicates", "listings", "snapshot"]
+        vec![
+            "added",
+            "alreadyDownloaded",
+            "duplicates",
+            "listings",
+            "snapshot"
+        ]
     );
     assert_eq!(
         json["added"],
@@ -350,6 +364,7 @@ async fn serializes_the_submission_result_contract() {
         json["duplicates"],
         json!([{"articleId": article_id, "reason": "repeated_in_submission"}])
     );
+    assert_eq!(json["alreadyDownloaded"], json!([]));
     assert_eq!(
         json["listings"],
         json!([

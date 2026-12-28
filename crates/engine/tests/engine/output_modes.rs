@@ -3091,6 +3091,10 @@ async fn startup_staging_cleanup_keeps_retried_and_restarted_staging() {
     );
     assert_slide_only_archive(&retry_archive, &[VALID_WEBP, VALID_PNG]);
     assert_slide_only_archive(&start_over_archive, &[VALID_WEBP, VALID_PNG]);
+    wait_for_condition("retried and restarted staging cleanup", || {
+        !retried_staging.exists() && !restarted_staging.exists()
+    })
+    .await;
     assert!(!retried_staging.exists());
     assert!(!restarted_staging.exists());
     wait_for_condition("startup cleanup of completed leftover staging", || {

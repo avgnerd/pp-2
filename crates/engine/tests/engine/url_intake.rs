@@ -655,7 +655,7 @@ async fn rejects_resubmitting_an_article_while_its_job_is_downloading() {
 }
 
 #[tokio::test]
-async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
+async fn completed_articles_need_force_redownload_and_failed_jobs_do_not_block_a_new_submission() {
     let harness = EngineHarness::start().await;
     let site = &harness.site;
     let completed_id = 9_300_030u64;
@@ -683,17 +683,34 @@ async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
         .submit_text(&site.url(&format!("/viewer?articleId={completed_id}&page=2")))
         .await
         .expect("text is always accepted");
-    assert_eq!(second.added.len(), 1);
-    assert_eq!(second.added[0].article_id, completed_id);
-    assert_ne!(second.added[0].job_id, first.added[0].job_id);
+    assert!(second.added.is_empty());
     assert!(second.duplicates.is_empty());
-    let second_job = wait_for_terminal(&harness.engine, &second.added[0].job_id).await;
+    assert_eq!(second.already_downloaded.len(), 1);
+    assert_eq!(second.already_downloaded[0].article_id, completed_id);
+    assert_eq!(
+        harness.engine.snapshot().jobs.len(),
+        1,
+        "an already completed Article creates no Download Job from submit_text"
+    );
+
+    let forced = harness
+        .engine
+        .force_redownload(&[completed_id])
+        .await
+        .expect("force redownload is accepted");
+    assert_eq!(forced.added.len(), 1);
+    assert_eq!(forced.added[0].article_id, completed_id);
+    assert_ne!(forced.added[0].job_id, first.added[0].job_id);
+    assert!(forced.duplicates.is_empty());
+    assert!(forced.already_downloaded.is_empty());
+    let second_job = wait_for_terminal(&harness.engine, &forced.added[0].job_id).await;
     assert_eq!(
         second_job.status,
         JobStatus::Completed,
         "error: {:?}",
         second_job.error
     );
+    assert!(second_job.is_replacement);
     assert_eq!(
         harness
             .engine
@@ -702,8 +719,13 @@ async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
             .iter()
             .filter(|job| job.article_id == completed_id)
             .count(),
-        2,
-        "a completed job does not block a new Download Job for the same Article"
+        1,
+        "a completed replacement removes the superseded completed job from the list"
+    );
+    assert_eq!(
+        harness.engine.snapshot().jobs[0].id,
+        forced.added[0].job_id,
+        "the replacement job is the remaining completed job"
     );
 
     let failed_id = completed_id + 1;

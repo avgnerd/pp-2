@@ -203,7 +203,7 @@ async fn completed_history_remains_after_files_are_moved_or_deleted_and_jobs_are
 }
 
 #[tokio::test]
-async fn a_later_completion_replaces_the_articles_history_record() {
+async fn a_later_force_redownload_replaces_the_articles_history_record() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_500_003;
@@ -228,7 +228,13 @@ async fn a_later_completion_replaces_the_articles_history_record() {
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     publish_article(&harness, article_id, "Updated Title", 2);
-    let second_job = submit_and_wait(&harness, article_id).await;
+    let forced = harness
+        .engine()
+        .force_redownload(&[article_id])
+        .await
+        .expect("force redownload the completed Article");
+    assert_eq!(forced.added.len(), 1);
+    let second_job = wait_for_terminal(harness.engine(), &forced.added[0].job_id).await;
     assert_eq!(
         second_job.status,
         JobStatus::Completed,
@@ -236,6 +242,7 @@ async fn a_later_completion_replaces_the_articles_history_record() {
         second_job.error
     );
     assert_ne!(first_job.id, second_job.id);
+    assert!(second_job.is_replacement);
 
     let history = harness
         .engine()
@@ -254,13 +261,9 @@ async fn a_later_completion_replaces_the_articles_history_record() {
         updated.source_url, first_record.source_url,
         "the source URL stays the Article URL"
     );
-    let second_folder = harness
-        .default_download_root
-        .join(format!("{article_id} (2)"));
     assert_eq!(
-        updated.output_folder,
-        Some(second_folder),
-        "이미 있는 최종 폴더는 건드리지 않고 다음 이름을 쓴다"
+        updated.output_folder, first_record.output_folder,
+        "the replacement overwrites the old output at the configured name"
     );
     assert_eq!(updated.slide_count, 2);
     assert!(
@@ -286,16 +289,22 @@ async fn a_later_completion_replaces_the_articles_history_record() {
         .expect("first history has a folder");
     assert_eq!(
         list_dir_sorted(first_folder),
-        vec!["001.webp", "ComicInfo.xml", "info.json"],
-        "먼저 완료된 결과물은 그대로 남아야 한다"
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
+        "the old output was replaced by the new result, not kept beside it"
     );
     assert_eq!(
         std::fs::read(first_folder.join("001.webp")).expect("read first Slide"),
         VALID_WEBP
     );
-    assert!(
-        !first_folder.join("002.webp").exists(),
-        "두 번째 완료가 첫 번째 결과물에 파일을 더하면 안 된다"
+    assert_eq!(
+        harness.engine().snapshot().jobs.len(),
+        1,
+        "the superseded completed job disappears from the list"
+    );
+    assert_eq!(
+        harness.engine().snapshot().jobs[0].id,
+        second_job.id,
+        "only the replacement completed job remains"
     );
 
     harness.reopen().await;

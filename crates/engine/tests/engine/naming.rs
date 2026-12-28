@@ -145,9 +145,13 @@ async fn preview_matches_the_actual_saved_path_for_the_example_article() {
         .expect("save the all-token template");
     let preview_all = DownloaderEngine::preview_output_path(&harness.engine().settings())
         .expect("the all-token preview resolves");
-    let submitted_all =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article.id)).await;
-    let completed_all = wait_for_terminal(harness.engine(), &submitted_all.id).await;
+    let forced_all = harness
+        .engine()
+        .force_redownload(&[article.id])
+        .await
+        .expect("force redownload for the second template");
+    assert_eq!(forced_all.added.len(), 1);
+    let completed_all = wait_for_terminal(harness.engine(), &forced_all.added[0].job_id).await;
     assert_eq!(
         completed_all.status,
         JobStatus::Completed,
@@ -795,6 +799,7 @@ fn create_schema_three_database(harness: &DurableHarness, root: &Path) {
     let mut queued_article = TestArticle::new(SCHEMA3_QUEUED_ID);
     publish_slides(site, &mut queued_article, 2);
     let mut new_article = TestArticle::new(SCHEMA3_NEW_ID);
+    new_article.title = "New".to_string();
     publish_slides(site, &mut new_article, 2);
 
     std::fs::create_dir_all(root).expect("create download root");
@@ -948,9 +953,7 @@ async fn check_schema_three_jobs(long_root: bool) {
         "{:?}",
         new_done.error
     );
-    let expected_new = root.join(format!(
-        "[sample artist] Sample Article {new_id} ({new_id})"
-    ));
+    let expected_new = root.join(format!("[sample artist] New ({new_id})"));
     assert_eq!(
         new_done.output_folder.as_deref(),
         Some(expected_new.as_path()),

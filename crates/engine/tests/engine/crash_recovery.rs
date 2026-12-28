@@ -15,13 +15,14 @@ use url::Url;
 
 use crate::support::{
     article_url, assert_archive_contents, assert_folder_contents, large_webp, list_dir_sorted,
-    naming_archive_path, open_handle_blocking_rename, publish_article, read_archive, request_count,
-    slide_facts, staging_folder, stored_paths, submit_one_article, try_staging_folder, viewer_path,
-    wait_for_condition, wait_for_terminal, TestClearanceProvider, TestResponse, TestSite,
-    LARGE_SLIDE_BYTES, VALID_WEBP,
+    naming_archive_path, open_handle_blocking_rename, publish_article, publish_slides,
+    read_archive, request_count, slide_facts, staging_folder, stored_paths, submit_one_article,
+    try_staging_folder, viewer_path, wait_for_condition, wait_for_terminal, TestClearanceProvider,
+    TestResponse, TestSite, LARGE_SLIDE_BYTES, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    DownloaderEngine, EngineConfig, JobStatus, OutputMode, ReqwestSiteTransport, SiteOrigin,
+    DownloaderEngine, EngineConfig, JobStatus, OutputMode, ReqwestSiteTransport, Settings,
+    SiteOrigin,
 };
 
 const CHILD_TEST_NAME: &str = "crash_recovery::crash_child_engine";
@@ -157,6 +158,29 @@ async fn run_crash_child(case: &str) {
             while !ready.exists() {
                 std::thread::sleep(Duration::from_millis(2));
             }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        "redownload" => {
+            let forced = engine
+                .force_redownload(&[article_id])
+                .await
+                .expect("child force redownload");
+            assert_eq!(
+                forced.added.len(),
+                1,
+                "child force redownload must add one replacement job"
+            );
+            let job = wait_for_terminal(&engine, &forced.added[0].job_id).await;
+            assert_eq!(
+                job.status,
+                JobStatus::Completed,
+                "child replacement Download Job failed: {:?}",
+                job.error
+            );
+            assert!(job.is_replacement);
+            println!("CHILD_COMPLETED");
+            let _ = std::io::stdout().flush();
+            // 부모가 완료 기록 직후·백업 삭제 중 상태를 관찰해 강제 종료한다.
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
         other => panic!("unknown crash child case: {other}"),
@@ -1672,4 +1696,639 @@ async fn force_termination_right_after_a_both_completion_record_converges_with_e
     drop(engine);
     drop(child);
     drop(case);
+}
+
+fn redownload_old_folder(case: &CrashCase, article_id: u64) -> PathBuf {
+    case.download_root.join(article_id.to_string())
+}
+
+fn redownload_old_archive(case: &CrashCase, article_id: u64) -> PathBuf {
+    naming_archive_path(&redownload_old_folder(case, article_id))
+}
+
+fn redownload_backup_folder(case: &CrashCase, article_id: u64) -> PathBuf {
+    case.download_root
+        .join(format!("{article_id}.hentaipaw-backup"))
+}
+
+fn redownload_backup_archive(case: &CrashCase, article_id: u64) -> PathBuf {
+    case.download_root
+        .join(format!("{article_id}.hentaipaw-backup.cbz"))
+}
+
+async fn seed_old_redownload_output(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    mode: OutputMode,
+    old_slides: &[&[u8]],
+) {
+    std::fs::write(case.download_root.join("keep.txt"), b"unrelated sentinel")
+        .expect("write sentinel");
+    let engine = open_parent_engine(site, &case.data_root, &case.download_root).await;
+    engine
+        .update_settings(Settings {
+            download_root: case.download_root.clone(),
+            metadata_sidecars: true,
+            output_template: "{id}".to_string(),
+            output_mode: mode,
+        })
+        .await
+        .expect("save redownload test settings");
+    publish_slides(site, article_id, old_slides);
+    let submitted = submit_one_article(&engine, &article_url(site, article_id)).await;
+    let completed = wait_for_terminal(&engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "seed old output failed: {:?}",
+        completed.error
+    );
+    engine.shutdown().await;
+    drop(engine);
+}
+
+async fn spawn_redownload_child(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    mode: OutputMode,
+) -> ChildProcess {
+    let child = ChildProcess::spawn(
+        site,
+        &case.data_root,
+        &case.download_root,
+        ChildLaunch {
+            case: "redownload",
+            article_id,
+            ready_file: None,
+            output_template: None,
+            output_mode: Some(mode),
+            extra_article_id: None,
+        },
+    );
+    child.wait_for_stdout("CHILD_OPENED").await;
+    child
+}
+
+fn completed_jobs_for_article(database_path: &Path, article_id: u64) -> i64 {
+    let connection = Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open observation database");
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE article_id = ?1 AND status = 'completed'",
+            [article_id as i64],
+            |row| row.get(0),
+        )
+        .expect("count completed jobs")
+}
+
+fn history_slide_count(database_path: &Path) -> Option<i64> {
+    let connection = Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    connection
+        .query_row(
+            "SELECT slide_count FROM completed_history LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+async fn assert_redownload_recovered(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    mode: OutputMode,
+    new_slides: &[&[u8]],
+    requests_at_kill: usize,
+) {
+    let engine = open_parent_engine(site, &case.data_root, &case.download_root).await;
+    let completed = wait_for_terminal(&engine, "job-2").await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{mode:?}: {:?}",
+        completed.error
+    );
+    assert!(completed.is_replacement, "{mode:?}");
+    wait_for_condition("redownload crash recovery cleanup", || {
+        !case.download_root.join(".hentaipaw-staging").exists()
+            && !redownload_backup_folder(case, article_id).exists()
+            && !redownload_backup_archive(case, article_id).exists()
+    })
+    .await;
+    assert_eq!(
+        site.request_paths().len(),
+        requests_at_kill,
+        "{mode:?}: all slides were verified before the kill, so recovery must not touch the network"
+    );
+    assert_published_deliverables(case, article_id, mode, new_slides);
+    let history = engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 1, "{mode:?}");
+    assert_eq!(
+        history[0].output_folder, completed.output_folder,
+        "{mode:?}"
+    );
+    assert_eq!(
+        history[0].output_archive, completed.output_archive,
+        "{mode:?}"
+    );
+    assert_eq!(history[0].slide_count, new_slides.len() as u32, "{mode:?}");
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.jobs.len(),
+        1,
+        "{mode:?}: old completed job removed"
+    );
+    assert_eq!(snapshot.jobs[0].id, "job-2", "{mode:?}");
+    assert!(snapshot.jobs[0].is_replacement, "{mode:?}");
+    assert_eq!(snapshot.jobs[0].status, JobStatus::Completed, "{mode:?}");
+    assert_eq!(
+        std::fs::read(case.download_root.join("keep.txt")).expect("read sentinel"),
+        b"unrelated sentinel"
+    );
+    engine.shutdown().await;
+    drop(engine);
+}
+
+/// 이전 결과물을 백업으로 옮긴 직후(새 결과물을 놓기 전) 강제 종료한다.
+/// 세 Output Mode 모두 다음 시작에서 네트워크 없이 교체를 마친다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_after_old_outputs_are_backed_up_recovers_all_three_modes() {
+    let large = large_webp(LARGE_SLIDE_BYTES);
+    for (round, mode) in [
+        OutputMode::Folder,
+        OutputMode::Cbz,
+        OutputMode::FolderAndCbz,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = CrashCase::new();
+        let site = TestSite::start().await;
+        let article_id = 9_720_001u64 + round as u64;
+        let database = case.database_path();
+        seed_old_redownload_output(&case, &site, article_id, mode, &[VALID_WEBP]).await;
+        let new_slides: &[&[u8]] = match mode {
+            OutputMode::Folder => &[VALID_PNG, VALID_JPEG],
+            OutputMode::Cbz | OutputMode::FolderAndCbz => &[VALID_PNG, large.as_slice()],
+        };
+        let new_paths = publish_slides(&site, article_id, new_slides);
+        let old_folder = redownload_old_folder(&case, article_id);
+        let old_archive = redownload_old_archive(&case, article_id);
+        let backup_folder = redownload_backup_folder(&case, article_id);
+        let backup_archive = redownload_backup_archive(&case, article_id);
+
+        let mut gate = None;
+        let mut staging_handle = None;
+        let mut part_handle = None;
+        let mut child = if mode == OutputMode::Folder {
+            let held = site.hold_response(&new_paths[1]);
+            let child = spawn_redownload_child(&case, &site, article_id, mode).await;
+            wait_for_condition("new folder job's first Slide is verified", || {
+                try_staging_folder(&database, "job-2")
+                    .is_some_and(|staging| staging.join("001.webp").is_file())
+                    && request_count(&site, &new_paths[1]) == 1
+            })
+            .await;
+            let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+            staging_handle = Some(open_handle_blocking_rename(&staging.join("001.webp")));
+            gate = Some(held);
+            child
+        } else {
+            let child = spawn_redownload_child(&case, &site, article_id, mode).await;
+            wait_for_condition("new archive part exists", || {
+                try_staging_folder(&database, "job-2")
+                    .is_some_and(|staging| staging.join("archive.cbz.part").is_file())
+            })
+            .await;
+            let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+            part_handle = Some(open_handle_blocking_rename(
+                &staging.join("archive.cbz.part"),
+            ));
+            child
+        };
+        if let Some(held) = gate.take() {
+            held.release();
+        }
+        wait_for_condition("old outputs moved to backups", || {
+            !old_folder.exists()
+                && !old_archive.exists()
+                && match mode {
+                    OutputMode::Folder => backup_folder.join("001.webp").is_file(),
+                    OutputMode::Cbz => backup_archive.is_file(),
+                    OutputMode::FolderAndCbz => {
+                        backup_folder.join("001.webp").is_file() && backup_archive.is_file()
+                    }
+                }
+        })
+        .await;
+        assert!(
+            !child.stdout_text().contains("CHILD_COMPLETED"),
+            "{mode:?}: kill must happen before completion"
+        );
+        let requests_at_kill = site.request_paths().len();
+        assert!(
+            child.kill_and_wait().await,
+            "{mode:?}: child must be killed"
+        );
+        drop(staging_handle);
+        drop(part_handle);
+        match mode {
+            OutputMode::Folder => {
+                assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+                assert!(!old_folder.exists());
+            }
+            OutputMode::Cbz => {
+                assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+                assert!(!old_archive.exists());
+            }
+            OutputMode::FolderAndCbz => {
+                assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+                assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+                assert!(!old_folder.exists());
+                assert!(!old_archive.exists());
+            }
+        }
+        assert_redownload_recovered(&case, &site, article_id, mode, new_slides, requests_at_kill)
+            .await;
+        drop(child);
+        drop(case);
+    }
+}
+
+/// 새 결과물을 최종 위치에 놓았지만 완료 기록을 커밋하기 전에 강제 종료한다.
+/// 세 Output Mode 모두 다음 시작에서 기록만 커밋하고 백업을 지운다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_after_new_outputs_are_placed_recovers_all_three_modes() {
+    let large = large_webp(LARGE_SLIDE_BYTES);
+    for (round, mode) in [
+        OutputMode::Folder,
+        OutputMode::Cbz,
+        OutputMode::FolderAndCbz,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = CrashCase::new();
+        let site = TestSite::start().await;
+        let article_id = 9_720_101u64 + round as u64;
+        let database = case.database_path();
+        seed_old_redownload_output(&case, &site, article_id, mode, &[VALID_WEBP]).await;
+        let new_slides: &[&[u8]] = match mode {
+            OutputMode::Folder | OutputMode::FolderAndCbz => &[VALID_PNG, VALID_JPEG],
+            OutputMode::Cbz => &[VALID_PNG, large.as_slice()],
+        };
+        let new_paths = publish_slides(&site, article_id, new_slides);
+        let old_folder = redownload_old_folder(&case, article_id);
+        let old_archive = redownload_old_archive(&case, article_id);
+        let backup_folder = redownload_backup_folder(&case, article_id);
+        let backup_archive = redownload_backup_archive(&case, article_id);
+
+        let mut gate = None;
+        let mut staging_handle = None;
+        let mut part_handle = None;
+        let mut child = if mode == OutputMode::Cbz {
+            let child = spawn_redownload_child(&case, &site, article_id, mode).await;
+            wait_for_condition("archive part before blocking its publish", || {
+                try_staging_folder(&database, "job-2")
+                    .is_some_and(|staging| staging.join("archive.cbz.part").is_file())
+            })
+            .await;
+            let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+            part_handle = Some(open_handle_blocking_rename(
+                &staging.join("archive.cbz.part"),
+            ));
+            child
+        } else {
+            let held = site.hold_response(&new_paths[1]);
+            let child = spawn_redownload_child(&case, &site, article_id, mode).await;
+            wait_for_condition("new job's first Slide is verified", || {
+                try_staging_folder(&database, "job-2")
+                    .is_some_and(|staging| staging.join("001.webp").is_file())
+                    && request_count(&site, &new_paths[1]) == 1
+            })
+            .await;
+            let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+            staging_handle = Some(open_handle_blocking_rename(&staging.join("001.webp")));
+            gate = Some(held);
+            child
+        };
+        if let Some(held) = gate.take() {
+            held.release();
+        }
+        match mode {
+            OutputMode::Cbz => {
+                wait_for_condition("old archive backed up before new archive publish", || {
+                    backup_archive.is_file() && !old_archive.exists()
+                })
+                .await;
+            }
+            OutputMode::Folder => {
+                wait_for_condition("old folder backed up before new folder publish", || {
+                    backup_folder.join("001.webp").is_file() && !old_folder.exists()
+                })
+                .await;
+            }
+            OutputMode::FolderAndCbz => {
+                wait_for_condition("both old outputs backed up and new archive placed", || {
+                    backup_folder.join("001.webp").is_file()
+                        && backup_archive.is_file()
+                        && old_archive.is_file()
+                        && !old_folder.exists()
+                })
+                .await;
+            }
+        }
+        // 완료 기록 트랜잭션을 부모가 잡은 writer lock으로 막은 뒤 막아 둔
+        // 이름 바꾸기를 풀어 새 결과물을 최종 위치에 놓게 한다.
+        let blocker = Connection::open(&database).expect("open blocker connection");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold SQLite writer lock before new outputs are placed");
+        drop(staging_handle);
+        drop(part_handle);
+        wait_for_condition(
+            "new outputs placed while completion record is blocked",
+            || match mode {
+                OutputMode::Folder => {
+                    old_folder.join("001.webp").is_file() && old_folder.join("002.webp").is_file()
+                }
+                OutputMode::Cbz => old_archive.is_file(),
+                OutputMode::FolderAndCbz => {
+                    old_folder.join("001.webp").is_file()
+                        && old_archive.is_file()
+                        && old_folder.join("002.webp").is_file()
+                }
+            },
+        )
+        .await;
+        assert_ne!(
+            job_status(&database, "job-2").as_deref(),
+            Some("completed"),
+            "{mode:?}: completion record must still be blocked"
+        );
+        assert_eq!(
+            history_slide_count(&database),
+            Some(1),
+            "{mode:?}: old Completed History record is still uncommitted"
+        );
+        let requests_at_kill = site.request_paths().len();
+        assert!(
+            child.kill_and_wait().await,
+            "{mode:?}: child must be killed"
+        );
+        blocker
+            .execute_batch("ROLLBACK;")
+            .expect("release SQLite writer lock");
+        drop(blocker);
+        // 완료 기록 전의 새 결과물과 이전 백업이 둘 다 완전함을 확인한다.
+        match mode {
+            OutputMode::Folder => {
+                assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
+                assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+            }
+            OutputMode::Cbz => {
+                assert_archive_contents(&old_archive, &[VALID_PNG, large.as_slice()]);
+                assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+            }
+            OutputMode::FolderAndCbz => {
+                assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
+                assert_archive_contents(&old_archive, &[VALID_PNG, VALID_JPEG]);
+                assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+                assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+            }
+        }
+        assert_eq!(
+            job_status(&database, "job-2").as_deref(),
+            Some("downloading"),
+            "{mode:?}"
+        );
+        assert_eq!(
+            completed_jobs_for_article(&database, article_id),
+            1,
+            "{mode:?}"
+        );
+        assert_redownload_recovered(&case, &site, article_id, mode, new_slides, requests_at_kill)
+            .await;
+        drop(child);
+        drop(case);
+    }
+}
+
+/// `folderAndCbz`에서 새 `.cbz`는 놓았는데 폴더를 옮기기 전에 강제 종료한다.
+/// 다음 시작은 이미 놓인 `.cbz`를 검증해 재사용하고 폴더만 마저 옮긴다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_between_placing_archive_and_folder_recovers_both() {
+    let case = CrashCase::new();
+    let site = TestSite::start().await;
+    let article_id = 9_720_201u64;
+    let database = case.database_path();
+    let mode = OutputMode::FolderAndCbz;
+    let new_slides: [&[u8]; 2] = [VALID_PNG, VALID_JPEG];
+    seed_old_redownload_output(&case, &site, article_id, mode, &[VALID_WEBP]).await;
+    let new_paths = publish_slides(&site, article_id, &new_slides);
+    let old_folder = redownload_old_folder(&case, article_id);
+    let old_archive = redownload_old_archive(&case, article_id);
+    let backup_folder = redownload_backup_folder(&case, article_id);
+    let backup_archive = redownload_backup_archive(&case, article_id);
+    let gate = site.hold_response(&new_paths[1]);
+    let mut child = spawn_redownload_child(&case, &site, article_id, mode).await;
+    wait_for_condition("new job's first Slide is verified", || {
+        try_staging_folder(&database, "job-2")
+            .is_some_and(|staging| staging.join("001.webp").is_file())
+            && request_count(&site, &new_paths[1]) == 1
+    })
+    .await;
+    let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+    let staging_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    wait_for_condition("new archive placed while folder move is blocked", || {
+        old_archive.is_file()
+            && backup_folder.join("001.webp").is_file()
+            && backup_archive.is_file()
+            && !old_folder.exists()
+    })
+    .await;
+    assert_archive_contents(&old_archive, &new_slides);
+    assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+    assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+    assert!(!old_folder.exists());
+    assert_eq!(
+        job_status(&database, "job-2").as_deref(),
+        Some("downloading")
+    );
+    assert_eq!(history_slide_count(&database), Some(1));
+    assert!(!child.stdout_text().contains("CHILD_COMPLETED"));
+    let requests_at_kill = site.request_paths().len();
+    assert!(child.kill_and_wait().await);
+    drop(staging_handle);
+    assert_redownload_recovered(
+        &case,
+        &site,
+        article_id,
+        mode,
+        &new_slides,
+        requests_at_kill,
+    )
+    .await;
+    drop(child);
+    drop(case);
+}
+
+/// 완료 기록이 커밋된 뒤 백업을 지우는 중에 강제 종료한다. 세 Output Mode 모두
+/// 다음 시작에서 기록된 백업만 지우고 결과물 한 벌을 남긴다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_after_completion_while_deleting_backups_cleans_on_next_start() {
+    let large = large_webp(LARGE_SLIDE_BYTES);
+    for (round, mode) in [
+        OutputMode::Folder,
+        OutputMode::Cbz,
+        OutputMode::FolderAndCbz,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = CrashCase::new();
+        let site = TestSite::start().await;
+        let article_id = 9_720_301u64 + round as u64;
+        let database = case.database_path();
+        seed_old_redownload_output(&case, &site, article_id, mode, &[VALID_WEBP]).await;
+        let new_slides: &[&[u8]] = match mode {
+            OutputMode::Folder | OutputMode::FolderAndCbz => &[VALID_PNG, VALID_JPEG],
+            OutputMode::Cbz => &[VALID_PNG, large.as_slice()],
+        };
+        let new_paths = publish_slides(&site, article_id, new_slides);
+        let old_folder = redownload_old_folder(&case, article_id);
+        let old_archive = redownload_old_archive(&case, article_id);
+        let backup_folder = redownload_backup_folder(&case, article_id);
+        let backup_archive = redownload_backup_archive(&case, article_id);
+
+        let mut gate = None;
+        let mut staging_handle = None;
+        let mut part_handle = None;
+        let mut child = if mode == OutputMode::Cbz {
+            let child = spawn_redownload_child(&case, &site, article_id, mode).await;
+            wait_for_condition("archive part before completion-blocked publish", || {
+                try_staging_folder(&database, "job-2")
+                    .is_some_and(|staging| staging.join("archive.cbz.part").is_file())
+            })
+            .await;
+            let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+            part_handle = Some(open_handle_blocking_rename(
+                &staging.join("archive.cbz.part"),
+            ));
+            child
+        } else {
+            let held = site.hold_response(&new_paths[1]);
+            let child = spawn_redownload_child(&case, &site, article_id, mode).await;
+            wait_for_condition("new job's first Slide is verified", || {
+                try_staging_folder(&database, "job-2")
+                    .is_some_and(|staging| staging.join("001.webp").is_file())
+                    && request_count(&site, &new_paths[1]) == 1
+            })
+            .await;
+            let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+            staging_handle = Some(open_handle_blocking_rename(&staging.join("001.webp")));
+            gate = Some(held);
+            child
+        };
+        if let Some(held) = gate.take() {
+            held.release();
+        }
+
+        let mut backup_handles = Vec::new();
+        if mode == OutputMode::Cbz {
+            wait_for_condition("old archive backed up before new archive publish", || {
+                backup_archive.is_file() && !old_archive.exists()
+            })
+            .await;
+            backup_handles.push(open_handle_blocking_rename(&backup_archive));
+            drop(part_handle);
+        } else if mode == OutputMode::Folder {
+            wait_for_condition("old folder backed up before new folder publish", || {
+                backup_folder.join("001.webp").is_file() && !old_folder.exists()
+            })
+            .await;
+            backup_handles.push(open_handle_blocking_rename(&backup_folder.join("001.webp")));
+            drop(staging_handle);
+        } else {
+            wait_for_condition("both backups exist while new archive is placed", || {
+                backup_folder.join("001.webp").is_file()
+                    && backup_archive.is_file()
+                    && old_archive.is_file()
+                    && !old_folder.exists()
+            })
+            .await;
+            backup_handles.push(open_handle_blocking_rename(&backup_folder.join("001.webp")));
+            backup_handles.push(open_handle_blocking_rename(&backup_archive));
+            drop(staging_handle);
+        }
+        wait_for_condition(
+            "replacement completion commits while backup deletion is blocked",
+            || {
+                let new_outputs_present = match mode {
+                    OutputMode::Folder => old_folder.join("001.webp").is_file(),
+                    OutputMode::Cbz => old_archive.is_file(),
+                    OutputMode::FolderAndCbz => {
+                        old_folder.join("001.webp").is_file() && old_archive.is_file()
+                    }
+                };
+                let backups_present = match mode {
+                    OutputMode::Folder => backup_folder.join("001.webp").is_file(),
+                    OutputMode::Cbz => backup_archive.is_file(),
+                    OutputMode::FolderAndCbz => {
+                        backup_folder.join("001.webp").is_file() && backup_archive.is_file()
+                    }
+                };
+                job_status(&database, "job-2").as_deref() == Some("completed")
+                    && new_outputs_present
+                    && backups_present
+            },
+        )
+        .await;
+        child.wait_for_stdout("CHILD_COMPLETED").await;
+        assert_eq!(job_status(&database, "job-2").as_deref(), Some("completed"));
+        assert_eq!(
+            history_slide_count(&database),
+            Some(new_slides.len() as i64)
+        );
+        assert_eq!(completed_jobs_for_article(&database, article_id), 1);
+        let requests_at_kill = site.request_paths().len();
+        assert!(
+            child.kill_and_wait().await,
+            "{mode:?}: child must be killed"
+        );
+        drop(backup_handles);
+        match mode {
+            OutputMode::Folder => {
+                assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
+                assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+            }
+            OutputMode::Cbz => {
+                assert_archive_contents(&old_archive, &[VALID_PNG, large.as_slice()]);
+                assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+            }
+            OutputMode::FolderAndCbz => {
+                assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
+                assert_archive_contents(&old_archive, &[VALID_PNG, VALID_JPEG]);
+                assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+                assert_archive_contents(&backup_archive, &[VALID_WEBP]);
+            }
+        }
+        assert_redownload_recovered(&case, &site, article_id, mode, new_slides, requests_at_kill)
+            .await;
+        drop(child);
+        drop(case);
+    }
 }

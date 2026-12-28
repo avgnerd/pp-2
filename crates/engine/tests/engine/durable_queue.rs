@@ -514,26 +514,43 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
 
     let before_new = harness.engine().snapshot();
     let again_completed = submit(&harness, &article_url(&harness, completed_id)).await;
-    assert_eq!(
-        again_completed.added.len(),
-        1,
-        "a Completed job from before the restart must not block a new Download Job"
+    assert!(
+        again_completed.added.is_empty(),
+        "a completed Article is reported as already downloaded instead of adding a job"
     );
     assert!(again_completed.duplicates.is_empty());
-    assert_eq!(again_completed.added[0].article_id, completed_id);
-    assert_ne!(again_completed.added[0].job_id, completed_job.id);
+    assert_eq!(again_completed.already_downloaded.len(), 1);
     assert_eq!(
-        again_completed.snapshot.revision,
-        before_new.revision + 1,
-        "adding one queued job publishes one new snapshot"
+        again_completed.already_downloaded[0].article_id,
+        completed_id
     );
-    let new_queued = again_completed
+    assert_eq!(
+        again_completed.snapshot, before_new,
+        "already-downloaded detection creates no job and publishes no snapshot"
+    );
+    let forced_completed = harness
+        .engine()
+        .force_redownload(&[completed_id])
+        .await
+        .expect("force redownload of the completed Article succeeds");
+    assert_eq!(forced_completed.added.len(), 1);
+    assert_eq!(forced_completed.added[0].article_id, completed_id);
+    assert_ne!(forced_completed.added[0].job_id, completed_job.id);
+    assert!(forced_completed.duplicates.is_empty());
+    let forced_completed_id = forced_completed.added[0].job_id.clone();
+    assert_eq!(
+        forced_completed.snapshot.revision,
+        before_new.revision + 1,
+        "adding one replacement job publishes one new snapshot"
+    );
+    let new_queued = forced_completed
         .snapshot
         .jobs
         .iter()
-        .find(|job| job.id == again_completed.added[0].job_id)
+        .find(|job| job.id == forced_completed_id)
         .expect("added job present");
     assert_eq!(new_queued.status, JobStatus::Queued);
+    assert!(new_queued.is_replacement);
 
     let again_failed = submit(&harness, &article_url(&harness, failed_id)).await;
     assert_eq!(
@@ -580,7 +597,10 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
         gate.take().expect("new active gate").release();
     }
     let final_snapshot =
-        wait_until_all_terminal(harness.engine(), 6, "all jobs after recovery").await;
+        wait_for_snapshot(harness.engine(), "all jobs after recovery", |snapshot| {
+            snapshot.jobs.len() == 5 && snapshot.jobs.iter().all(|job| job.status.is_terminal())
+        })
+        .await;
     assert!(
         final_snapshot
             .jobs
@@ -588,13 +608,31 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
             .all(|job| job.status.is_terminal()),
         "every job must settle after recovery"
     );
-    assert_eq!(final_snapshot.jobs[1].status, JobStatus::Failed);
+    assert!(
+        !final_snapshot
+            .jobs
+            .iter()
+            .any(|job| job.id == completed_job.id),
+        "the old completed job is removed when its replacement completes"
+    );
+    assert!(final_snapshot
+        .jobs
+        .iter()
+        .any(|job| job.id == forced_completed_id && job.status == JobStatus::Completed));
+    assert_eq!(
+        final_snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == failed_job.id)
+            .expect("original failed job remains")
+            .status,
+        JobStatus::Failed
+    );
     assert!(
         final_snapshot
             .jobs
             .iter()
-            .enumerate()
-            .all(|(index, job)| index == 1 || job.status == JobStatus::Completed),
+            .all(|job| job.id == failed_job.id || job.status == JobStatus::Completed),
         "{:?}",
         final_snapshot
             .jobs
@@ -602,7 +640,7 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
             .map(|job| (job.id.clone(), job.status, job.error.clone()))
             .collect::<Vec<_>>()
     );
-    assert_eq!(final_snapshot.jobs.len(), 6);
+    assert_eq!(final_snapshot.jobs.len(), 5);
     harness.close().await;
 }
 

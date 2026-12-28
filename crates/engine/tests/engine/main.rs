@@ -21,6 +21,7 @@ mod persisted_roots;
 mod persistence;
 mod proxy;
 mod recovery;
+mod redownload;
 mod request_retries;
 mod responsiveness;
 mod runtime_handoff;
