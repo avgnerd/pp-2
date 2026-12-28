@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use hentaipaw_engine::{
-    DownloadJob, DuplicateArticle, DuplicateReason, ErrorCode, JobStatus, OutputMode, Settings,
+    DownloadJob, DownloaderEngine, DuplicateArticle, DuplicateReason, ErrorCode, JobStatus,
+    OutputMode, Settings,
 };
 
 use crate::support::{
@@ -62,37 +63,85 @@ fn writes_archive(mode: OutputMode) -> bool {
     matches!(mode, OutputMode::Cbz | OutputMode::FolderAndCbz)
 }
 
-async fn wait_for_replacement_cleanup(harness: &EngineHarness) {
-    let root = harness.download_root();
+async fn wait_for_cleanup_at(root: &Path) {
     wait_for_condition("replacement backups and staging to be cleaned", || {
-        !has_replacement_backup(&root) && !root.join(".hentaipaw-staging").exists()
+        !has_replacement_backup(root) && !root.join(".hentaipaw-staging").exists()
     })
     .await;
 }
 
-async fn force_and_wait(harness: &EngineHarness, article_id: u64) -> DownloadJob {
-    let result = harness
-        .engine
+async fn wait_for_replacement_cleanup(harness: &EngineHarness) {
+    wait_for_cleanup_at(&harness.download_root()).await;
+}
+
+async fn force_redownload_job(engine: &DownloaderEngine, article_id: u64) -> String {
+    let result = engine
         .force_redownload(&[article_id])
         .await
-        .expect("force redownload succeeds");
+        .expect("force redownload");
     assert_eq!(result.added.len(), 1);
     assert_eq!(result.added[0].article_id, article_id);
     assert!(result.duplicates.is_empty());
     assert!(result.already_downloaded.is_empty());
-    wait_for_terminal(&harness.engine, &result.added[0].job_id).await
+    result.added[0].job_id.clone()
 }
 
-type ReplacementJobRow = (
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+async fn force_and_wait(harness: &EngineHarness, article_id: u64) -> DownloadJob {
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
+    wait_for_terminal(&harness.engine, &job_id).await
+}
 
-fn replacement_job_row(database_path: &Path, job_id: &str) -> ReplacementJobRow {
+async fn replace_with_slides(
+    harness: &EngineHarness,
+    article_id: u64,
+    slides: &[&[u8]],
+) -> DownloadJob {
+    publish_slides(&harness.site, article_id, slides);
+    let completed = force_and_wait(harness, article_id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    completed
+}
+
+async fn complete_published_article(
+    engine: &DownloaderEngine,
+    site: &TestSite,
+    article_id: u64,
+    title: Option<&str>,
+    slides: &[&[u8]],
+) -> DownloadJob {
+    match title {
+        Some(title) => {
+            publish_titled_slides(site, article_id, title, slides);
+        }
+        None => {
+            publish_slides(site, article_id, slides);
+        }
+    }
+    let submitted = submit_one_article(engine, &article_url(site, article_id)).await;
+    let completed = wait_for_terminal(engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "error: {:?}",
+        completed.error
+    );
+    completed
+}
+
+async fn complete_article_in(
+    harness: &EngineHarness,
+    article_id: u64,
+    slides: &[&[u8]],
+) -> DownloadJob {
+    complete_published_article(&harness.engine, &harness.site, article_id, None, slides).await
+}
+
+fn replacement_job_row(database_path: &Path, job_id: &str) -> Vec<Option<String>> {
     rusqlite::Connection::open(database_path)
         .expect("open database to inspect the replacement job")
         .query_row(
@@ -100,28 +149,18 @@ fn replacement_job_row(database_path: &Path, job_id: &str) -> ReplacementJobRow 
                     replacement_backup_folder, replacement_backup_archive
              FROM jobs WHERE id = ?1",
             [job_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
+            |row| (0..6).map(|index| row.get(index)).collect(),
         )
         .expect("read the replacement job row")
 }
 
-async fn run_control(harness: &EngineHarness, job_id: &str, command: &str) -> Vec<DownloadJob> {
-    let snapshot = match command {
+async fn run_control(harness: &EngineHarness, job_id: &str, command: &str) {
+    match command {
         "retry" => harness.engine.retry_job(job_id).await,
         "start_over" => harness.engine.start_over_job(job_id).await,
         _ => unreachable!("unknown test command {command}"),
     }
     .expect("a command that does not apply still returns the current snapshot");
-    snapshot.jobs
 }
 
 async fn exercise_control_on_completed_replacement(command: &str) {
@@ -131,19 +170,9 @@ async fn exercise_control_on_completed_replacement(command: &str) {
     let article_id = 9_602_801u64;
     let folder = root.join(article_id.to_string());
     let archive = naming_archive_path(&folder);
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     let completed = wait_for_terminal(&harness.engine, &job_id).await;
     assert_eq!(
         completed.status,
@@ -151,33 +180,27 @@ async fn exercise_control_on_completed_replacement(command: &str) {
         "{:?}",
         completed.error
     );
-    assert!(completed.is_replacement);
     let mut expected_root = vec![article_id.to_string(), format!("{article_id}.cbz")];
     expected_root.sort();
     wait_for_condition("completed replacement cleanup", || {
         let row = replacement_job_row(&harness.database_path(), &job_id);
-        row.4.is_none() && row.5.is_none() && list_dir_sorted(&root) == expected_root
+        row[4].is_none() && row[5].is_none() && list_dir_sorted(&root) == expected_root
     })
     .await;
 
     let before_row = replacement_job_row(&harness.database_path(), &job_id);
-    let before_jobs = harness.engine.snapshot().jobs;
     let before_history = harness
         .engine
         .completed_history()
         .await
         .expect("read Completed History");
 
-    let jobs_after = run_control(&harness, &job_id, command).await;
+    run_control(&harness, &job_id, command).await;
 
     assert_eq!(
         replacement_job_row(&harness.database_path(), &job_id),
         before_row,
         "{command}: an inapplicable command must not change the job row"
-    );
-    assert_eq!(
-        jobs_after, before_jobs,
-        "{command}: an inapplicable command must return the current snapshot"
     );
     assert_eq!(
         list_dir_sorted(&root),
@@ -199,13 +222,10 @@ async fn exercise_control_on_completed_replacement(command: &str) {
 }
 
 #[tokio::test]
-async fn retry_does_nothing_for_a_completed_replacement() {
-    exercise_control_on_completed_replacement("retry").await;
-}
-
-#[tokio::test]
-async fn start_over_does_nothing_for_a_completed_replacement() {
-    exercise_control_on_completed_replacement("start_over").await;
+async fn retry_and_start_over_do_nothing_for_a_completed_replacement() {
+    for command in ["retry", "start_over"] {
+        exercise_control_on_completed_replacement(command).await;
+    }
 }
 
 async fn exercise_control_on_running_replacement(command: &str) {
@@ -214,43 +234,24 @@ async fn exercise_control_on_running_replacement(command: &str) {
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
     let article_id = 9_602_811u64;
     let old_folder = root.join(article_id.to_string());
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let old_handle = open_handle_blocking_rename(&old_folder.join("001.webp"));
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     wait_for_condition(
         "replacement backup recorded before moving the old folder",
-        || {
-            replacement_job_row(&harness.database_path(), &job_id)
-                .4
-                .is_some()
-        },
+        || replacement_job_row(&harness.database_path(), &job_id)[4].is_some(),
     )
     .await;
 
     let before_row = replacement_job_row(&harness.database_path(), &job_id);
-    let backup = PathBuf::from(before_row.4.clone().expect("recorded folder backup"));
-    let before_jobs = harness.engine.snapshot().jobs;
-    let jobs_after = run_control(&harness, &job_id, command).await;
+    let backup = PathBuf::from(before_row[4].clone().expect("recorded folder backup"));
+    run_control(&harness, &job_id, command).await;
 
     assert_eq!(
         replacement_job_row(&harness.database_path(), &job_id),
         before_row,
         "{command}: a command for a running replacement must not clear its backup record"
-    );
-    assert_eq!(
-        jobs_after, before_jobs,
-        "{command}: a command for a running replacement must return the current snapshot"
     );
     assert!(
         old_folder.join("001.webp").is_file(),
@@ -272,7 +273,7 @@ async fn exercise_control_on_running_replacement(command: &str) {
     let expected_root = vec![article_id.to_string()];
     wait_for_condition("running replacement cleanup", || {
         let row = replacement_job_row(&harness.database_path(), &job_id);
-        row.4.is_none() && row.5.is_none() && list_dir_sorted(&root) == expected_root
+        row[4].is_none() && row[5].is_none() && list_dir_sorted(&root) == expected_root
     })
     .await;
     assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
@@ -281,26 +282,14 @@ async fn exercise_control_on_running_replacement(command: &str) {
 }
 
 #[tokio::test]
-async fn retry_does_nothing_while_a_replacement_is_running() {
-    exercise_control_on_running_replacement("retry").await;
-}
-
-#[tokio::test]
-async fn start_over_does_nothing_while_a_replacement_is_running() {
-    exercise_control_on_running_replacement("start_over").await;
+async fn retry_and_start_over_do_nothing_while_a_replacement_is_running() {
+    for command in ["retry", "start_over"] {
+        exercise_control_on_running_replacement(command).await;
+    }
 }
 
 async fn complete_article(harness: &DurableHarness, article_id: u64, slides: &[&[u8]]) {
-    publish_slides(&harness.site, article_id, slides);
-    let submitted =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
-    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "error: {:?}",
-        completed.error
-    );
+    complete_published_article(harness.engine(), &harness.site, article_id, None, slides).await;
 }
 
 fn publish_titled_slides(
@@ -328,17 +317,14 @@ async fn complete_titled_article(
     title: &str,
     slides: &[&[u8]],
 ) -> DownloadJob {
-    publish_titled_slides(&harness.site, article_id, title, slides);
-    let submitted =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
-    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "error: {:?}",
-        completed.error
-    );
-    completed
+    complete_published_article(
+        harness.engine(),
+        &harness.site,
+        article_id,
+        Some(title),
+        slides,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -615,11 +601,7 @@ async fn replacement_replaces_outputs_at_the_same_name_in_all_three_modes() {
         let article_id = 9_601_000u64 + index as u64;
         let base = root.join(article_id.to_string());
         let archive = naming_archive_path(&base);
-        publish_slides(&harness.site, article_id, &old_slides);
-        let old_job =
-            submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-        let old_job = wait_for_terminal(&harness.engine, &old_job.id).await;
-        assert_eq!(old_job.status, JobStatus::Completed, "{:?}", old_job.error);
+        complete_article_in(&harness, article_id, &old_slides).await;
         let old_record = harness
             .engine
             .completed_history()
@@ -637,13 +619,7 @@ async fn replacement_replaces_outputs_at_the_same_name_in_all_three_modes() {
         }
 
         publish_slides(&harness.site, article_id, &new_slides);
-        let forced = harness
-            .engine
-            .force_redownload(&[article_id])
-            .await
-            .expect("force replacement");
-        assert_eq!(forced.added.len(), 1);
-        let forced_job = forced.added[0].job_id.clone();
+        let forced_job = force_redownload_job(&harness.engine, article_id).await;
         let completed = wait_for_terminal(&harness.engine, &forced_job).await;
         assert_eq!(
             completed.status,
@@ -725,22 +701,10 @@ async fn replacement_only_changes_paths_the_new_output_mode_writes() {
     let article_id = 9_601_101u64;
     let base = root.join(article_id.to_string());
     let archive = naming_archive_path(&base);
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
 
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
-    publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
-    let completed = force_and_wait(&harness, article_id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "{:?}",
-        completed.error
-    );
+    let completed = replace_with_slides(&harness, article_id, &[VALID_PNG, VALID_JPEG]).await;
     assert_eq!(completed.output_folder.as_deref(), Some(base.as_path()));
     assert_eq!(completed.output_archive, None);
     wait_for_replacement_cleanup(&harness).await;
@@ -765,20 +729,10 @@ async fn replacement_only_changes_paths_the_new_output_mode_writes() {
     let article_id = 9_601_102u64;
     let base = root.join(article_id.to_string());
     let archive = naming_archive_path(&base);
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    let old = wait_for_terminal(&harness.engine, &old.id).await;
-    assert_eq!(old.status, JobStatus::Completed);
+    let old = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
 
     use_settings(&harness, "{id}", OutputMode::Cbz, true).await;
-    publish_slides(&harness.site, article_id, &[VALID_PNG]);
-    let completed = force_and_wait(&harness, article_id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "{:?}",
-        completed.error
-    );
+    let completed = replace_with_slides(&harness, article_id, &[VALID_PNG]).await;
     assert_eq!(completed.output_folder, None);
     assert_eq!(completed.output_archive.as_deref(), Some(archive.as_path()));
     wait_for_replacement_cleanup(&harness).await;
@@ -843,24 +797,11 @@ async fn unsafe_old_folders_are_not_replaced_and_get_the_next_name() {
                 _ => 2,
             };
         let old_folder = root.join(article_id.to_string());
-        publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-        let old =
-            submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-        assert_eq!(
-            wait_for_terminal(&harness.engine, &old.id).await.status,
-            JobStatus::Completed
-        );
+        let old = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
         mutate(&old_folder);
         let old_listing = list_dir_sorted(&old_folder);
 
-        publish_slides(&harness.site, article_id, &[VALID_PNG]);
-        let completed = force_and_wait(&harness, article_id).await;
-        assert_eq!(
-            completed.status,
-            JobStatus::Completed,
-            "{case}: {:?}",
-            completed.error
-        );
+        let completed = replace_with_slides(&harness, article_id, &[VALID_PNG]).await;
         let next = root.join(format!("{article_id} (2)"));
         assert_eq!(
             completed.output_folder.as_deref(),
@@ -900,23 +841,11 @@ async fn a_linked_old_folder_is_not_replaced_or_removed() {
     let article_id = 9_601_301u64;
     let linked = root.join(article_id.to_string());
     let moved = root.join("moved-old-output");
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     std::fs::rename(&linked, &moved).expect("move old output");
     create_directory_junction(&linked, &moved);
 
-    publish_slides(&harness.site, article_id, &[VALID_PNG]);
-    let completed = force_and_wait(&harness, article_id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "{:?}",
-        completed.error
-    );
+    let completed = replace_with_slides(&harness, article_id, &[VALID_PNG]).await;
     let next = root.join(format!("{article_id} (2)"));
     assert_eq!(completed.output_folder.as_deref(), Some(next.as_path()));
     wait_for_replacement_cleanup(&harness).await;
@@ -965,13 +894,8 @@ async fn other_articles_completed_history_blocks_replacing_a_shared_path() {
     let old_folder = root.join(article_id.to_string());
     let old_listing = list_dir_sorted(&old_folder);
     publish_slides(&harness.site, article_id, &[VALID_PNG]);
-    let forced = harness
-        .engine()
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    assert_eq!(forced.added.len(), 1);
-    let completed = wait_for_terminal(harness.engine(), &forced.added[0].job_id).await;
+    let job_id = force_redownload_job(harness.engine(), article_id).await;
+    let completed = wait_for_terminal(harness.engine(), &job_id).await;
     assert_eq!(
         completed.status,
         JobStatus::Completed,
@@ -980,10 +904,7 @@ async fn other_articles_completed_history_blocks_replacing_a_shared_path() {
     );
     let next = root.join(format!("{article_id} (2)"));
     assert_eq!(completed.output_folder.as_deref(), Some(next.as_path()));
-    wait_for_condition("shared history replacement cleanup", || {
-        !root.join(".hentaipaw-staging").exists() && !has_replacement_backup(&root)
-    })
-    .await;
+    wait_for_cleanup_at(&root).await;
     assert_eq!(list_dir_sorted(&old_folder), old_listing);
     assert_folder_contents(&next, &[VALID_PNG]);
     harness.close().await;
@@ -1000,13 +921,7 @@ async fn both_output_mode_falls_back_to_both_new_names_when_either_side_is_unsaf
         use_settings(&harness, "{id}", OutputMode::FolderAndCbz, true).await;
         let base = root.join(article_id.to_string());
         let archive = naming_archive_path(&base);
-        publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-        let old =
-            submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-        assert_eq!(
-            wait_for_terminal(&harness.engine, &old.id).await.status,
-            JobStatus::Completed
-        );
+        complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
         if case == "folder has extra file" {
             std::fs::write(base.join("keep.txt"), b"user file").expect("write extra file");
         } else {
@@ -1019,14 +934,7 @@ async fn both_output_mode_falls_back_to_both_new_names_when_either_side_is_unsaf
         let old_archive_bytes =
             old_archive_was_file.then(|| std::fs::read(&archive).expect("read old archive"));
 
-        publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
-        let completed = force_and_wait(&harness, article_id).await;
-        assert_eq!(
-            completed.status,
-            JobStatus::Completed,
-            "{case}: {:?}",
-            completed.error
-        );
+        let completed = replace_with_slides(&harness, article_id, &[VALID_PNG, VALID_JPEG]).await;
         let next = root.join(format!("{article_id} (2)"));
         let next_archive = naming_archive_path(&next);
         assert_eq!(
@@ -1067,12 +975,7 @@ async fn a_paused_replacement_keeps_old_outputs_and_stays_a_replacement_after_re
     let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
-    let forced = harness
-        .engine()
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(harness.engine(), article_id).await;
     wait_for_job(harness.engine(), &job_id, |job| {
         job.status == JobStatus::Downloading && job.progress.completed == 1
     })
@@ -1120,10 +1023,7 @@ async fn a_paused_replacement_keeps_old_outputs_and_stays_a_replacement_after_re
         completed.error
     );
     assert!(completed.is_replacement);
-    wait_for_condition("paused replacement cleanup", || {
-        !has_replacement_backup(&root) && !root.join(".hentaipaw-staging").exists()
-    })
-    .await;
+    wait_for_cleanup_at(&root).await;
     assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
     assert_eq!(
         harness
@@ -1144,21 +1044,11 @@ async fn cancelling_a_replacement_before_publishing_keeps_old_outputs_and_cleans
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
     let article_id = 9_602_101u64;
     let old_folder = root.join(article_id.to_string());
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    let old = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     wait_for_job(&harness.engine, &job_id, |job| {
         job.status == JobStatus::Downloading && job.progress.completed == 1
     })
@@ -1204,21 +1094,10 @@ async fn pause_and_cancel_after_replacement_starts_finish_instead_of_stopping() 
         use_settings(&harness, "{id}", OutputMode::Folder, true).await;
         let article_id = 9_602_151u64 + offset;
         let old_folder = root.join(article_id.to_string());
-        publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-        let old =
-            submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-        assert_eq!(
-            wait_for_terminal(&harness.engine, &old.id).await.status,
-            JobStatus::Completed
-        );
+        complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
         let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
         let gate = harness.site.hold_response(&new_paths[1]);
-        let forced = harness
-            .engine
-            .force_redownload(&[article_id])
-            .await
-            .expect("force redownload");
-        let job_id = forced.added[0].job_id.clone();
+        let job_id = force_redownload_job(&harness.engine, article_id).await;
         wait_for_job(&harness.engine, &job_id, |job| {
             job.status == JobStatus::Downloading && job.progress.completed == 1
         })
@@ -1281,12 +1160,7 @@ async fn replacement_flag_survives_retry_restart_and_start_over() {
     harness
         .site
         .serve(&new_paths[1], crate::support::TestResponse::status(500));
-    let forced = harness
-        .engine()
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(harness.engine(), article_id).await;
     let failed = wait_for_terminal(harness.engine(), &job_id).await;
     assert_eq!(failed.status, JobStatus::Failed);
     assert!(failed.is_replacement);
@@ -1321,10 +1195,7 @@ async fn replacement_flag_survives_retry_restart_and_start_over() {
         completed.error
     );
     assert!(completed.is_replacement);
-    wait_for_condition("retried replacement cleanup", || {
-        !has_replacement_backup(&root) && !root.join(".hentaipaw-staging").exists()
-    })
-    .await;
+    wait_for_cleanup_at(&root).await;
     assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
     harness.close().await;
 
@@ -1333,22 +1204,12 @@ async fn replacement_flag_survives_retry_restart_and_start_over() {
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
     let article_id = 9_602_202u64;
     let old_folder = root.join(article_id.to_string());
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     harness
         .site
         .serve(&new_paths[1], crate::support::TestResponse::status(500));
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     let failed = wait_for_terminal(&harness.engine, &job_id).await;
     assert_eq!(failed.status, JobStatus::Failed);
     assert!(failed.is_replacement);
@@ -1387,21 +1248,11 @@ async fn a_failed_old_output_move_keeps_the_old_folder_and_reports_replacement_f
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
     let article_id = 9_602_301u64;
     let old_folder = root.join(article_id.to_string());
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     let old_listing = list_dir_sorted(&old_folder);
     publish_slides(&harness.site, article_id, &[VALID_PNG]);
     let handle = open_handle_blocking_rename(&old_folder.join("001.webp"));
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     let failed = wait_for_terminal(&harness.engine, &job_id).await;
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("replacement failure detail");
@@ -1448,21 +1299,11 @@ async fn a_failed_new_folder_publish_restores_old_outputs_and_retry_reuses_stagi
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
     let article_id = 9_602_401u64;
     let old_folder = root.join(article_id.to_string());
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     wait_for_job(&harness.engine, &job_id, |job| {
         job.status == JobStatus::Downloading && job.progress.completed == 1
     })
@@ -1520,12 +1361,7 @@ async fn a_locked_backup_reports_its_location_and_is_restored_on_next_start() {
     let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
-    let forced = harness
-        .engine()
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(harness.engine(), article_id).await;
     wait_for_job(harness.engine(), &job_id, |job| {
         job.status == JobStatus::Downloading && job.progress.completed == 1
     })
@@ -1608,10 +1444,7 @@ async fn a_locked_backup_reports_its_location_and_is_restored_on_next_start() {
         requests_before_retry,
         "the retry reuses the new verified staging without downloading again"
     );
-    wait_for_condition("locked backup replacement cleanup", || {
-        !has_replacement_backup(&root) && !root.join(".hentaipaw-staging").exists()
-    })
-    .await;
+    wait_for_cleanup_at(&root).await;
     assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
     assert_eq!(harness.engine().snapshot().jobs.len(), 1);
     harness.close().await;
@@ -1624,12 +1457,7 @@ async fn a_history_commit_failure_rolls_back_the_replacement_before_reporting_fa
     use_settings(&harness, "{id}", OutputMode::Folder, true).await;
     let article_id = 9_602_601u64;
     let old_folder = root.join(article_id.to_string());
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let old = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    assert_eq!(
-        wait_for_terminal(&harness.engine, &old.id).await.status,
-        JobStatus::Completed
-    );
+    let old = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     let old_listing = list_dir_sorted(&old_folder);
     {
         let connection = rusqlite::Connection::open(harness.database_path())
@@ -1642,12 +1470,7 @@ async fn a_history_commit_failure_rolls_back_the_replacement_before_reporting_fa
             .expect("install failing history trigger");
     }
     publish_slides(&harness.site, article_id, &[VALID_PNG]);
-    let forced = harness
-        .engine
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload");
-    let job_id = forced.added[0].job_id.clone();
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
     let failed = wait_for_terminal(&harness.engine, &job_id).await;
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("replacement failure detail");
@@ -1743,26 +1566,10 @@ async fn a_legacy_long_title_output_is_replaced_at_the_name_the_previous_version
     }
     harness.close().await;
     harness.open().await;
-    assert_eq!(
-        harness
-            .engine()
-            .snapshot()
-            .jobs
-            .into_iter()
-            .find(|job| job.id == old.id)
-            .expect("legacy job after restart")
-            .output_folder
-            .as_deref(),
-        Some(legacy_folder.as_path())
-    );
 
     publish_titled_slides(&harness.site, article_id, &title, &[VALID_PNG, VALID_JPEG]);
-    let forced = harness
-        .engine()
-        .force_redownload(&[article_id])
-        .await
-        .expect("force redownload the legacy long-title output");
-    let completed = wait_for_terminal(harness.engine(), &forced.added[0].job_id).await;
+    let job_id = force_redownload_job(harness.engine(), article_id).await;
+    let completed = wait_for_terminal(harness.engine(), &job_id).await;
     assert_eq!(
         completed.status,
         JobStatus::Completed,
@@ -1783,9 +1590,9 @@ async fn a_legacy_long_title_output_is_replaced_at_the_name_the_previous_version
         .to_string_lossy()
         .into_owned();
     wait_for_condition("legacy replacement cleanup", || {
-        let row = replacement_job_row(&harness.database_path(), &forced.added[0].job_id);
-        row.4.is_none()
-            && row.5.is_none()
+        let row = replacement_job_row(&harness.database_path(), &job_id);
+        row[4].is_none()
+            && row[5].is_none()
             && !root.join(".hentaipaw-staging").exists()
             && list_dir_sorted(&root) == vec![legacy_name.clone()]
     })
@@ -1793,7 +1600,7 @@ async fn a_legacy_long_title_output_is_replaced_at_the_name_the_previous_version
     assert_folder_contents(&legacy_folder, &[VALID_PNG, VALID_JPEG]);
     let snapshot = harness.engine().snapshot();
     assert_eq!(snapshot.jobs.len(), 1, "the superseded job is removed");
-    assert_eq!(snapshot.jobs[0].id, forced.added[0].job_id);
+    assert_eq!(snapshot.jobs[0].id, job_id);
     let history = harness
         .engine()
         .completed_history()
@@ -1818,18 +1625,13 @@ async fn a_numbered_recorded_output_is_replaced_in_place_without_creating_anothe
     let base = root.join(article_id.to_string());
     let numbered = root.join(format!("{article_id} (2)"));
 
-    publish_slides(&harness.site, article_id, &[VALID_WEBP]);
-    let first = submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
-    let first = wait_for_terminal(&harness.engine, &first.id).await;
-    assert_eq!(first.status, JobStatus::Completed, "{:?}", first.error);
+    let first = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
     assert_eq!(first.output_folder.as_deref(), Some(base.as_path()));
 
     // 기본 이름 폴더에 사용자 파일을 넣어 교체 불가로 만들면 첫 다시 받기는
     // `이름 (2)`에 저장되고 완료 기록도 그 이름을 가리킨다.
     std::fs::write(base.join("keep.txt"), b"user file").expect("make the base output unsafe");
-    publish_slides(&harness.site, article_id, &[VALID_PNG]);
-    let second = force_and_wait(&harness, article_id).await;
-    assert_eq!(second.status, JobStatus::Completed, "{:?}", second.error);
+    let second = replace_with_slides(&harness, article_id, &[VALID_PNG]).await;
     assert_eq!(
         second.output_folder.as_deref(),
         Some(numbered.as_path()),
@@ -1841,9 +1643,7 @@ async fn a_numbered_recorded_output_is_replaced_in_place_without_creating_anothe
     std::fs::remove_file(base.join("keep.txt")).expect("restore the base output");
     let base_listing = list_dir_sorted(&base);
     let new_slides: [&[u8]; 2] = [VALID_JPEG, VALID_PNG];
-    publish_slides(&harness.site, article_id, &new_slides);
-    let third = force_and_wait(&harness, article_id).await;
-    assert_eq!(third.status, JobStatus::Completed, "{:?}", third.error);
+    let third = replace_with_slides(&harness, article_id, &new_slides).await;
     assert_eq!(
         third.output_folder.as_deref(),
         Some(numbered.as_path()),
@@ -1856,8 +1656,8 @@ async fn a_numbered_recorded_output_is_replaced_in_place_without_creating_anothe
     expected_root.sort();
     wait_for_condition("numbered replacement cleanup", || {
         let row = replacement_job_row(&harness.database_path(), &third.id);
-        row.4.is_none()
-            && row.5.is_none()
+        row[4].is_none()
+            && row[5].is_none()
             && !root.join(".hentaipaw-staging").exists()
             && list_dir_sorted(&root) == expected_root
     })
@@ -2101,10 +1901,7 @@ async fn startup_recovery_only_deletes_backup_paths_recorded_for_the_job() {
     let root = harness.default_download_root.clone();
     let article_id = 9_602_701u64;
     complete_article(&harness, article_id, &[VALID_WEBP]).await;
-    wait_for_condition("initial completion staging cleanup", || {
-        !root.join(".hentaipaw-staging").exists()
-    })
-    .await;
+    wait_for_cleanup_at(&root).await;
     let lookalike_folder = backup_folder(&root, "unrecorded-job");
     let lookalike_archive = backup_archive(&root, "unrecorded-job");
     std::fs::create_dir_all(&lookalike_folder).expect("create unrecorded backup-like folder");

@@ -809,18 +809,23 @@ fn superseded_recovery_error(db_path: &Path, job_id: &str) -> EngineError {
     .with_path(db_path.to_string_lossy())
 }
 
-pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJob>, EngineError> {
+const JOB_COLUMNS: &str = "id, article_id, source_url, status, progress_completed, progress_total,
+    metadata_json, output_folder, error_json, download_root, metadata_sidecars,
+    output_template, output_archive, output_mode, is_replacement,
+    replacement_backup_folder, replacement_backup_archive, final_folder";
+
+fn query_jobs(
+    conn: &Connection,
+    db_path: &Path,
+    filter: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<LoadedJob>, EngineError> {
+    let sql = format!("SELECT {JOB_COLUMNS} FROM jobs {filter}");
     let mut statement = conn
-        .prepare(
-            "SELECT id, article_id, source_url, status, progress_completed, progress_total,
-                    metadata_json, output_folder, error_json, download_root, metadata_sidecars,
-                    output_template, output_archive, output_mode, is_replacement,
-                    replacement_backup_folder, replacement_backup_archive, final_folder
-             FROM jobs ORDER BY seq",
-        )
+        .prepare(&sql)
         .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map(params, |row| {
             Ok(RawJobRow {
                 id: row.get(0)?,
                 article_id: row.get(1)?,
@@ -849,6 +854,10 @@ pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJ
         loaded.push(decode_loaded_job(db_path, raw)?);
     }
     Ok(loaded)
+}
+
+pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJob>, EngineError> {
+    query_jobs(conn, db_path, "ORDER BY seq", &[])
 }
 
 fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, EngineError> {
@@ -1659,9 +1668,10 @@ pub(crate) fn load_job_for_recovery(
     db_path: &Path,
     job_id: &str,
 ) -> Result<Option<LoadedJob>, EngineError> {
-    Ok(load_jobs(conn, db_path)?
+    let params: [&dyn rusqlite::ToSql; 1] = [&job_id];
+    Ok(query_jobs(conn, db_path, "WHERE id = ?1 LIMIT 1", &params)?
         .into_iter()
-        .find(|loaded| loaded.job.id == job_id))
+        .next())
 }
 
 /// 같은 이름을 기록해 둔 실패한 다른 작업의 최종 경로 기록을 비운다.
@@ -2116,7 +2126,7 @@ fn write_completed_job_and_history(
     db_path: &Path,
     job: &DownloadJob,
     completed_at: OffsetDateTime,
-) -> Result<(), StorageWriteError> {
+) -> Result<Vec<String>, StorageWriteError> {
     let title = job
         .metadata
         .as_ref()
@@ -2170,7 +2180,7 @@ fn write_completed_job_and_history(
         })?;
 
     update_job_row_typed(conn, db_path, job)?;
-    delete_superseded_completed_jobs(conn, db_path, job)?;
+    let superseded = delete_superseded_completed_jobs(conn, db_path, job)?;
     conn.execute(
         "INSERT INTO completed_history
                  (article_id, title, source_url, output_folder, output_archive, slide_count,
@@ -2194,7 +2204,7 @@ fn write_completed_job_and_history(
         ],
     )
     .map_err(|error| StorageWriteError::sqlite(db_path, "save Completed History in", error))?;
-    Ok(())
+    Ok(superseded)
 }
 
 /// 교체가 완료되면 이 작업이 새로 놓은 경로를 가리키던 같은 Article의 이전
@@ -2204,9 +2214,9 @@ fn delete_superseded_completed_jobs(
     conn: &Connection,
     db_path: &Path,
     job: &DownloadJob,
-) -> Result<(), StorageWriteError> {
+) -> Result<Vec<String>, StorageWriteError> {
     if !job.is_replacement {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let new_folder = job.output_folder.as_deref().map(naming::path_key);
     let new_archive = job.output_archive.as_deref().map(naming::path_key);
@@ -2254,13 +2264,13 @@ fn delete_superseded_completed_jobs(
         }
     }
     drop(statement);
-    for id in superseded {
+    for id in &superseded {
         conn.execute("DELETE FROM jobs WHERE id = ?1", [id])
             .map_err(|error| {
                 StorageWriteError::sqlite(db_path, "remove a superseded completed job from", error)
             })?;
     }
-    Ok(())
+    Ok(superseded)
 }
 
 /// Persist a Download Job ending and every waiting job that claimed the freed
@@ -2273,24 +2283,25 @@ fn persist_job_ending(
     ending: &DownloadJob,
     claimed: &[DownloadJob],
     completed_at: OffsetDateTime,
-) -> Result<(), StorageWriteError> {
+) -> Result<Vec<String>, StorageWriteError> {
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| {
             StorageWriteError::sqlite(db_path, "begin saving the completion of", error)
         })?;
-    if ending.status == JobStatus::Completed {
-        write_completed_job_and_history(&transaction, db_path, ending, completed_at)?;
+    let superseded = if ending.status == JobStatus::Completed {
+        write_completed_job_and_history(&transaction, db_path, ending, completed_at)?
     } else {
         update_job_row_typed(&transaction, db_path, ending)?;
-    }
+        Vec::new()
+    };
     for job in claimed {
         update_job_row_typed(&transaction, db_path, job)?;
     }
     transaction
         .commit()
         .map_err(|error| StorageWriteError::sqlite(db_path, "commit the completion of", error))?;
-    Ok(())
+    Ok(superseded)
 }
 
 /// 작업 종료 영속화 연산이 SQLite에 실제로 커밋한 내용.
@@ -2317,6 +2328,8 @@ pub(crate) struct EndingPersistence {
     pub(crate) ending: DownloadJob,
     pub(crate) outcome: EndingOutcome,
     pub(crate) fallback_error: Option<EngineError>,
+    /// 완료 트랜잭션에서 목록에서 지운 이전 완료 작업 id.
+    pub(crate) superseded: Vec<String>,
 }
 
 impl EndingPersistence {
@@ -2329,7 +2342,13 @@ impl EndingPersistence {
             ending,
             outcome,
             fallback_error,
+            superseded: Vec::new(),
         }
+    }
+
+    fn with_superseded(mut self, superseded: Vec<String>) -> Self {
+        self.superseded = superseded;
+        self
     }
 }
 
@@ -2370,7 +2389,10 @@ pub(crate) fn persist_ending_with_fallback(
     let claims_requested = !claimed.is_empty();
 
     let first_error = match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
-        Ok(()) => return EndingPersistence::new(ending, EndingOutcome::EndingAndClaims, None),
+        Ok(superseded) => {
+            return EndingPersistence::new(ending, EndingOutcome::EndingAndClaims, None)
+                .with_superseded(superseded);
+        }
         Err(error) => error,
     };
     if first_error.is_busy() {
@@ -2381,25 +2403,28 @@ pub(crate) fn persist_ending_with_fallback(
     // 클레임 행(또는 히스토리 삽입)이 거부되어도 터미널 상태는 쓸 수 있을 수
     // 있다. 종료의 의미를 바꾸기 전에 터미널 상태만 먼저 커밋한다.
     let terminal_error = match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
-        Ok(()) => {
+        Ok(superseded) => {
             if !claims_requested {
                 return EndingPersistence::new(
                     ending,
                     EndingOutcome::EndingAndClaims,
                     Some(first_error),
-                );
+                )
+                .with_superseded(superseded);
             }
             return match persist_claimed_jobs_typed(conn, db_path, claimed) {
                 Ok(()) => EndingPersistence::new(
                     ending,
                     EndingOutcome::EndingAndClaims,
                     Some(first_error),
-                ),
+                )
+                .with_superseded(superseded),
                 Err(claim_error) => EndingPersistence::new(
                     ending,
                     EndingOutcome::EndingOnly,
                     Some(claim_error.into_engine_error()),
-                ),
+                )
+                .with_superseded(superseded),
             };
         }
         Err(error) => error,
@@ -2419,7 +2444,7 @@ pub(crate) fn persist_ending_with_fallback(
     ending.output_folder = None;
     ending.output_archive = None;
     match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
-        Ok(()) => EndingPersistence::new(
+        Ok(_) => EndingPersistence::new(
             ending,
             EndingOutcome::FailedInsteadOfCompletedAndClaims,
             Some(terminal_error),
@@ -2428,7 +2453,7 @@ pub(crate) fn persist_ending_with_fallback(
         Err(error) => {
             let error = error.into_engine_error();
             match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
-                Ok(()) => EndingPersistence::new(
+                Ok(_) => EndingPersistence::new(
                     ending,
                     EndingOutcome::FailedInsteadOfCompletedOnly,
                     Some(error),
@@ -2464,17 +2489,34 @@ fn corrupt_history_error(
     .with_path(db_path.to_string_lossy())
 }
 
-/// Read every Completed History record, ordered by Article id.
-pub(crate) fn read_completed_history(
+const HISTORY_COLUMNS: &str =
+    "article_id, title, source_url, output_folder, output_archive, slide_count, completed_at";
+
+fn read_history_matching(
     conn: &Connection,
     db_path: &Path,
+    article_ids: Option<&[u64]>,
 ) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+    let filter = match article_ids {
+        Some(article_ids) => {
+            // id는 i64 정수로 확인한 값만 숫자 리터럴로 넣는다.
+            let ids = article_ids
+                .iter()
+                .filter_map(|id| i64::try_from(*id).ok())
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            format!(" WHERE article_id IN ({ids})")
+        }
+        None => String::new(),
+    };
+    let sql =
+        format!("SELECT {HISTORY_COLUMNS} FROM completed_history{filter} ORDER BY article_id");
     let mut statement = conn
-        .prepare(
-            "SELECT article_id, title, source_url, output_folder, output_archive, slide_count,
-                    completed_at
-             FROM completed_history ORDER BY article_id",
-        )
+        .prepare(&sql)
         .map_err(|error| path_error(db_path, "read Completed History from", error))?;
     let rows = statement
         .query_map([], |row| {
@@ -2533,6 +2575,22 @@ pub(crate) fn read_completed_history(
     Ok(records)
 }
 
+/// Read every Completed History record, ordered by Article id.
+pub(crate) fn read_completed_history(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+    read_history_matching(conn, db_path, None)
+}
+
+/// Read only the Completed History records of the given Articles.
+pub(crate) fn read_completed_history_for_articles(
+    conn: &Connection,
+    db_path: &Path,
+    article_ids: &[u64],
+) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
+    read_history_matching(conn, db_path, Some(article_ids))
+}
 #[cfg(test)]
 mod tests {
     use std::fs;

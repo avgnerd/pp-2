@@ -827,25 +827,14 @@ impl DownloaderEngine {
             // 실패한 교체 작업에 백업이 남아 있으면, 재시도·처음부터 다시 받기를
             // 시작하기 전에 이전 결과물을 원래 자리로 되돌린다. 되돌리지 못하면
             // 작업을 실패 상태로 남기고 그 오류를 돌려준다.
-            let applies = {
-                let state = inner.state.lock().expect("engine state mutex poisoned");
-                state
-                    .jobs
-                    .iter()
-                    .find(|job| job.id == job_id)
-                    .is_some_and(|job| command.applies_to(job.status))
-            };
-            if applies {
-                match rollback_pending_replacement(&inner, job_id).await? {
-                    PendingRollbackOutcome::BackupRemaining(error) => return Err(error),
-                    PendingRollbackOutcome::RollbackFailed(detail) => {
-                        return Err(EngineError::new(
-                            ErrorCode::ReplacementFailed,
-                            format!("The replacement could not be restored cleanly: {detail}"),
-                        ));
-                    }
-                    PendingRollbackOutcome::NoPending | PendingRollbackOutcome::Restored { .. } => {
-                    }
+            let rollback_needed = inner
+                .job(job_id)
+                .is_some_and(|job| job.is_replacement && command.applies_to(job.status));
+            if rollback_needed {
+                if let RollbackOutcome::Failed(error) =
+                    roll_back_replacement(&inner, job_id, false).await?
+                {
+                    return Err(error);
                 }
             }
         }
@@ -963,7 +952,15 @@ impl Inner {
         kind: SubmissionKind,
     ) -> Result<(SubmissionResult, Vec<StartedAttempt>), EngineError> {
         let mut connection = self.db.lock();
-        let history = storage::read_completed_history(&connection, self.db.path())?;
+        let requested_articles = occurrences
+            .iter()
+            .map(|(article_id, _)| *article_id)
+            .collect::<Vec<_>>();
+        let history = storage::read_completed_history_for_articles(
+            &connection,
+            self.db.path(),
+            &requested_articles,
+        )?;
         let plan = {
             let state = self.state.lock().expect("engine state mutex poisoned");
 
@@ -973,8 +970,8 @@ impl Inner {
                 .filter(|job| !job.status.is_terminal())
                 .map(|job| job.article_id)
                 .collect();
-            let mut added_articles: HashSet<u64> = HashSet::new();
-            let mut already_articles: HashSet<u64> = HashSet::new();
+            let is_replacement = kind == SubmissionKind::ForceRedownload;
+            let mut handled: HashSet<u64> = HashSet::new();
             let mut duplicate_articles: HashSet<u64> = HashSet::new();
             let mut duplicates: Vec<DuplicateArticle> = Vec::new();
             let mut already_downloaded: Vec<AlreadyDownloadedArticle> = Vec::new();
@@ -987,76 +984,47 @@ impl Inner {
                     duplicates.push(DuplicateArticle { article_id, reason });
                 }
             };
-            match kind {
-                SubmissionKind::SubmitText => {
-                    for (article_id, source_url) in occurrences {
-                        if active_before.contains(&article_id) {
-                            push_duplicate(
-                                &mut duplicate_articles,
-                                &mut duplicates,
-                                article_id,
-                                DuplicateReason::AlreadyActive,
-                            );
-                            continue;
-                        }
-                        if already_articles.contains(&article_id) {
-                            continue;
-                        }
-                        if let Some(record) = history
-                            .iter()
-                            .find(|record| record.article_id == article_id)
-                        {
-                            already_articles.insert(article_id);
-                            already_downloaded.push(AlreadyDownloadedArticle {
-                                article_id,
-                                title: record.title.clone(),
-                                completed_at: record.completed_at,
-                                output_folder: record.output_folder.clone(),
-                                output_archive: record.output_archive.clone(),
-                            });
-                            continue;
-                        }
-                        if !added_articles.insert(article_id) {
-                            push_duplicate(
-                                &mut duplicate_articles,
-                                &mut duplicates,
-                                article_id,
-                                DuplicateReason::RepeatedInSubmission,
-                            );
-                            continue;
-                        }
-                        new_articles.push((article_id, source_url, false));
-                    }
+            for (article_id, source_url) in occurrences {
+                if active_before.contains(&article_id) {
+                    push_duplicate(
+                        &mut duplicate_articles,
+                        &mut duplicates,
+                        article_id,
+                        DuplicateReason::AlreadyActive,
+                    );
+                    continue;
                 }
-                SubmissionKind::ForceRedownload => {
-                    let mut requested = HashSet::new();
-                    for (article_id, source_url) in occurrences {
-                        if active_before.contains(&article_id) {
-                            push_duplicate(
-                                &mut duplicate_articles,
-                                &mut duplicates,
-                                article_id,
-                                DuplicateReason::AlreadyActive,
-                            );
-                            continue;
-                        }
-                        if !history.iter().any(|record| record.article_id == article_id) {
-                            // 완료 기록에 없는 id는 강제로 다시 받을 이전 결과물이
-                            // 없으므로 조용히 건너뛴다.
-                            continue;
-                        }
-                        if !requested.insert(article_id) {
-                            push_duplicate(
-                                &mut duplicate_articles,
-                                &mut duplicates,
-                                article_id,
-                                DuplicateReason::RepeatedInSubmission,
-                            );
-                            continue;
-                        }
-                        new_articles.push((article_id, source_url, true));
+                let record = history
+                    .iter()
+                    .find(|record| record.article_id == article_id);
+                if is_replacement {
+                    if record.is_none() {
+                        // 완료 기록에 없는 id는 강제로 다시 받을 이전 결과물이
+                        // 없으므로 조용히 건너뛴다.
+                        continue;
                     }
+                } else if let Some(record) = record {
+                    if handled.insert(article_id) {
+                        already_downloaded.push(AlreadyDownloadedArticle {
+                            article_id,
+                            title: record.title.clone(),
+                            completed_at: record.completed_at,
+                            output_folder: record.output_folder.clone(),
+                            output_archive: record.output_archive.clone(),
+                        });
+                    }
+                    continue;
                 }
+                if !handled.insert(article_id) {
+                    push_duplicate(
+                        &mut duplicate_articles,
+                        &mut duplicates,
+                        article_id,
+                        DuplicateReason::RepeatedInSubmission,
+                    );
+                    continue;
+                }
+                new_articles.push((article_id, source_url, is_replacement));
             }
 
             let existing_count = state.jobs.len();
@@ -1474,75 +1442,40 @@ impl Inner {
             ending: mut final_ending,
             outcome,
             fallback_error,
+            superseded: superseded_jobs,
         } = persistence;
+        let mut rollback_restored = false;
         if requested.status == JobStatus::Completed
             && requested.is_replacement
             && final_ending.status != JobStatus::Completed
         {
             // 완료 기록을 커밋하지 못했으므로, Failed 스냅샷을 내보내기 전에
-            // 이전 결과물을 되돌린다. 여기서는 DB 연결 잠금을 쥔 채 실패
-            // 경로만 동기적으로 복구하며, 보통 공개는 파일 작업 중 DB 잠금을
-            // 쥐지 않는 규칙과 별개다.
+            // 이전 결과물을 되돌린다. DB 연결 잠금을 쥔 채 실패 경로만
+            // 동기적으로 복구한다.
             let original_error = final_ending.error.clone().unwrap_or_else(|| {
                 EngineError::new(
                     ErrorCode::StorageError,
                     "The completion record could not be saved.",
                 )
             });
-            let loaded =
-                storage::load_job_for_recovery(&connection, self.db.path(), &final_ending.id)
-                    .ok()
-                    .flatten();
-            let mut restored_target = None;
-            let mut backup_failure = None;
-            let mut rollback_error = None;
-            if let Some(loaded) = &loaded {
-                match prepare_rollback_input(&connection, self.db.path(), loaded) {
-                    Ok(Some(input)) => {
-                        let context = replacement::RollbackContext {
-                            job_id: &final_ending.id,
-                            target: &input.target,
-                            mode: input.mode,
-                            slides: &input.slides,
-                            sidecars: &input.sidecars,
-                            archive_entries: &input.archive_entries,
-                        };
-                        match replacement::rollback_replacement(&context, &input.backups) {
-                            Ok(()) => {
-                                restored_target = Some(input.target.clone());
-                                if let Err(error) = storage::clear_replacement_after_rollback(
-                                    &connection,
-                                    self.db.path(),
-                                    &final_ending.id,
-                                ) {
-                                    rollback_error = Some(error);
-                                }
-                            }
-                            Err(failure) if failure.leftovers.is_empty() => {
-                                rollback_error =
-                                    Some(EngineError::new(ErrorCode::IoError, failure.detail));
-                            }
-                            Err(failure) => backup_failure = Some(failure),
-                        }
-                    }
-                    Ok(None) => {
-                        restored_target = loaded.final_folder.clone();
-                    }
-                    Err(error) => rollback_error = Some(error),
-                }
-                let _ = staging::remove_staging_parent_if_empty(&loaded.settings.download_root);
-            }
-            let error = if let Some(failure) = backup_failure {
-                replacement_backup_remaining_error(&failure)
-            } else {
-                if let Some(error) = &rollback_error {
+            let rollback = match rollback_replacement_for_job(
+                &connection,
+                self.db.path(),
+                &final_ending.id,
+                true,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
                     eprintln!(
-                        "HentaiPaw Downloader: could not clear replacement state after rolling back Download Job {}: {error}",
+                        "HentaiPaw Downloader: could not roll back Download Job {} after its completion record failed: {error}",
                         final_ending.id
                     );
+                    RollbackOutcome::NotNeeded
                 }
-                replacement_failed_error(original_error, restored_target.as_deref())
             };
+            rollback_restored = matches!(&rollback, RollbackOutcome::Restored { .. });
+            let error =
+                ended_replacement_error(&final_ending.id, original_error, Ok(rollback), true);
             let _ = storage::replace_failed_job_error(
                 &connection,
                 self.db.path(),
@@ -1596,35 +1529,15 @@ impl Inner {
             current.output_folder = final_ending.output_folder.clone();
             current.output_archive = final_ending.output_archive.clone();
         }
+        for job_id in superseded_jobs {
+            state.jobs.retain(|job| job.id != job_id);
+            state.job_settings.remove(&job_id);
+            state.started_replacements.remove(&job_id);
+        }
+        if rollback_restored {
+            state.started_replacements.remove(&final_ending.id);
+        }
         if final_ending.status == JobStatus::Completed && final_ending.is_replacement {
-            let new_folder = final_ending.output_folder.as_deref().map(naming::path_key);
-            let new_archive = final_ending.output_archive.as_deref().map(naming::path_key);
-            let mut superseded = Vec::new();
-            state.jobs.retain(|job| {
-                if job.id == final_ending.id
-                    || job.article_id != final_ending.article_id
-                    || job.status != JobStatus::Completed
-                {
-                    return true;
-                }
-                let folder_matches = match (&new_folder, job.output_folder.as_deref()) {
-                    (Some(new), Some(old)) => naming::path_key(old) == *new,
-                    _ => false,
-                };
-                let archive_matches = match (&new_archive, job.output_archive.as_deref()) {
-                    (Some(new), Some(old)) => naming::path_key(old) == *new,
-                    _ => false,
-                };
-                let keep = !(folder_matches || archive_matches);
-                if !keep {
-                    superseded.push(job.id.clone());
-                }
-                keep
-            });
-            for job_id in superseded {
-                state.job_settings.remove(&job_id);
-                state.started_replacements.remove(&job_id);
-            }
             state.started_replacements.remove(&final_ending.id);
         }
         let started = Self::apply_claims_locked(&mut state, &claimed);
@@ -2185,18 +2098,16 @@ fn prepare_rollback_input(
         }
         storage::StoredRecord::Absent | storage::StoredRecord::Invalid(_) => (Vec::new(), 0),
     };
-    let sidecars = if loaded.settings.metadata_sidecars {
-        loaded
-            .job
-            .metadata
-            .as_ref()
-            .map(|metadata| {
+    let sidecars = loaded
+        .settings
+        .metadata_sidecars
+        .then(|| {
+            loaded.job.metadata.as_ref().map(|metadata| {
                 sidecar::metadata_sidecars(metadata, &loaded.job.source_url, slide_count)
             })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+        })
+        .flatten()
+        .unwrap_or_default();
     let archive_entries = if !slides.is_empty() && slides.iter().all(SlideRecord::is_verified) {
         archive_entries(&slides, &sidecars)
     } else {
@@ -2243,7 +2154,6 @@ fn replacement_backup_remaining_error(
 fn replacement_failed_error(original: EngineError, target: Option<&Path>) -> EngineError {
     let path = original
         .path
-        .clone()
         .or_else(|| target.map(|target| target.to_string_lossy().into_owned()));
     let error = EngineError::new(
         ErrorCode::ReplacementFailed,
@@ -2265,6 +2175,146 @@ fn replacement_restored_error() -> EngineError {
     )
 }
 
+/// 되돌리기를 시작해도 되는 작업 상태인지. `attempt_ending`은 이 작업의 시도가
+/// 막 실패·중지로 끝난 경우다. 시작 복구와 제어 명령에서는 진행 중 작업을
+/// 되돌리지 않는다.
+fn rollback_allowed(status: JobStatus, attempt_ending: bool) -> bool {
+    match status {
+        JobStatus::Failed | JobStatus::Cancelled | JobStatus::Paused => true,
+        JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading => attempt_ending,
+        JobStatus::Completed => false,
+    }
+}
+
+/// 작업 하나의 교체 되돌리기 결과.
+enum RollbackOutcome {
+    /// 백업 기록이 없거나 되돌려서는 안 되는 상태다.
+    NotNeeded,
+    /// 이전 결과물을 원래 자리로 되돌리고 기록을 비웠다.
+    Restored { target: PathBuf },
+    /// 되돌리지 못했다. 남은 백업이 있으면 `replacement_backup_remaining`,
+    /// 없으면 `replacement_failed`다.
+    Failed(EngineError),
+}
+
+/// 시도가 끝난 교체 작업의 되돌리기 결과로 사용자에게 보여 줄 최종 오류를 정한다.
+fn ended_replacement_error(
+    job_id: &str,
+    original: EngineError,
+    rollback: Result<RollbackOutcome, EngineError>,
+    was_publishing: bool,
+) -> EngineError {
+    match rollback {
+        Ok(RollbackOutcome::Restored { target }) => {
+            replacement_failed_error(original, Some(&target))
+        }
+        Ok(RollbackOutcome::Failed(error))
+            if error.code == ErrorCode::ReplacementBackupRemaining =>
+        {
+            error
+        }
+        Ok(RollbackOutcome::Failed(error)) => {
+            eprintln!(
+                "HentaiPaw Downloader: replacement rollback of Download Job {job_id} did not finish cleanly: {}",
+                error.message
+            );
+            replacement_failed_error(original, None)
+        }
+        Ok(RollbackOutcome::NotNeeded) if was_publishing => {
+            replacement_failed_error(original, None)
+        }
+        Ok(RollbackOutcome::NotNeeded) => original,
+        Err(error) => {
+            eprintln!(
+                "HentaiPaw Downloader: could not roll back the replacement Download Job {job_id}: {error}"
+            );
+            original
+        }
+    }
+}
+
+/// 작업 하나의 백업 기록을 읽고, 되돌릴 수 있는 상태면 이전 결과물을 되돌린 뒤
+/// 기록을 비우고, 실패했으면 사용자에게 보여 줄 오류를 정한다.
+///
+/// 백업 기록이 없는 작업은 교체를 시작하지 않은 작업이므로 결과물을 지우지
+/// 않는다. 호출자는 DB 연결 잠금을 쥐고 있어야 한다.
+fn rollback_replacement_for_job(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    attempt_ending: bool,
+) -> Result<RollbackOutcome, EngineError> {
+    let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
+        return Ok(RollbackOutcome::NotNeeded);
+    };
+    if loaded.backups.is_empty() || !rollback_allowed(loaded.job.status, attempt_ending) {
+        return Ok(RollbackOutcome::NotNeeded);
+    }
+    let Some(input) = prepare_rollback_input(conn, db_path, &loaded)? else {
+        eprintln!(
+            "HentaiPaw Downloader: Download Job {job_id} has replacement backups but no restorable target."
+        );
+        return Ok(RollbackOutcome::NotNeeded);
+    };
+    let context = replacement::RollbackContext {
+        job_id,
+        target: &input.target,
+        mode: input.mode,
+        slides: &input.slides,
+        sidecars: &input.sidecars,
+        archive_entries: &input.archive_entries,
+    };
+    let outcome = match replacement::rollback_replacement(&context, &input.backups) {
+        Ok(()) => {
+            storage::clear_replacement_after_rollback(conn, db_path, job_id)?;
+            RollbackOutcome::Restored {
+                target: input.target,
+            }
+        }
+        Err(failure) if failure.leftovers.is_empty() => RollbackOutcome::Failed(EngineError::new(
+            ErrorCode::ReplacementFailed,
+            format!(
+                "The replacement could not be restored cleanly: {}",
+                failure.detail
+            ),
+        )),
+        Err(failure) => RollbackOutcome::Failed(replacement_backup_remaining_error(&failure)),
+    };
+    let _ = staging::remove_staging_parent_if_empty(&loaded.settings.download_root);
+    Ok(outcome)
+}
+
+/// [`rollback_replacement_for_job`]을 blocking thread에서 실행하고, 되돌렸으면
+/// 공개 중 표시를 지운다. 되돌리기와 기록 비우기는 DB 연결 잠금 아래에서
+/// 한 번에 끝나 제어 명령이나 다른 종료 기록과 겹치지 않는다.
+async fn roll_back_replacement(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    attempt_ending: bool,
+) -> Result<RollbackOutcome, EngineError> {
+    let job_id_owned = job_id.to_string();
+    inner
+        .run_db_op(move |inner| {
+            let conn = inner.db.lock();
+            let outcome = rollback_replacement_for_job(
+                &conn,
+                inner.db.path(),
+                &job_id_owned,
+                attempt_ending,
+            )?;
+            if let RollbackOutcome::Restored { .. } = &outcome {
+                inner
+                    .state
+                    .lock()
+                    .expect("engine state mutex poisoned")
+                    .started_replacements
+                    .remove(&job_id_owned);
+            }
+            Ok(outcome)
+        })
+        .await
+}
+
 /// 교체의 시작 복구표.
 ///
 /// | DB/디스크 순간 | 다음 시작이 하는 일 |
@@ -2280,26 +2330,18 @@ fn replacement_restored_error() -> EngineError {
 /// 여기서는 건드리지 않는다. 이 함수는 완료된 작업의 백업 정리와, 실패·취소·
 /// 일시정지 상태에서 남은 백업의 되돌리기를 맡는다.
 fn recover_replacements_at_startup(conn: &Connection, db_path: &Path) -> Result<(), EngineError> {
-    let loaded = storage::load_jobs(conn, db_path)?;
-    for loaded_job in loaded {
+    for loaded_job in storage::load_jobs(conn, db_path)? {
         if loaded_job.backups.is_empty() {
             continue;
         }
-        let Some(target) = loaded_job.final_folder.as_deref() else {
-            eprintln!(
-                "HentaiPaw Downloader: replacement backup records for Download Job {} have no recorded target.",
-                loaded_job.job.id
-            );
-            continue;
-        };
         if loaded_job.job.status == JobStatus::Completed {
-            if !replacement::backups_match_target(target, &loaded_job.job.id, &loaded_job.backups) {
+            let Some(target) = loaded_job.final_folder.as_deref() else {
                 eprintln!(
-                    "HentaiPaw Downloader: refusing to delete replacement backups of Download Job {} that do not match its target.",
+                    "HentaiPaw Downloader: replacement backup records for Download Job {} have no recorded target.",
                     loaded_job.job.id
                 );
                 continue;
-            }
+            };
             match replacement::cleanup_completed_backups(
                 target,
                 &loaded_job.job.id,
@@ -2317,229 +2359,83 @@ fn recover_replacements_at_startup(conn: &Connection, db_path: &Path) -> Result<
             }
             continue;
         }
-        if !matches!(
-            loaded_job.job.status,
-            JobStatus::Failed | JobStatus::Cancelled | JobStatus::Paused
-        ) {
-            // queued/resolving/downloading은 worker가 staging과 기록을 이어서
-            // 공개 완료한다. 백업 기록이 있으면 그 시도는 공개 중으로 등록된다.
-            continue;
-        }
-        let Some(input) = prepare_rollback_input(conn, db_path, &loaded_job)? else {
-            eprintln!(
-                "HentaiPaw Downloader: Download Job {} has replacement backups but no restorable target.",
-                loaded_job.job.id
-            );
-            continue;
-        };
-        let context = replacement::RollbackContext {
-            job_id: &loaded_job.job.id,
-            target: &input.target,
-            mode: input.mode,
-            slides: &input.slides,
-            sidecars: &input.sidecars,
-            archive_entries: &input.archive_entries,
-        };
-        match replacement::rollback_replacement(&context, &input.backups) {
-            Ok(()) => {
-                storage::clear_replacement_after_rollback(conn, db_path, &loaded_job.job.id)?;
-                let was_backup_error = loaded_job
-                    .job
-                    .error
-                    .as_ref()
-                    .is_some_and(|error| error.code == ErrorCode::ReplacementBackupRemaining);
+        let job_id = &loaded_job.job.id;
+        // queued/resolving/downloading은 worker가 staging과 기록을 이어서 공개
+        // 완료하므로 rollback_replacement_for_job이 건드리지 않는다.
+        match rollback_replacement_for_job(conn, db_path, job_id, false)? {
+            RollbackOutcome::Restored { .. } => {
+                let was_backup_error = matches!(
+                    loaded_job.job.error.as_ref(),
+                    Some(error) if error.code == ErrorCode::ReplacementBackupRemaining
+                );
                 if loaded_job.job.status == JobStatus::Failed && was_backup_error {
-                    let restored = replacement_restored_error();
                     storage::replace_failed_job_error(
                         conn,
                         db_path,
-                        &loaded_job.job.id,
-                        &restored,
+                        job_id,
+                        &replacement_restored_error(),
                     )?;
                 }
             }
-            Err(failure) => {
-                if failure.leftovers.is_empty() {
-                    let error = EngineError::new(
-                        ErrorCode::ReplacementFailed,
-                        format!(
-                            "The replacement could not be restored cleanly: {}",
-                            failure.detail
-                        ),
-                    );
-                    eprintln!(
-                        "HentaiPaw Downloader: could not restore the previous files of Download Job {} on startup: {}",
-                        loaded_job.job.id, error.message
-                    );
-                    if loaded_job.job.status == JobStatus::Failed {
-                        let _ = storage::replace_failed_job_error(
-                            conn,
-                            db_path,
-                            &loaded_job.job.id,
-                            &error,
-                        );
-                    }
-                    continue;
-                }
-                let error = replacement_backup_remaining_error(&failure);
+            RollbackOutcome::Failed(error) => {
                 eprintln!(
                     "HentaiPaw Downloader: could not restore the previous files of Download Job {} on startup: {}",
-                    loaded_job.job.id, error.message
+                    job_id, error.message
                 );
                 if loaded_job.job.status == JobStatus::Failed {
-                    let _ = storage::replace_failed_job_error(
-                        conn,
-                        db_path,
-                        &loaded_job.job.id,
-                        &error,
-                    );
+                    let _ = storage::replace_failed_job_error(conn, db_path, job_id, &error);
                 }
             }
+            RollbackOutcome::NotNeeded => {}
         }
     }
     Ok(())
 }
 
-enum PendingRollbackOutcome {
-    NoPending,
-    Restored { target: PathBuf },
-    BackupRemaining(EngineError),
-    RollbackFailed(String),
-}
-
-async fn rollback_pending_replacement(
-    inner: &Arc<Inner>,
-    job_id: &str,
-) -> Result<PendingRollbackOutcome, EngineError> {
+async fn cleanup_completed_replacement_backups(inner: &Arc<Inner>, job_id: &str) {
     let job_id_owned = job_id.to_string();
-    let input = inner
+    let result = inner
         .run_db_op(move |inner| {
             let conn = inner.db.lock();
             let Some(loaded) =
                 storage::load_job_for_recovery(&conn, inner.db.path(), &job_id_owned)?
             else {
-                return Ok(None);
+                return Ok(());
             };
-            if loaded.backups.is_empty() {
-                return Ok(None);
-            }
-            prepare_rollback_input(&conn, inner.db.path(), &loaded)
-        })
-        .await?;
-    let Some(input) = input else {
-        return Ok(PendingRollbackOutcome::NoPending);
-    };
-    let target = input.target.clone();
-    let job_id_for_rollback = job_id.to_string();
-    let outcome = inner
-        .run_file_op(move || {
-            let context = replacement::RollbackContext {
-                job_id: &job_id_for_rollback,
-                target: &input.target,
-                mode: input.mode,
-                slides: &input.slides,
-                sidecars: &input.sidecars,
-                archive_entries: &input.archive_entries,
+            let Some(target) = loaded
+                .final_folder
+                .as_deref()
+                .filter(|_| !loaded.backups.is_empty())
+            else {
+                return Ok(());
             };
-            Ok(replacement::rollback_replacement(&context, &input.backups))
-        })
-        .await?;
-    match outcome {
-        Ok(()) => {
-            let job_id_owned = job_id.to_string();
-            inner
-                .run_db_op(move |inner| {
-                    let conn = inner.db.lock();
-                    storage::clear_replacement_after_rollback(&conn, inner.db.path(), &job_id_owned)
-                })
-                .await?;
-            inner
-                .state
-                .lock()
-                .expect("engine state mutex poisoned")
-                .started_replacements
-                .remove(job_id);
-            Ok(PendingRollbackOutcome::Restored { target })
-        }
-        Err(failure) if failure.leftovers.is_empty() => {
-            Ok(PendingRollbackOutcome::RollbackFailed(failure.detail))
-        }
-        Err(failure) => Ok(PendingRollbackOutcome::BackupRemaining(
-            replacement_backup_remaining_error(&failure),
-        )),
-    }
-}
-
-async fn cleanup_completed_replacement_backups(inner: &Arc<Inner>, job_id: &str) {
-    let job_id_owned = job_id.to_string();
-    let loaded = match inner
-        .run_db_op(move |inner| {
-            let conn = inner.db.lock();
-            storage::load_job_for_recovery(&conn, inner.db.path(), &job_id_owned)
-        })
-        .await
-    {
-        Ok(Some(loaded)) if !loaded.backups.is_empty() => loaded,
-        Ok(_) => return,
-        Err(error) => {
-            eprintln!(
-                "HentaiPaw Downloader: could not read replacement backups of Download Job {job_id}: {error}"
-            );
-            return;
-        }
-    };
-    let Some(target) = loaded.final_folder.clone() else {
-        return;
-    };
-    let job_id_owned = job_id.to_string();
-    if !replacement::backups_match_target(&target, &job_id_owned, &loaded.backups) {
-        eprintln!(
-            "HentaiPaw Downloader: refusing to remove replacement backups of Download Job {job_id} that do not match its target."
-        );
-        return;
-    }
-    let backups = loaded.backups.clone();
-    let job_id_for_cleanup = job_id.to_string();
-    let outcome = inner
-        .run_file_op(move || {
-            Ok(replacement::cleanup_completed_backups(
-                &target,
-                &job_id_for_cleanup,
-                &backups,
-            ))
-        })
-        .await;
-    match outcome {
-        Ok(Ok(())) => {
-            let job_id_owned = job_id.to_string();
-            match inner
-                .run_db_op(move |inner| {
-                    let conn = inner.db.lock();
-                    storage::clear_replacement_backups(&conn, inner.db.path(), &job_id_owned)
-                })
-                .await
-            {
+            match replacement::cleanup_completed_backups(
+                target,
+                &job_id_owned,
+                &loaded.backups,
+            ) {
                 Ok(()) => {
-                    inner
-                        .state
-                        .lock()
-                        .expect("engine state mutex poisoned")
-                        .started_replacements
-                        .remove(job_id);
+                    storage::clear_replacement_backups(&conn, inner.db.path(), &job_id_owned)?;
                 }
-                Err(error) => eprintln!(
-                    "HentaiPaw Downloader: could not clear replacement backup records of Download Job {job_id}: {error}"
+                Err(failure) => eprintln!(
+                    "HentaiPaw Downloader: could not remove replacement backups of Download Job {job_id_owned} (will retry next start): {}",
+                    failure.detail
                 ),
             }
-        }
-        Ok(Err(failure)) => eprintln!(
-            "HentaiPaw Downloader: could not remove replacement backups of Download Job {job_id} (will retry next start): {}",
-            failure.detail
-        ),
-        Err(error) => eprintln!(
-            "HentaiPaw Downloader: replacement backup cleanup of Download Job {job_id} did not finish: {error}"
-        ),
+            Ok(())
+        })
+        .await;
+    if let Err(error) = result {
+        eprintln!(
+            "HentaiPaw Downloader: could not clean replacement backups of Download Job {job_id}: {error}"
+        );
     }
+    inner
+        .state
+        .lock()
+        .expect("engine state mutex poisoned")
+        .started_replacements
+        .remove(job_id);
 }
 
 /// 취소·처음부터 다시 받기로 버리기로 한 staging 파일만 정리한다.
@@ -2685,37 +2581,28 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
             }
         }
         Err(JobError::Stopped) => {
-            if let Err(error) = rollback_pending_replacement(&inner, &job_id).await {
-                eprintln!(
-                    "HentaiPaw Downloader: could not roll back a stopped replacement Download Job {job_id}: {error}"
-                );
+            if inner.job(&job_id).is_some_and(|job| job.is_replacement) {
+                match roll_back_replacement(&inner, &job_id, true).await {
+                    Ok(RollbackOutcome::Failed(error)) => eprintln!(
+                        "HentaiPaw Downloader: could not roll back a stopped replacement Download Job {job_id}: {}",
+                        error.message
+                    ),
+                    Err(error) => eprintln!(
+                        "HentaiPaw Downloader: could not roll back a stopped replacement Download Job {job_id}: {error}"
+                    ),
+                    _ => {}
+                }
             }
             inner.finish_job(attempt, None).await;
         }
         Err(JobError::Failed(error)) => {
             let job_is_replacement = inner.job(&job_id).is_some_and(|job| job.is_replacement);
             let publishing = attempt.is_publishing();
-            let error = match rollback_pending_replacement(&inner, &job_id).await {
-                Ok(PendingRollbackOutcome::Restored { target }) => {
-                    replacement_failed_error(error, Some(&target))
-                }
-                Ok(PendingRollbackOutcome::BackupRemaining(error)) => error,
-                Ok(PendingRollbackOutcome::RollbackFailed(detail)) => {
-                    eprintln!(
-                        "HentaiPaw Downloader: replacement rollback of Download Job {job_id} did not finish cleanly: {detail}"
-                    );
-                    replacement_failed_error(error, None)
-                }
-                Ok(PendingRollbackOutcome::NoPending) if job_is_replacement && publishing => {
-                    replacement_failed_error(error, None)
-                }
-                Ok(PendingRollbackOutcome::NoPending) => error,
-                Err(rollback_error) => {
-                    eprintln!(
-                        "HentaiPaw Downloader: could not roll back the replacement Download Job {job_id}: {rollback_error}"
-                    );
-                    error
-                }
+            let error = if job_is_replacement {
+                let rollback = roll_back_replacement(&inner, &job_id, true).await;
+                ended_replacement_error(&job_id, error, rollback, publishing)
+            } else {
+                error
             };
             inner
                 .finish_job(attempt, Some(JobEnding::Failed(error)))
@@ -2789,7 +2676,7 @@ async fn execute_job(
             })
             .await?
     };
-    let mut stored_backups = {
+    let mut stored_backups = if is_replacement {
         let job_id = job_id.to_string();
         inner
             .run_db_op(move |inner| {
@@ -2801,6 +2688,8 @@ async fn execute_job(
                 )
             })
             .await?
+    } else {
+        ReplacementBackups::default()
     };
     let prepared = match record {
         storage::StoredRecord::Absent => {

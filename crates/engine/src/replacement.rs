@@ -77,23 +77,107 @@ fn inspect(path: &Path, label: &str) -> Result<Option<fs::Metadata>, EngineError
     }
 }
 
+fn inspect_or_error(
+    path: &Path,
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Option<Option<fs::Metadata>> {
+    match inspect(path, label) {
+        Ok(metadata) => Some(metadata),
+        Err(error) => {
+            errors.push(error.message);
+            None
+        }
+    }
+}
+
 fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+/// 교체와 되돌리기가 다루는 결과물의 종류. 폴더와 `.cbz`의 차이만 여기서 정하고
+/// 계획·백업·되돌리기·정리 흐름은 한 벌로 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputPart {
+    Folder,
+    Archive,
+}
+
+const ALL_PARTS: [OutputPart; 2] = [OutputPart::Folder, OutputPart::Archive];
+
+impl OutputPart {
+    fn for_mode(mode: OutputMode) -> impl Iterator<Item = Self> {
+        ALL_PARTS.into_iter().filter(move |part| match part {
+            Self::Folder => mode.writes_folder(),
+            Self::Archive => mode.writes_archive(),
+        })
+    }
+
+    fn pick<T>(self, folder: T, archive: T) -> T {
+        match self {
+            Self::Folder => folder,
+            Self::Archive => archive,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        self.pick("folder", "archive")
+    }
+
+    fn output_path(self, target: &Path) -> PathBuf {
+        self.pick(target.to_path_buf(), naming::archive_path(target))
+    }
+
+    fn backup_path(self, target: &Path, job_id: &str) -> PathBuf {
+        self.pick(
+            naming::backup_folder_path(target, job_id),
+            naming::backup_archive_path(target, job_id),
+        )
+    }
+
+    fn recorded_path(self, record: &CompletedHistoryRecord) -> Option<&Path> {
+        self.pick(
+            record.output_folder.as_deref(),
+            record.output_archive.as_deref(),
+        )
+    }
+
+    fn backup_for(self, backups: &ReplacementBackups) -> Option<&Path> {
+        self.pick(backups.folder.as_deref(), backups.archive.as_deref())
+    }
+
+    fn set_backup(self, backups: &mut ReplacementBackups, backup: PathBuf) {
+        if let Self::Folder = self {
+            backups.folder = Some(backup);
+        } else {
+            backups.archive = Some(backup);
+        }
+    }
+
+    fn accepts_type(self, metadata: &fs::Metadata) -> bool {
+        !is_link(metadata) && self.pick(metadata.is_dir(), metadata.is_file())
+    }
+
+    fn backup_type_error(self, backup: &Path) -> EngineError {
+        let message = format!(
+            "The recorded replacement backup {} is not the expected non-link {}.",
+            backup.display(),
+            self.label()
+        );
+        io_error_at(message, backup)
+    }
+}
 /// 기록된 백업 경로가 이 작업과 최종 이름에 대한 이 앱의 백업 이름인지 확인한다.
 pub(crate) fn backups_match_target(
     target: &Path,
     job_id: &str,
     backups: &ReplacementBackups,
 ) -> bool {
-    let folder_matches = backups.folder.as_deref().is_none_or(|backup| {
-        naming::path_key(backup) == naming::path_key(&naming::backup_folder_path(target, job_id))
-    });
-    let archive_matches = backups.archive.as_deref().is_none_or(|backup| {
-        naming::path_key(backup) == naming::path_key(&naming::backup_archive_path(target, job_id))
-    });
-    folder_matches && archive_matches
+    ALL_PARTS.into_iter().all(|part| {
+        part.backup_for(backups).is_none_or(|backup| {
+            naming::path_key(backup) == naming::path_key(&part.backup_path(target, job_id))
+        })
+    })
 }
 
 /// 새 작업의 설정으로 정한 기본 이름이 이 Article의 이전 결과물과 겹칠 때만
@@ -119,43 +203,29 @@ pub(crate) fn plan_replacement(
     else {
         return Ok(None);
     };
-    let recorded_folder = old_record.output_folder.as_deref();
-    let recorded_archive_base = old_record.output_archive.as_deref().and_then(archive_base);
     let mut target = None;
-    if mode.writes_folder() {
-        if let Some(folder) = recorded_folder {
-            if naming::recorded_final_folder_is_owned(download_root, template, metadata, folder)? {
-                target = Some(folder.to_path_buf());
-            }
-        }
-    }
-    if target.is_none() && mode.writes_archive() {
-        if let Some(base) = recorded_archive_base.as_deref() {
-            if naming::recorded_final_folder_is_owned(download_root, template, metadata, base)? {
-                target = Some(base.to_path_buf());
-            }
+    for part in OutputPart::for_mode(mode) {
+        let Some(recorded) = part.recorded_path(old_record) else {
+            continue;
+        };
+        let base = match part {
+            OutputPart::Folder => recorded.to_path_buf(),
+            OutputPart::Archive => match archive_base(recorded) {
+                Some(base) => base,
+                None => continue,
+            },
+        };
+        if naming::recorded_final_folder_is_owned(download_root, template, metadata, &base)? {
+            target = Some(base);
+            break;
         }
     }
     let Some(target) = target else {
         return Ok(None);
     };
-    let folder_target = mode.writes_folder().then(|| target.clone());
-    let archive_target = mode.writes_archive().then(|| naming::archive_path(&target));
-
-    let old_folder_matches = folder_target.as_ref().is_some_and(|target| {
-        recorded_folder.is_some_and(|old| naming::path_key(old) == naming::path_key(target))
-    });
-    let old_archive_matches = archive_target.as_ref().is_some_and(|target| {
-        old_record
-            .output_archive
-            .as_ref()
-            .is_some_and(|old| naming::path_key(old) == naming::path_key(target))
-    });
-    if !old_folder_matches && !old_archive_matches {
-        return Ok(None);
-    }
-
-    let targets = [folder_target.as_deref(), archive_target.as_deref()];
+    let targets = OutputPart::for_mode(mode)
+        .map(|part| part.output_path(&target))
+        .collect::<Vec<_>>();
     let conflicts_with_other_history = history.iter().any(|other| {
         if other.article_id == metadata.article_id {
             return false;
@@ -168,8 +238,7 @@ pub(crate) fn plan_replacement(
         .flatten()
         .any(|other_path| {
             targets
-                .into_iter()
-                .flatten()
+                .iter()
                 .any(|target| naming::path_key(other_path) == naming::path_key(target))
         })
     });
@@ -179,35 +248,28 @@ pub(crate) fn plan_replacement(
 
     let mut backups = ReplacementBackups::default();
     let backup_budget_fits = naming::replacement_backup_paths_fit(&target, job_id);
-    if let Some(folder) = &folder_target {
-        if inspect(folder, "old output folder")?.is_some() {
-            if !old_folder_matches || !old_folder_replaceable(folder, old_record.slide_count)? {
-                return Ok(None);
-            }
-            if !backup_budget_fits {
-                return Ok(None);
-            }
-            let backup = naming::backup_folder_path(folder, job_id);
-            if inspect(&backup, "replacement folder backup")?.is_some() {
-                return Ok(None);
-            }
-            backups.folder = Some(backup);
+    for part in OutputPart::for_mode(mode) {
+        let output = part.output_path(&target);
+        let Some(metadata) = inspect(&output, &format!("old output {}", part.label()))? else {
+            continue;
+        };
+        let recorded_matches = part
+            .recorded_path(old_record)
+            .is_some_and(|old| naming::path_key(old) == naming::path_key(&output));
+        let replaceable = recorded_matches
+            && part.accepts_type(&metadata)
+            && match part {
+                OutputPart::Folder => old_folder_replaceable(&output, old_record.slide_count)?,
+                OutputPart::Archive => true,
+            };
+        if !replaceable || !backup_budget_fits {
+            return Ok(None);
         }
-    }
-    if let Some(archive) = &archive_target {
-        if let Some(metadata) = inspect(archive, "old output archive")? {
-            if !old_archive_matches || is_link(&metadata) || !metadata.is_file() {
-                return Ok(None);
-            }
-            if !backup_budget_fits {
-                return Ok(None);
-            }
-            let backup = naming::backup_archive_path(&target, job_id);
-            if inspect(&backup, "replacement archive backup")?.is_some() {
-                return Ok(None);
-            }
-            backups.archive = Some(backup);
+        let backup = part.backup_path(&target, job_id);
+        if inspect(&backup, &format!("replacement {} backup", part.label()))?.is_some() {
+            return Ok(None);
         }
+        part.set_backup(&mut backups, backup);
     }
     Ok(Some(ReplacementPlan { target, backups }))
 }
@@ -219,15 +281,8 @@ fn archive_base(archive: &Path) -> Option<PathBuf> {
 }
 
 /// 이전 결과물 폴더가 이 앱이 만든 **Slide**와 **Metadata Sidecar**만
-/// 기록된 수만큼 갖고 있는지 본다. 파일 내용은 비교하지 않는다.
+/// 기록된 수만큼 갖고 있는지 본다. 호출자가 연결이 아닌 폴더임을 확인했다.
 fn old_folder_replaceable(folder: &Path, slide_count: u32) -> Result<bool, EngineError> {
-    let metadata = inspect(folder, "old output folder")?;
-    let Some(metadata) = metadata else {
-        return Ok(false);
-    };
-    if is_link(&metadata) || !metadata.is_dir() {
-        return Ok(false);
-    }
     let width = slide_count.to_string().len().max(3);
     let mut seen = HashSet::new();
     let mut slide_files = 0u32;
@@ -317,18 +372,20 @@ pub(crate) fn take_old_outputs(
             target,
         ));
     }
-    if let Some(backup) = &backups.folder {
-        ensure_backed_up(target, backup, true)?;
-    }
-    if let Some(backup) = &backups.archive {
-        ensure_backed_up(&naming::archive_path(target), backup, false)?;
+    for part in ALL_PARTS {
+        let Some(backup) = part.backup_for(backups) else {
+            continue;
+        };
+        ensure_backed_up(part, &part.output_path(target), backup)?;
     }
     Ok(())
 }
 
-fn ensure_backed_up(source: &Path, backup: &Path, is_folder: bool) -> Result<(), EngineError> {
+fn ensure_backed_up(part: OutputPart, source: &Path, backup: &Path) -> Result<(), EngineError> {
     if let Some(metadata) = inspect(backup, "replacement backup")? {
-        validate_backup_type(backup, &metadata, is_folder)?;
+        if !part.accepts_type(&metadata) {
+            return Err(part.backup_type_error(backup));
+        }
         return Ok(());
     }
     let Some(source_metadata) = inspect(source, "old output")? else {
@@ -343,7 +400,7 @@ fn ensure_backed_up(source: &Path, backup: &Path, is_folder: bool) -> Result<(),
             source,
         ));
     }
-    if (is_folder && !source_metadata.is_dir()) || (!is_folder && !source_metadata.is_file()) {
+    if !part.accepts_type(&source_metadata) {
         return Err(io_error_at(
             format!(
                 "The old output {} does not have the expected file type for replacement.",
@@ -365,29 +422,6 @@ fn ensure_backed_up(source: &Path, backup: &Path, is_folder: bool) -> Result<(),
     }
 }
 
-fn validate_backup_type(
-    backup: &Path,
-    metadata: &fs::Metadata,
-    is_folder: bool,
-) -> Result<(), EngineError> {
-    if is_link(metadata) || (is_folder && !metadata.is_dir()) || (!is_folder && !metadata.is_file())
-    {
-        return Err(io_error_at(
-            format!(
-                "The recorded replacement backup {} is not the expected non-link {}.",
-                backup.display(),
-                if is_folder { "folder" } else { "file" }
-            ),
-            backup,
-        ));
-    }
-    Ok(())
-}
-
-fn path_exists(path: &Path, label: &str) -> Result<bool, EngineError> {
-    Ok(inspect(path, label)?.is_some())
-}
-
 fn expected_folder_entries<'a>(
     slides: &'a [SlideRecord],
     sidecars: &'a [(String, Vec<u8>)],
@@ -407,13 +441,11 @@ fn expected_folder_entries<'a>(
 /// 대상 폴더가 이 작업이 방금 만든 새 결과물과 정확히 같은지 본다.
 fn new_folder_matches(
     folder: &Path,
+    metadata: &fs::Metadata,
     slides: &[SlideRecord],
     sidecars: &[(String, Vec<u8>)],
 ) -> Result<bool, EngineError> {
-    let Some(metadata) = inspect(folder, "new output folder")? else {
-        return Ok(false);
-    };
-    if is_link(&metadata) || !metadata.is_dir() {
+    if is_link(metadata) || !metadata.is_dir() {
         return Ok(false);
     }
     if !staging::final_folder_matches(folder, slides)? {
@@ -516,23 +548,16 @@ pub(crate) fn rollback_replacement(
     context: &RollbackContext<'_>,
     backups: &ReplacementBackups,
 ) -> Result<(), BackupOperationFailure> {
+    if backups.is_empty() {
+        return Ok(());
+    }
     let mut errors = Vec::new();
     if !backups_match_target(context.target, context.job_id, backups) {
-        errors.push(format!(
-            "The recorded replacement backups for {} are not owned backup names.",
-            context.target.display()
-        ));
-        return Err(BackupOperationFailure::new(
-            errors,
-            existing_backups(backups),
-        ));
+        return Err(not_owned_backup_failure(context.target, backups));
     }
 
-    if context.mode.writes_folder() {
-        rollback_folder(context, backups.folder.as_deref(), &mut errors);
-    }
-    if context.mode.writes_archive() {
-        rollback_archive(context, backups.archive.as_deref(), &mut errors);
+    for part in OutputPart::for_mode(context.mode) {
+        rollback_part(context, part, part.backup_for(backups), &mut errors);
     }
 
     let leftovers = existing_backups(backups);
@@ -543,22 +568,56 @@ pub(crate) fn rollback_replacement(
     }
 }
 
-fn rollback_folder(context: &RollbackContext<'_>, backup: Option<&Path>, errors: &mut Vec<String>) {
-    let target = context.target;
-    let target_exists = match path_exists(target, "new output folder") {
-        Ok(exists) => exists,
-        Err(error) => {
-            errors.push(error.message);
-            return;
+impl RollbackContext<'_> {
+    fn new_output_matches(
+        &self,
+        part: OutputPart,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<bool, EngineError> {
+        match part {
+            OutputPart::Folder => new_folder_matches(path, metadata, self.slides, self.sidecars),
+            OutputPart::Archive => {
+                Ok(archive::matches(path, self.archive_entries, &|| false)?
+                    == ArchiveMatch::Matches)
+            }
         }
+    }
+
+    fn remove_new_output(&self, part: OutputPart, path: &Path) -> Result<(), EngineError> {
+        match part {
+            OutputPart::Folder => remove_new_folder(path, self.slides, self.sidecars),
+            OutputPart::Archive => fs::remove_file(path).map_err(|error| {
+                io_error_at(
+                    format!(
+                        "Could not remove the new output archive {}: {error}",
+                        path.display()
+                    ),
+                    path,
+                )
+            }),
+        }
+    }
+}
+
+fn rollback_part(
+    context: &RollbackContext<'_>,
+    part: OutputPart,
+    backup: Option<&Path>,
+    errors: &mut Vec<String>,
+) {
+    let target = part.output_path(context.target);
+    let Some(target_metadata) =
+        inspect_or_error(&target, &format!("new output {}", part.label()), errors)
+    else {
+        return;
     };
     let Some(backup) = backup else {
-        // 원래 이 자리에 이전 폴더가 없었다. 방금 놓은 새 폴더만 지운다.
-        if target_exists {
-            match new_folder_matches(target, context.slides, context.sidecars) {
+        // 원래 이 자리에 이전 결과물이 없었다. 방금 놓은 새 결과물만 지운다.
+        if let Some(metadata) = &target_metadata {
+            match context.new_output_matches(part, &target, metadata) {
                 Ok(true) => {
-                    if let Err(error) = remove_new_folder(target, context.slides, context.sidecars)
-                    {
+                    if let Err(error) = context.remove_new_output(part, &target) {
                         errors.push(error.message);
                     }
                 }
@@ -568,38 +627,31 @@ fn rollback_folder(context: &RollbackContext<'_>, backup: Option<&Path>, errors:
         }
         return;
     };
-    let backup_exists = match path_exists(backup, "replacement folder backup") {
-        Ok(exists) => exists,
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
+    let Some(Some(backup_metadata)) = inspect_or_error(
+        backup,
+        &format!("replacement {} backup", part.label()),
+        errors,
+    ) else {
+        return;
     };
-    if !backup_exists {
-        // 이전 폴더가 아직 제자리에 있거나 이미 복원됐다.
+    if !part.accepts_type(&backup_metadata) {
+        errors.push(part.backup_type_error(backup).message);
         return;
     }
-    if let Err(error) =
-        inspect(backup, "replacement folder backup").and_then(|metadata| match metadata {
-            Some(metadata) => validate_backup_type(backup, &metadata, true),
-            None => Ok(()),
-        })
-    {
-        errors.push(error.message);
-        return;
-    }
-    if target_exists {
-        match new_folder_matches(target, context.slides, context.sidecars) {
+    if let Some(metadata) = &target_metadata {
+        match context.new_output_matches(part, &target, metadata) {
             Ok(true) => {
-                if let Err(error) = remove_new_folder(target, context.slides, context.sidecars) {
+                if let Err(error) = context.remove_new_output(part, &target) {
                     errors.push(error.message);
                     return;
                 }
             }
             Ok(false) => {
                 errors.push(format!(
-                    "The new output folder {} no longer matches this Download Job; the old folder stays at {}.",
+                    "The new output {} {} no longer matches this Download Job; the old {} stays at {}.",
+                    part.label(),
                     target.display(),
+                    part.label(),
                     backup.display()
                 ));
                 return;
@@ -610,148 +662,48 @@ fn rollback_folder(context: &RollbackContext<'_>, backup: Option<&Path>, errors:
             }
         }
     }
-    match path_exists(target, "restored output folder") {
-        Ok(false) => {}
-        Ok(true) => {
-            errors.push(format!(
-                "Could not restore the old folder to {} because the path is occupied.",
-                target.display()
-            ));
-            return;
-        }
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
-    }
-    match staging::move_no_replace(backup, target) {
-        Ok(staging::MoveNoReplace::Moved) => {}
-        Ok(staging::MoveNoReplace::TargetExists) => errors.push(format!(
-            "Could not restore the old folder to {} because the path appeared.",
+    let Some(restored) = inspect_or_error(
+        &target,
+        &format!("restored output {}", part.label()),
+        errors,
+    ) else {
+        return;
+    };
+    if restored.is_some() {
+        errors.push(format!(
+            "Could not restore the old {} to {} because the path is occupied.",
+            part.label(),
             target.display()
-        )),
-        Err(error) => errors.push(error.message),
-    }
-}
-
-fn rollback_archive(
-    context: &RollbackContext<'_>,
-    backup: Option<&Path>,
-    errors: &mut Vec<String>,
-) {
-    let target = naming::archive_path(context.target);
-    let target_exists = match path_exists(&target, "new output archive") {
-        Ok(exists) => exists,
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
-    };
-    let Some(backup) = backup else {
-        if target_exists {
-            match archive::matches(&target, context.archive_entries, &|| false) {
-                Ok(ArchiveMatch::Matches) => {
-                    if let Err(error) = fs::remove_file(&target) {
-                        errors.push(
-                            io_error_at(
-                                format!(
-                                    "Could not remove the new output archive {}: {error}",
-                                    target.display()
-                                ),
-                                &target,
-                            )
-                            .message,
-                        );
-                    }
-                }
-                Ok(ArchiveMatch::Differs | ArchiveMatch::Cancelled) => {}
-                Err(error) => errors.push(error.message),
-            }
-        }
+        ));
         return;
-    };
-    let backup_exists = match path_exists(backup, "replacement archive backup") {
-        Ok(exists) => exists,
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
-    };
-    if !backup_exists {
-        // 이전 `.cbz`가 아직 제자리에 있거나 이미 복원됐다.
-        return;
-    }
-    if let Err(error) =
-        inspect(backup, "replacement archive backup").and_then(|metadata| match metadata {
-            Some(metadata) => validate_backup_type(backup, &metadata, false),
-            None => Ok(()),
-        })
-    {
-        errors.push(error.message);
-        return;
-    }
-    if target_exists {
-        match archive::matches(&target, context.archive_entries, &|| false) {
-            Ok(ArchiveMatch::Matches) => {
-                if let Err(error) = fs::remove_file(&target) {
-                    errors.push(
-                        io_error_at(
-                            format!(
-                                "Could not remove the new output archive {}: {error}",
-                                target.display()
-                            ),
-                            &target,
-                        )
-                        .message,
-                    );
-                    return;
-                }
-            }
-            Ok(ArchiveMatch::Differs | ArchiveMatch::Cancelled) => {
-                errors.push(format!(
-                    "The new output archive {} no longer matches this Download Job; the old archive stays at {}.",
-                    target.display(),
-                    backup.display()
-                ));
-                return;
-            }
-            Err(error) => {
-                errors.push(error.message);
-                return;
-            }
-        }
-    }
-    match path_exists(&target, "restored output archive") {
-        Ok(false) => {}
-        Ok(true) => {
-            errors.push(format!(
-                "Could not restore the old archive to {} because the path is occupied.",
-                target.display()
-            ));
-            return;
-        }
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
     }
     match staging::move_no_replace(backup, &target) {
         Ok(staging::MoveNoReplace::Moved) => {}
         Ok(staging::MoveNoReplace::TargetExists) => errors.push(format!(
-            "Could not restore the old archive to {} because the path appeared.",
+            "Could not restore the old {} to {} because the path appeared.",
+            part.label(),
             target.display()
         )),
         Err(error) => errors.push(error.message),
     }
 }
-
 fn existing_backups(backups: &ReplacementBackups) -> Vec<PathBuf> {
-    [backups.folder.as_deref(), backups.archive.as_deref()]
+    ALL_PARTS
         .into_iter()
-        .flatten()
+        .filter_map(|part| part.backup_for(backups))
         .filter(|path| fs::symlink_metadata(path).is_ok())
         .map(Path::to_path_buf)
         .collect()
+}
+
+fn not_owned_backup_failure(target: &Path, backups: &ReplacementBackups) -> BackupOperationFailure {
+    BackupOperationFailure::new(
+        vec![format!(
+            "The recorded replacement backups for {} are not owned backup names.",
+            target.display()
+        )],
+        existing_backups(backups),
+    )
 }
 
 /// 완료 기록이 커밋된 뒤 기록된 백업만 지운다. 지우지 못한 백업은 다음
@@ -762,20 +714,13 @@ pub(crate) fn cleanup_completed_backups(
     backups: &ReplacementBackups,
 ) -> Result<(), BackupOperationFailure> {
     if !backups_match_target(target, job_id, backups) {
-        return Err(BackupOperationFailure::new(
-            vec![format!(
-                "The recorded replacement backups for {} are not owned backup names.",
-                target.display()
-            )],
-            Vec::new(),
-        ));
+        return Err(not_owned_backup_failure(target, backups));
     }
     let mut errors = Vec::new();
-    if let Some(backup) = &backups.folder {
-        cleanup_folder_backup(backup, &mut errors);
-    }
-    if let Some(backup) = &backups.archive {
-        cleanup_archive_backup(backup, &mut errors);
+    for part in ALL_PARTS {
+        if let Some(backup) = part.backup_for(backups) {
+            cleanup_backup(part, backup, &mut errors);
+        }
     }
     let leftovers = existing_backups(backups);
     if errors.is_empty() && leftovers.is_empty() {
@@ -785,51 +730,31 @@ pub(crate) fn cleanup_completed_backups(
     }
 }
 
-fn cleanup_folder_backup(backup: &Path, errors: &mut Vec<String>) {
-    match inspect(backup, "replacement folder backup") {
-        Ok(None) => return,
-        Ok(Some(metadata)) => {
-            if is_link(&metadata) || !metadata.is_dir() {
-                errors.push(format!(
-                    "The recorded replacement folder backup {} is not a non-link folder; refusing to delete it.",
-                    backup.display()
-                ));
-                return;
-            }
-        }
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
-    }
-    if let Err(error) = fs::remove_dir_all(backup) {
+fn cleanup_backup(part: OutputPart, backup: &Path, errors: &mut Vec<String>) {
+    let Some(Some(metadata)) = inspect_or_error(
+        backup,
+        &format!("replacement {} backup", part.label()),
+        errors,
+    ) else {
+        return;
+    };
+    if !part.accepts_type(&metadata) {
         errors.push(format!(
-            "Could not remove the replacement folder backup {}: {error}",
-            backup.display()
+            "The recorded replacement {} backup {} is not a non-link {}; refusing to delete it.",
+            part.label(),
+            backup.display(),
+            part.label()
         ));
+        return;
     }
-}
-
-fn cleanup_archive_backup(backup: &Path, errors: &mut Vec<String>) {
-    match inspect(backup, "replacement archive backup") {
-        Ok(None) => return,
-        Ok(Some(metadata)) => {
-            if is_link(&metadata) || !metadata.is_file() {
-                errors.push(format!(
-                    "The recorded replacement archive backup {} is not a non-link file; refusing to delete it.",
-                    backup.display()
-                ));
-                return;
-            }
-        }
-        Err(error) => {
-            errors.push(error.message);
-            return;
-        }
-    }
-    if let Err(error) = fs::remove_file(backup) {
+    let result = match part {
+        OutputPart::Folder => fs::remove_dir_all(backup),
+        OutputPart::Archive => fs::remove_file(backup),
+    };
+    if let Err(error) = result {
         errors.push(format!(
-            "Could not remove the replacement archive backup {}: {error}",
+            "Could not remove the replacement {} backup {}: {error}",
+            part.label(),
             backup.display()
         ));
     }
