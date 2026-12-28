@@ -1185,12 +1185,13 @@ async fn a_slide_corrupted_during_both_publication_rolls_back_and_redownloads_on
     .await;
     assert!(!base.exists());
     // 폴더 이동이 재시도되는 동안 staging Slide 1을 같은 이름의 다른 크기로
-    // 바꾼다. 다음 크기 재확인이 불일치를 찾아야 한다.
+    // 바꾼다. 작업이 실패로 끝날 때까지 핸들을 쥐어 이동을 막으므로 다음 크기
+    // 재확인이 반드시 불일치를 찾는다.
     handle.set_len(1).expect("truncate the staged Slide 1");
-    drop(handle);
 
     let failed = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(failed.status, JobStatus::Failed);
+    drop(handle);
     let error = failed.error.expect("explicit io_error");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
     assert_eq!(error.slide_index, Some(1), "{error:?}");
