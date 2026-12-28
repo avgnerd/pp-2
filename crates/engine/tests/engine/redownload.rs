@@ -1653,3 +1653,36 @@ PRAGMA user_version = 6;
         assert_eq!(row.expect("new column row"), (0, None, None));
     }
 }
+
+#[tokio::test]
+async fn startup_recovery_only_deletes_backup_paths_recorded_for_the_job() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+    let root = harness.default_download_root.clone();
+    let article_id = 9_602_701u64;
+    complete_article(&harness, article_id, &[VALID_WEBP]).await;
+    wait_for_condition("initial completion staging cleanup", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    let lookalike_folder = backup_folder(&root, article_id);
+    let lookalike_archive = backup_archive(&root, article_id);
+    std::fs::create_dir_all(&lookalike_folder).expect("create unrecorded backup-like folder");
+    std::fs::write(lookalike_folder.join("keep.txt"), b"not an app backup")
+        .expect("write unrecorded folder file");
+    std::fs::write(&lookalike_archive, b"not an app backup archive")
+        .expect("write unrecorded archive file");
+    harness.close().await;
+    harness.open().await;
+    assert_eq!(
+        std::fs::read(lookalike_folder.join("keep.txt")).expect("read unrecorded folder file"),
+        b"not an app backup"
+    );
+    assert_eq!(
+        std::fs::read(&lookalike_archive).expect("read unrecorded archive file"),
+        b"not an app backup archive"
+    );
+    assert_eq!(harness.engine().snapshot().jobs.len(), 1);
+    harness.close().await;
+}
