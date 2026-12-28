@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    ClearanceOutcome, ClearanceProvider, DownloaderEngine, EngineConfig, EngineSnapshot,
-    ReqwestSiteTransport, SiteOrigin,
+    ClearanceProvider, DownloaderEngine, EngineConfig, EngineSnapshot, ReqwestSiteTransport,
+    SiteOrigin,
 };
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
@@ -119,9 +119,7 @@ struct NoClearance;
 
 #[async_trait]
 impl ClearanceProvider for NoClearance {
-    async fn provide_clearance(&self, _challenged_url: url::Url) -> ClearanceOutcome {
-        ClearanceOutcome::Unavailable
-    }
+    async fn challenge_received(self: Arc<Self>, _challenged_url: url::Url, _rejected: bool) {}
 }
 
 /// `{ jobId }`로 부르는 제어 명령이 메인 창에서는 핸들러까지 닿고 인증 창에서는
