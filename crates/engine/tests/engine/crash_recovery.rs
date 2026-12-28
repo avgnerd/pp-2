@@ -3,7 +3,7 @@
 //! 제품 코드에는 시험 지점을 넣지 않는다. 종료 지점은 부모의 로컬 시험 서버
 //! gate, SQLite writer lock, staging 파일 핸들로만 만든다.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,9 +14,11 @@ use rusqlite::{Connection, OpenFlags};
 use url::Url;
 
 use crate::support::{
-    list_dir_sorted, open_handle_blocking_rename, request_count, slide_facts, staging_folder,
-    stored_paths, submit_one_article, wait_for_condition, wait_for_terminal, TestArticle,
-    TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
+    article_url, assert_archive_contents, assert_folder_contents, large_webp, list_dir_sorted,
+    naming_archive_path, open_handle_blocking_rename, publish_article, read_archive, request_count,
+    slide_facts, staging_folder, stored_paths, submit_one_article, try_staging_folder, viewer_path,
+    wait_for_condition, wait_for_terminal, TestClearanceProvider, TestResponse, TestSite,
+    LARGE_SLIDE_BYTES, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloaderEngine, EngineConfig, JobStatus, OutputMode, ReqwestSiteTransport, SiteOrigin,
@@ -383,29 +385,8 @@ async fn open_parent_engine(
     .expect("open parent engine")
 }
 
-fn publish_slides(site: &TestSite, article_id: u64, count: u32) -> Vec<String> {
-    let mut article = TestArticle::new(article_id);
-    let mut paths = Vec::new();
-    for number in 1..=count {
-        let path = format!("/cdn/{article_id}/{number}.webp");
-        site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
-        article.slide_urls.push(site.url(&path));
-        paths.push(path);
-    }
-    site.publish(&article);
-    paths
-}
-
 fn article_path(article_id: u64) -> String {
     format!("/articles/{article_id}")
-}
-
-fn article_url(site: &TestSite, article_id: u64) -> String {
-    site.url(&article_path(article_id))
-}
-
-fn viewer_path(article_id: u64) -> String {
-    format!("/viewer?articleId={article_id}&page=1")
 }
 
 const CUSTOM_TEMPLATE: &str = "{artist}/{title} ({id})";
@@ -417,55 +398,8 @@ fn custom_final_folder(case: &CrashCase, article_id: u64) -> PathBuf {
 }
 
 fn assert_complete_folder(folder: &Path, slide_count: u32) {
-    let slides = (1..=slide_count)
-        .map(|number| format!("{number:03}.webp"))
-        .collect::<Vec<_>>();
-    let mut expected = slides.clone();
-    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
-    assert_eq!(
-        list_dir_sorted(folder),
-        expected,
-        "최종 폴더 {}는 완전해야 한다",
-        folder.display()
-    );
-    for name in slides {
-        assert_eq!(
-            std::fs::read(folder.join(&name)).expect("read final Slide"),
-            VALID_WEBP,
-            "{name} must contain the original Slide bytes"
-        );
-    }
-}
-
-const LARGE_SLIDE_BYTES: usize = 64 * 1024 * 1024;
-
-fn large_webp(size: usize) -> Vec<u8> {
-    assert!(size > VALID_WEBP.len());
-    let mut bytes = Vec::with_capacity(size);
-    bytes.extend_from_slice(VALID_WEBP);
-    bytes.resize(size, 0x5a);
-    bytes
-}
-
-fn naming_archive_path(base: &Path) -> PathBuf {
-    let mut name = base.as_os_str().to_os_string();
-    name.push(".cbz");
-    PathBuf::from(name)
-}
-
-fn read_archive_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
-    let file = std::fs::File::open(path)
-        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
-    let mut archive = zip::ZipArchive::new(file).expect("parse .cbz archive");
-    let mut entries = Vec::new();
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).expect("archive entry");
-        let name = entry.name().expect("archive entry name").into_owned();
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).expect("read archive entry");
-        entries.push((name, bytes));
-    }
-    entries
+    let slides = vec![VALID_WEBP; slide_count as usize];
+    assert_folder_contents(folder, &slides);
 }
 
 fn stored_status(database_path: &Path) -> Option<String> {
@@ -485,24 +419,6 @@ fn job_status(database_path: &Path, job_id: &str) -> Option<String> {
         .ok()
 }
 
-/// DB가 아직 만들어지지 않았거나 작업 행이 아직 없을 수도 있는 관찰용 읽기.
-fn try_staging_folder(database_path: &Path, job_id: &str) -> Option<PathBuf> {
-    let connection = Connection::open_with_flags(
-        database_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    connection
-        .query_row(
-            "SELECT staging_folder FROM jobs WHERE id = ?1",
-            [job_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
-        .map(PathBuf::from)
-}
-
 fn history_count(database_path: &Path) -> Option<i64> {
     let connection = Connection::open_with_flags(
         database_path,
@@ -514,53 +430,6 @@ fn history_count(database_path: &Path) -> Option<i64> {
             row.get(0)
         })
         .ok()
-}
-
-fn assert_folder_contents(folder: &Path, slides: &[&[u8]]) {
-    let mut expected = (1..=slides.len())
-        .map(|number| format!("{number:03}.webp"))
-        .collect::<Vec<_>>();
-    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
-    assert_eq!(
-        list_dir_sorted(folder),
-        expected,
-        "folder {} is not complete",
-        folder.display()
-    );
-    for (offset, bytes) in slides.iter().enumerate() {
-        assert_eq!(
-            std::fs::read(folder.join(format!("{:03}.webp", offset + 1)))
-                .expect("read final Slide"),
-            *bytes,
-            "Slide {} bytes",
-            offset + 1
-        );
-    }
-}
-
-fn assert_archive_contents(archive: &Path, slides: &[&[u8]]) {
-    let entries = read_archive_entries(archive);
-    let mut expected_names = (1..=slides.len())
-        .map(|number| format!("{number:03}.webp"))
-        .collect::<Vec<_>>();
-    expected_names.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
-    assert_eq!(
-        entries
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>(),
-        expected_names,
-        "archive {} entries",
-        archive.display()
-    );
-    for (offset, bytes) in slides.iter().enumerate() {
-        assert_eq!(
-            entries[offset].1,
-            *bytes,
-            "archive Slide {} bytes",
-            offset + 1
-        );
-    }
 }
 
 /// 세 모드 중 해당 모드가 약속한 결과물만 정확히 한 벌 있는지 확인한다.
@@ -593,7 +462,7 @@ fn assert_published_deliverables(
         OutputMode::FolderAndCbz => {
             assert_folder_contents(&base, slides);
             assert_archive_contents(&archive, slides);
-            let entries = read_archive_entries(&archive);
+            let entries = read_archive(&archive);
             for (name, bytes) in &entries {
                 assert_eq!(
                     std::fs::read(base.join(name)).expect("read folder counterpart"),
@@ -708,7 +577,7 @@ async fn force_termination_while_the_nth_slide_is_being_fetched_recovers_from_ve
         .expect("write unrelated file");
     let site = TestSite::start().await;
     let article_id = 9_700_201u64;
-    let paths = publish_slides(&site, article_id, 3);
+    let paths = publish_article(&site, article_id, 3);
     let gate = site.hold_response(&paths[1]);
     let mut child = spawn_download_child(&case, &site, article_id).await;
     wait_for_condition("Slide 2 요청과 Slide 1 검증", || {
@@ -806,7 +675,7 @@ async fn force_termination_after_a_slide_rename_before_its_db_record_redownloads
         .expect("write unrelated file");
     let site = TestSite::start().await;
     let article_id = 9_700_202u64;
-    let paths = publish_slides(&site, article_id, 3);
+    let paths = publish_article(&site, article_id, 3);
     let gate = site.hold_response(&paths[1]);
     let mut child = spawn_download_child(&case, &site, article_id).await;
     wait_for_condition("Slide 1 검증 뒤 Slide 2 요청", || {
@@ -908,7 +777,7 @@ async fn force_termination_after_final_path_record_while_the_move_is_blocked_rep
         .expect("write unrelated file");
     let site = TestSite::start().await;
     let article_id = 9_700_203u64;
-    let paths = publish_slides(&site, article_id, 2);
+    let paths = publish_article(&site, article_id, 2);
     let gate = site.hold_response(&paths[1]);
     let mut child =
         spawn_download_child_with_template(&case, &site, article_id, Some(CUSTOM_TEMPLATE)).await;
@@ -996,7 +865,7 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
         .expect("write unrelated file");
     let site = TestSite::start().await;
     let article_id = 9_700_204u64;
-    let paths = publish_slides(&site, article_id, 2);
+    let paths = publish_article(&site, article_id, 2);
     let database = case.database_path();
 
     // 먼저 [최종 경로 기록 뒤, 폴더 이동 전] 종료 상태를 만든다.
@@ -1142,7 +1011,7 @@ async fn repeated_force_termination_at_varied_times_converges_and_keeps_verified
         std::fs::write(&sentinel, sentinel_bytes.as_bytes()).expect("write sentinel");
         let article_id = 9_700_300u64 + round as u64;
         let slide_count = 4u32;
-        let paths = publish_slides(&site, article_id, slide_count);
+        let paths = publish_article(&site, article_id, slide_count);
         let database = case.database_path();
         let gate = match plan {
             KillPlan::Hold(slide_number) => site.hold_response(&paths[slide_number - 1]),
@@ -1279,7 +1148,7 @@ async fn force_termination_during_cbz_build_recovers_both_modes_without_network(
         let sentinel = case.download_root.join("keep.txt");
         std::fs::write(&sentinel, b"unrelated sentinel").expect("write sentinel");
         let article_id = 9_710_001u64 + round as u64;
-        let paths = publish_slides(&site, article_id, 2);
+        let paths = publish_article(&site, article_id, 2);
         site.serve(&paths[1], TestResponse::bytes(large.clone()));
         let database = case.database_path();
         let mut child = spawn_download_child_with_mode(&case, &site, article_id, mode).await;
@@ -1368,7 +1237,7 @@ async fn force_termination_after_placing_the_cbz_before_the_folder_move_recovers
         .expect("write sentinel");
     let site = TestSite::start().await;
     let article_id = 9_710_101u64;
-    let paths = publish_slides(&site, article_id, 2);
+    let paths = publish_article(&site, article_id, 2);
     let gate = site.hold_response(&paths[1]);
     let mut child =
         spawn_download_child_with_mode(&case, &site, article_id, OutputMode::FolderAndCbz).await;
@@ -1444,7 +1313,7 @@ async fn force_termination_after_placing_the_cbz_before_completion_record_recove
         .expect("write sentinel");
     let site = TestSite::start().await;
     let article_id = 9_710_201u64;
-    let paths = publish_slides(&site, article_id, 2);
+    let paths = publish_article(&site, article_id, 2);
     let gate = site.hold_response(&paths[1]);
     let mut child = spawn_download_child_with_mode(&case, &site, article_id, OutputMode::Cbz).await;
     wait_for_condition("Slide 1 검증 뒤 Slide 2 요청", || {
@@ -1553,8 +1422,8 @@ async fn force_termination_after_a_cbz_completion_record_cleans_leftover_staging
     let site = TestSite::start().await;
     let first_id = 9_710_301u64;
     let second_id = 9_710_302u64;
-    let first_paths = publish_slides(&site, first_id, 2);
-    let second_paths = publish_slides(&site, second_id, 2);
+    let first_paths = publish_article(&site, first_id, 2);
+    let second_paths = publish_article(&site, second_id, 2);
     let first_gate = site.hold_response(&first_paths[1]);
     let second_gate = site.hold_response(&second_paths[1]);
     let mut child =
@@ -1682,8 +1551,8 @@ async fn force_termination_right_after_a_both_completion_record_converges_with_e
     let site = TestSite::start().await;
     let first_id = 9_710_401u64;
     let second_id = 9_710_402u64;
-    let first_paths = publish_slides(&site, first_id, 2);
-    let second_paths = publish_slides(&site, second_id, 2);
+    let first_paths = publish_article(&site, first_id, 2);
+    let second_paths = publish_article(&site, second_id, 2);
     let first_gate = site.hold_response(&first_paths[1]);
     let second_gate = site.hold_response(&second_paths[1]);
     let mut child = spawn_download_child_with_extra(
@@ -1771,7 +1640,7 @@ async fn force_termination_right_after_a_both_completion_record_converges_with_e
     ] {
         assert_folder_contents(base, &[VALID_WEBP, VALID_WEBP]);
         assert_archive_contents(archive, &[VALID_WEBP, VALID_WEBP]);
-        for (name, bytes) in read_archive_entries(archive) {
+        for (name, bytes) in read_archive(archive) {
             assert_eq!(
                 std::fs::read(base.join(&name)).expect("read folder counterpart"),
                 bytes,

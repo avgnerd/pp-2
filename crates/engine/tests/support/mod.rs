@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +28,18 @@ pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
 pub const VALID_PNG: &[u8] = include_bytes!("../fixtures/images/slide.png");
 pub const VALID_GIF: &[u8] = include_bytes!("../fixtures/images/slide.gif");
 pub const VALID_AVIF: &[u8] = include_bytes!("../fixtures/images/slide.avif");
+
+/// `.cbz` 만들기·검증을 관찰할 수 있을 만큼 큰, 그래도 유효한 이미지 서명을 가진
+/// **Slide** 바이트. 압축하지 않으므로 크기가 그대로 ZIP에 들어간다.
+pub const LARGE_SLIDE_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn large_webp(size: usize) -> Vec<u8> {
+    assert!(size > VALID_WEBP.len());
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(VALID_WEBP);
+    bytes.resize(size, 0x5a);
+    bytes
+}
 
 /// 기존 시험 서버가 `5xx`와 시간 초과를 돌려줄 때 자동 재시도가 빨리 끝나게
 /// 대기 시간을 줄인 정책이다. 연결 시도 제한도 2초로 줄여, 응답을 붙잡아 둔
@@ -193,6 +206,21 @@ pub fn publish_article(site: &TestSite, article_id: u64, slide_count: u32) -> Ve
     for number in 1..=slide_count {
         let path = format!("/cdn/{article_id}/{number}.webp");
         site.serve(&path, TestResponse::bytes(VALID_WEBP.to_vec()));
+        article.slide_urls.push(site.url(&path));
+        paths.push(path);
+    }
+    site.publish(&article);
+    paths
+}
+
+/// 주어진 **Slide** 바이트로 Article과 viewer를 게시하고, 준비한 Slide 경로를
+/// 순서대로 돌려준다.
+pub fn publish_slides(site: &TestSite, article_id: u64, slides: &[&[u8]]) -> Vec<String> {
+    let mut article = TestArticle::new(article_id);
+    let mut paths = Vec::new();
+    for (offset, bytes) in slides.iter().enumerate() {
+        let path = format!("/cdn/{article_id}/{}.webp", offset + 1);
+        site.serve(&path, TestResponse::bytes(bytes.to_vec()));
         article.slide_urls.push(site.url(&path));
         paths.push(path);
     }
@@ -890,6 +918,96 @@ pub fn list_dir_sorted(path: &std::path::Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+/// 기본 이름 폴더에 같은 위치·이름으로 붙는 `.cbz` 경로.
+pub fn naming_archive_path(base: &Path) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(".cbz");
+    PathBuf::from(name)
+}
+
+/// `.cbz`를 zip 크레이트로 읽어 (이름, 바이트) 목록을 순서대로 돌려준다.
+pub fn read_archive(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let file =
+        File::open(path).unwrap_or_else(|error| panic!("open archive {}: {error}", path.display()));
+    let mut archive = zip::ZipArchive::new(file).expect("parse .cbz archive");
+    let mut entries = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).expect("archive entry");
+        let name = entry.name().expect("archive entry name").into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("read archive entry");
+        entries.push((name, bytes));
+    }
+    entries
+}
+
+/// 모든 **Slide** 바이트와 Sidecar가 든 폴더인지 확인한다.
+pub fn assert_folder_contents(folder: &Path, slides: &[&[u8]]) {
+    let mut expected = (1..=slides.len())
+        .map(|number| format!("{number:03}.webp"))
+        .collect::<Vec<_>>();
+    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
+    assert_eq!(
+        list_dir_sorted(folder),
+        expected,
+        "folder {} is not complete",
+        folder.display()
+    );
+    for (offset, bytes) in slides.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(folder.join(format!("{:03}.webp", offset + 1)))
+                .expect("read folder Slide"),
+            *bytes,
+            "Slide {} bytes",
+            offset + 1
+        );
+    }
+}
+
+/// 모든 **Slide** 바이트와 Sidecar가 순서대로 든 `.cbz`인지 확인한다.
+pub fn assert_archive_contents(archive: &Path, slides: &[&[u8]]) {
+    let entries = read_archive(archive);
+    let mut expected_names = (1..=slides.len())
+        .map(|number| format!("{number:03}.webp"))
+        .collect::<Vec<_>>();
+    expected_names.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        expected_names,
+        "archive {} entries",
+        archive.display()
+    );
+    for (offset, bytes) in slides.iter().enumerate() {
+        assert_eq!(
+            entries[offset].1,
+            *bytes,
+            "archive Slide {} bytes",
+            offset + 1
+        );
+    }
+}
+
+/// DB나 작업 행이 아직 없을 수도 있는 관찰용 staging 경로 읽기.
+pub fn try_staging_folder(database_path: &Path, job_id: &str) -> Option<PathBuf> {
+    let connection = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    connection
+        .query_row(
+            "SELECT staging_folder FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
 }
 
 /// SQLite에서 작업의 기록된 staging 폴더와 최종 경로를 읽는다.

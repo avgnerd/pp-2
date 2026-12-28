@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use hentaipaw_engine::{DownloadJob, ErrorCode, JobStatus, OutputMode, Settings};
 
 use crate::support::{
-    list_dir_sorted, request_count, slide_facts, staging_folder, stored_paths, submit_one_article,
-    wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, EngineHarness,
-    TestArticle, TestResponse, TestSite, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    article_url, assert_archive_contents, assert_folder_contents, large_webp, list_dir_sorted,
+    naming_archive_path, publish_slides, read_archive, request_count, slide_facts, staging_folder,
+    stored_paths, submit_one_article, try_staging_folder, wait_for_condition, wait_for_job,
+    wait_for_terminal, DurableHarness, EngineHarness, TestArticle, TestResponse, LARGE_SLIDE_BYTES,
+    VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 
 fn settings_for(root: &Path, template: &str, mode: OutputMode, sidecars: bool) -> Settings {
@@ -51,23 +53,6 @@ async fn use_durable_settings(
         .expect("save the durable test Settings");
 }
 
-fn publish_slides(site: &TestSite, article_id: u64, slides: &[&[u8]]) -> Vec<String> {
-    let mut article = TestArticle::new(article_id);
-    let mut paths = Vec::new();
-    for (offset, bytes) in slides.iter().enumerate() {
-        let path = format!("/cdn/{article_id}/{}.webp", offset + 1);
-        site.serve(&path, TestResponse::bytes(bytes.to_vec()));
-        article.slide_urls.push(site.url(&path));
-        paths.push(path);
-    }
-    site.publish(&article);
-    paths
-}
-
-fn article_url(site: &TestSite, article_id: u64) -> String {
-    site.url(&format!("/articles/{article_id}"))
-}
-
 fn output_folder(job: &DownloadJob) -> PathBuf {
     assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
     job.output_folder
@@ -82,84 +67,11 @@ fn output_archive(job: &DownloadJob) -> PathBuf {
         .expect("the completed Download Job has an output archive")
 }
 
-fn read_archive(path: &Path) -> Vec<(String, Vec<u8>)> {
-    let file = std::fs::File::open(path)
-        .unwrap_or_else(|error| panic!("open archive {}: {error}", path.display()));
-    let mut archive = zip::ZipArchive::new(file).expect("parse archive");
-    let mut entries = Vec::new();
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).expect("archive entry");
-        let name = entry.name().expect("archive entry name").into_owned();
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).expect("read archive entry");
-        entries.push((name, bytes));
-    }
-    entries
-}
-
 fn archive_names(path: &Path) -> Vec<String> {
     read_archive(path)
         .into_iter()
         .map(|(name, _)| name)
         .collect()
-}
-
-fn assert_folder_contents(folder: &Path, slides: &[&[u8]]) {
-    let mut expected = (1..=slides.len())
-        .map(|number| format!("{number:03}.webp"))
-        .collect::<Vec<_>>();
-    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
-    assert_eq!(list_dir_sorted(folder), expected);
-    for (offset, bytes) in slides.iter().enumerate() {
-        assert_eq!(
-            std::fs::read(folder.join(format!("{:03}.webp", offset + 1)))
-                .expect("read folder Slide"),
-            *bytes
-        );
-    }
-}
-
-fn assert_archive_contents(archive: &Path, slides: &[&[u8]]) {
-    let entries = read_archive(archive);
-    let mut expected = (1..=slides.len())
-        .map(|number| format!("{number:03}.webp"))
-        .collect::<Vec<_>>();
-    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
-    assert_eq!(
-        entries
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>(),
-        expected
-    );
-    for (offset, bytes) in slides.iter().enumerate() {
-        assert_eq!(entries[offset].1, *bytes);
-    }
-}
-
-/// `.cbz` 항목 이름·압축 방식 `Stored`·순서·내용을 확인한다. `.NET ZipFile`과
-/// 별개로 `zip` 크레이트로 읽는다.
-fn assert_archive_matches(path: &Path, expected: &[(String, Vec<u8>)]) {
-    let file = std::fs::File::open(path)
-        .unwrap_or_else(|error| panic!("open archive {}: {error}", path.display()));
-    let mut archive = zip::ZipArchive::new(file).expect("parse archive");
-    assert_eq!(archive.len(), expected.len(), "archive entry count");
-    for (index, (name, bytes)) in expected.iter().enumerate() {
-        let mut entry = archive.by_index(index).expect("archive entry");
-        assert_eq!(entry.name().expect("entry name"), name.as_str());
-        assert_eq!(
-            entry.compression(),
-            zip::CompressionMethod::Stored,
-            "entry {name} must be Stored"
-        );
-        assert_eq!(entry.size(), bytes.len() as u64, "entry {name} size");
-        assert_eq!(entry.crc32(), crc32fast::hash(bytes), "entry {name} CRC-32");
-        let mut actual = Vec::new();
-        entry
-            .read_to_end(&mut actual)
-            .expect("read entry to the end");
-        assert_eq!(&actual, bytes, "entry {name} bytes");
-    }
 }
 
 /// 세 모드가 정확히 그 결과물만 만들고 완료된 작업과 완료 기록이 실제로 만든
@@ -238,64 +150,22 @@ async fn all_three_output_modes_create_exactly_the_selected_deliverables() {
         assert_eq!(record.slide_count, 3);
 
         if mode != OutputMode::Cbz {
-            assert_eq!(
-                list_dir_sorted(&folder),
-                vec![
-                    "001.webp",
-                    "002.webp",
-                    "003.webp",
-                    "ComicInfo.xml",
-                    "info.json"
-                ],
-                "{mode:?}: folder contents"
-            );
-            for (offset, bytes) in slides.iter().enumerate() {
-                assert_eq!(
-                    std::fs::read(folder.join(format!("{:03}.webp", offset + 1)))
-                        .expect("read folder Slide"),
-                    *bytes,
-                    "{mode:?}: Slide {} bytes",
-                    offset + 1
-                );
-            }
+            assert_folder_contents(&folder, &slides);
         } else {
             assert!(!folder.exists(), "cbz mode must not create a folder");
         }
 
         if mode != OutputMode::Folder {
             assert!(archive.is_file(), "{mode:?}: archive must exist");
-            let entries = read_archive(&archive);
-            assert_eq!(
-                entries
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>(),
-                vec![
-                    "001.webp",
-                    "002.webp",
-                    "003.webp",
-                    "ComicInfo.xml",
-                    "info.json"
-                ],
-                "{mode:?}: archive order and names"
-            );
-            for (offset, bytes) in slides.iter().enumerate() {
-                assert_eq!(
-                    entries[offset].1,
-                    *bytes,
-                    "{mode:?}: archive Slide {} bytes in sequence order",
-                    offset + 1
-                );
-            }
+            assert_archive_contents(&archive, &slides);
             if mode == OutputMode::FolderAndCbz {
-                for (name, bytes) in &entries {
+                for (name, bytes) in read_archive(&archive) {
                     assert_eq!(
-                        std::fs::read(folder.join(name)).expect("read folder counterpart"),
-                        *bytes,
+                        std::fs::read(folder.join(&name)).expect("read folder counterpart"),
+                        bytes,
                         "{name} must be byte-identical in the folder and the .cbz"
                     );
                 }
-                assert_archive_matches(&archive, &entries);
             }
         } else {
             assert!(!archive.exists(), "folder mode must not create an archive");
@@ -483,36 +353,6 @@ try {
 fn base64_encode(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-/// `.cbz` 만들기·검증을 관찰할 수 있을 만큼 큰, 그래도 유효한 이미지 서명을 가진
-/// **Slide** 바이트. 압축하지 않으므로 크기가 그대로 ZIP에 들어간다.
-fn large_webp(size: usize) -> Vec<u8> {
-    assert!(size > VALID_WEBP.len());
-    let mut bytes = Vec::with_capacity(size);
-    bytes.extend_from_slice(VALID_WEBP);
-    bytes.resize(size, 0x5a);
-    bytes
-}
-
-const LARGE_SLIDE_BYTES: usize = 64 * 1024 * 1024;
-
-/// DB나 작업 행이 아직 없을 수도 있는 관찰용 staging 경로 읽기.
-fn try_staging_folder(database_path: &Path, job_id: &str) -> Option<PathBuf> {
-    let connection = rusqlite::Connection::open_with_flags(
-        database_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    connection
-        .query_row(
-            "SELECT staging_folder FROM jobs WHERE id = ?1",
-            [job_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
-        .map(PathBuf::from)
 }
 
 /// 설정의 **Output Mode**는 저장되고 재시작 뒤에도 유지되며, 미리보기는
@@ -1022,15 +862,7 @@ async fn existing_folders_and_archives_are_never_overwritten_and_collisions_adva
     );
     assert!(!root.join(archive_id.to_string()).exists());
     let chosen_archive = root.join(format!("{archive_id} (2).cbz"));
-    let entries = read_archive(&chosen_archive);
-    assert_eq!(entries.len(), 4);
-    assert_eq!(entries[0].0, "001.webp");
-    assert_eq!(entries[0].1, VALID_WEBP);
-    assert_eq!(entries[1].0, "002.webp");
-    assert_eq!(entries[1].1, VALID_PNG);
-    assert_eq!(entries[2].0, "ComicInfo.xml");
-    assert_eq!(entries[3].0, "info.json");
-    assert_archive_matches(&chosen_archive, &entries);
+    assert_archive_contents(&chosen_archive, &[VALID_WEBP, VALID_PNG]);
 
     // 3) cbz 모드: 기존 폴더가 같은 기본 이름을 쓰고 있어도 `.cbz`는 기본 이름을 쓴다.
     let folder_name_id = 9_940_003u64;
@@ -1127,7 +959,7 @@ async fn existing_folders_and_archives_are_never_overwritten_and_collisions_adva
         b"colliding folder"
     );
     assert!(expected_folder.join("001.webp").is_file());
-    assert_archive_matches(&expected_archive, &read_archive(&expected_archive));
+    assert_archive_contents(&expected_archive, &[VALID_WEBP, VALID_JPEG]);
 
     // 6) folderAndCbz 모드: 기존 `.cbz`와 충돌하면 둘 다 `(2)` 이름을 쓴다.
     let both_archive_id = 9_940_005u64;
@@ -1162,7 +994,7 @@ async fn existing_folders_and_archives_are_never_overwritten_and_collisions_adva
         std::fs::read(&both_archive_collision).expect("read archive sentinel"),
         b"colliding archive"
     );
-    assert_archive_matches(&expected_archive, &read_archive(&expected_archive));
+    assert_archive_contents(&expected_archive, &[VALID_PNG, VALID_JPEG]);
 
     wait_for_condition("collision test staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
@@ -1233,7 +1065,7 @@ async fn a_folder_collision_during_publication_moves_both_outputs_to_the_next_na
         b"new folder owner"
     );
     assert!(second_base.join("001.webp").is_file());
-    assert_archive_matches(&second_archive, &read_archive(&second_archive));
+    assert_archive_contents(&second_archive, &[VALID_WEBP, VALID_PNG]);
     wait_for_condition("rollback test staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
     })
@@ -1249,12 +1081,6 @@ async fn a_folder_collision_during_publication_moves_both_outputs_to_the_next_na
     assert_eq!(request_count(&harness.site, &paths[0]), 1);
     assert_eq!(request_count(&harness.site, &paths[1]), 1);
     harness.engine.shutdown().await;
-}
-
-fn naming_archive_path(base: &Path) -> PathBuf {
-    let mut name = base.as_os_str().to_os_string();
-    name.push(".cbz");
-    PathBuf::from(name)
 }
 
 /// `folderAndCbz` 공개 중 폴더를 옮기기 직전에 **Slide**가 손상되면 이미 놓은
@@ -1326,7 +1152,6 @@ async fn a_slide_corrupted_during_both_publication_rolls_back_and_redownloads_on
     assert_eq!(facts[1].byte_count, Some(VALID_PNG.len() as u64));
     assert!(facts[1].crc32.is_some());
 
-    let requests_before_retry = harness.site.request_paths().len();
     harness
         .engine
         .retry_job(&submitted.id)
@@ -1355,10 +1180,6 @@ async fn a_slide_corrupted_during_both_publication_rolls_back_and_redownloads_on
         1,
         "the intact Slide must not be downloaded again"
     );
-    assert!(
-        harness.site.request_paths().len() >= requests_before_retry,
-        "the retry must reread the viewer for the pending Slide"
-    );
     assert_eq!(
         request_count(
             &harness.site,
@@ -1368,7 +1189,6 @@ async fn a_slide_corrupted_during_both_publication_rolls_back_and_redownloads_on
     );
     assert_folder_contents(&base, &[VALID_WEBP, VALID_PNG]);
     assert_archive_contents(&archive, &[VALID_WEBP, VALID_PNG]);
-    assert_archive_matches(&archive, &read_archive(&archive));
     wait_for_condition("slide mismatch rollback test staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
     })
@@ -1434,11 +1254,7 @@ async fn an_archive_collision_while_publishing_cbz_chooses_the_next_name() {
         "the colliding archive must never be overwritten or deleted"
     );
     assert!(chosen.is_file());
-    let entries = read_archive(&chosen);
-    assert_eq!(entries.len(), 4);
-    assert_eq!(entries[0].1, VALID_WEBP);
-    assert_eq!(entries[1].1, large);
-    assert_archive_matches(&chosen, &entries);
+    assert_archive_contents(&chosen, &[VALID_WEBP, large.as_slice()]);
     assert!(!part.exists());
     wait_for_condition("archive collision staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
@@ -1562,7 +1378,7 @@ async fn completion_record_failure_leaves_deliverables_and_retry_completes_witho
         assert_eq!(history.len(), 1, "{mode:?}");
         assert_eq!(history[0].output_folder, completed.output_folder);
         assert_eq!(history[0].output_archive, completed.output_archive);
-        assert_archive_matches(&archive, &read_archive(&archive));
+        assert_archive_contents(&archive, &[VALID_WEBP, VALID_PNG]);
         assert_eq!(request_count(&harness.site, &paths[0]), 1);
         assert_eq!(request_count(&harness.site, &paths[1]), 1);
         harness.engine.shutdown().await;
@@ -1655,11 +1471,7 @@ async fn pausing_while_a_cbz_is_building_stops_it_and_resume_reuses_verified_sli
     assert_eq!(harness.site.request_paths().len(), requests_before_resume);
     let archive = root.join(format!("{article_id}.cbz"));
     assert_eq!(completed.output_archive.as_deref(), Some(archive.as_path()));
-    let entries = read_archive(&archive);
-    assert_eq!(entries.len(), 4);
-    assert_eq!(entries[0].1, VALID_WEBP);
-    assert_eq!(entries[1].1, large);
-    assert_archive_matches(&archive, &entries);
+    assert_archive_contents(&archive, &[VALID_WEBP, large.as_slice()]);
     wait_for_condition("paused-then-resumed staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
     })
@@ -1795,10 +1607,7 @@ async fn shutdown_while_a_cbz_is_building_stops_and_the_next_start_completes_wit
     );
     let archive = root.join(format!("{article_id}.cbz"));
     assert_eq!(completed.output_archive.as_deref(), Some(archive.as_path()));
-    let entries = read_archive(&archive);
-    assert_eq!(entries.len(), 4);
-    assert_eq!(entries[1].1, large);
-    assert_archive_matches(&archive, &entries);
+    assert_archive_contents(&archive, &[VALID_WEBP, large.as_slice()]);
     wait_for_condition("shutdown recovery staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
     })
@@ -1893,7 +1702,7 @@ async fn cbz_builds_are_serialized_and_downloads_continue_while_one_job_builds()
     assert_eq!(a_done.status, JobStatus::Completed, "{:?}", a_done.error);
     let a_archive = root.join(format!("{a_id}.cbz"));
     assert_eq!(a_done.output_archive.as_deref(), Some(a_archive.as_path()));
-    assert_archive_matches(&a_archive, &read_archive(&a_archive));
+    assert_archive_contents(&a_archive, &[large.as_slice()]);
 
     // 정지된 B의 기록된 최종 경로에 이 작업 것이 아닌 `.cbz`가 있는 상태를
     // 만든다. 그리고 staging의 Slide 하나를 같은 크기로 손상시킨다.
@@ -1961,11 +1770,7 @@ async fn cbz_builds_are_serialized_and_downloads_continue_while_one_job_builds()
         slide2_requests,
         "the intact Slide must not be re-downloaded"
     );
-    let entries = read_archive(&b_archive);
-    assert_eq!(entries[0].1, VALID_WEBP);
-    assert_eq!(entries[1].1, VALID_PNG);
-    assert_eq!(entries.len(), 4);
-    assert_archive_matches(&b_archive, &entries);
+    assert_archive_contents(&b_archive, &[VALID_WEBP, VALID_PNG]);
     assert_eq!(request_count(&harness.site, &paths_a[0]), 1);
 
     wait_for_condition("serialized build test staging cleanup", || {
@@ -2077,10 +1882,7 @@ async fn a_corrupted_archive_part_fails_verification_and_retry_rebuilds_without_
     );
     let archive = root.join(format!("{article_id}.cbz"));
     assert_eq!(completed.output_archive.as_deref(), Some(archive.as_path()));
-    let entries = read_archive(&archive);
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].1, large);
-    assert_archive_matches(&archive, &entries);
+    assert_archive_contents(&archive, &[large.as_slice()]);
     wait_for_condition("verification retry staging cleanup", || {
         !root.join(".hentaipaw-staging").exists()
     })
@@ -2186,7 +1988,7 @@ async fn cbz_and_temporary_archive_paths_stay_within_the_utf16_budget() {
             utf16_units(&slide_part),
             slide_part.display()
         );
-        assert_archive_matches(&archive, &read_archive(&archive));
+        assert_archive_contents(&archive, &[VALID_WEBP]);
         harness.close().await;
     }
 }

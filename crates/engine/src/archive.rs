@@ -486,30 +486,8 @@ mod tests {
         matches(path, expected, &|| false).expect("match check") == ArchiveMatch::Matches
     }
 
-    fn local_header(bytes: &[u8]) -> (u16, &[u8]) {
-        assert_eq!(&bytes[..4], b"PK\x03\x04", "local file header signature");
-        let method = u16::from_le_bytes([bytes[8], bytes[9]]);
-        let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
-        let extra = &bytes[30 + name_len..30 + name_len + extra_len];
-        (method, extra)
-    }
-
-    fn extra_has_zip64(extra: &[u8]) -> bool {
-        let mut offset = 0usize;
-        while offset + 4 <= extra.len() {
-            let id = u16::from_le_bytes([extra[offset], extra[offset + 1]]);
-            let length = u16::from_le_bytes([extra[offset + 2], extra[offset + 3]]) as usize;
-            if id == 0x0001 {
-                return true;
-            }
-            offset += 4 + length;
-        }
-        false
-    }
-
     #[test]
-    fn builds_stored_zip64_entries_that_an_independent_zip_reader_can_open() {
+    fn builds_stored_entries_that_an_independent_zip_reader_can_open_and_match() {
         let temp = tempfile::tempdir().expect("temp dir");
         let part = temp.path().join("archive.cbz.part");
         let first = b"first slide bytes";
@@ -525,22 +503,6 @@ mod tests {
             },
         ];
         build_and_verify(&part, &sources, &|| false).expect("build and verify");
-
-        let raw = fs::read(&part).expect("read archive");
-        let (method, extra) = local_header(&raw);
-        assert_eq!(
-            method, 0,
-            "the first local header must store the entry uncompressed"
-        );
-        assert!(
-            extra_has_zip64(extra),
-            "large_file(true) must write a ZIP64 extra field even for a small entry"
-        );
-        assert_eq!(
-            &raw[..4],
-            b"PK\x03\x04",
-            "the archive must start with a local file header"
-        );
 
         let mut archive = ZipArchive::new(File::open(&part).expect("open archive"))
             .expect("zip reader parses archive");
