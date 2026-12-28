@@ -1706,14 +1706,12 @@ fn redownload_old_archive(case: &CrashCase, article_id: u64) -> PathBuf {
     naming_archive_path(&redownload_old_folder(case, article_id))
 }
 
-fn redownload_backup_folder(case: &CrashCase, article_id: u64) -> PathBuf {
-    case.download_root
-        .join(format!("{article_id}.hentaipaw-backup"))
+fn redownload_backup_folder(case: &CrashCase) -> PathBuf {
+    case.download_root.join("job-2.hentaipaw-backup")
 }
 
-fn redownload_backup_archive(case: &CrashCase, article_id: u64) -> PathBuf {
-    case.download_root
-        .join(format!("{article_id}.hentaipaw-backup.cbz"))
+fn redownload_backup_archive(case: &CrashCase) -> PathBuf {
+    case.download_root.join("job-2.hentaipaw-backup.cbz")
 }
 
 async fn seed_old_redownload_output(
@@ -1820,8 +1818,8 @@ async fn assert_redownload_recovered(
     assert!(completed.is_replacement, "{mode:?}");
     wait_for_condition("redownload crash recovery cleanup", || {
         !case.download_root.join(".hentaipaw-staging").exists()
-            && !redownload_backup_folder(case, article_id).exists()
-            && !redownload_backup_archive(case, article_id).exists()
+            && !redownload_backup_folder(case).exists()
+            && !redownload_backup_archive(case).exists()
     })
     .await;
     assert_eq!(
@@ -1886,8 +1884,8 @@ async fn force_termination_after_old_outputs_are_backed_up_recovers_all_three_mo
         let new_paths = publish_slides(&site, article_id, new_slides);
         let old_folder = redownload_old_folder(&case, article_id);
         let old_archive = redownload_old_archive(&case, article_id);
-        let backup_folder = redownload_backup_folder(&case, article_id);
-        let backup_archive = redownload_backup_archive(&case, article_id);
+        let backup_folder = redownload_backup_folder(&case);
+        let backup_archive = redownload_backup_archive(&case);
 
         let mut gate = None;
         let mut staging_handle = None;
@@ -1992,8 +1990,8 @@ async fn force_termination_after_new_outputs_are_placed_recovers_all_three_modes
         let new_paths = publish_slides(&site, article_id, new_slides);
         let old_folder = redownload_old_folder(&case, article_id);
         let old_archive = redownload_old_archive(&case, article_id);
-        let backup_folder = redownload_backup_folder(&case, article_id);
-        let backup_archive = redownload_backup_archive(&case, article_id);
+        let backup_folder = redownload_backup_folder(&case);
+        let backup_archive = redownload_backup_archive(&case);
 
         let mut gate = None;
         let mut staging_handle = None;
@@ -2140,8 +2138,8 @@ async fn force_termination_between_placing_archive_and_folder_recovers_both() {
     let new_paths = publish_slides(&site, article_id, &new_slides);
     let old_folder = redownload_old_folder(&case, article_id);
     let old_archive = redownload_old_archive(&case, article_id);
-    let backup_folder = redownload_backup_folder(&case, article_id);
-    let backup_archive = redownload_backup_archive(&case, article_id);
+    let backup_folder = redownload_backup_folder(&case);
+    let backup_archive = redownload_backup_archive(&case);
     let gate = site.hold_response(&new_paths[1]);
     let mut child = spawn_redownload_child(&case, &site, article_id, mode).await;
     wait_for_condition("new job's first Slide is verified", || {
@@ -2211,8 +2209,8 @@ async fn force_termination_after_completion_while_deleting_backups_cleans_on_nex
         let new_paths = publish_slides(&site, article_id, new_slides);
         let old_folder = redownload_old_folder(&case, article_id);
         let old_archive = redownload_old_archive(&case, article_id);
-        let backup_folder = redownload_backup_folder(&case, article_id);
-        let backup_archive = redownload_backup_archive(&case, article_id);
+        let backup_folder = redownload_backup_folder(&case);
+        let backup_archive = redownload_backup_archive(&case);
 
         let mut gate = None;
         let mut staging_handle = None;

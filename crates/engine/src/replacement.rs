@@ -54,6 +54,7 @@ impl BackupOperationFailure {
 
 /// 교체 뒤 되돌릴 때 새 결과물이 정말 이 작업의 것인지 확인하는 데 쓰는 기대값.
 pub(crate) struct RollbackContext<'a> {
+    pub(crate) job_id: &'a str,
     pub(crate) target: &'a Path,
     pub(crate) mode: OutputMode,
     pub(crate) slides: &'a [SlideRecord],
@@ -80,13 +81,17 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-/// 기록된 백업 경로가 이 최종 이름에 대한 이 앱의 백업 이름인지 확인한다.
-pub(crate) fn backups_match_target(target: &Path, backups: &ReplacementBackups) -> bool {
+/// 기록된 백업 경로가 이 작업과 최종 이름에 대한 이 앱의 백업 이름인지 확인한다.
+pub(crate) fn backups_match_target(
+    target: &Path,
+    job_id: &str,
+    backups: &ReplacementBackups,
+) -> bool {
     let folder_matches = backups.folder.as_deref().is_none_or(|backup| {
-        naming::path_key(backup) == naming::path_key(&naming::backup_folder_path(target))
+        naming::path_key(backup) == naming::path_key(&naming::backup_folder_path(target, job_id))
     });
     let archive_matches = backups.archive.as_deref().is_none_or(|backup| {
-        naming::path_key(backup) == naming::path_key(&naming::backup_archive_path(target))
+        naming::path_key(backup) == naming::path_key(&naming::backup_archive_path(target, job_id))
     });
     folder_matches && archive_matches
 }
@@ -105,6 +110,7 @@ pub(crate) fn plan_replacement(
     template: &str,
     metadata: &ArticleMetadata,
     mode: OutputMode,
+    job_id: &str,
     history: &[CompletedHistoryRecord],
 ) -> Result<Option<ReplacementPlan>, EngineError> {
     let Some(old_record) = history
@@ -113,17 +119,31 @@ pub(crate) fn plan_replacement(
     else {
         return Ok(None);
     };
-    let candidate = naming::resolve_output_folder(download_root, template, metadata)?;
-    let folder_target = mode.writes_folder().then(|| candidate.clone());
-    let archive_target = mode
-        .writes_archive()
-        .then(|| naming::archive_path(&candidate));
+    let recorded_folder = old_record.output_folder.as_deref();
+    let recorded_archive_base = old_record.output_archive.as_deref().and_then(archive_base);
+    let mut target = None;
+    if mode.writes_folder() {
+        if let Some(folder) = recorded_folder {
+            if naming::recorded_final_folder_is_owned(download_root, template, metadata, folder)? {
+                target = Some(folder.to_path_buf());
+            }
+        }
+    }
+    if target.is_none() && mode.writes_archive() {
+        if let Some(base) = recorded_archive_base.as_deref() {
+            if naming::recorded_final_folder_is_owned(download_root, template, metadata, base)? {
+                target = Some(base.to_path_buf());
+            }
+        }
+    }
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let folder_target = mode.writes_folder().then(|| target.clone());
+    let archive_target = mode.writes_archive().then(|| naming::archive_path(&target));
 
     let old_folder_matches = folder_target.as_ref().is_some_and(|target| {
-        old_record
-            .output_folder
-            .as_ref()
-            .is_some_and(|old| naming::path_key(old) == naming::path_key(target))
+        recorded_folder.is_some_and(|old| naming::path_key(old) == naming::path_key(target))
     });
     let old_archive_matches = archive_target.as_ref().is_some_and(|target| {
         old_record
@@ -158,7 +178,7 @@ pub(crate) fn plan_replacement(
     }
 
     let mut backups = ReplacementBackups::default();
-    let backup_budget_fits = naming::replacement_backup_paths_fit(&candidate);
+    let backup_budget_fits = naming::replacement_backup_paths_fit(&target, job_id);
     if let Some(folder) = &folder_target {
         if inspect(folder, "old output folder")?.is_some() {
             if !old_folder_matches || !old_folder_replaceable(folder, old_record.slide_count)? {
@@ -167,7 +187,7 @@ pub(crate) fn plan_replacement(
             if !backup_budget_fits {
                 return Ok(None);
             }
-            let backup = naming::backup_folder_path(folder);
+            let backup = naming::backup_folder_path(folder, job_id);
             if inspect(&backup, "replacement folder backup")?.is_some() {
                 return Ok(None);
             }
@@ -182,17 +202,20 @@ pub(crate) fn plan_replacement(
             if !backup_budget_fits {
                 return Ok(None);
             }
-            let backup = naming::backup_archive_path(&candidate);
+            let backup = naming::backup_archive_path(&target, job_id);
             if inspect(&backup, "replacement archive backup")?.is_some() {
                 return Ok(None);
             }
             backups.archive = Some(backup);
         }
     }
-    Ok(Some(ReplacementPlan {
-        target: candidate,
-        backups,
-    }))
+    Ok(Some(ReplacementPlan { target, backups }))
+}
+
+/// 기록된 `.cbz` 경로에서 같은 이름의 폴더 기준 경로를 구한다.
+fn archive_base(archive: &Path) -> Option<PathBuf> {
+    let name = archive.file_name()?.to_str()?.strip_suffix(".cbz")?;
+    Some(archive.with_file_name(name))
 }
 
 /// 이전 결과물 폴더가 이 앱이 만든 **Slide**와 **Metadata Sidecar**만
@@ -282,9 +305,10 @@ fn slide_index_from_name(name: &str, width: usize, slide_count: u32) -> Option<u
 /// 이동 뒤에 멈춰도 다시 부르면 나머지만 이어서 할 수 있다.
 pub(crate) fn take_old_outputs(
     target: &Path,
+    job_id: &str,
     backups: &ReplacementBackups,
 ) -> Result<(), EngineError> {
-    if !backups_match_target(target, backups) {
+    if !backups_match_target(target, job_id, backups) {
         return Err(io_error_at(
             format!(
                 "The recorded replacement backups for {} do not belong to this target.",
@@ -493,7 +517,7 @@ pub(crate) fn rollback_replacement(
     backups: &ReplacementBackups,
 ) -> Result<(), BackupOperationFailure> {
     let mut errors = Vec::new();
-    if !backups_match_target(context.target, backups) {
+    if !backups_match_target(context.target, context.job_id, backups) {
         errors.push(format!(
             "The recorded replacement backups for {} are not owned backup names.",
             context.target.display()
@@ -734,9 +758,10 @@ fn existing_backups(backups: &ReplacementBackups) -> Vec<PathBuf> {
 /// 시작에서 다시 지울 수 있도록 그대로 둔다.
 pub(crate) fn cleanup_completed_backups(
     target: &Path,
+    job_id: &str,
     backups: &ReplacementBackups,
 ) -> Result<(), BackupOperationFailure> {
-    if !backups_match_target(target, backups) {
+    if !backups_match_target(target, job_id, backups) {
         return Err(BackupOperationFailure::new(
             vec![format!(
                 "The recorded replacement backups for {} are not owned backup names.",

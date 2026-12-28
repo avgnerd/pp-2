@@ -799,7 +799,6 @@ fn create_schema_three_database(harness: &DurableHarness, root: &Path) {
     let mut queued_article = TestArticle::new(SCHEMA3_QUEUED_ID);
     publish_slides(site, &mut queued_article, 2);
     let mut new_article = TestArticle::new(SCHEMA3_NEW_ID);
-    new_article.title = "New".to_string();
     publish_slides(site, &mut new_article, 2);
 
     std::fs::create_dir_all(root).expect("create download root");
@@ -953,7 +952,9 @@ async fn check_schema_three_jobs(long_root: bool) {
         "{:?}",
         new_done.error
     );
-    let expected_new = root.join(format!("[sample artist] New ({new_id})"));
+    let expected_new = root.join(format!(
+        "[sample artist] Sample Article {new_id} ({new_id})"
+    ));
     assert_eq!(
         new_done.output_folder.as_deref(),
         Some(expected_new.as_path()),

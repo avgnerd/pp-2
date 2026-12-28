@@ -827,15 +827,26 @@ impl DownloaderEngine {
             // 실패한 교체 작업에 백업이 남아 있으면, 재시도·처음부터 다시 받기를
             // 시작하기 전에 이전 결과물을 원래 자리로 되돌린다. 되돌리지 못하면
             // 작업을 실패 상태로 남기고 그 오류를 돌려준다.
-            match rollback_pending_replacement(&inner, job_id).await? {
-                PendingRollbackOutcome::BackupRemaining(error) => return Err(error),
-                PendingRollbackOutcome::RollbackFailed(detail) => {
-                    return Err(EngineError::new(
-                        ErrorCode::ReplacementFailed,
-                        format!("The replacement could not be restored cleanly: {detail}"),
-                    ));
+            let applies = {
+                let state = inner.state.lock().expect("engine state mutex poisoned");
+                state
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == job_id)
+                    .is_some_and(|job| command.applies_to(job.status))
+            };
+            if applies {
+                match rollback_pending_replacement(&inner, job_id).await? {
+                    PendingRollbackOutcome::BackupRemaining(error) => return Err(error),
+                    PendingRollbackOutcome::RollbackFailed(detail) => {
+                        return Err(EngineError::new(
+                            ErrorCode::ReplacementFailed,
+                            format!("The replacement could not be restored cleanly: {detail}"),
+                        ));
+                    }
+                    PendingRollbackOutcome::NoPending | PendingRollbackOutcome::Restored { .. } => {
+                    }
                 }
-                PendingRollbackOutcome::NoPending | PendingRollbackOutcome::Restored { .. } => {}
             }
         }
         let plan = inner
@@ -1489,6 +1500,7 @@ impl Inner {
                 match prepare_rollback_input(&connection, self.db.path(), loaded) {
                     Ok(Some(input)) => {
                         let context = replacement::RollbackContext {
+                            job_id: &final_ending.id,
                             target: &input.target,
                             mode: input.mode,
                             slides: &input.slides,
@@ -2281,14 +2293,18 @@ fn recover_replacements_at_startup(conn: &Connection, db_path: &Path) -> Result<
             continue;
         };
         if loaded_job.job.status == JobStatus::Completed {
-            if !replacement::backups_match_target(target, &loaded_job.backups) {
+            if !replacement::backups_match_target(target, &loaded_job.job.id, &loaded_job.backups) {
                 eprintln!(
                     "HentaiPaw Downloader: refusing to delete replacement backups of Download Job {} that do not match its target.",
                     loaded_job.job.id
                 );
                 continue;
             }
-            match replacement::cleanup_completed_backups(target, &loaded_job.backups) {
+            match replacement::cleanup_completed_backups(
+                target,
+                &loaded_job.job.id,
+                &loaded_job.backups,
+            ) {
                 Ok(()) => {
                     storage::clear_replacement_backups(conn, db_path, &loaded_job.job.id)?;
                 }
@@ -2317,6 +2333,7 @@ fn recover_replacements_at_startup(conn: &Connection, db_path: &Path) -> Result<
             continue;
         };
         let context = replacement::RollbackContext {
+            job_id: &loaded_job.job.id,
             target: &input.target,
             mode: input.mode,
             slides: &input.slides,
@@ -2403,7 +2420,7 @@ async fn rollback_pending_replacement(
             else {
                 return Ok(None);
             };
-            if loaded.backups.is_empty() && !loaded.job.is_replacement {
+            if loaded.backups.is_empty() {
                 return Ok(None);
             }
             prepare_rollback_input(&conn, inner.db.path(), &loaded)
@@ -2413,9 +2430,11 @@ async fn rollback_pending_replacement(
         return Ok(PendingRollbackOutcome::NoPending);
     };
     let target = input.target.clone();
+    let job_id_for_rollback = job_id.to_string();
     let outcome = inner
         .run_file_op(move || {
             let context = replacement::RollbackContext {
+                job_id: &job_id_for_rollback,
                 target: &input.target,
                 mode: input.mode,
                 slides: &input.slides,
@@ -2472,15 +2491,23 @@ async fn cleanup_completed_replacement_backups(inner: &Arc<Inner>, job_id: &str)
     let Some(target) = loaded.final_folder.clone() else {
         return;
     };
-    if !replacement::backups_match_target(&target, &loaded.backups) {
+    let job_id_owned = job_id.to_string();
+    if !replacement::backups_match_target(&target, &job_id_owned, &loaded.backups) {
         eprintln!(
             "HentaiPaw Downloader: refusing to remove replacement backups of Download Job {job_id} that do not match its target."
         );
         return;
     }
     let backups = loaded.backups.clone();
+    let job_id_for_cleanup = job_id.to_string();
     let outcome = inner
-        .run_file_op(move || Ok(replacement::cleanup_completed_backups(&target, &backups)))
+        .run_file_op(move || {
+            Ok(replacement::cleanup_completed_backups(
+                &target,
+                &job_id_for_cleanup,
+                &backups,
+            ))
+        })
         .await;
     match outcome {
         Ok(Ok(())) => {
@@ -3029,6 +3056,7 @@ async fn execute_job(
         let root_for_plan = download_root.clone();
         let template_for_plan = template.clone();
         let metadata_for_plan = metadata.clone();
+        let job_id_for_plan = job_id.to_string();
         let plan = inner
             .run_file_op(move || {
                 replacement::plan_replacement(
@@ -3036,6 +3064,7 @@ async fn execute_job(
                     &template_for_plan,
                     &metadata_for_plan,
                     mode,
+                    &job_id_for_plan,
                     &history,
                 )
             })
@@ -3279,9 +3308,14 @@ async fn publish_replacement_target(
     } = publication;
     let target_for_backup = target.clone();
     let backups_for_move = backups.clone();
+    let job_id_for_backup = job_id.to_string();
     inner
         .run_file_op(move || {
-            replacement::take_old_outputs(target_for_backup.path(), &backups_for_move)
+            replacement::take_old_outputs(
+                target_for_backup.path(),
+                &job_id_for_backup,
+                &backups_for_move,
+            )
         })
         .await?;
     if mode.writes_archive() {

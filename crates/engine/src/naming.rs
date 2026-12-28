@@ -360,24 +360,22 @@ pub(crate) fn archive_path(folder: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// 교체 전 이전 결과물 폴더를 잠시 옮겨 둘 같은 위치의 백업 경로.
-pub(crate) fn backup_folder_path(folder: &Path) -> PathBuf {
-    let mut name = folder.as_os_str().to_os_string();
-    name.push(BACKUP_SUFFIX);
-    PathBuf::from(name)
+/// 교체 전 이전 결과물 폴더를 잠시 옮겨 둘 백업 경로. 최종 이름과 무관하게
+/// 같은 상위 폴더에서 작업 id로 정해지는 짧은 이름이다.
+pub(crate) fn backup_folder_path(target: &Path, job_id: &str) -> PathBuf {
+    target.with_file_name(format!("{job_id}{BACKUP_SUFFIX}"))
 }
 
 /// 교체 전 이전 `.cbz`를 잠시 옮겨 둘 같은 위치의 백업 경로.
-pub(crate) fn backup_archive_path(folder: &Path) -> PathBuf {
-    let mut name = folder.as_os_str().to_os_string();
-    name.push(BACKUP_ARCHIVE_SUFFIX);
-    PathBuf::from(name)
+pub(crate) fn backup_archive_path(target: &Path, job_id: &str) -> PathBuf {
+    target.with_file_name(format!("{job_id}{BACKUP_ARCHIVE_SUFFIX}"))
 }
 
-/// 새 예산 안에서 교체 백업 이름과 그 안의 가장 긴 파일 이름까지 들어가는지.
-pub(crate) fn replacement_backup_paths_fit(folder: &Path) -> bool {
-    path_units(&backup_folder_path(folder).join(LONGEST_FINAL_FILE_NAME)) <= MAX_ABSOLUTE_PATH_UTF16
-        && path_units(&backup_archive_path(folder)) <= MAX_ABSOLUTE_PATH_UTF16
+/// 교체 백업 이름과 그 폴더 안의 가장 긴 파일 이름이 경로 예산에 들어가는지.
+pub(crate) fn replacement_backup_paths_fit(target: &Path, job_id: &str) -> bool {
+    path_units(&backup_folder_path(target, job_id).join(LONGEST_FINAL_FILE_NAME))
+        <= MAX_ABSOLUTE_PATH_UTF16
+        && path_units(&backup_archive_path(target, job_id)) <= MAX_ABSOLUTE_PATH_UTF16
 }
 
 /// 가장 불리한 조건의 staging `.part` 경로다. 작업 id는 SQLite rowid의 최댓값,
@@ -400,14 +398,6 @@ fn staging_path_fits(download_root: &Path) -> bool {
 }
 
 fn path_fits(download_root: &Path, segments: &[String]) -> bool {
-    path_fits_with_backup_budget(download_root, segments, true)
-}
-
-fn path_fits_with_backup_budget(
-    download_root: &Path,
-    segments: &[String],
-    require_backup_budget: bool,
-) -> bool {
     if segments
         .iter()
         .any(|segment| utf16_units(segment) > MAX_SEGMENT_UTF16)
@@ -418,15 +408,7 @@ fn path_fits_with_backup_budget(
     if path_units(&folder.join(LONGEST_FINAL_FILE_NAME)) > MAX_ABSOLUTE_PATH_UTF16 {
         return false;
     }
-    if path_units(&archive_part_path(&folder)) > MAX_ABSOLUTE_PATH_UTF16 {
-        return false;
-    }
-    if !require_backup_budget {
-        return true;
-    }
-    path_units(&backup_folder_path(&folder).join(LONGEST_FINAL_FILE_NAME))
-        <= MAX_ABSOLUTE_PATH_UTF16
-        && path_units(&backup_archive_path(&folder)) <= MAX_ABSOLUTE_PATH_UTF16
+    path_units(&archive_part_path(&folder)) <= MAX_ABSOLUTE_PATH_UTF16
 }
 
 fn drop_last_grapheme(value: &mut String) {
@@ -441,20 +423,10 @@ fn resolve_with_values(
     suffix: &str,
     values: &TokenValues,
 ) -> PathBuf {
-    resolve_with_values_and_budget(download_root, parsed, suffix, values, true)
-}
-
-fn resolve_with_values_and_budget(
-    download_root: &Path,
-    parsed: &ParsedTemplate,
-    suffix: &str,
-    values: &TokenValues,
-    require_backup_budget: bool,
-) -> PathBuf {
     let mut values = values.clone();
     loop {
         let segments = build_segments(parsed, &values, suffix);
-        if path_fits_with_backup_budget(download_root, &segments, require_backup_budget) {
+        if path_fits(download_root, &segments) {
             return join_segments(download_root, &segments);
         }
         if parsed.uses(Token::Title) && !values.get(Token::Title).is_empty() {
@@ -592,15 +564,6 @@ pub(crate) fn recorded_final_folder_is_owned(
     for attempt in attempts {
         let suffix = suffix_for_attempt(uses_id, article_id, attempt);
         if resolve_with_values(download_root, &parsed, &suffix, &values) == recorded {
-            return Ok(true);
-        }
-        // 이전 버전에서 기록한 경로는 백업 이름 예산이 생기기 전의 최종 경로
-        // 예산으로 줄인 이름일 수 있다. 그런 이름도 이 작업의 기록으로 인정해
-        // 이전 작업과 진행률을 잃지 않게 한다. 새 이름과 교체 백업은 위의
-        // 새 예산을 따른다.
-        if resolve_with_values_and_budget(download_root, &parsed, &suffix, &values, false)
-            == recorded
-        {
             return Ok(true);
         }
     }
@@ -890,11 +853,6 @@ mod tests {
         assert!(leaf.ends_with(" (123456)"), "{leaf}");
         assert!(units(&path.join(LONGEST_FINAL_FILE_NAME)) <= MAX_ABSOLUTE_PATH_UTF16);
         assert!(units(&archive_part_path(&path)) <= MAX_ABSOLUTE_PATH_UTF16);
-        assert!(
-            units(&backup_folder_path(&path).join(LONGEST_FINAL_FILE_NAME))
-                <= MAX_ABSOLUTE_PATH_UTF16
-        );
-        assert!(units(&backup_archive_path(&path)) <= MAX_ABSOLUTE_PATH_UTF16);
         assert!(units(&staging_budget_path(&root)) <= MAX_ABSOLUTE_PATH_UTF16);
         for segment in path.strip_prefix(&root).unwrap().components() {
             assert!(units(Path::new(segment.as_os_str())) <= MAX_SEGMENT_UTF16);
@@ -918,8 +876,7 @@ mod tests {
     #[test]
     fn title_truncates_first_then_longest_other_values_while_id_and_literals_stay() {
         // 루트 137은 staging `.part` 예산까지 꽉 채우는 길이다. 여기서는
-        // 최종 경로와 교체 백업 이름 예산으로만 제목과 다른 값을 줄이는 순서를
-        // 확인한다.
+        // 최종 경로 예산으로만 제목과 다른 값을 줄이는 순서를 확인한다.
         let root = absolute_root(137);
         let mut article = metadata(42, &"제목".repeat(100));
         article.artists = vec![TagRef {
@@ -943,7 +900,7 @@ mod tests {
             "title should be reduced first: {relative}"
         );
         let artist = segments[1];
-        assert_eq!(artist.encode_utf16().count(), 32, "{artist:?}");
+        assert_eq!(artist.encode_utf16().count(), 49, "{artist:?}");
         let language = segments[3];
         assert_eq!(language.encode_utf16().count(), 20, "{relative}");
 
@@ -960,7 +917,7 @@ mod tests {
         let prefix = format!("LITERAL/{}/", i64::MAX);
         assert!(leaf_with_id.starts_with(&prefix), "{leaf_with_id}");
         let title = leaf_with_id.strip_prefix(&prefix).unwrap();
-        assert_eq!(title.encode_utf16().count(), 35, "{leaf_with_id}");
+        assert_eq!(title.encode_utf16().count(), 52, "{leaf_with_id}");
     }
 
     #[test]
@@ -974,12 +931,11 @@ mod tests {
         let error = validate_output_path_budget(&root, &literal).expect_err("literal too long");
         assert_eq!(error.code, ErrorCode::OutputPathTooLong);
 
-        // 최종 결과물 경로 자체는 예산 안이어도 그 옆의 교체 백업 이름과
-        // 백업 폴더 안의 가장 긴 파일 이름까지 예산에 들어가야 한다.
-        let backup_long_literal = "x".repeat(185);
-        let error = validate_output_path_budget(&absolute_root(20), &backup_long_literal)
-            .expect_err("backup name pushes the path over the budget");
-        assert_eq!(error.code, ErrorCode::OutputPathTooLong);
+        // 교체 백업 이름은 최종 이름과 무관하게 짧은 작업별 이름이므로, 최종
+        // 경로가 fb6e975 예산 안이면 설정 검증도 그대로 통과해야 한다. 아래
+        // 템플릿은 fb6e975 예산 안이지만 백업 이름 자리를 더한 예산에서는 넘친다.
+        validate_output_path_budget(&absolute_root(20), &format!("{} {{id}}", "x".repeat(160)))
+            .expect("a template that only the backup budget would reject must stay accepted");
 
         // 루트 자체가 staging `.part` 경로 예산을 넘는 경우.
         let too_long_root = absolute_root(160);
@@ -1188,26 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_recorded_paths_from_before_the_backup_budget_are_still_owned() {
-        let root = absolute_root(50);
-        let mut article = default_metadata(77);
-        article.title = "가".repeat(300);
-        let template = "{title}";
-        let parsed = parse_template(template).expect("valid legacy template");
-        let values = TokenValues::from_metadata(&article);
-        let legacy = resolve_with_values_and_budget(&root, &parsed, "", &values, false);
-        let current = resolve_output_folder(&root, template, &article).expect("current path");
-        assert_ne!(legacy, current, "the backup budget changes new names");
-        assert!(!replacement_backup_paths_fit(&legacy));
-        assert!(replacement_backup_paths_fit(&current));
-        assert!(
-            recorded_final_folder_is_owned(&root, template, &article, &legacy).unwrap(),
-            "schema 6 recorded names must remain owned after the budget change"
-        );
-        assert!(recorded_final_folder_is_owned(&root, template, &article, &current).unwrap());
-    }
-
-    #[test]
     fn path_key_folds_case_and_slashes() {
         let key = path_key(Path::new(r"C:\Downloads\Foo (2)"));
         assert_eq!(key, path_key(Path::new("c:/downloads/foo (2)")));
@@ -1217,5 +1153,36 @@ mod tests {
         assert_eq!(key, path_key(Path::new(r"C:\Downloads\shared\..\Foo (2)")));
         assert_eq!(path_key(Path::new("XΣ")), path_key(Path::new("xσ")));
         assert_ne!(key, path_key(Path::new(r"D:\Downloads\Foo (2)")));
+    }
+
+    #[test]
+    fn replacement_backup_names_are_per_job_in_the_target_parent_folder() {
+        let root = absolute_root(60);
+        let long_target = root.join("가".repeat(100));
+        let short_target = root.join("가");
+        let expected_folder = root.join("job-42.hentaipaw-backup");
+        let expected_archive = root.join("job-42.hentaipaw-backup.cbz");
+        assert_eq!(backup_folder_path(&long_target, "job-42"), expected_folder);
+        assert_eq!(backup_folder_path(&short_target, "job-42"), expected_folder);
+        assert_eq!(
+            backup_archive_path(&long_target, "job-42"),
+            expected_archive
+        );
+        assert_eq!(
+            backup_archive_path(&short_target, "job-42"),
+            expected_archive
+        );
+        assert_ne!(
+            backup_folder_path(&long_target, "job-42"),
+            backup_folder_path(&long_target, "job-43")
+        );
+        assert!(replacement_backup_paths_fit(&long_target, "job-42"));
+
+        // 최종 경로는 fb6e975 예산 안이어도 그 옆의 작업별 백업 이름까지
+        // 들어가지 않으면 교체하지 않고 새 이름으로 물러난다.
+        let tight_root = absolute_root(200);
+        let tight_target = tight_root.join("가".repeat(17));
+        assert!(path_fits(&tight_root, &["가".repeat(17)]));
+        assert!(!replacement_backup_paths_fit(&tight_target, "job-42"));
     }
 }
