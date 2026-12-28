@@ -327,6 +327,7 @@ function OutputModeField({ settings }: { settings: SettingsEditor }) {
             key={mode}
             type="radio"
             name="output-mode"
+            value={mode}
             id={`settings-output-mode-${mode}`}
             label={text[`settings.outputMode.${mode}.label`]}
             help={text[`settings.outputMode.${mode}.help`]}
@@ -344,6 +345,7 @@ function OutputModeField({ settings }: { settings: SettingsEditor }) {
 function Choice({
   type,
   name,
+  value,
   id,
   label,
   help,
@@ -353,6 +355,7 @@ function Choice({
 }: {
   type: 'checkbox' | 'radio'
   name?: string
+  value?: string
   id: string
   label: string
   help: string
@@ -366,6 +369,7 @@ function Choice({
         id={`${id}-input`}
         type={type}
         name={name}
+        value={value}
         aria-describedby={`${id}-help`}
         checked={checked}
         disabled={disabled}

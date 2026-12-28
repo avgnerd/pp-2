@@ -41,7 +41,6 @@ const everyState: Partial<DownloadJob>[] = [
     status: 'failed',
     metadata: metadata({ title: 'Broken Mirror Anthology', language: { kind: 'missing' } }),
     progress: { completed: 12, total: 45 },
-    outputFolder: 'C:\\Users\\sample\\Downloads\\HentaiPaw\\984077',
     error: {
       code: 'io_error',
       message: 'could not write Slide 13: There is not enough space on the disk. (os error 112)',

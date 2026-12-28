@@ -72,6 +72,11 @@ describe('opening Settings', () => {
     expect(screen.getByText(scopeCaption)).toBeVisible()
     const modes = within(screen.getByRole('group', { name: '저장 형식' })).getAllByRole('radio')
     expect(modes).toEqual(['폴더만', '.cbz 파일만', '폴더와 .cbz 둘 다'].map(modeRadio))
+    expect(modes.map((radio) => (radio as HTMLInputElement).value)).toEqual([
+      'folder',
+      'cbz',
+      'folderAndCbz',
+    ])
     expect(modeRadio('.cbz 파일만')).toBeChecked()
     expect(modeRadio('.cbz 파일만')).toHaveAccessibleDescription(
       '이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.',

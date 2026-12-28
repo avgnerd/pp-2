@@ -403,20 +403,20 @@ function setBy(
   }
   if (status !== 'downloading' && status !== 'completed') return {}
 
+  // 작품 정보가 이미 있으면 진행률도 정해져 있다.
+  const known = job.metadata ?? metadata()
+  const progress = job.metadata ? job.progress : { completed: 0, total: 3 }
+  if (status === 'downloading') return { metadata: known, progress }
+
+  // 엔진처럼 결과물의 경로는 완료된 작업에만 있다.
   const output = `C:\\Downloads\\${job.articleId}`
-  const { metadata: known, outputFolder, outputArchive, progress } =
-    job.outputFolder || job.outputArchive
-      ? job
-      : {
-          metadata: job.metadata ?? metadata(),
-          outputFolder: outputMode === 'cbz' ? null : output,
-          outputArchive: outputMode === 'folder' ? null : `${output}.cbz`,
-          progress: { completed: 0, total: 3 },
-        }
-  const set = { metadata: known, outputFolder, outputArchive }
-  if (status === 'downloading') return { ...set, progress }
-  const total = progress.total ?? progress.completed
-  return { ...set, progress: { completed: total, total } }
+  const count = progress.total ?? progress.completed
+  return {
+    metadata: known,
+    outputFolder: outputMode === 'cbz' ? null : output,
+    outputArchive: outputMode === 'folder' ? null : `${output}.cbz`,
+    progress: { completed: count, total: count },
+  }
 }
 
 /** Article metadata with placeholder values. */
