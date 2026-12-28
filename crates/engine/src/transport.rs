@@ -8,10 +8,13 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::hash::BuildHasher;
+use std::io;
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, Once, RwLock, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,6 +25,8 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tower_layer::Layer;
+use tower_service::Service;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
@@ -376,10 +381,12 @@ impl ReqwestSiteTransport {
         }
         let mut builder = reqwest::Client::builder()
             .user_agent(APP_USER_AGENT)
-            .connect_timeout(retry.attempt_timeout)
             .read_timeout(read_timeout)
             // 리다이렉트는 직접 따라가며 홉마다 출처를 다시 검사한다.
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            // 연결 제한과 차례는 커넥터 층 안에서만 건다. 클라이언트의
+            // `connect_timeout`은 차례를 기다리는 시간까지 재므로 쓰지 않는다.
+            .connector_layer(ConnectionTurnLayer);
         if loopback_only {
             // Loopback fixtures are local; inherited environment/system proxies
             // must never divert them.
@@ -543,6 +550,20 @@ impl ReqwestSiteTransport {
         Ok(builder)
     }
 
+    /// 요청 URL이 지원하는 스킴이고 `loopback_only` 제한을 지키는지 검사한다.
+    /// 첫 요청·리다이렉트 홉과 `probe`가 같은 곳에서 이 검사를 거친다.
+    fn check_url(&self, url: &Url, redirected: bool) -> Result<(), TransportError> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(TransportError::UnexpectedContent(
+                "unsupported URL scheme".to_string(),
+            ));
+        }
+        if self.loopback_only && !is_loopback_host(url) {
+            return Err(loopback_refusal(redirected));
+        }
+        Ok(())
+    }
+
     /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
     /// 리다이렉트를 따르지 않는다.
     ///
@@ -561,18 +582,10 @@ impl ReqwestSiteTransport {
         let mut url = request.url.clone();
         let mut redirects_followed = 0usize;
         loop {
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(TransportError::UnexpectedContent(
-                    "unsupported URL scheme".to_string(),
-                ));
-            }
-            if self.loopback_only && !is_loopback_host(&url) {
-                return Err(loopback_refusal(false));
-            }
-            let (response, mut lease) = self.send_with_retry(&url, request.kind, session).await?;
+            self.check_url(&url, false)?;
+            let response = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
             let headers = response.headers().clone();
-            let reusable = response_is_reusable(&response);
             // 챌린지가 리다이렉트와 함께 올 수 있으므로 Location을 따르기 전에
             // 처리한다. 챌린지 URL은 이 홉의 URL이다.
             if is_challenge(&headers) {
@@ -612,9 +625,7 @@ impl ReqwestSiteTransport {
                             "too many redirects (more than {MAX_REDIRECTS})"
                         )));
                     }
-                    if self.loopback_only && !is_loopback_host(&next) {
-                        return Err(loopback_refusal(true));
-                    }
+                    self.check_url(&next, true)?;
                     redirects_followed += 1;
                     url = next;
                     continue;
@@ -660,86 +671,70 @@ impl ReqwestSiteTransport {
                     }
                 })?
                 .to_vec();
-            if reusable {
-                lease.mark_reusable();
-            }
             return Ok(SiteResponse { bytes, final_url });
         }
     }
 
-    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 마감 전까지 순서대로 다시
-    /// 시도한다.
+    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 예산 안에서 다시 시도한다.
     ///
-    /// 첫 시도는 즉시 시작한다. 재시도 가능한 연결 수립 실패 뒤 `deadline`이
-    /// 지났으면 포기하고, 아니면 `interval`만큼 쉰 뒤에도 아직 마감 전일 때 다음
-    /// 시도를 시작한다. 마지막 시도는 마감을 넘겨 끝날 수 있지만, 그 시도 자체의
-    /// 연결 제한은 `attempt_timeout` 그대로다.
+    /// 첫 시도는 즉시 시작한다. 재시도 가능한 연결 수립 실패 뒤 예산의 마감이
+    /// 지났으면 포기하고, 아니면 `interval`만큼 쉰 뒤 다음 시도를 시작한다. 마지막
+    /// 시도는 마감을 넘겨 끝날 수 있지만, 그 시도 자체의 연결 제한은
+    /// `attempt_timeout` 그대로다.
     ///
-    /// 호스트의 연결 수립은 한 번에 하나만 한다. 쓸 수 있는 연결이 있으면 빌려
-    /// 바로 보내고, 없으면 연결 수립 비행의 리더가 되어 예산을 쓴다. 같은
-    /// 호스트의 다른 요청은 그 비행에 합류해 같은 예산을 함께 쓴다. 호스트가
-    /// 다르면 서로 기다리지 않는다.
+    /// 호스트의 연결 수립은 커넥터 층이 한 번에 하나만 하도록 조정한다. 같은
+    /// 호스트의 다른 요청은 살아 있는 예산에 합류하고, 호스트가 다르면 서로
+    /// 기다리지 않는다. 예산을 다 쓰면 함께
+    /// [`TransportError::ConnectionResetExhausted`]로 끝난다.
     ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
-    /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
-    /// 태스크를 만들지 않는다. 응답 대기 중 시간 초과는 여기서 다시 시도하지
-    /// 않고 [`TransportError::ResponseTimeout`]으로 돌려준다.
+    /// 연결 시도와 `sleep`이 함께 즉시 취소된다.
     async fn send_with_retry(
         &self,
         url: &Url,
         kind: ResourceKind,
         session: Option<&ClearanceSession>,
-    ) -> Result<(reqwest::Response, ConnectionLease), TransportError> {
+    ) -> Result<reqwest::Response, TransportError> {
         let origin = self.connections.origin(url);
+        // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
+        // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
+        let budget: Arc<StdMutex<Option<Arc<Budget>>>> = Arc::new(StdMutex::new(None));
+        let mut retry_delay = Duration::ZERO;
         loop {
-            match origin
-                .acquire(self.retry.budget, self.retry.attempt_timeout)
-                .await?
-            {
-                Acquire::Lease(lease) => {
-                    let request = self.build_request(url, kind, session)?;
-                    match request.send().await {
-                        Ok(response) => return Ok((response, lease)),
-                        Err(error) if is_retryable_connect_failure(&error) => {
-                            // 빌린 유휴 연결이 끊겼거나 연결이 필요했다. 연결 수립
-                            // 비행에 다시 참여해 예산 안에서 이어서 시도한다.
-                            drop(lease);
-                            continue;
-                        }
-                        Err(error) => return Err(map_request_error(error)),
-                    }
+            let request = self.build_request(url, kind, session)?;
+            let context = ConnectionContext {
+                origin: Arc::clone(&origin),
+                budget: Arc::clone(&budget),
+                attempt_timeout: self.retry.attempt_timeout,
+                budget_duration: self.retry.budget,
+                retry_delay,
+            };
+            let result = CONNECTION_CONTEXT.scope(context, request.send()).await;
+            match result {
+                Ok(response) => return Ok(response),
+                Err(error) if is_connection_budget_exhausted(&error) => {
+                    return Err(TransportError::ConnectionResetExhausted);
                 }
-                Acquire::Lead(role) => {
-                    let deadline = role.deadline;
-                    'attempts: loop {
-                        let request = self.build_request(url, kind, session)?;
-                        match request.send().await {
-                            Ok(response) => {
-                                let lease = role.succeed();
-                                return Ok((response, lease));
-                            }
-                            Err(error) if is_retryable_connect_failure(&error) => {
-                                if Instant::now() >= deadline {
-                                    return Err(role.exhaust());
-                                }
-                                if !role.extend_grace() {
-                                    // 다른 요청이 이 비행을 넘겨받았다. 이 요청도
-                                    // 다시 줄을 선다.
-                                    break 'attempts;
-                                }
-                                if !self.retry.interval.is_zero() {
-                                    tokio::time::sleep(self.retry.interval).await;
-                                }
-                                if Instant::now() >= deadline {
-                                    return Err(role.exhaust());
-                                }
-                            }
-                            Err(error) => {
-                                return Err(map_request_error(error));
+                Err(error) if is_retryable_connect_failure(&error) => {
+                    let current = {
+                        let mut slot = budget
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match slot.as_ref() {
+                            Some(current) => Arc::clone(current),
+                            None => {
+                                let joined = origin.join_budget(self.retry.budget);
+                                *slot = Some(Arc::clone(&joined));
+                                joined
                             }
                         }
+                    };
+                    if Instant::now() >= current.deadline {
+                        return Err(TransportError::ConnectionResetExhausted);
                     }
+                    retry_delay = self.retry.interval;
                 }
+                Err(error) => return Err(map_request_error(error)),
             }
         }
     }
@@ -780,10 +775,15 @@ impl ReqwestSiteTransport {
 }
 
 // ---------------------------------------------------------------------------
-// 호스트별 연결 수립 조정
+// 호스트별 연결 차례와 예산 (커넥터 층)
 // ---------------------------------------------------------------------------
 
-/// 호스트마다 하나씩 두는 연결 수립 조정자. 호스트가 다르면 서로 기다리지 않는다.
+/// 한 호스트의 연결 수립 예산. 살아 있는 요청이 함께 쓰고, 마감만 둔다.
+struct Budget {
+    deadline: Instant,
+}
+
+/// 호스트마다 하나씩 두는 연결 차례와 현재 예산. 호스트가 다르면 서로 기다리지 않는다.
 #[derive(Default)]
 struct ConnectionCoordinator {
     origins: StdMutex<HashMap<String, Arc<OriginConnections>>>,
@@ -810,291 +810,196 @@ fn origin_key(url: &Url) -> String {
     )
 }
 
-/// 호스트 하나의 연결 상태.
+/// 호스트 하나의 새 연결 차례와 예산.
 struct OriginConnections {
-    state: StdMutex<OriginConnectionState>,
-    /// 상태가 바뀔 때마다 커지는 값. 기다리는 요청을 깨우는 데 쓴다.
-    changed: watch::Sender<u64>,
-}
-
-#[derive(Default)]
-struct OriginConnectionState {
-    /// 풀에 돌아와 바로 쓸 수 있다고 보는 유휴 연결 수. 재사용할 수 있다고
-    /// 잘못 세는 쪽보다 없다고 세는 쪽이 안전하다(연결 수립을 더 직렬화할 뿐이다).
-    idle: usize,
-    /// 지금 진행 중인 연결 수립 비행.
-    flight: Option<ConnectFlight>,
-    next_flight_id: u64,
-}
-
-struct ConnectFlight {
-    id: u64,
-    /// 예산을 다 써 실패했다. 이 비행에 합류한 요청도 함께 실패한다.
-    exhausted: Arc<AtomicBool>,
-    /// 이 시각까지 리더가 실패를 보고하지 않으면 연결은 이미 맺어진 것으로 본다.
-    /// 연결하지 못했다면 connect timeout(`attempt_timeout`)이 먼저 끝났을 것이다.
-    release_at: Instant,
-}
-
-/// 연결을 쓸 차례의 결과.
-enum Acquire {
-    /// 유휴 연결을 빌렸다. 바로 보내면 된다.
-    Lease(ConnectionLease),
-    /// 연결 수립 비행의 리더가 되었다.
-    Lead(LeaderRole),
+    /// 새 연결을 실제로 만들 때 한 번에 하나만 하도록 잡는 차례.
+    turn: tokio::sync::Mutex<()>,
+    /// 지금 살아 있는 예산. 요청이 모두 사라지면 `Weak`가 죽어 다음 요청이 새
+    /// 예산을 시작한다. 연결이 맺어지면 비운다.
+    budget: StdMutex<Weak<Budget>>,
 }
 
 impl OriginConnections {
     fn new() -> Arc<Self> {
-        let (changed, _) = watch::channel(0);
         Arc::new(Self {
-            state: StdMutex::new(OriginConnectionState::default()),
-            changed,
+            turn: tokio::sync::Mutex::new(()),
+            budget: StdMutex::new(Weak::new()),
         })
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, OriginConnectionState> {
-        self.state
+    /// 살아 있는 예산에 합류한다. 없으면 지금부터 `duration`만큼의 예산을 만든다.
+    fn join_budget(&self, duration: Duration) -> Arc<Budget> {
+        let mut current = self
+            .budget
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn notify(&self) {
-        self.changed
-            .send_modify(|version| *version = version.wrapping_add(1));
-    }
-
-    /// 요청 하나가 연결을 쓸 차례를 기다린다.
-    ///
-    /// 유휴 연결이 있으면 빌려 준다. 없으면 연결 수립 비행의 리더가 되고, 다른
-    /// 요청이 연결을 수립하는 중이면 그 비행에 합류해 기다린다. 리더가 예산을 다
-    /// 써 비행의 소진 표시를 켜고 비행을 지우면, 기다리던 요청은 깨어나 자기
-    /// 표시를 보고 함께 [`TransportError::ConnectionResetExhausted`]로 끝난다.
-    ///
-    /// 리더가 한 번의 연결 제한(`grace`) 시간 동안 실패를 보고하지 않으면 연결은
-    /// 이미 맺어진 것으로 보고 기다리던 요청이 이어서 자기 연결을 만든다(연결하지
-    /// 못했다면 connect timeout이 먼저 끝났을 것이다).
-    async fn acquire(
-        self: &Arc<Self>,
-        budget: Duration,
-        grace: Duration,
-    ) -> Result<Acquire, TransportError> {
-        enum Step {
-            Acquired(Acquire),
-            Wait(Duration),
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(budget) = current.upgrade() {
+            return budget;
         }
-
-        let mut notifications = self.changed.subscribe();
-        // 합류한 비행의 소진 표시. 깨어났을 때 이 값이 켜져 있으면 함께 실패한다.
-        let mut joined: Option<Arc<AtomicBool>> = None;
-        loop {
-            let _ = notifications.borrow_and_update();
-            if joined
-                .as_ref()
-                .is_some_and(|exhausted| exhausted.load(Ordering::SeqCst))
-            {
-                return Err(TransportError::ConnectionResetExhausted);
-            }
-            let step = {
-                let mut state = self.lock_state();
-                if let Some(lease) = self.take_idle_locked(&mut state) {
-                    Step::Acquired(Acquire::Lease(lease))
-                } else {
-                    let now = Instant::now();
-                    let flight = state
-                        .flight
-                        .as_ref()
-                        .map(|flight| (Arc::clone(&flight.exhausted), flight.release_at));
-                    match flight {
-                        Some((exhausted, release_at)) if now < release_at => {
-                            joined = Some(exhausted);
-                            Step::Wait(release_at.saturating_duration_since(now))
-                        }
-                        _ => {
-                            // 비행이 없거나 넘겨받을 때다. 새 비행을 만들고 리더가 된다.
-                            joined = None;
-                            Step::Acquired(self.start_flight(&mut state, now, budget, grace))
-                        }
-                    }
-                }
-            };
-            match step {
-                Step::Acquired(acquired) => return Ok(acquired),
-                Step::Wait(duration) => {
-                    if let Ok(Err(_)) =
-                        tokio::time::timeout(duration, notifications.changed()).await
-                    {
-                        return Err(TransportError::ConnectionResetExhausted);
-                    }
-                }
-            }
-        }
-    }
-
-    /// 새 연결 수립 비행을 만들고 리더가 된다. 호출자는 상태 잠금을 쥐고 있어야 한다.
-    fn start_flight(
-        self: &Arc<Self>,
-        state: &mut OriginConnectionState,
-        now: Instant,
-        budget: Duration,
-        grace: Duration,
-    ) -> Acquire {
-        state.next_flight_id += 1;
-        let flight_id = state.next_flight_id;
-        let exhausted = Arc::new(AtomicBool::new(false));
-        state.flight = Some(ConnectFlight {
-            id: flight_id,
-            exhausted: Arc::clone(&exhausted),
-            release_at: now + grace,
+        let budget = Arc::new(Budget {
+            deadline: Instant::now() + duration,
         });
-        Acquire::Lead(LeaderRole::new(
-            Arc::clone(self),
-            flight_id,
-            now + budget,
-            grace,
-        ))
+        *current = Arc::downgrade(&budget);
+        budget
     }
 
-    /// 유휴 연결이 있으면 하나 빌린다. 없으면 `None`.
-    fn take_idle(self: &Arc<Self>) -> Option<ConnectionLease> {
-        let mut state = self.lock_state();
-        self.take_idle_locked(&mut state)
-    }
-
-    /// 잠근 상태에서 유휴 연결을 하나 빌린다.
-    fn take_idle_locked(
-        self: &Arc<Self>,
-        state: &mut OriginConnectionState,
-    ) -> Option<ConnectionLease> {
-        if state.idle == 0 {
-            return None;
+    /// 이 예산으로 연결이 맺어졌다. 다음 요청은 새 예산을 시작한다.
+    fn finish_budget(&self, budget: &Arc<Budget>) {
+        let mut current = self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, budget))
+        {
+            *current = Weak::new();
         }
-        state.idle -= 1;
-        Some(ConnectionLease::new(Arc::clone(self)))
     }
 }
 
-/// 연결 수립 비행의 리더. 드롭될 때(성공·예산 소진·취소) 비행을 정리한다.
-struct LeaderRole {
+/// 요청의 `send()`에서 커넥터 층으로 넘기는 호스트와 예산.
+#[derive(Clone)]
+struct ConnectionContext {
     origin: Arc<OriginConnections>,
-    flight_id: u64,
-    deadline: Instant,
-    grace: Duration,
-    /// 예산을 다 썼다. 드롭에서 비행의 소진 표시를 켜고 비행을 지운다.
-    budget_spent: bool,
+    /// 이 요청이 지금 쓰는 예산. 커넥터 층이 합류한 예산으로 바꿔 둔다.
+    budget: Arc<StdMutex<Option<Arc<Budget>>>>,
+    attempt_timeout: Duration,
+    budget_duration: Duration,
+    /// 이번 시도 전에 기다릴 간격. 첫 시도는 0이고, 재시도는 정책의 `interval`이다.
+    retry_delay: Duration,
 }
 
-impl LeaderRole {
-    fn new(
-        origin: Arc<OriginConnections>,
-        flight_id: u64,
-        deadline: Instant,
-        grace: Duration,
-    ) -> Self {
-        Self {
-            origin,
-            flight_id,
-            deadline,
-            grace,
-            budget_spent: false,
-        }
-    }
-
-    /// 아직 이 비행을 쥐고 있으면 다음 연결 제한 시간만큼 유예를 늘인다.
-    /// 다른 요청이 비행을 넘겨받았거나 비행이 끝났으면 `false`다.
-    fn extend_grace(&self) -> bool {
-        let mut state = self.origin.lock_state();
-        let Some(flight) = state.flight.as_mut() else {
-            return false;
-        };
-        if flight.id != self.flight_id || flight.exhausted.load(Ordering::SeqCst) {
-            return false;
-        }
-        flight.release_at = Instant::now() + self.grace;
-        drop(state);
-        self.origin.notify();
-        true
-    }
-
-    /// 연결이 맺어졌다. 비행 정리는 드롭이 맡는다.
-    fn succeed(self) -> ConnectionLease {
-        let origin = Arc::clone(&self.origin);
-        drop(self);
-        ConnectionLease::new(origin)
-    }
-
-    /// 예산을 다 썼다. 소진 표시와 비행 정리는 드롭이 맡는다.
-    fn exhaust(mut self) -> TransportError {
-        self.budget_spent = true;
-        drop(self);
-        TransportError::ConnectionResetExhausted
-    }
+tokio::task_local! {
+    static CONNECTION_CONTEXT: ConnectionContext;
 }
 
-impl Drop for LeaderRole {
-    fn drop(&mut self) {
-        let mut state = self.origin.lock_state();
-        let owned = state
-            .flight
-            .as_ref()
-            .is_some_and(|flight| flight.id == self.flight_id);
-        if owned {
-            if self.budget_spent {
-                if let Some(flight) = state.flight.as_ref() {
-                    flight.exhausted.store(true, Ordering::SeqCst);
-                }
-            }
-            state.flight = None;
-        }
-        drop(state);
-        self.origin.notify();
-    }
-}
-
-/// 요청 하나가 빌린 연결. 응답 본문까지 읽어 연결을 풀에 돌려줄 수 있을 때만
-/// [`Self::mark_reusable`]을 부른다. 그러면 드롭할 때 유휴 연결로 센다.
-struct ConnectionLease {
-    origin: Arc<OriginConnections>,
-    reusable: bool,
-}
-
-impl ConnectionLease {
-    fn new(origin: Arc<OriginConnections>) -> Self {
-        Self {
-            origin,
-            reusable: false,
-        }
-    }
-
-    fn mark_reusable(&mut self) {
-        self.reusable = true;
-    }
-}
-
-impl Drop for ConnectionLease {
-    fn drop(&mut self) {
-        if !self.reusable {
-            return;
-        }
-        let mut state = self.origin.lock_state();
-        state.idle += 1;
-        drop(state);
-        self.origin.notify();
-    }
-}
-
-/// 응답을 끝까지 읽은 뒤 그 연결을 다른 요청이 재사용할 수 있는지.
+/// 새 연결을 실제로 만들 때만 reqwest가 부르는 커넥터 층.
 ///
-/// `Connection: close`면 재사용할 수 없다고 본다. HTTP/1.0은 기본이 닫힘이라
-/// 연결 유지를 명시하지 않으면 재사용하지 않는다.
-fn response_is_reusable(response: &reqwest::Response) -> bool {
-    match response.headers().get(reqwest::header::CONNECTION) {
-        Some(value) => value
-            .to_str()
-            .map(|value| !value.eq_ignore_ascii_case("close"))
-            .unwrap_or(false),
-        None => response.version() != reqwest::Version::HTTP_10,
+/// 요청 대상은 볼 수 없으므로 `request.send()`가 task-local로 넘긴 호스트와
+/// 예산을 `call`에서 읽어 둔다. 풀에 쓸 수 있는 연결이 있으면 커넥터가 불리지
+/// 않으므로 차례를 기다리지 않는다.
+#[derive(Clone, Copy)]
+struct ConnectionTurnLayer;
+
+impl<S> Layer<S> for ConnectionTurnLayer {
+    type Service = ConnectionTurnService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ConnectionTurnService { inner }
     }
+}
+
+#[derive(Clone)]
+struct ConnectionTurnService<S> {
+    inner: S,
+}
+
+impl<S, Req> Service<Req> for ConnectionTurnService<S>
+where
+    S: Service<Req> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+    S::Error: From<io::Error> + Send + 'static,
+    Req: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Req) -> Self::Future {
+        // task-local은 여기(요청 future의 poll 안)서 읽어 두고, 커넥터 작업이
+        // 백그라운드로 넘어가도 값이 따라가게 한다.
+        let context = CONNECTION_CONTEXT.try_with(Clone::clone).ok();
+        let mut inner = self.inner.clone();
+        Box::pin(async move {
+            let Some(context) = context else {
+                return inner.call(request).await;
+            };
+            let ConnectionContext {
+                origin,
+                budget,
+                attempt_timeout,
+                budget_duration,
+                retry_delay,
+            } = context;
+            let joined = origin.join_budget(budget_duration);
+            *budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&joined));
+
+            let _turn = origin.turn.lock().await;
+            // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
+            // 예산에 다시 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
+            let current = origin.join_budget(budget_duration);
+            *budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&current));
+            if Instant::now() >= current.deadline {
+                return Err(budget_exhausted_error().into());
+            }
+            // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
+            // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
+            let current = if retry_delay.is_zero() {
+                current
+            } else {
+                tokio::time::sleep(retry_delay).await;
+                let current = origin.join_budget(budget_duration);
+                *budget
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&current));
+                if Instant::now() >= current.deadline {
+                    return Err(budget_exhausted_error().into());
+                }
+                current
+            };
+
+            match tokio::time::timeout(attempt_timeout, inner.call(request)).await {
+                Ok(Ok(response)) => {
+                    origin.finish_budget(&current);
+                    Ok(response)
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_elapsed) => Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "the connection attempt timed out",
+                )
+                .into()),
+            }
+        })
+    }
+}
+
+/// 마감이 지나 연결하지 않을 때의 표시. reqwest 오류 사슬에서 찾으면
+/// [`TransportError::ConnectionResetExhausted`]로 바꾼다.
+#[derive(Debug)]
+struct ConnectionBudgetExhausted;
+
+impl fmt::Display for ConnectionBudgetExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the connection establishment budget is exhausted")
+    }
+}
+
+impl std::error::Error for ConnectionBudgetExhausted {}
+
+fn budget_exhausted_error() -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, ConnectionBudgetExhausted)
+}
+
+fn is_connection_budget_exhausted(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        if current.is::<ConnectionBudgetExhausted>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
 }
 
 #[async_trait]
@@ -1127,23 +1032,30 @@ impl SiteTransport for ReqwestSiteTransport {
     }
 
     async fn probe(&self, request: SiteRequest) -> bool {
+        if self.check_url(&request.url, false).is_err() {
+            return false;
+        }
         let (session, _) = self.session_snapshot();
         let origin = self.connections.origin(&request.url);
-        let lease = origin.take_idle();
+        let budget: Arc<StdMutex<Option<Arc<Budget>>>> = Arc::new(StdMutex::new(None));
         let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
             Ok(builder) => builder,
             Err(_) => return false,
         };
-        match builder.send().await {
+        let context = ConnectionContext {
+            origin,
+            budget,
+            attempt_timeout: self.retry.attempt_timeout,
+            budget_duration: self.retry.budget,
+            retry_delay: Duration::ZERO,
+        };
+        match CONNECTION_CONTEXT.scope(context, builder.send()).await {
             Ok(response) => {
-                // 연결은 맺어졌다. 내용은 필요 없으므로 본문을 읽지 않고 버린다
-                // (그 연결은 재사용하지 않는다).
+                // 연결은 맺어졌다. 내용은 필요 없으므로 본문을 읽지 않고 버린다.
                 drop(response);
-                drop(lease);
                 true
             }
             Err(error) => {
-                drop(lease);
                 // 연결 단계의 실패만 "연결되지 않음"이다. 연결 뒤 응답을
                 // 기다리다 시간 초과된 것은 연결 자체가 맺어진 것이다.
                 !error.is_connect()
@@ -1716,7 +1628,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // 호스트별 연결 수립 조정: 단일 비행·공유 예산·호스트 독립·연결 확인
+    // 호스트별 연결 차례·공유 예산·호스트 독립·연결 확인
     // -----------------------------------------------------------------
 
     struct ScriptedTlsServer {
@@ -1918,22 +1830,33 @@ mod tests {
             Duration::from_millis(20),
             Duration::from_millis(200),
         );
-        let failing_transport = scripted_tls_transport(&failing, retry);
-        let healthy_transport = scripted_tls_transport(&healthy, retry);
         let failing_url = tls_url(failing.port);
         let healthy_url = tls_url(healthy.port);
+        let origin = SiteOrigin::from_url(&failing_url).expect("valid origin");
+        let roots = [&failing.root_der, &healthy.root_der]
+            .into_iter()
+            .map(|der| reqwest::Certificate::from_der(der).expect("valid local root certificate"))
+            .collect();
+        // 두 호스트를 같은 전송 객체로 시험해야 호스트별 조정이 실제로 검증된다.
+        let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
+            origin,
+            Duration::from_secs(3),
+            retry,
+            roots,
+        )
+        .expect("build one transport trusting both local roots");
 
         let started = Instant::now();
         let (healthy_result, failing_result) = tokio::join!(
             async {
                 let healthy_started = Instant::now();
-                let result = healthy_transport
+                let result = transport
                     .fetch(SiteRequest::document(healthy_url))
                     .await
                     .result;
                 (result, healthy_started.elapsed())
             },
-            failing_transport.fetch(SiteRequest::document(failing_url)),
+            transport.fetch(SiteRequest::document(failing_url)),
         );
         let total = started.elapsed();
         let (healthy_result, healthy_elapsed) = healthy_result;
@@ -2109,5 +2032,92 @@ mod tests {
             1,
             "a certificate failure during connect must not be retried"
         );
+    }
+
+    /// 연결이 시도 제한 직전에 끊겨도 두 요청은 같은 예산을 함께 쓰고 예산 안에서
+    /// 함께 실패한다. 기다리던 요청이 마감을 새로 만들지 않는다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_share_the_budget_when_connections_are_cut_before_the_attempt_timeout() {
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_millis(140), Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_millis(600),
+                Duration::from_millis(110),
+                Duration::from_millis(200),
+            ),
+        );
+        let url = tls_url(server.port);
+        let started = Instant::now();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                transport.fetch(SiteRequest::document(url.clone())),
+                transport.fetch(SiteRequest::document(url.clone())),
+            )
+        })
+        .await
+        .expect("두 요청이 공유 예산 안에서 함께 끝나야 한다");
+        let elapsed = started.elapsed();
+        for result in [first, second] {
+            assert!(
+                matches!(result.result, Err(TransportError::ConnectionResetExhausted)),
+                "both requests must fail with the exhausted shared budget: {result:?}"
+            );
+        }
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "예산을 다 쓰기 전에는 실패하지 않는다: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "두 요청이 연결 차례를 지키며 예산 안에서 끝난다: {elapsed:?}"
+        );
+        assert_eq!(
+            server.max_active.load(Ordering::SeqCst),
+            1,
+            "연결 수립이 동시에 두 개 진행되면 안 된다"
+        );
+        assert!(server.accepts.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// verify_session과 probe가 같은 호스트에서 동시에 연결을 시도해도 차례를
+    /// 지켜 한 번에 하나만 연결한다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probe_and_session_verification_share_the_host_connection_turn() {
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_millis(200), Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_millis(600),
+                Duration::from_millis(20),
+                Duration::from_millis(300),
+            ),
+        );
+        let url = tls_url(server.port);
+        let candidate = ClearanceSession::new(
+            [("cf_clearance", "candidate")],
+            "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
+        );
+        let (verification, probe) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                transport.verify_session(candidate, &url),
+                transport.probe(SiteRequest::document(url.clone())),
+            )
+        })
+        .await
+        .expect("probe와 세션 확인이 연결 차례를 기다리다 멈추면 안 된다");
+        assert!(
+            verification.is_err(),
+            "the handshake keeps failing until the budget is exhausted"
+        );
+        assert!(!probe, "the probe cannot connect either");
+        assert_eq!(
+            server.max_active.load(Ordering::SeqCst),
+            1,
+            "probe와 verify_session의 연결 시도가 겹치면 안 된다"
+        );
+        assert!(server.accepts.load(Ordering::SeqCst) >= 2);
     }
 }

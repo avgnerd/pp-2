@@ -1434,6 +1434,8 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tower-layer",
+ "tower-service",
  "unicode-segmentation",
  "url",
  "windows-sys 0.61.2",

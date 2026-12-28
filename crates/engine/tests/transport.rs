@@ -2443,6 +2443,70 @@ async fn warm_connections_are_reused_between_requests() {
          연결 {connections}개, 요청 {REQUEST_COUNT}개"
     );
 }
+
+/// 같은 호스트로 요청 둘이 동시에 연결을 세우면 예산을 함께 쓰고, 서버가 TLS
+/// 핸드셰이크에 응답하지 않아도 예산 안에서 함께 끝난다(계약 10·12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_requests_share_one_connection_budget_when_tls_handshakes_stall() {
+    let server = stalling_tcp_server().await;
+    let budget = Duration::from_millis(600);
+    let transport = Arc::new(https_transport(
+        server.port,
+        budget,
+        Duration::from_millis(40),
+        Duration::from_millis(150),
+    ));
+    let url = transport_url(server.port);
+    let started = Instant::now();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+        )
+    })
+    .await
+    .expect("두 요청이 공유 예산 안에서 함께 끝나야 한다");
+    let elapsed = started.elapsed();
+    for result in [first, second] {
+        assert!(
+            matches!(result.result, Err(TransportError::ConnectionResetExhausted)),
+            "both requests must fail together with the exhausted budget: {result:?}"
+        );
+    }
+    assert!(
+        elapsed >= budget,
+        "예산을 다 쓰기 전에는 실패하지 않는다: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "두 요청이 각자 예산을 쓰지 않고 함께 끝난다: {elapsed:?}"
+    );
+    assert!(
+        server.accepts.load(Ordering::SeqCst) >= 2,
+        "두 요청이 같은 예산으로 연결을 시도한다"
+    );
+}
+
+/// loopback 전용 전송의 probe도 fetch와 같은 주소 제한을 거친다. 로컬로 풀리는
+/// loopback 밖 호스트 이름도 거부하므로 연결을 시도하지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_obeys_the_loopback_only_address_restriction() {
+    let server = TestServer::start(|_| HttpReply::html("local response")).await;
+    let loopback =
+        ReqwestSiteTransport::loopback_only(server.origin()).expect("loopback transport");
+    let port = server.origin.port().expect("server port");
+    let outside = Url::parse(&format!("http://localhost.:{port}/")).expect("valid URL");
+    assert!(
+        !loopback.probe(SiteRequest::document(outside)).await,
+        "loopback 전용 전송의 probe는 loopback 밖 주소를 거부해야 한다"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "거부한 probe는 서버에 요청하지 않는다"
+    );
+}
+
 fn transport_url(port: u16) -> Url {
     Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid URL")
 }
