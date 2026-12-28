@@ -1471,8 +1471,13 @@ async fn transition_storage_failure_keeps_the_original_state_and_a_later_attempt
     harness.engine.shutdown().await;
 }
 
-const RETRY_WAIT_INITIAL_DELAY: Duration = Duration::from_millis(750);
-const RETRY_WAIT_MARGIN: Duration = Duration::from_millis(1000);
+/// 첫 재시도까지의 지연. "바로 통한다"는 상한보다 충분히 길어, 제어가 재시도
+/// 지연을 기다린 뒤에야 통한 경우와 구분된다.
+const RETRY_WAIT_INITIAL_DELAY: Duration = Duration::from_secs(5);
+/// 재시도 예정 시각이 지났는지 확인할 때 두는 여유.
+const RETRY_WAIT_MARGIN: Duration = Duration::from_millis(500);
+/// 재시도 대기 중 제어가 "바로" 통했다고 보는 상한.
+const IMMEDIATE_INTERRUPT_LIMIT: Duration = Duration::from_secs(3);
 
 fn retry_wait_policy() -> RetryPolicy {
     RetryPolicy {
@@ -1523,79 +1528,91 @@ async fn assert_no_retry(
 
 #[tokio::test]
 async fn pause_cancel_and_shutdown_interrupt_a_retry_wait_immediately() {
-    // 일시정지 뒤 재개.
-    let article_id = 9_802_301u64;
-    let (harness, submitted, first_request_at) = start_waiting_on_retry(article_id).await;
-    let site = &harness.site;
-    let engine = &harness.engine;
-    let started = Instant::now();
-    let paused = engine.pause_job(&submitted.id).await.unwrap();
-    assert_eq!(status_of(&paused, &submitted.id), JobStatus::Paused);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "재시도 대기 중 일시정지는 바로 통한다: {:?}",
-        started.elapsed()
-    );
-    assert_no_retry(
-        site,
-        article_id,
-        first_request_at,
-        "일시정지 뒤 자동 재시도를 보내지 않는다",
-    )
-    .await;
-    engine.resume_job(&submitted.id).await.unwrap();
-    let completed = wait_for_terminal(engine, &submitted.id).await;
-    assert_eq!(
-        completed.status,
-        JobStatus::Completed,
-        "{:?}",
-        completed.error
-    );
-    assert_eq!(request_count(site, &format!("/articles/{article_id}")), 2);
-    engine.shutdown().await;
+    // 세 경우를 동시에 돌려, 첫 재시도 지연을 늘려도 전체 시간은 한 번의 대기만큼만
+    // 걸리게 한다.
+    let pause = async {
+        // 일시정지 뒤 재개.
+        let article_id = 9_802_301u64;
+        let (harness, submitted, first_request_at) = start_waiting_on_retry(article_id).await;
+        let site = &harness.site;
+        let engine = &harness.engine;
+        let started = Instant::now();
+        let paused = engine.pause_job(&submitted.id).await.unwrap();
+        assert_eq!(status_of(&paused, &submitted.id), JobStatus::Paused);
+        assert!(
+            started.elapsed() < IMMEDIATE_INTERRUPT_LIMIT,
+            "재시도 대기 중 일시정지는 바로 통한다: {:?}",
+            started.elapsed()
+        );
+        assert_no_retry(
+            site,
+            article_id,
+            first_request_at,
+            "일시정지 뒤 자동 재시도를 보내지 않는다",
+        )
+        .await;
+        engine.resume_job(&submitted.id).await.unwrap();
+        let completed = wait_for_terminal(engine, &submitted.id).await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{:?}",
+            completed.error
+        );
+        assert_eq!(request_count(site, &format!("/articles/{article_id}")), 2);
+        engine.shutdown().await;
+    };
 
-    // 취소.
-    let (harness, submitted, first_request_at) = start_waiting_on_retry(9_802_302u64).await;
-    let site = &harness.site;
-    let engine = &harness.engine;
-    let started = Instant::now();
-    let cancelled = engine.cancel_job(&submitted.id).await.unwrap();
-    assert_eq!(status_of(&cancelled, &submitted.id), JobStatus::Cancelled);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "재시도 대기 중 취소는 바로 통한다: {:?}",
-        started.elapsed()
-    );
-    assert_no_retry(
-        site,
-        9_802_302,
-        first_request_at,
-        "취소 뒤 자동 재시도를 보내지 않는다",
-    )
-    .await;
-    assert_eq!(
-        status_of(&engine.snapshot(), &submitted.id),
-        JobStatus::Cancelled
-    );
-    engine.shutdown().await;
+    let cancel = async {
+        // 취소.
+        let article_id = 9_802_302u64;
+        let (harness, submitted, first_request_at) = start_waiting_on_retry(article_id).await;
+        let site = &harness.site;
+        let engine = &harness.engine;
+        let started = Instant::now();
+        let cancelled = engine.cancel_job(&submitted.id).await.unwrap();
+        assert_eq!(status_of(&cancelled, &submitted.id), JobStatus::Cancelled);
+        assert!(
+            started.elapsed() < IMMEDIATE_INTERRUPT_LIMIT,
+            "재시도 대기 중 취소는 바로 통한다: {:?}",
+            started.elapsed()
+        );
+        assert_no_retry(
+            site,
+            article_id,
+            first_request_at,
+            "취소 뒤 자동 재시도를 보내지 않는다",
+        )
+        .await;
+        assert_eq!(
+            status_of(&engine.snapshot(), &submitted.id),
+            JobStatus::Cancelled
+        );
+        engine.shutdown().await;
+    };
 
-    // 앱 종료.
-    let (harness, _submitted, first_request_at) = start_waiting_on_retry(9_802_303u64).await;
-    let site = &harness.site;
-    let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(1), harness.engine.shutdown())
-        .await
-        .expect("재시도 대기 중 종료는 바로 통한다");
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "shutdown waited for the retry backoff: {:?}",
-        started.elapsed()
-    );
-    assert_no_retry(
-        site,
-        9_802_303,
-        first_request_at,
-        "종료 뒤 자동 재시도를 보내지 않는다",
-    )
-    .await;
+    let shutdown = async {
+        // 앱 종료.
+        let article_id = 9_802_303u64;
+        let (harness, _submitted, first_request_at) = start_waiting_on_retry(article_id).await;
+        let site = &harness.site;
+        let started = Instant::now();
+        tokio::time::timeout(IMMEDIATE_INTERRUPT_LIMIT, harness.engine.shutdown())
+            .await
+            .expect("재시도 대기 중 종료는 바로 통한다");
+        assert!(
+            started.elapsed() < IMMEDIATE_INTERRUPT_LIMIT,
+            "shutdown waited for the retry backoff: {:?}",
+            started.elapsed()
+        );
+        assert_no_retry(
+            site,
+            article_id,
+            first_request_at,
+            "종료 뒤 자동 재시도를 보내지 않는다",
+        )
+        .await;
+    };
+
+    tokio::join!(pause, cancel, shutdown);
 }
