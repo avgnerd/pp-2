@@ -11,9 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use hentaipaw_engine::{
-    DownloadJob, DownloaderEngine, EngineConfig, ErrorCode, JobStatus, ReqwestSiteTransport,
-    ResourceKind, Settings, SiteOrigin, SiteRequest, SiteResponse, SiteTransport, TransportError,
-    Url,
+    DownloadJob, DownloaderEngine, EngineConfig, ErrorCode, FetchOutcome, JobStatus,
+    ReqwestSiteTransport, ResourceKind, Settings, SiteOrigin, SiteRequest, SiteTransport,
+    TransportError, Url,
 };
 
 use crate::support::{
@@ -324,9 +324,22 @@ impl LocalCdnTransport {
 
 #[async_trait]
 impl SiteTransport for LocalCdnTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
-        let request = self.localize(request)?;
-        self.inner.fetch(request).await
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+        match self.localize(request) {
+            Ok(request) => self.inner.fetch(request).await,
+            Err(error) => FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(error),
+            },
+        }
+    }
+
+    fn response_retry_delay(
+        &self,
+        retry_index: usize,
+        error: &TransportError,
+    ) -> Option<std::time::Duration> {
+        self.inner.response_retry_delay(retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {

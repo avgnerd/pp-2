@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
@@ -164,13 +164,28 @@ pub struct SiteResponse {
     pub final_url: Url,
 }
 
+/// 한 번의 `fetch` 결과와 그 요청에 실제로 쓴 세션의 세대.
+#[derive(Debug)]
+pub struct FetchOutcome {
+    /// 요청을 보낼 때 세션과 함께 읽은 세대. 세션이 없으면 0이다.
+    pub generation: u64,
+    pub result: Result<SiteResponse, TransportError>,
+}
+
 /// Port for fetching documents and **Slides**.
 ///
 /// The engine never assumes that a **Slide** shares the configured site origin:
 /// every **Slide** is fetched from the absolute URL found in the **Slide Sequence**.
 #[async_trait]
 pub trait SiteTransport: Send + Sync {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError>;
+    /// 요청 하나를 한 번 보낸다. 리다이렉트와 연결 수립 재시도는 안에서 처리하고,
+    /// 응답 실패 자동 재시도는 하지 않는다. 결과와 함께 그 요청에 실제로 쓴
+    /// 세션의 세대를 돌려준다.
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome;
+
+    /// 응답 실패 뒤 다음 시도까지 기다릴 시간. `retry_index`는 0부터 시작하는
+    /// 재시도 순번이고, 정책상 더 시도하지 않으면 `None`이다.
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration>;
 
     /// 현재 **Clearance Session**의 세대 번호. 세션이 설치될 때마다 1씩 커지고
     /// 설치 전에는 0이다. 이전 세대로 보낸 요청이 늦게 받은 챌린지를 지금 세션과
@@ -189,6 +204,14 @@ pub trait SiteTransport: Send + Sync {
     /// 연결 수립 예산을 쓰지 않고 한 번만 시도한다. 응답을 받았으면(상태나
     /// 내용과 관계없이) `true`, 연결을 맺지 못했으면 `false`다.
     async fn probe(&self, request: SiteRequest) -> bool;
+}
+
+/// 설치된 세션과 그 세대. 세션을 바꿀 때 세대도 함께 바꾸고, 요청은 둘을 함께
+/// 읽어 그 요청에 실제로 쓴 세션의 세대를 안다.
+#[derive(Default)]
+struct SessionState {
+    session: Option<ClearanceSession>,
+    generation: u64,
 }
 
 static INSTALL_RUSTLS_PROVIDER: Once = Once::new();
@@ -247,9 +270,7 @@ pub struct ReqwestSiteTransport {
     site_origin: SiteOrigin,
     loopback_only: bool,
     retry: RetryPolicy,
-    session: RwLock<Option<ClearanceSession>>,
-    /// 세션이 설치될 때마다 커지는 세대 번호. 설치 전에는 0이다.
-    session_generation: AtomicU64,
+    session: RwLock<SessionState>,
     /// 세대가 바뀔 때마다 새 값을 보낸다.
     session_changes: watch::Sender<u64>,
     /// 호스트마다 하나씩 두는 연결 수립 조정자.
@@ -376,18 +397,19 @@ impl ReqwestSiteTransport {
             site_origin,
             loopback_only,
             retry,
-            session: RwLock::new(None),
-            session_generation: AtomicU64::new(0),
+            session: RwLock::new(SessionState::default()),
             session_changes,
             connections: ConnectionCoordinator::default(),
         })
     }
 
-    fn current_session(&self) -> Option<ClearanceSession> {
-        self.session
+    /// 설치된 세션과 세대를 한 잠금 안에서 함께 읽는다.
+    fn session_snapshot(&self) -> (Option<ClearanceSession>, u64) {
+        let state = self
+            .session
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.session.clone(), state.generation)
     }
 
     /// 후보 세션으로 `verify_url`에 실제 다운로드용 연결로 요청해 확인한다.
@@ -453,11 +475,15 @@ impl ReqwestSiteTransport {
                 "the clearance session was verified for another site origin".to_string(),
             ));
         }
-        *self
-            .session
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verified.session);
-        let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = {
+            let mut state = self
+                .session
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.session = Some(verified.session);
+            state.generation += 1;
+            state.generation
+        };
         self.session_changes.send_replace(generation);
         Ok(())
     }
@@ -718,34 +744,9 @@ impl ReqwestSiteTransport {
         }
     }
 
-    /// 응답 실패를 정책에 따라 자동 재시도한다.
-    ///
-    /// 응답 시간 초과·`5xx`·`429`만 최대 [`MAX_RESPONSE_RETRIES`]번 더 시도한다.
-    /// `429`에 `Retry-After`가 있으면 그만큼 이상 기다리되 60초를 넘으면 기다리지
-    /// 않고 실패한다. 다른 오류는 바로 돌려준다.
-    async fn fetch_with_response_retries(
-        &self,
-        request: &SiteRequest,
-    ) -> Result<SiteResponse, TransportError> {
-        let mut retry_index = 0usize;
-        loop {
-            let session = self.current_session();
-            match self
-                .fetch_with_session(request, session.as_ref(), RedirectScope::Any)
-                .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error) => {
-                    let Some(delay) = self.response_retry_delay(retry_index, &error) else {
-                        return Err(error);
-                    };
-                    tokio::time::sleep(delay).await;
-                    retry_index += 1;
-                }
-            }
-        }
-    }
-
+    /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
+    /// [`MAX_RESPONSE_RETRIES`]번 더 시도하고, `429`에 `Retry-After`가 있으면 그만큼
+    /// 이상 기다리되 60초를 넘으면 기다리지 않는다.
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
         if retry_index >= MAX_RESPONSE_RETRIES {
             return None;
@@ -1098,12 +1099,23 @@ fn response_is_reusable(response: &reqwest::Response) -> bool {
 
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
-        self.fetch_with_response_retries(&request).await
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+        let (session, generation) = self.session_snapshot();
+        let result = self
+            .fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
+            .await;
+        FetchOutcome { generation, result }
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        ReqwestSiteTransport::response_retry_delay(self, retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {
-        self.session_generation.load(Ordering::SeqCst)
+        self.session
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
     }
 
     fn session_changes(&self) -> watch::Receiver<u64> {
@@ -1115,7 +1127,7 @@ impl SiteTransport for ReqwestSiteTransport {
     }
 
     async fn probe(&self, request: SiteRequest) -> bool {
-        let session = self.current_session();
+        let (session, _) = self.session_snapshot();
         let origin = self.connections.origin(&request.url);
         let lease = origin.take_idle();
         let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
@@ -1689,10 +1701,9 @@ mod tests {
         )
         .expect("build transport with local test root");
 
-        let response = tokio::time::timeout(
-            Duration::from_secs(6),
-            transport.fetch(SiteRequest::document(url)),
-        )
+        let response = tokio::time::timeout(Duration::from_secs(6), async {
+            transport.fetch(SiteRequest::document(url)).await.result
+        })
         .await
         .expect("TLS retry must not hang")
         .expect("a later TLS attempt succeeds");
@@ -1840,7 +1851,7 @@ mod tests {
             transport.fetch(SiteRequest::document(url.clone())),
         );
         for response in [a, b, c, d] {
-            let response = response.expect("every request eventually connects");
+            let response = response.result.expect("every request eventually connects");
             assert_eq!(response.bytes, b"cleared");
         }
         assert_eq!(
@@ -1876,7 +1887,7 @@ mod tests {
         let elapsed = started.elapsed();
         for result in [a, b, c] {
             assert!(matches!(
-                result,
+                result.result,
                 Err(TransportError::ConnectionResetExhausted)
             ));
         }
@@ -1918,13 +1929,15 @@ mod tests {
                 let healthy_started = Instant::now();
                 let result = healthy_transport
                     .fetch(SiteRequest::document(healthy_url))
-                    .await;
+                    .await
+                    .result;
                 (result, healthy_started.elapsed())
             },
             failing_transport.fetch(SiteRequest::document(failing_url)),
         );
         let total = started.elapsed();
         let (healthy_result, healthy_elapsed) = healthy_result;
+        let failing_result = failing_result.result;
         assert_eq!(
             healthy_result.expect("the healthy host is reachable").bytes,
             b"cleared"
@@ -1972,6 +1985,7 @@ mod tests {
         let response = healthy_transport
             .fetch(SiteRequest::document(healthy_url))
             .await
+            .result
             .expect("a normal request still connects after a probe");
         assert_eq!(response.bytes, b"cleared");
 
@@ -2020,14 +2034,20 @@ mod tests {
         let (slow, fast) = tokio::join!(
             async {
                 let started = Instant::now();
-                let result = transport.fetch(SiteRequest::document(slow_url)).await;
+                let result = transport
+                    .fetch(SiteRequest::document(slow_url))
+                    .await
+                    .result;
                 (result, started.elapsed())
             },
             async {
                 // 느린 요청이 먼저 연결을 만들고 응답을 기다리는 동안 도착한다.
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 let started = Instant::now();
-                let result = transport.fetch(SiteRequest::document(fast_url)).await;
+                let result = transport
+                    .fetch(SiteRequest::document(fast_url))
+                    .await
+                    .result;
                 (result, started.elapsed())
             },
         );
@@ -2069,10 +2089,9 @@ mod tests {
         .expect("build transport without the local root");
 
         let started = Instant::now();
-        let error = tokio::time::timeout(
-            Duration::from_secs(6),
-            transport.fetch(SiteRequest::document(url)),
-        )
+        let error = tokio::time::timeout(Duration::from_secs(6), async {
+            transport.fetch(SiteRequest::document(url)).await.result
+        })
         .await
         .expect("certificate failure must not hang")
         .expect_err("an untrusted local certificate must be rejected");

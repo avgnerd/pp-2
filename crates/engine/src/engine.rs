@@ -2747,6 +2747,10 @@ async fn wait_for_hold_clear(
 /// 받은 적이 있거나 지금 세대로 성공한 요청이 없으면(세대 0 제외)
 /// `rejected: true` 보류다.
 ///
+/// 응답 시간 초과·`5xx`·`429`는 전송이 정한 대기 시간만큼 기다린 뒤 이 루프가
+/// 다시 보낸다. 대기 횟수는 보류를 거쳐도 이어지고, 대기는 취소로 바로 끝난다.
+/// 대기가 끝나면 루프 맨 위에서 보류가 풀렸는지 먼저 확인한다.
+///
 /// 응답 대기·보류 대기·확인 중에 일시정지·취소가 받아들여지면 그 요청을 즉시
 /// 버리고 [`JobError::Stopped`]로 끝난다.
 async fn fetch_with_clearance(
@@ -2758,12 +2762,14 @@ async fn fetch_with_clearance(
 ) -> Result<SiteResponse, JobError> {
     // 이 요청이 마지막으로 챌린지를 받은 세대.
     let mut challenged_generation: Option<u64> = None;
+    // 응답 자동 재시도를 이미 몇 번 했는지. 보류를 거쳐도 유지한다.
+    let mut response_retries = 0usize;
     loop {
         wait_for_hold_clear(inner, attempt, &request).await?;
-        let generation = inner.transport.session_generation();
-        let response =
+        let fetched =
             wait_unless_cancelled(attempt, inner.transport.fetch(request.clone())).await?;
-        match response {
+        let generation = fetched.generation;
+        match fetched.result {
             Ok(response) => {
                 inner.record_session_success(generation);
                 return Ok(response);
@@ -2798,7 +2804,15 @@ async fn fetch_with_clearance(
                 continue;
             }
             Err(error) => {
-                return Err(transport_engine_error(error, label, slide_index).into());
+                let Some(delay) = inner
+                    .transport
+                    .response_retry_delay(response_retries, &error)
+                else {
+                    return Err(transport_engine_error(error, label, slide_index).into());
+                };
+                response_retries += 1;
+                wait_unless_cancelled(attempt, tokio::time::sleep(delay)).await?;
+                continue;
             }
         }
     }

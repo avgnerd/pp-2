@@ -39,7 +39,7 @@ pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,
 };
 pub use transport::{
-    is_loopback_host, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest, SiteResponse,
-    SiteTransport, VerifiedSession,
+    is_loopback_host, FetchOutcome, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest,
+    SiteResponse, SiteTransport, VerifiedSession,
 };
 pub use url::Url;

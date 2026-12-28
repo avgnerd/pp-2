@@ -17,6 +17,7 @@ use hentaipaw_engine::{
     VerifiedSession,
 };
 use tempfile::TempDir;
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -269,6 +270,8 @@ pub struct RecordedRequest {
     pub accept: Option<String>,
     pub accept_encoding: Option<String>,
     pub referer: Option<String>,
+    /// 시험 서버가 이 요청을 받은 시각.
+    pub arrived_at: OffsetDateTime,
 }
 
 impl RecordedRequest {
@@ -466,6 +469,7 @@ async fn handle_request(
         accept: header_text(request.headers(), "accept"),
         accept_encoding: header_text(request.headers(), "accept-encoding"),
         referer: header_text(request.headers(), "referer"),
+        arrived_at: OffsetDateTime::now_utc(),
     };
     let missing_required_cookie = match state
         .required_cookie
@@ -1165,6 +1169,7 @@ pub fn create_directory_junction(link: &Path, target: &Path) {
 #[derive(Clone)]
 enum RawBodyMode {
     Stall,
+    Truncate,
     Trickle {
         body: Vec<u8>,
         chunks: usize,
@@ -1178,11 +1183,17 @@ enum RawBodyMode {
 pub struct RawBodyServer {
     base: Url,
     accept_task: tokio::task::JoinHandle<()>,
+    requests: Arc<AtomicUsize>,
 }
 
 impl RawBodyServer {
     pub async fn stall() -> Self {
         Self::start(RawBodyMode::Stall).await
+    }
+
+    /// 응답 헤더의 길이보다 짧은 본문을 보내고 연결을 끊는다.
+    pub async fn truncate() -> Self {
+        Self::start(RawBodyMode::Truncate).await
     }
 
     pub async fn trickle(body: Vec<u8>, chunks: usize, gap: Duration) -> Self {
@@ -1194,24 +1205,36 @@ impl RawBodyServer {
             .await
             .expect("bind raw body test server");
         let addr: SocketAddr = listener.local_addr().expect("raw body server address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&requests);
         let accept_task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
                 let mode = mode.clone();
+                let requests = Arc::clone(&accepted);
                 tokio::spawn(async move {
-                    serve_raw_connection(stream, mode).await;
+                    serve_raw_connection(stream, mode, requests).await;
                 });
             }
         });
         let base =
             Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid raw base URL");
-        Self { base, accept_task }
+        Self {
+            base,
+            accept_task,
+            requests,
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
         self.base.join(path).expect("valid raw path").to_string()
+    }
+
+    /// 이 서버에 도착한 요청 수.
+    pub fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
     }
 }
 
@@ -1221,7 +1244,11 @@ impl Drop for RawBodyServer {
     }
 }
 
-async fn serve_raw_connection(mut stream: tokio::net::TcpStream, mode: RawBodyMode) {
+async fn serve_raw_connection(
+    mut stream: tokio::net::TcpStream,
+    mode: RawBodyMode,
+    requests: Arc<AtomicUsize>,
+) {
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
@@ -1235,6 +1262,7 @@ async fn serve_raw_connection(mut stream: tokio::net::TcpStream, mode: RawBodyMo
             }
         }
     }
+    requests.fetch_add(1, Ordering::SeqCst);
 
     match mode {
         RawBodyMode::Stall => {
@@ -1251,6 +1279,12 @@ async fn serve_raw_connection(mut stream: tokio::net::TcpStream, mode: RawBodyMo
                     Ok(_) => {}
                 }
             }
+        }
+        RawBodyMode::Truncate => {
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort";
+            let _ = stream.write_all(response).await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
         }
         RawBodyMode::Trickle { body, chunks, gap } => {
             let headers = format!(

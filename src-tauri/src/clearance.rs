@@ -2009,6 +2009,7 @@ mod tests {
                 server.origin.join("doc").expect("doc URL"),
             ))
             .await
+            .result
             .expect("document fetch with the old session");
         assert_eq!(document.bytes, b"ok");
         assert_eq!(
@@ -2216,6 +2217,7 @@ mod tests {
                 server.origin.join("doc").expect("doc URL"),
             ))
             .await
+            .result
             .expect("document fetch with the verified session");
         assert_eq!(document.bytes, b"ok");
         assert_eq!(

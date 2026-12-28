@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    DownloaderEngine, EngineConfig, JobStatus, QueueHold, ReqwestSiteTransport, RetryPolicy,
-    SiteOrigin, SiteRequest, SiteResponse, SiteTransport, TransportError, VerifiedSession,
+    DownloaderEngine, EngineConfig, FetchOutcome, JobStatus, QueueHold, ReqwestSiteTransport,
+    RetryPolicy, SiteOrigin, SiteRequest, SiteTransport, TransportError, VerifiedSession,
 };
 use tokio::sync::watch;
 
@@ -130,24 +130,27 @@ async fn a_late_challenge_from_an_old_generation_resends_with_the_current_sessio
     publish_article(site, first, 1);
     let second_paths = publish_article(site, second, 1);
     site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
-    site.challenge_path_next(&format!("/articles/{first}"), 1);
+    let first_article = format!("/articles/{first}");
+    site.challenge_path_next(&first_article, 1);
 
-    // 두 번째 작업의 기사 요청은 게이트에 붙잡아 두었다가, 새 세션이 적용된
-    // 뒤에 이전 세대로 보낸 챌린지 응답을 돌려준다.
+    // 두 작업의 기사 요청을 모두 게이트에 붙잡아 두었다가, 두 요청이 서버에
+    // 도착한 뒤 첫 응답을 풀어 보류를 건다. 두 번째 응답은 새 세션이 적용된 뒤에
+    // 이전 세대로 보낸 챌린지로 돌려준다.
     let second_article = format!("/articles/{second}");
     site.challenge_path_next(&second_article, 1);
-    let gate = site.hold_response(&second_article);
+    let first_gate = site.hold_response(&first_article);
+    let second_gate = site.hold_response(&second_article);
 
     let first_submitted = submit_one_article(&harness.engine, &article_url(site, first)).await;
     let second_submitted = submit_one_article(&harness.engine, &article_url(site, second)).await;
+    wait_for_condition("both article requests reach the server", || {
+        request_count(site, &first_article) == 1 && request_count(site, &second_article) == 1
+    })
+    .await;
+    first_gate.release();
     wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::ClearanceRequired { rejected: false })
     })
-    .await;
-    wait_for_condition(
-        "second job's old-generation request reaches the server",
-        || request_count(site, &second_article) == 1,
-    )
     .await;
 
     // 새 세션을 설치하면 보류가 풀리고 첫 작업이 다시 보낸 요청으로 성공한다.
@@ -162,7 +165,7 @@ async fn a_late_challenge_from_an_old_generation_resends_with_the_current_sessio
 
     // 이제 늦게 도착한 이전 세대의 챌린지. 새 인증을 시작하지 않고 지금 세션으로
     // 다시 보낸다.
-    gate.release();
+    second_gate.release();
     let second_job = wait_for_terminal(&harness.engine, &second_submitted.id).await;
     assert_eq!(
         second_job.status,
@@ -380,11 +383,22 @@ async fn a_job_paused_during_a_hold_stays_paused_when_the_hold_clears() {
     site.challenge_path_next(&format!("/articles/{paused_article}"), 1);
     site.challenge_path_next(&format!("/articles/{other_article}"), 1);
     site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    let paused_article_path = format!("/articles/{paused_article}");
+    let other_article_path = format!("/articles/{other_article}");
+    let paused_gate = site.hold_response(&paused_article_path);
+    let other_gate = site.hold_response(&other_article_path);
 
     let paused_submitted =
         submit_one_article(&harness.engine, &article_url(site, paused_article)).await;
     let other_submitted =
         submit_one_article(&harness.engine, &article_url(site, other_article)).await;
+    wait_for_condition("both challenged article requests reach the server", || {
+        request_count(site, &paused_article_path) == 1
+            && request_count(site, &other_article_path) == 1
+    })
+    .await;
+    paused_gate.release();
+    other_gate.release();
     wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::ClearanceRequired { rejected: false })
     })
@@ -591,12 +605,19 @@ impl NetworkGate {
 
 #[async_trait]
 impl SiteTransport for NetworkGate {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         self.fetches.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
-            return Err(TransportError::ConnectionResetExhausted);
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ConnectionResetExhausted),
+            };
         }
         self.inner.fetch(request).await
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {
@@ -959,12 +980,19 @@ struct RaceInstallTransport {
 
 #[async_trait]
 impl SiteTransport for RaceInstallTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         if !self.challenged.swap(true, Ordering::SeqCst) {
             self.challenge_returned.store(true, Ordering::SeqCst);
-            return Err(TransportError::ChallengeRequired(request.url));
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ChallengeRequired(request.url)),
+            };
         }
         self.inner.fetch(request).await
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {
@@ -1052,16 +1080,26 @@ struct ExhaustedThenChallengeTransport {
 
 #[async_trait]
 impl SiteTransport for ExhaustedThenChallengeTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         if request.url.path() == self.challenged_path && self.inner.session_generation() > 0 {
             self.waiting_for_challenge.store(true, Ordering::SeqCst);
             self.challenge_release.notified().await;
-            return Err(TransportError::ChallengeRequired(request.url));
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ChallengeRequired(request.url)),
+            };
         }
         if !self.recovered.load(Ordering::SeqCst) {
-            return Err(TransportError::ConnectionResetExhausted);
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ConnectionResetExhausted),
+            };
         }
         self.inner.fetch(request).await
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {
@@ -1170,18 +1208,28 @@ struct SameGenerationChallengeTransport {
 
 #[async_trait]
 impl SiteTransport for SameGenerationChallengeTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         if request.url.path() == self.challenged_path {
             if self.challenged_fetches.fetch_add(1, Ordering::SeqCst) == 0 {
                 self.first_challenge_waiting.store(true, Ordering::SeqCst);
                 self.first_release.notified().await;
             }
-            return Err(TransportError::ChallengeRequired(request.url));
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ChallengeRequired(request.url)),
+            };
         }
         if request.url.path() == self.exhausted_path && !self.recovered.load(Ordering::SeqCst) {
-            return Err(TransportError::ConnectionResetExhausted);
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ConnectionResetExhausted),
+            };
         }
         self.inner.fetch(request).await
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {
@@ -1290,15 +1338,22 @@ struct PriorGenerationChallengeTransport {
 
 #[async_trait]
 impl SiteTransport for PriorGenerationChallengeTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         if request.url.path() == self.challenged_path {
             if self.inner.session_generation() > 0 {
                 self.retry_waiting.store(true, Ordering::SeqCst);
                 self.retry_release.notified().await;
             }
-            return Err(TransportError::ChallengeRequired(request.url));
+            return FetchOutcome {
+                generation: self.inner.session_generation(),
+                result: Err(TransportError::ChallengeRequired(request.url)),
+            };
         }
         self.inner.fetch(request).await
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
     }
 
     fn session_generation(&self) -> u64 {
