@@ -60,6 +60,7 @@ fn preview_request() -> InvokeRequest {
         "settings": {
             "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
             "metadataSidecars": true,
+            "outputMode": "folder",
             "outputTemplate": "[{artist}] {title} ({id})"
         }
     }));

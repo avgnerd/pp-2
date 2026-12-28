@@ -81,7 +81,10 @@ export interface DownloadJob {
   status: JobStatus
   progress: { completed: number; total: number | null }
   metadata: ArticleMetadata | null
+  /** 만든 작품 폴더. 폴더를 만들지 않았으면 `null`. */
   outputFolder: string | null
+  /** 만든 `.cbz` 파일. 폴더도 만들었으면 같은 위치에 같은 이름으로 있다. */
+  outputArchive: string | null
   error: EngineError | null
 }
 
@@ -124,11 +127,15 @@ export interface SubmissionResult {
   listings: { kind: ListingKind; url: string }[]
 }
 
+/** 새 Download Job이 만드는 결과물. */
+export type OutputMode = 'folder' | 'cbz' | 'folderAndCbz'
+
 export interface Settings {
   /** The folder that new Download Jobs are saved under. */
   downloadRoot: string
-  /** 새 Download Job의 폴더 이름을 짓는 규칙. `/`로 하위 폴더를 나눈다. */
+  /** 새 Download Job의 폴더나 파일 이름을 짓는 규칙. `/`로 하위 폴더를 나눈다. */
   outputTemplate: string
+  outputMode: OutputMode
   /** 새 Download Job이 **Metadata Sidecar**를 저장하는지. */
   metadataSidecars: boolean
 }
@@ -186,8 +193,8 @@ export interface BackendAdapter {
   /** Resolves with what was saved, or rejects and changes nothing. */
   updateSettings(settings: Settings): Promise<Settings>
   /**
-   * `settings`로 저장하면 예시 작품이 들어갈 폴더의 절대 경로. 아무것도 저장하지
-   * 않고, 저장할 수 없는 값은 `updateSettings`와 같은 오류로 거부한다.
+   * `settings`로 저장하면 예시 작품이 들어갈 폴더의 절대 경로. `cbz`이면 `.cbz`
+   * 파일의 경로다. 아무것도 저장하지 않고, 저장할 수 없는 값은 `updateSettings`와 같은 오류로 거부한다.
    */
   previewOutputPath(settings: Settings): Promise<string>
   /** Lets the user choose a folder. `null` if they cancel. Saves nothing. */

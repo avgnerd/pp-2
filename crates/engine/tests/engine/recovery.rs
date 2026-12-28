@@ -591,6 +591,62 @@ async fn resumes_from_the_recorded_sequence_and_keeps_verified_slides() {
     harness.close().await;
 }
 
+/// Slide URL의 확장자가 `part`여도 받은 파일의 이름은 `001.part`이고 임시
+/// 파일은 `001.part.part`라서 다른 Slide의 임시 파일과 겹치지 않는다. 재시작
+/// 뒤 저장된 Slide Sequence 검사에서도 거부하지 않고 이어서 받는다.
+#[tokio::test]
+async fn a_slide_url_with_a_part_extension_survives_restart_and_resumes() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let article_id = 9_610_150u64;
+    let part_path = format!("/cdn/{article_id}/image.part");
+    let second_path = format!("/cdn/{article_id}/2.webp");
+    harness
+        .site
+        .serve(&part_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness
+        .site
+        .serve(&second_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&part_path), harness.site.url(&second_path)];
+    harness.site.publish(&article);
+    let gate = harness.site.hold_response(&second_path);
+    let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    wait_for_condition("두 번째 Slide 요청 도착", || {
+        request_count(&harness.site, &second_path) >= 1
+    })
+    .await;
+    harness.close().await;
+    gate.release();
+
+    harness.open().await;
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    let folder = completed.output_folder.expect("output folder");
+    assert_eq!(
+        list_dir_sorted(&folder),
+        vec!["001.part", "002.webp", "ComicInfo.xml", "info.json"]
+    );
+    assert_eq!(
+        std::fs::read(folder.join("001.part")).expect("read Slide with .part extension"),
+        VALID_WEBP
+    );
+    assert_eq!(
+        std::fs::read(folder.join("002.webp")).expect("read second Slide"),
+        VALID_WEBP
+    );
+    harness.close().await;
+}
+
 #[tokio::test]
 async fn recovery_rechecks_crc32_size_and_deletes_only_owned_files() {
     let mut harness = DurableHarness::start().await;
@@ -772,7 +828,7 @@ async fn a_matching_final_folder_without_staging_completes_without_network_reque
         .await
         .expect("read Completed History");
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].output_folder, folder);
+    assert_eq!(history[0].output_folder.as_deref(), Some(folder.as_path()));
     assert_eq!(history[0].slide_count, 2);
     let staging_parent = harness.default_download_root.join(".hentaipaw-staging");
     wait_for_condition("완료 기록 뒤 빈 staging 부모 정리", || {
@@ -1040,7 +1096,7 @@ async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_und
         .await
         .expect("read Completed History");
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].output_folder, next);
+    assert_eq!(history[0].output_folder.as_deref(), Some(next.as_path()));
     harness.close().await;
 }
 
@@ -1499,7 +1555,6 @@ enum DamagedRecord {
     IndexGap,
     FilenameTraversal,
     FilenameCaseCollision,
-    FilenameEndsWithPart,
     HalfVerificationRecord,
     InvalidUrl,
     MissingMetadata,
@@ -1643,15 +1698,6 @@ fn damage_record(
                 )
                 .expect("write a case-colliding filename");
         }
-        DamagedRecord::FilenameEndsWithPart => {
-            connection
-                .execute(
-                    "UPDATE job_slides SET filename = '002.webp.part'
-                     WHERE job_id = ?1 AND slide_index = 2",
-                    [bad_job],
-                )
-                .expect("write a .part filename");
-        }
         DamagedRecord::HalfVerificationRecord => {
             connection
                 .execute(
@@ -1698,7 +1744,6 @@ async fn recovery_fails_only_the_damaged_job_for_each_invalid_stored_record() {
         DamagedRecord::IndexGap,
         DamagedRecord::FilenameTraversal,
         DamagedRecord::FilenameCaseCollision,
-        DamagedRecord::FilenameEndsWithPart,
         DamagedRecord::HalfVerificationRecord,
         DamagedRecord::InvalidUrl,
         DamagedRecord::MissingMetadata,

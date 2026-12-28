@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   button,
   listen,
+  modeRadio,
   rootInput,
   settingsButton,
   settingsDialog,
@@ -44,7 +45,7 @@ describe('editing the download root', () => {
   })
 })
 
-describe('메타데이터 파일 저장만 바꾸기', () => {
+describe('저장 형식이나 메타데이터 파일 저장만 바꾸기', () => {
   it('저장된 값과 다르고 경로가 있을 때만 저장할 수 있다', async () => {
     const user = await startInSettings(new MemoryBackend())
     await user.click(sidecarsCheckbox())
@@ -55,25 +56,37 @@ describe('메타데이터 파일 저장만 바꾸기', () => {
     expect(sidecarsCheckbox()).toBeChecked()
     expect(button('저장')).toBeDisabled()
 
-    await user.keyboard(' ')
+    await user.click(modeRadio('폴더만'))
+    await user.keyboard('{ArrowDown}')
+    expect(modeRadio('.cbz 파일만')).toBeChecked()
+    expect(modeRadio('.cbz 파일만')).toHaveFocus()
+    expect(button('저장')).toBeEnabled()
+    await user.keyboard('{ArrowUp}')
+    expect(modeRadio('폴더만')).toBeChecked()
+    expect(button('저장')).toBeDisabled()
+
+    await user.click(sidecarsCheckbox())
     await user.clear(rootInput())
     expect(button('저장')).toBeDisabled()
   })
 
-  it('경로 입력란의 Enter로는 저장하고 체크 상자의 Enter로는 저장하지 않는다', async () => {
+  it('경로 입력란의 Enter로는 저장하고 체크 상자와 라디오의 Enter로는 저장하지 않는다', async () => {
     const backend = new MemoryBackend()
     const user = await startInSettings(backend)
     await user.click(sidecarsCheckbox())
-    // 브라우저는 체크 상자에서 누른 Enter로도 폼을 제출한다. jsdom은 흉내 내지
+    await user.click(modeRadio('폴더와 .cbz 둘 다'))
+    // 브라우저는 체크 상자나 라디오에서 누른 Enter로도 폼을 제출한다. jsdom은 흉내 내지
     // 않으므로 기본 동작을 막았는지 본다.
     expect(fireEvent.keyDown(sidecarsCheckbox(), { key: 'Enter' })).toBe(false)
+    expect(fireEvent.keyDown(modeRadio('폴더와 .cbz 둘 다'), { key: 'Enter' })).toBe(false)
     expect(sidecarsCheckbox()).not.toBeChecked()
 
     await user.type(rootInput(), '{Enter}')
     expect(settingsDialog()).toBeNull()
-    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, metadataSidecars: false })
+    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folderAndCbz', metadataSidecars: false })
     await user.click(settingsButton())
     expect(sidecarsCheckbox()).not.toBeChecked()
+    expect(modeRadio('폴더와 .cbz 둘 다')).toBeChecked()
   })
 })
 
@@ -93,6 +106,7 @@ describe('saving', () => {
     expect(rootInput().closest('form')).toHaveAttribute('aria-busy', 'true')
     for (const name of ['닫기', '찾아보기...', '취소']) expect(button(name)).toBeDisabled()
     expect(sidecarsCheckbox()).toBeDisabled()
+    for (const radio of screen.getAllByRole('radio')) expect(radio).toBeDisabled()
     await user.keyboard('{Escape}')
     await user.click(settingsDialog()!.parentElement!)
     expect(settingsDialog()).toBeVisible()
@@ -100,7 +114,7 @@ describe('saving', () => {
     await settle(release)
     expect(settingsDialog()).toBeNull()
     expect(settingsButton()).toHaveFocus()
-    expect(backend.settings).toEqual({ downloadRoot: 'D:\\Comics', outputTemplate, metadataSidecars: true })
+    expect(backend.settings).toEqual({ downloadRoot: 'D:\\Comics', outputTemplate, outputMode: 'folder', metadataSidecars: true })
     await waitFor(() => expect(heard).toEqual(['설정이 저장되었습니다.']))
 
     await user.click(settingsButton())
@@ -145,7 +159,7 @@ describe('saving', () => {
     expect(rootInput()).toBeInvalid()
     expect(rootInput()).toHaveAccessibleDescription(`${message} ${scopeCaption}`)
     expect(screen.getByText(scopeCaption)).toBeVisible()
-    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, metadataSidecars: true })
+    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folder', metadataSidecars: true })
 
     // 경로는 그대로이므로 경로 오류도 남는다.
     expect(sidecarsCheckbox()).not.toBeChecked()
@@ -231,6 +245,7 @@ describe('choosing a folder', () => {
     expect(rootInput().closest('form')).toHaveAttribute('aria-busy', 'true')
     for (const name of ['닫기', '찾아보기...', '취소', '저장']) expect(button(name)).toBeDisabled()
     expect(sidecarsCheckbox()).toBeDisabled()
+    for (const radio of screen.getAllByRole('radio')) expect(radio).toBeDisabled()
     await user.keyboard('{Escape}')
     await user.click(settingsDialog()!.parentElement!)
     expect(settingsDialog()).toBeVisible()
@@ -243,7 +258,7 @@ describe('choosing a folder', () => {
     expect(rootInput()).toBeValid()
     expect(sidecarsCheckbox()).not.toBeChecked()
     expect(button('저장')).toBeEnabled()
-    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, metadataSidecars: true })
+    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folder', metadataSidecars: true })
   })
 
   it('changes nothing when the user cancels', async () => {

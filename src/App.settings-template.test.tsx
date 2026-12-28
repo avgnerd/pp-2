@@ -2,6 +2,7 @@ import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import {
   button,
+  modeRadio,
   rootInput,
   settingsButton,
   settingsDialog,
@@ -33,6 +34,7 @@ describe('저장 경로 이름 규칙 저장', () => {
     expect(backend.settings).toEqual({
       downloadRoot: saved,
       outputTemplate: '{language}/{artist}/{title}',
+      outputMode: 'folder',
       metadataSidecars: true,
     })
 
@@ -62,7 +64,7 @@ describe('예시 작품 저장 경로', () => {
 
   it.each([
     ['경로', '{title}', `${saved}\\별빛 아래의 약속`],
-    ['오류', '{title}/', /^폴더 이름으로 쓸 수 없는 규칙입니다\./],
+    ['오류', '{title}/', /^폴더나 파일 이름으로 쓸 수 없는 규칙입니다\./],
   ])('앞의 %s를 둔 채, 지금 요청이 오래 걸릴 때만 계산 중이라고 알린다', async (_, template, before) => {
     const backend = new MemoryBackend()
     backend.settings = { ...backend.settings, outputTemplate: template }
@@ -133,6 +135,59 @@ describe('예시 작품 저장 경로', () => {
   })
 })
 
+describe('저장 형식에 따른 예시 경로', () => {
+  const folder = `${saved}\\[아오이, 사쿠라 외 1명] 별빛 아래의 약속 (984195)`
+  const bothNote = () => screen.queryByText('같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.')
+
+  it('형식을 바꾸면 기다리지 않고 다시 만들고, 늦게 온 앞의 답은 버린다', async () => {
+    const backend = new MemoryBackend()
+    const user = await startInSettings(backend)
+    expect(bothNote()).toBeNull()
+
+    await user.click(modeRadio('폴더와 .cbz 둘 다'))
+    await settle(() => {})
+    expect(screen.getByText(folder)).toBeVisible()
+    expect(bothNote()).toBeVisible()
+
+    const releaseOld = backend.hold('previewOutputPath')
+    await user.click(modeRadio('폴더만'))
+    const releaseNew = backend.hold('previewOutputPath')
+    await user.click(modeRadio('.cbz 파일만'))
+    expect(await screen.findByText('계산 중...')).toBeVisible()
+    await settle(releaseOld)
+    // 안내는 보이는 경로와 함께 바뀐다.
+    expect(bothNote()).toBeVisible()
+
+    await settle(releaseNew)
+    expect(screen.getByText(`${folder}.cbz`)).toBeVisible()
+    expect(bothNote()).toBeNull()
+    expect(calculating()).toBeNull()
+  })
+
+  it('이름 규칙 때문에 거부된 저장은 형식을 바꾸면 다시 확인하고, 저장 폴더의 오류는 둔다', async () => {
+    const backend = new MemoryBackend()
+    const user = await startInSettings(backend)
+    await user.click(modeRadio('.cbz 파일만'))
+    const tooLong = { code: 'output_path_too_long', message: 'raw detail' }
+    backend.failNext('updateSettings', tooLong)
+    backend.failNext('previewOutputPath', tooLong)
+    await user.click(button('저장'))
+    expect(screen.getByRole('alert')).toHaveTextContent(/경로가 너무 깁니다/)
+
+    await user.click(modeRadio('폴더만'))
+    await settle(() => {})
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByText(folder)).toBeVisible()
+    expect(templateInput()).toBeValid()
+
+    await user.click(modeRadio('.cbz 파일만'))
+    backend.failNext('updateSettings', { code: 'download_root_unavailable', message: 'raw' })
+    await user.click(button('저장'))
+    await user.click(modeRadio('폴더만'))
+    expect(rootInput()).toBeInvalid()
+  })
+})
+
 describe('이름 규칙 오류', () => {
   const help = '아래 항목을 누르면 커서 위치에 들어갑니다. /를 쓰면 하위 폴더로 나뉩니다.'
 
@@ -145,7 +200,7 @@ describe('이름 규칙 오류', () => {
     [
       '{artist}/',
       'output_template_invalid_path',
-      '폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
+      '폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
     ],
     [
       '{title}',
@@ -290,7 +345,7 @@ describe('이름에 넣을 항목', () => {
       expect(button(name!)).toHaveFocus()
     }
     await user.tab()
-    expect(sidecarsCheckbox()).toHaveFocus()
+    expect(modeRadio('폴더만')).toHaveFocus()
     await user.tab({ shift: true })
     expect(button('{title} 제목')).toHaveFocus()
     await user.keyboard('{Enter}')

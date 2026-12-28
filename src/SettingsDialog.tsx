@@ -297,35 +297,101 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
           )}
         </div>
         <TemplateField settings={settings} />
-        <div className="flex items-start gap-2.5">
-          <input
-            id="settings-metadata-sidecars-input"
-            type="checkbox"
-            aria-describedby="settings-metadata-sidecars-help"
-            checked={metadataSidecars}
-            disabled={busy}
-            onChange={(event) => settings.setMetadataSidecars(event.target.checked)}
-            onKeyDown={(event) => {
-              // 막지 않으면 브라우저가 폼을 제출한다.
-              if (event.key === 'Enter') event.preventDefault()
-            }}
-            className="mt-0.5 size-4 shrink-0 accent-accent"
-          />
-          <div className="min-w-0 flex-1">
-            <label
-              htmlFor="settings-metadata-sidecars-input"
-              className={`block w-fit text-body font-medium ${busy ? 'text-secondary' : 'cursor-pointer text-primary'}`}
-            >
-              {text['settings.metadataSidecars.label']}
-            </label>
-            <p id="settings-metadata-sidecars-help" className="mt-0.5 text-meta text-secondary">
-              {text['settings.metadataSidecars.help']}
-            </p>
-          </div>
-        </div>
+        <OutputModeField settings={settings} />
+        <Choice
+          type="checkbox"
+          id="settings-metadata-sidecars"
+          label={text['settings.metadataSidecars.label']}
+          help={text['settings.metadataSidecars.help']}
+          checked={metadataSidecars}
+          disabled={busy}
+          onChange={settings.setMetadataSidecars}
+        />
         {failure?.source === 'save' && <Callout id="settings-save-error" settings={settings} />}
       </form>
     </section>
+  )
+}
+
+const outputModes = ['folder', 'cbz', 'folderAndCbz'] as const
+
+function OutputModeField({ settings }: { settings: SettingsEditor }) {
+  return (
+    <fieldset className="min-w-0">
+      <legend className="mb-1.5 text-meta font-medium text-secondary">
+        {text['settings.outputMode.label']}
+      </legend>
+      <div className="flex flex-col gap-2">
+        {outputModes.map((mode) => (
+          <Choice
+            key={mode}
+            type="radio"
+            name="output-mode"
+            value={mode}
+            id={`settings-output-mode-${mode}`}
+            label={text[`settings.outputMode.${mode}.label`]}
+            help={text[`settings.outputMode.${mode}.help`]}
+            checked={settings.outputMode === mode}
+            disabled={settings.busy}
+            onChange={() => settings.setOutputMode(mode)}
+          />
+        ))}
+      </div>
+    </fieldset>
+  )
+}
+
+/** 설명이 딸린 체크 상자나 라디오. */
+function Choice({
+  type,
+  name,
+  value,
+  id,
+  label,
+  help,
+  checked,
+  disabled,
+  onChange,
+}: {
+  type: 'checkbox' | 'radio'
+  name?: string
+  value?: string
+  id: string
+  label: string
+  help: string
+  checked: boolean
+  disabled: boolean
+  onChange(checked: boolean): void
+}) {
+  return (
+    <div className="flex items-start gap-2.5">
+      <input
+        id={`${id}-input`}
+        type={type}
+        name={name}
+        value={value}
+        aria-describedby={`${id}-help`}
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+        onKeyDown={(event) => {
+          // 막지 않으면 브라우저가 폼을 제출한다.
+          if (event.key === 'Enter') event.preventDefault()
+        }}
+        className="mt-0.5 size-4 shrink-0 accent-accent"
+      />
+      <div className="min-w-0 flex-1">
+        <label
+          htmlFor={`${id}-input`}
+          className={`block w-fit text-body font-medium ${disabled ? 'text-secondary' : 'cursor-pointer text-primary'}`}
+        >
+          {label}
+        </label>
+        <p id={`${id}-help`} className="mt-0.5 text-meta text-secondary">
+          {help}
+        </p>
+      </div>
+    </div>
   )
 }
 
@@ -498,7 +564,7 @@ function PathPreview({
   preview: SettingsEditor['preview']
   hasRoot: boolean
 }) {
-  const path = hasRoot && preview && 'path' in preview ? preview.path : null
+  const answer = hasRoot && preview && 'path' in preview ? preview : null
   const note = !hasRoot
     ? text['settings.outputTemplate.previewNeedsRoot']
     : preview
@@ -511,12 +577,15 @@ function PathPreview({
       className="rounded-sm border border-divider bg-subtle px-2.5 py-2 text-meta text-muted"
     >
       <p className="font-medium text-secondary">{text['settings.outputTemplate.previewLabel']}</p>
-      {path === null ? (
+      {answer === null ? (
         <p className="mt-1">{note}</p>
       ) : (
         <code dir="ltr" className="path mt-1 block text-primary">
-          {path}
+          {answer.path}
         </code>
+      )}
+      {answer?.outputMode === 'folderAndCbz' && (
+        <p className="mt-1 text-secondary">{text['settings.outputTemplate.previewBothNote']}</p>
       )}
     </div>
   )

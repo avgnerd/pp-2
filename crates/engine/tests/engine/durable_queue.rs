@@ -1434,6 +1434,7 @@ async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history(
             download_root: newer_root.clone(),
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("save the newer download root");
@@ -1458,7 +1459,7 @@ async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history(
     assert_eq!(expected_history.len(), 1);
     assert_eq!(
         expected_history[0].output_folder,
-        newer_root.join(article_id.to_string())
+        Some(newer_root.join(article_id.to_string()))
     );
 
     drop_trigger(&harness, "refuse_job1_terminal");

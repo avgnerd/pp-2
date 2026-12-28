@@ -16,6 +16,7 @@ mod holds;
 mod job_controls;
 mod journal_mode;
 mod naming;
+mod output_modes;
 mod persisted_roots;
 mod persistence;
 mod proxy;

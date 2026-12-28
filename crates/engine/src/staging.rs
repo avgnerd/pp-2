@@ -19,8 +19,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
+use crate::archive::{self, ArchiveError, ArchiveSource};
 use crate::error::{EngineError, ErrorCode};
-use crate::model::ArticleMetadata;
+use crate::model::{ArticleMetadata, OutputMode};
 use crate::naming;
 use crate::sidecar;
 
@@ -83,6 +84,14 @@ pub(crate) enum FolderMove {
     TargetExists,
     /// 이동 시도 직전 크기 재확인에서 찾은 첫 번째 불일치.
     Mismatch(SlideMismatch),
+    Failed(EngineError),
+}
+
+/// staging의 `.cbz.part`를 최종 `.cbz`로 옮기려는 시도의 결과.
+pub(crate) enum ArchiveMove {
+    Moved,
+    /// 그 사이 같은 이름의 폴더나 `.cbz`가 생겼다. 다음 이름을 골라야 한다.
+    TargetExists,
     Failed(EngineError),
 }
 
@@ -401,6 +410,7 @@ impl OwnedStagingFolder {
         verified: &HashSet<u32>,
     ) -> Result<(), EngineError> {
         self.ensure_not_link()?;
+        remove_cleanup_file(&self.archive_part_path())?;
         for slide in slides {
             let part = self.path.join(format!("{}.part", slide.filename));
             remove_file_if_present(&part, slide.index)?;
@@ -416,20 +426,21 @@ impl OwnedStagingFolder {
     /// 폴더를 지운다.
     ///
     /// 이 작업이 기록한 파일 이름과 엔진이 만든 Sidecar 이름만 다룬다. 그 밖의
-    /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 취소와 처음부터
-    /// 다시 받기에서만 쓴다.
+    /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 빈 부모 폴더
+    /// 정리는 호출자가 맡는다. staging 폴더가 이미 없으면 아무것도 하지 않는다.
     pub(crate) fn remove_owned_files(&self, slide_filenames: &[String]) -> Result<(), EngineError> {
         self.ensure_not_link()?;
+        if !self.exists()? {
+            return Ok(());
+        }
         for filename in slide_filenames {
             remove_cleanup_file(&self.path.join(filename))?;
             remove_cleanup_file(&self.path.join(format!("{filename}.part")))?;
         }
         remove_cleanup_file(&self.path.join(sidecar::COMIC_INFO_XML))?;
         remove_cleanup_file(&self.path.join(sidecar::INFO_JSON))?;
+        remove_cleanup_file(&self.archive_part_path())?;
         let _ = fs::remove_dir(&self.path);
-        if !self.path.exists() {
-            self.remove_parent_if_empty()?;
-        }
         Ok(())
     }
 }
@@ -719,23 +730,21 @@ impl OwnedStagingFolder {
         }
     }
 
-    /// **Metadata Sidecar** 두 파일을 staging 폴더에 새로 쓴다.
+    /// **Metadata Sidecar** 이름·바이트 목록을 staging 폴더에 새로 쓴다.
     ///
-    /// `ComicInfo.xml`과 `info.json`을 각각 쓰기 → flush → sync → 닫기까지
-    /// 마친다. 기존 파일은 잘라서 이어받은 staging에 남은 부분 내용이 섞이지
-    /// 않게 한다. 실패하면 실패한 파일 경로를 담은 `io_error`를 돌려주며, 이미
-    /// 쓴 다른 파일과 검증된 **Slide**는 건드리지 않는다.
+    /// 목록은 [`sidecar::metadata_sidecars`]가 만든 것을 그대로 쓰며 `.cbz`
+    /// 항목과 같은 바이트다. 각 파일을 쓰기 → flush → sync → 닫기까지 마치고,
+    /// 기존 파일은 잘라서 이어받은 staging에 남은 부분 내용이 섞이지 않게 한다.
+    /// 실패하면 실패한 파일 경로를 담은 `io_error`를 돌려주며, 이미 쓴 다른
+    /// 파일과 검증된 **Slide**는 건드리지 않는다.
     pub(crate) fn write_metadata_sidecars(
         &self,
-        metadata: &ArticleMetadata,
-        source_url: &Url,
-        slide_count: u32,
+        sidecars: &[(String, Vec<u8>)],
     ) -> Result<(), EngineError> {
         self.ensure_not_link()?;
-        let comic_info = sidecar::comic_info_xml(metadata, source_url, slide_count);
-        let info = sidecar::info_json(metadata, source_url, slide_count);
-        self.write_sidecar_file(sidecar::COMIC_INFO_XML, &comic_info)?;
-        self.write_sidecar_file(sidecar::INFO_JSON, &info)?;
+        for (filename, bytes) in sidecars {
+            self.write_sidecar_file(filename, bytes)?;
+        }
         Ok(())
     }
 
@@ -758,35 +767,29 @@ impl OwnedStagingFolder {
     }
 }
 
-/// 최종 폴더 후보 이름을 고른다.
+/// 최종 결과물 후보 이름을 고른다.
 ///
-/// 대소문자를 무시한 `reserved`의 경로와 디스크에 이미 있는 경로(파일이든 빈
-/// 폴더든)는 건드리지 않는다. 충돌 접미사 순서와 길이 계산은 이름 모듈이
-/// 정한다. 하위 폴더는 후보를 고를 때 만들지 않고 공개 직전에 만든다.
+/// 대소문자를 무시한 `reserved`의 기본 이름 경로와, 그 작업의 **Output Mode**가
+/// 만드는 후보 결과물(`folder`는 폴더, `cbz`는 같은 이름의 `.cbz`,
+/// `folderAndCbz`는 둘 다)은 건드리지 않는다. 다른 모드가 만드는 경로는
+/// 겹침으로 보지 않는다. 아직 끝나지 않은 다른 작업이 맡아 둔 기본 이름은
+/// 모드와 관계없이 `reserved`로 거른다. 충돌 접미사 순서와 길이 계산은 이름
+/// 모듈이 정한다. 하위 폴더는 후보를 고를 때 만들지 않고 공개 직전에 만든다.
 pub(crate) fn next_free_final_folder(
     download_root: &Path,
     template: &str,
     metadata: &ArticleMetadata,
+    mode: OutputMode,
     reserved: &HashSet<String>,
 ) -> Result<OwnedFinalFolder, EngineError> {
     let mut attempt = 0u64;
     loop {
         let candidate =
             naming::resolve_output_folder_attempt(download_root, template, metadata, attempt)?;
-        if !reserved.contains(&naming::path_key(&candidate)) {
-            match fs::symlink_metadata(&candidate) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(OwnedFinalFolder { path: candidate });
-                }
-                Err(error) => {
-                    return Err(io_error(format!(
-                        "Could not inspect the output folder candidate {}: {error}",
-                        candidate.display()
-                    ))
-                    .with_path(candidate.to_string_lossy()));
-                }
-            }
+        if !reserved.contains(&naming::path_key(&candidate))
+            && !any_output_exists(mode, &candidate)?
+        {
+            return Ok(OwnedFinalFolder { path: candidate });
         }
         attempt = attempt.checked_add(1).ok_or_else(|| {
             io_error(format!(
@@ -797,7 +800,213 @@ pub(crate) fn next_free_final_folder(
     }
 }
 
+/// 한 **Output Mode**가 최종 기본 이름에 대해 만드는 결과물 경로 중 하나라도
+/// 이미 있는지 본다. 연결 폴더도 "있음"이다.
+fn any_output_exists(mode: OutputMode, base: &Path) -> Result<bool, EngineError> {
+    let paths = [
+        mode.writes_folder().then(|| base.to_path_buf()),
+        mode.writes_archive().then(|| naming::archive_path(base)),
+    ];
+    for path in paths.into_iter().flatten() {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io_error(format!(
+                    "Could not inspect the output candidate {}: {error}",
+                    path.display()
+                ))
+                .with_path(path.to_string_lossy()));
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl OwnedStagingFolder {
+    /// staging 안에서 `.cbz`를 만들고 검증할 임시 파일 경로.
+    pub(crate) fn archive_part_path(&self) -> PathBuf {
+        self.path.join(archive::PART_FILE_NAME)
+    }
+
+    /// 모든 **Slide**와 **Metadata Sidecar**로 `.cbz.part`를 만들고 다시 열어
+    /// 이름·개수·크기·`CRC-32`를 확인한다.
+    ///
+    /// 실패·취소·**Slide** 불일치 때는 이 작업의 `.cbz.part`를 한 번 지운다.
+    /// **Slide** 파일과 검증 기록은 건드리지 않는다. `cancel`이 참이면 쓰기와
+    /// 검증을 청크 사이에서 멈춘다.
+    pub(crate) fn build_archive(
+        &self,
+        slides: &[SlideRecord],
+        sidecars: &[(String, Vec<u8>)],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ArchiveError> {
+        if let Err(error) = self.ensure_not_link() {
+            return Err(ArchiveError::Io(error));
+        }
+        let part = self.archive_part_path();
+        if let Err(error) = remove_cleanup_file(&part) {
+            return Err(ArchiveError::Io(error));
+        }
+        let outcome = (|| {
+            let slide_paths = slides
+                .iter()
+                .map(|slide| self.path.join(&slide.filename))
+                .collect::<Vec<_>>();
+            let mut sources = Vec::with_capacity(slides.len() + sidecars.len());
+            for (slide, path) in slides.iter().zip(&slide_paths) {
+                let (Some(byte_count), Some(crc32)) = (slide.byte_count, slide.crc32) else {
+                    return Err(ArchiveError::SlideMismatch {
+                        index: slide.index,
+                        filename: slide.filename.clone(),
+                        detail: "no verification record".to_string(),
+                    });
+                };
+                sources.push(ArchiveSource::Slide {
+                    path: path.as_path(),
+                    index: slide.index,
+                    filename: &slide.filename,
+                    byte_count,
+                    crc32,
+                });
+            }
+            for (name, bytes) in sidecars {
+                sources.push(ArchiveSource::Bytes { name, bytes });
+            }
+            archive::build_and_verify(&part, &sources, cancel)
+        })();
+        if outcome.is_err() {
+            let _ = remove_cleanup_file(&part);
+        }
+        outcome
+    }
+
+    /// 검증을 마친 `.cbz.part`를 최종 `.cbz`로 옮긴다.
+    ///
+    /// 기존 대상을 덮어쓰지 않는다. 옮기기 직전마다 staging이 연결 폴더가
+    /// 아닌지, `.cbz.part`가 파일인지, 그 작업의 모드가 만드는 결과물 경로가
+    /// 그 사이 생기지 않았는지 확인한다. 겹치면 [`ArchiveMove::TargetExists`]를
+    /// 돌려주어 호출자가 다음 이름을 고르게 한다.
+    pub(crate) fn publish_archive(
+        &self,
+        target: &OwnedFinalFolder,
+        mode: OutputMode,
+    ) -> ArchiveMove {
+        let base_target = target.path();
+        let archive_target = naming::archive_path(base_target);
+        if let Err(error) = ensure_output_parent(&archive_target) {
+            return ArchiveMove::Failed(error);
+        }
+        let part = self.archive_part_path();
+        let outcome = rename_with_retry::<()>(
+            &part,
+            &archive_target,
+            false,
+            || {
+                self.ensure_not_link()?;
+                let part_metadata = fs::symlink_metadata(&part).map_err(|error| {
+                    io_error(format!(
+                        "Could not inspect the archive part file {}: {error}",
+                        part.display()
+                    ))
+                    .with_path(part.to_string_lossy())
+                })?;
+                if !part_metadata.is_file() {
+                    return Err(io_error(format!(
+                        "The archive part file {} is not a file.",
+                        part.display()
+                    ))
+                    .with_path(part.to_string_lossy()));
+                }
+                if any_output_exists(mode, base_target)? {
+                    return Ok(Some(()));
+                }
+                Ok(None)
+            },
+            rename_once,
+        );
+        match outcome {
+            RenameOutcome::Moved => ArchiveMove::Moved,
+            RenameOutcome::TargetExists | RenameOutcome::Rejected(()) => {
+                ArchiveMove::TargetExists
+            }
+            RenameOutcome::CheckFailed(error) => ArchiveMove::Failed(error),
+            RenameOutcome::SharingExhausted(error) => ArchiveMove::Failed(
+                io_error(format!(
+                    "Could not publish the archive {} as {} after retrying Windows sharing violations for {} seconds: {error}",
+                    part.display(),
+                    archive_target.display(),
+                    SHARING_RETRY_BUDGET.as_secs()
+                ))
+                .with_path(archive_target.to_string_lossy()),
+            ),
+            RenameOutcome::Failed(error) => ArchiveMove::Failed(
+                io_error(format!(
+                    "Could not publish the archive {} as {}: {error}",
+                    part.display(),
+                    archive_target.display()
+                ))
+                .with_path(archive_target.to_string_lossy()),
+            ),
+        }
+    }
+
+    /// 겹침이나 폴더 옮기기 실패로 공개를 되돌릴 때, 이 작업이 방금 놓은
+    /// `.cbz`를 staging의 `.cbz.part`로 되돌린다.
+    ///
+    /// 덮어쓰지 않는 이름 바꾸기만 한다. 원본이 연결 파일이면 옮기지 않는다.
+    pub(crate) fn restore_archive_from(&self, source_archive: &Path) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        ensure_not_link(source_archive, "published archive")?;
+        let metadata = fs::symlink_metadata(source_archive).map_err(|error| {
+            io_error(format!(
+                "Could not inspect the published archive {}: {error}",
+                source_archive.display()
+            ))
+            .with_path(source_archive.to_string_lossy())
+        })?;
+        if !metadata.is_file() {
+            return Err(io_error(format!(
+                "The published archive {} is not a file.",
+                source_archive.display()
+            ))
+            .with_path(source_archive.to_string_lossy()));
+        }
+        let part = self.archive_part_path();
+        remove_cleanup_file(&part)?;
+        let outcome = rename_with_retry::<std::convert::Infallible>(
+            source_archive,
+            &part,
+            false,
+            || self.ensure_not_link().map(|()| None),
+            rename_once,
+        );
+        match outcome {
+            RenameOutcome::Moved => Ok(()),
+            RenameOutcome::TargetExists => Err(io_error(format!(
+                "Could not restore the published archive {} to {}: the target already exists.",
+                source_archive.display(),
+                part.display()
+            ))
+            .with_path(part.to_string_lossy())),
+            RenameOutcome::SharingExhausted(error) => Err(io_error(format!(
+                "Could not restore the published archive {} to {} after retrying Windows sharing violations for {} seconds: {error}",
+                source_archive.display(),
+                part.display(),
+                SHARING_RETRY_BUDGET.as_secs()
+            ))
+            .with_path(source_archive.to_string_lossy())),
+            RenameOutcome::Failed(error) => Err(io_error(format!(
+                "Could not restore the published archive {} to {}: {error}",
+                source_archive.display(),
+                part.display()
+            ))
+            .with_path(source_archive.to_string_lossy())),
+            RenameOutcome::CheckFailed(error) => Err(error),
+            RenameOutcome::Rejected(never) => match never {},
+        }
+    }
+
     /// staging 폴더를 최종 폴더로 옮긴다.
     ///
     /// 기존 대상을 덮어쓰지 않는다. `MOVEFILE_WRITE_THROUGH`로 옮기고, 공유
@@ -808,16 +1017,8 @@ impl OwnedStagingFolder {
     pub(crate) fn publish(&self, target: &OwnedFinalFolder, slides: &[SlideRecord]) -> FolderMove {
         // 하위 폴더는 최종 폴더로 옮기기 직전에 만든다. 여기서 실패하면 staging은
         // 그대로 남고 호출자가 `io_error`(`path` 포함)로 작업을 끝낸다.
-        if let Some(parent) = target.path().parent() {
-            if let Err(error) = fs::create_dir_all(parent) {
-                return FolderMove::Failed(
-                    io_error(format!(
-                        "Could not create the output parent folder {}: {error}",
-                        parent.display()
-                    ))
-                    .with_path(parent.to_string_lossy()),
-                );
-            }
+        if let Err(error) = ensure_output_parent(target.path()) {
+            return FolderMove::Failed(error);
         }
         let outcome = rename_with_retry(
             &self.path,
@@ -847,10 +1048,36 @@ impl OwnedStagingFolder {
     /// 부모 폴더를 지우기 직전에 연결 폴더가 아닌지 확인한다. 연결 폴더이면
     /// 링크 자체를 지우지 않고 `path`를 담은 `io_error`를 돌려준다.
     pub(crate) fn remove_parent_if_empty(&self) -> Result<(), EngineError> {
-        ensure_not_link(&self.parent, "staging parent folder")?;
-        let _ = fs::remove_dir(&self.parent);
-        Ok(())
+        remove_staging_parent_dir_if_empty(&self.parent)
     }
+}
+
+/// download root의 `.hentaipaw-staging`이 비었으면 지운다.
+///
+/// 부모 폴더를 지우기 직전에 연결 폴더가 아닌지 확인한다. 연결 폴더이면
+/// 링크 자체를 지우지 않고 `path`를 담은 `io_error`를 돌려준다.
+pub(crate) fn remove_staging_parent_if_empty(download_root: &Path) -> Result<(), EngineError> {
+    remove_staging_parent_dir_if_empty(&staging_parent(download_root))
+}
+
+fn remove_staging_parent_dir_if_empty(parent: &Path) -> Result<(), EngineError> {
+    ensure_not_link(parent, "staging parent folder")?;
+    let _ = fs::remove_dir(parent);
+    Ok(())
+}
+
+/// 최종 결과물의 부모 폴더를 만들고, 실패하면 `path`를 담은 `io_error`를 돌려준다.
+fn ensure_output_parent(path: &Path) -> Result<(), EngineError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent).map_err(|error| {
+        io_error(format!(
+            "Could not create the output parent folder {}: {error}",
+            parent.display()
+        ))
+        .with_path(parent.to_string_lossy())
+    })
 }
 
 fn publish_sharing_error(staging: &Path, target: &Path, error: &io::Error) -> EngineError {
@@ -1345,6 +1572,52 @@ mod tests {
             b"keep me"
         );
         assert!(!final_folder.path().exists());
+        fs::remove_dir(&recorded).expect("remove junction");
+    }
+
+    #[test]
+    fn archive_operations_refuse_a_staging_folder_that_is_a_junction() {
+        let root = tempfile::tempdir().expect("create temporary root");
+        let parent = staging_parent(root.path());
+        fs::create_dir_all(&parent).expect("create staging parent");
+        let target_dir = root.path().join("junction-target");
+        fs::create_dir_all(&target_dir).expect("create junction target");
+        fs::write(target_dir.join("keep.txt"), b"keep me").expect("write sentinel");
+        let recorded = parent.join("job-1-junction");
+        create_junction(&recorded, &target_dir);
+        let staging = owned_staging(root.path(), "job-1", "job-1-junction");
+        let final_folder = OwnedFinalFolder {
+            path: root.path().join("final-archive"),
+        };
+
+        match staging.build_archive(&[], &[], &|| false) {
+            Err(ArchiveError::Io(error)) => {
+                assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+                assert_eq!(
+                    error.path.as_deref(),
+                    Some(recorded.to_string_lossy().as_ref())
+                );
+            }
+            other => {
+                panic!("junction staging folder must not be used to build an archive: {other:?}")
+            }
+        }
+        match staging.publish_archive(&final_folder, OutputMode::FolderAndCbz) {
+            ArchiveMove::Failed(error) => {
+                assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+                assert_eq!(
+                    error.path.as_deref(),
+                    Some(recorded.to_string_lossy().as_ref())
+                );
+            }
+            _ => panic!("junction staging folder must not publish an archive"),
+        }
+        assert_eq!(
+            fs::read(target_dir.join("keep.txt")).expect("read sentinel"),
+            b"keep me"
+        );
+        assert!(!target_dir.join(archive::PART_FILE_NAME).exists());
+        assert!(!naming::archive_path(final_folder.path()).exists());
         fs::remove_dir(&recorded).expect("remove junction");
     }
 

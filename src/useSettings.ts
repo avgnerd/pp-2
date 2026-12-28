@@ -1,5 +1,11 @@
 import { useEffect, useEffectEvent, useReducer } from 'react'
-import { type BackendAdapter, type EngineError, isEngineError, type Settings } from './backend'
+import {
+  type BackendAdapter,
+  type EngineError,
+  isEngineError,
+  type OutputMode,
+  type Settings,
+} from './backend'
 import { explain, type Failure } from './failure'
 import { downloadRootErrors, outputTemplateErrors, settingsErrorText, text } from './text'
 
@@ -28,8 +34,13 @@ type RefusedField = 'downloadRoot' | 'outputTemplate'
 /** 무엇이 실패했는지. */
 type FailureSource = 'load' | 'picker' | RefusedField | 'save'
 
-/** 엔진이 마지막으로 답한 예시 작품의 폴더, 또는 만들지 못한 이유. */
-type Preview = { path: string } | { failure: Failure; refused: RefusedField | null }
+/**
+ * 엔진이 마지막으로 답한 예시 작품의 경로와 그때의 저장 형식, 또는 만들지 못한
+ * 이유.
+ */
+type Preview =
+  | { path: string; outputMode: OutputMode }
+  | { failure: Failure; refused: RefusedField | null }
 
 /** 입력이 이만큼 멈추면 미리보기를 요청하고, 답이 이만큼 늦으면 계산 중이라고 알린다. */
 const previewDelay = 150
@@ -42,6 +53,8 @@ interface State {
   downloadRoot: string
   /** 이름 규칙 입력란의 글. */
   outputTemplate: string
+  /** 고른 저장 형식. */
+  outputMode: OutputMode
   /** 체크 상자의 상태. */
   metadataSidecars: boolean
   /** 새 답이 올 때까지 앞의 답을 둔다. */
@@ -63,6 +76,7 @@ type Action =
   | { type: 'retry' }
   | { type: 'edited'; downloadRoot: string }
   | { type: 'template_changed'; outputTemplate: string; caret?: number }
+  | { type: 'mode_changed'; outputMode: OutputMode }
   | { type: 'sidecars_changed'; metadataSidecars: boolean }
   | { type: 'pick' }
   | { type: 'picked'; folder: string | null }
@@ -77,9 +91,10 @@ type Action =
 
 const initialState: State = {
   phase: 'loading',
-  saved: { downloadRoot: '', outputTemplate: '', metadataSidecars: true },
+  saved: { downloadRoot: '', outputTemplate: '', outputMode: 'folder', metadataSidecars: true },
   downloadRoot: '',
   outputTemplate: '',
+  outputMode: 'folder',
   metadataSidecars: true,
   preview: null,
   previewSlow: false,
@@ -95,6 +110,7 @@ function reduce(state: State, action: Action): State {
       return {
         ...edit(state, action.settings.downloadRoot),
         outputTemplate: action.settings.outputTemplate,
+        outputMode: action.settings.outputMode,
         metadataSidecars: action.settings.metadataSidecars,
         saved: action.settings,
         focus: { target: 'downloadRoot' },
@@ -115,16 +131,21 @@ function reduce(state: State, action: Action): State {
         phase: 'ready',
         outputTemplate: action.outputTemplate,
         typing: action.caret === undefined,
-        // 저장 폴더 아래의 오류는 경로를 고칠 때까지 남는다.
-        failure:
-          state.failure?.source === 'save' || state.failure?.source === 'outputTemplate'
-            ? null
-            : state.failure,
+        failure: exceptTemplateFailure(state.failure),
         // 타이핑한 것이 아니면 초점이 누른 버튼에 있다.
         focus:
           action.caret === undefined
             ? state.focus
             : { target: 'outputTemplate', caret: action.caret },
+      }
+    case 'mode_changed':
+      return {
+        ...state,
+        phase: 'ready',
+        outputMode: action.outputMode,
+        typing: false,
+        // `.cbz`까지 붙인 길이가 달라지므로 이름 규칙의 오류도 다시 확인한다.
+        failure: exceptTemplateFailure(state.failure),
       }
     case 'sidecars_changed':
       return {
@@ -175,6 +196,11 @@ function edit(state: State, downloadRoot: string): State {
   return { ...state, phase: 'ready', downloadRoot, typing: false, failure: null }
 }
 
+/** 저장 폴더 아래의 오류는 경로를 고칠 때까지 남는다. */
+function exceptTemplateFailure(failure: State['failure']): State['failure'] {
+  return failure?.source === 'save' || failure?.source === 'outputTemplate' ? null : failure
+}
+
 function fail(state: State, failure: Failure, source: FailureSource): State {
   return {
     ...state,
@@ -192,6 +218,7 @@ export interface SettingsEditor extends State {
   edit(downloadRoot: string): void
   /** `caret`은 타이핑이 아닌 변경에 주고, 입력란의 그 위치로 초점을 옮긴다. */
   editTemplate(outputTemplate: string, caret?: number): void
+  setOutputMode(outputMode: OutputMode): void
   setMetadataSidecars(metadataSidecars: boolean): void
   pickFolder(): void
   save(): void
@@ -212,11 +239,13 @@ export function useSettings(
   const outputTemplate = state.outputTemplate.trim()
   const busy = state.phase === 'picking' || state.phase === 'saving'
   const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
-  const { saved, metadataSidecars } = state
+  const { saved, outputMode, metadataSidecars } = state
+  const draft: Settings = { downloadRoot, outputTemplate, outputMode, metadataSidecars }
   const dirty =
     editing &&
     (downloadRoot !== saved.downloadRoot ||
       outputTemplate !== saved.outputTemplate ||
+      outputMode !== saved.outputMode ||
       metadataSidecars !== saved.metadataSidecars)
   const canSave = dirty && downloadRoot !== '' && outputTemplate !== ''
 
@@ -239,9 +268,7 @@ export function useSettings(
 
   const previewing = (editing || state.phase === 'picking') && downloadRoot !== ''
   const isTyping = useEffectEvent(() => state.typing)
-  const requestPreview = useEffectEvent(() =>
-    backend.previewOutputPath({ downloadRoot, outputTemplate, metadataSidecars }),
-  )
+  const requestPreview = useEffectEvent(() => backend.previewOutputPath(draft))
   useEffect(() => {
     if (!previewing) return
     let active = true
@@ -254,7 +281,7 @@ export function useSettings(
     function request() {
       slow = setTimeout(() => dispatch({ type: 'preview_slow' }), previewDelay)
       requestPreview().then(
-        (path) => settle({ path }),
+        (path) => settle({ path, outputMode }),
         (reason: unknown) =>
           settle({
             failure: explain(reason, orElse(text['error.settings.previewUnknown'])),
@@ -271,7 +298,7 @@ export function useSettings(
       clearTimeout(slow)
       dispatch({ type: 'preview_dropped' })
     }
-  }, [backend, previewing, downloadRoot, outputTemplate])
+  }, [backend, previewing, downloadRoot, outputTemplate, outputMode])
 
   return {
     ...state,
@@ -284,6 +311,7 @@ export function useSettings(
     edit: (next) => dispatch({ type: 'edited', downloadRoot: next }),
     editTemplate: (next, caret) =>
       dispatch({ type: 'template_changed', outputTemplate: next, caret }),
+    setOutputMode: (next) => dispatch({ type: 'mode_changed', outputMode: next }),
     setMetadataSidecars: (next) => dispatch({ type: 'sidecars_changed', metadataSidecars: next }),
     async pickFolder() {
       dispatch({ type: 'pick' })
@@ -298,7 +326,7 @@ export function useSettings(
       if (!canSave) return
       dispatch({ type: 'save' })
       try {
-        await backend.updateSettings({ downloadRoot, outputTemplate, metadataSidecars })
+        await backend.updateSettings(draft)
       } catch (reason) {
         const failure = explain(reason, orElse(text['error.settings.saveUnknown']))
         return dispatch({ type: 'save_refused', failure, source: refusedField(reason) ?? 'save' })

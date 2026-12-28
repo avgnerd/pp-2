@@ -2,8 +2,12 @@ use crate::support::{
     submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG,
     VALID_WEBP,
 };
-use hentaipaw_engine::{DuplicateReason, ErrorCode, JobStatus, Language, ListingKind};
+use hentaipaw_engine::{
+    CompletedHistoryRecord, DuplicateReason, ErrorCode, JobStatus, Language, ListingKind,
+    OutputMode, Settings, Url,
+};
 use serde_json::json;
+use std::path::PathBuf;
 
 /// Tauri 명령과 `jobs-changed` 이벤트가 UI에 노출하는 camelCase JSON 계약을
 /// 고정한다. 스냅샷에는 완료된 Download Job과 **Slide** 일부만 받은 뒤 실패한
@@ -104,6 +108,11 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
             .join(completed_id.to_string())
             .to_string_lossy()
     );
+    assert_eq!(
+        completed["outputArchive"],
+        json!(null),
+        "a folder-only completion reports no output archive"
+    );
 
     let failed = &jobs[1];
     assert_eq!(failed["id"], failed_job.id);
@@ -118,6 +127,11 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         failed["outputFolder"],
         json!(null),
         "실패한 Download Job은 최종 폴더가 생겼더라도 outputFolder가 null이어야 한다"
+    );
+    assert_eq!(
+        failed["outputArchive"],
+        json!(null),
+        "실패한 Download Job의 outputArchive는 null이어야 한다"
     );
     assert_eq!(failed["error"]["code"], "http_error");
     assert_eq!(failed["error"]["status"], 500);
@@ -174,6 +188,7 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
             "error",
             "id",
             "metadata",
+            "outputArchive",
             "outputFolder",
             "progress",
             "sourceUrl",
@@ -459,6 +474,102 @@ fn serializes_every_listing_kind_and_duplicate_reason() {
         assert_eq!(
             serde_json::to_value(reason).expect("serialize duplicate reason"),
             expected
+        );
+    }
+}
+
+/// **Output Mode**와 그 결과물 경로가 UI·완료 기록 계약에서 쓰는 이름과 null
+/// 규칙을 고정한다.
+#[test]
+fn serializes_output_mode_settings_and_completed_history_output_contract() {
+    for (mode, expected) in [
+        (OutputMode::Folder, "folder"),
+        (OutputMode::Cbz, "cbz"),
+        (OutputMode::FolderAndCbz, "folderAndCbz"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(mode).expect("serialize Output Mode"),
+            expected
+        );
+    }
+    assert_eq!(
+        OutputMode::default(),
+        OutputMode::Folder,
+        "the default Output Mode is folder only"
+    );
+
+    let settings = Settings {
+        download_root: PathBuf::from(r"C:\Downloads\HentaiPaw Downloader"),
+        metadata_sidecars: true,
+        output_template: "[{artist}] {title} ({id})".to_string(),
+        output_mode: OutputMode::FolderAndCbz,
+    };
+    let settings_json = serde_json::to_value(&settings).expect("serialize Settings");
+    assert_eq!(
+        settings_json,
+        json!({
+            "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+            "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})",
+            "outputMode": "folderAndCbz",
+        })
+    );
+    let parsed: Settings = serde_json::from_value(settings_json).expect("deserialize Settings");
+    assert_eq!(parsed, settings);
+    assert!(
+        serde_json::from_value::<Settings>(json!({
+            "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+            "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})",
+        }))
+        .is_err(),
+        "outputMode is part of the Settings payload; a missing value must be rejected"
+    );
+
+    let record =
+        |output_folder: Option<&str>, output_archive: Option<&str>| CompletedHistoryRecord {
+            article_id: 42,
+            title: "Output Contract".to_string(),
+            source_url: Url::parse("https://hentaipaw.com/articles/42").expect("valid Article URL"),
+            output_folder: output_folder.map(PathBuf::from),
+            output_archive: output_archive.map(PathBuf::from),
+            slide_count: 3,
+            completed_at: time::OffsetDateTime::from_unix_timestamp(1_700_000_000)
+                .expect("valid timestamp"),
+        };
+    for (output_folder, output_archive) in [
+        (Some(r"C:\out\42"), None),
+        (None, Some(r"C:\out\42.cbz")),
+        (Some(r"C:\out\42"), Some(r"C:\out\42.cbz")),
+    ] {
+        let json = serde_json::to_value(record(output_folder, output_archive))
+            .expect("serialize Completed History record");
+        let mut keys = json
+            .as_object()
+            .expect("history record object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "articleId",
+                "completedAt",
+                "outputArchive",
+                "outputFolder",
+                "slideCount",
+                "sourceUrl",
+                "title",
+            ]
+        );
+        assert_eq!(
+            json["outputFolder"],
+            output_folder.map_or(json!(null), |path| json!(path))
+        );
+        assert_eq!(
+            json["outputArchive"],
+            output_archive.map_or(json!(null), |path| json!(path))
         );
     }
 }

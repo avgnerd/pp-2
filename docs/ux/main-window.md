@@ -1,13 +1,13 @@
 # Main window UX specification
 
-- **Target ticket:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**
+- **대상 티켓:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**, **Issue #11 (저장 형식과 완료 작업의 저장 위치 표시)**
 - **Parent spec:** Issue #1
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다. 제목 표시줄과 헤더의 앱 이름 `HentaiPaw Downloader`는 번역하지 않는다.
 - **Domain vocabulary:** Code and this document use the English canonical terms from `GLOSSARY.md` (**Article**, **Slide**, **Slide Sequence**, **Listing**, **Listing Candidate**, **Download Job**, **Completed History**, **Clearance Session**, **Output Mode**, **Metadata Sidecar**). All on-screen Korean text follows the Glossary-to-Korean display term table below.
 
 This document is the shared baseline for the main window (originally built for Issue #3 and extended in Issue #7 for per-job controls, `paused`·`cancelled` states, and `article_changed`). Companion specifications extend or supersede specific regions:
-- [settings.md](./settings.md) — **Issue #4**, **Issue #9**, **Issue #10** (헤더 `설정` 버튼, 설정 모달, `저장 폴더`, `저장 경로 이름 규칙`·경로 미리보기, `메타데이터 파일 저장`, `storage_error` 처리).
+- [settings.md](./settings.md) — **Issue #4**, **Issue #9**, **Issue #10**, **Issue #11** (헤더 `설정` 버튼, 설정 모달, `저장 폴더`, `저장 경로 이름 규칙`·경로 미리보기, `저장 형식`, `메타데이터 파일 저장`, `storage_error` 처리).
 - [clearance.md](./clearance.md) — **Issue #5**, **Issue #8** (헤더 `보안 인증` 배지, 상태 팝오버, 인증 창 규격, 대기열 보류 배너와의 역할 분담 및 자동 재개 문구·알림 조율).
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
 
@@ -98,7 +98,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | --- | --- | --- | --- |
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
 | **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
-| **Empty queue** (`empty`) | Initial load succeeded and `EngineSnapshot.jobs` contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` Do not display a default download root here (see Section 9). | Paste an **Article** URL or text and press `Enter` or select `다운로드`, or drop a browser link onto the window. |
+| **빈 대기열** (`empty`) | 초기 불러오기가 끝났고 `EngineSnapshot.jobs`에 **Download Job**이 0건일 때. | Header bar와 활성화된 초점 상태의 Input bar. Main queue 영역 가운데에 카드(`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`)를 두고 제목 `다운로드 작업이 없습니다`, 본문 `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` *(Issue #11에서 갱신)* 를 표시한다. 기본 저장 폴더 경로는 여기에 표시하지 않는다(9절 참조). | **Article** URL이나 글을 붙여넣고 `Enter`·`다운로드`를 누르거나, 브라우저 링크를 창에 끌어다 놓기. |
 | **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar(보류 중이면 사이에 보류 배너 표시). Main queue 영역 안에는 상단 요약 줄(`min-height: 32px`, `display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-bottom: 8px;`)을 둔다. 왼쪽에는 `다운로드 작업` (`<h2>`)과 전체 건수(예: `6`), 오른쪽(`margin-left: auto`)에는 `0`보다 큰 상태 건수만 `, `로 이어 표시한다: 평소에는 `진행 중 {count}건`(`queued`, `resolving`, `downloading`만 합산 — `paused` 제외), 대기열 보류 배너가 보일 때는 같은 합산 건수를 `보류 중 {count}건`으로 표시하며, 이어서 `일시정지 {count}건`, `완료 {count}건`, `실패 {count}건`, `취소 {count}건`. 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 보류 해제 대기·인증 창 열기, 완료 경로 복사, 목록 스크롤, 새 **Article** URL 추가. |
 
 #### Download Job row layout and metadata selection
@@ -122,10 +122,10 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | **`queued`** | `대기 중` (`--status-queued-bg` / `--status-queued-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보 확인 대기 중` (`--text-muted`). 동작: `일시정지`, `취소`. | 전체 수량 있음(`total > 0`)이고 `completed > 0`이면 `downloading`과 같은 `4px` 확정 진행 막대(`width: {percent}%`, `--progress-fill`) + 오른쪽 `이미지 {completed} / {total} · {percent}%` (`--text-secondary`, 대기 상태는 배지로 구분). 그 밖의 `queued`는 빈 `4px` 진행 막대(`--progress-track`, 0% 채움) + 오른쪽 `대기 중` (`--text-muted`). | 차례를 기다리거나 `일시정지`·`취소`. |
 | **`resolving`** | `확인 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `작품 정보와 이미지 구성을 확인하는 중...` (`--text-secondary`). 동작: `일시정지`, `취소`. | `4px` 미확정 진행 막대(흐르는 `--progress-fill`, 모션 감소 시 정지 대각선 줄무늬) + 오른쪽 `작품 확인 중...`. | 확인 완료를 기다리거나 `일시정지`·`취소`. |
 | **`downloading` (전체 수량 미정)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total`이 `null` 또는 `<= 0`일 때. `4px` 미확정 진행 막대 + 오른쪽 고정폭 숫자 문구: `completed === 0`이면 `다운로드 시작 중...`, `>= 1`이면 `이미지 {completed}장 다운로드됨`. `0 / 0`, `0%`, `NaN%` 금지. | 진행 확인 또는 `일시정지`·`취소`. |
-| **`downloading` (전체 수량 있음)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total > 0`일 때. `4px` 확정 진행 막대(`width: {percent}%`, `--progress-fill`) + 오른쪽 고정폭 숫자(`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. `completed`를 `[0, total]`로 제한하고 `Math.floor((completed / total) * 100)`으로 계산. | 진행 확인 또는 `일시정지`·`취소`. |
+| **`downloading` (전체 수량 있음)** | `다운로드 중` (`--status-active-bg` / `--status-active-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: `일시정지`, `취소`. | `progress.total > 0`일 때. `4px` 확정 진행 막대(`width: {percent}%`, `--progress-fill`) + 오른쪽 고정폭 숫자(`min-width: 164px`, `white-space: nowrap`): `이미지 {completed} / {total} · {percent}%`. `completed`를 `[0, total]`로 제한하고 `Math.floor((completed / total) * 100)`으로 계산. `.cbz`를 만들고 검증하는 동안에도 별도 상태나 진행률을 두지 않고 이미지 수가 모두 찬 `다운로드 중`으로 유지한다(계약 범위). | 진행 확인 또는 `일시정지`·`취소`. |
 | **`paused`** | `일시정지` (`--status-warn-bg` / `--status-warn-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `재개`, `취소`. | **움직이지 않는 정지 상태** `4px` 진행 막대(채움 색 `--status-warn-border`, 고대비 `ButtonText`).<br>• **전체 수량 있음(`total > 0`):** `{percent}%` 확정 채움 + 오른쪽 `이미지 {completed} / {total} · {percent}%` (`--text-secondary`).<br>• **전체 수량 미정 + `completed > 0`:** 정지된 `45deg` 대각선 줄무늬(`--status-warn-border` / `--progress-track`, 애니메이션 없음) + 오른쪽 `이미지 {completed}장 다운로드됨` (`--text-secondary`).<br>• **전체 수량 미정 + `completed === 0`:** 빈 `0%` 트랙 + 오른쪽 `일시정지됨` (`--text-muted`).<br>앱을 다시 켜도 `paused` 상태와 받아 둔 이미지 수가 그대로 유지된다. | `재개`로 이어받거나 `취소`. |
-| **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: 없음(#7 범위). | 진행 막대 제거. `outputFolder`가 있으면 왼쪽(`flex: 1; min-width: 0`)에 `저장 위치:` + `<code class="path">` 원문 경로(클릭 시 전체 선택), 없으면 생략. 오른쪽(`flex-shrink: 0`): `이미지 {count}장` (`--text-secondary`). | 경로를 클릭해 `Ctrl+C`로 복사. |
-| **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `error?.code === 'article_changed'`이면 **`처음부터 다시 받기`**, 그 외에는 **`재시도`**. | 인라인 오류 상자(`.callout`, `--status-failed-bg`, 왼쪽 직선 `3px` `--status-failed-border`): (1) 7절 표에서 `error.code`로 찾은 한국어 문구(`--status-failed-text`, weight `500`), (2) 선택적 한국어 맥락 줄(`--text-secondary`): `error.slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `progress.completed > 0`이면 ` · `로 이어 부분 진행(`이미지 {total}장 중 {completed}장 저장 후 중단됨` 또는 `이미지 {completed}장 저장 후 중단됨`), `progress.completed > 0`이고 `outputFolder`가 있으면 `저장 위치:` 줄(`article_changed` 등 공개 전 실패는 `outputFolder === null`이므로 생략), `error.path`가 있으면 `문제 경로:` 줄, (3) 보조 영문 기술 상세(`text-tech`, `--font-mono`, `--text-muted`, `lang="en"`): `{code} · {message}`. | 오류를 확인한 뒤 `재시도`(이어받기) 또는 `article_changed`일 때 `처음부터 다시 받기`. |
+| **`completed`** | `완료` (`--status-done-bg` / `--status-done-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | 작가, 언어 배지, `#{articleId}`. 동작: 없음(#7·#11 범위). | 진행 막대 제거. 왼쪽(`flex: 1; min-width: 0`)에는 만든 결과물의 저장 위치를 표시한다(Issue #11):<br>• **`outputFolder`만 있음:** `저장 위치:` + `<code dir="ltr" class="path">{outputFolder}</code>`<br>• **`outputArchive`만 있음:** `저장 위치:` + `<code dir="ltr" class="path">{outputArchive}</code>`<br>• **둘 다 있음:** 폴더와 `.cbz` 파일은 같은 위치에서 항상 같은 이름을 쓰므로 행이 길어지지 않게 `저장 위치:` + `<code dir="ltr" class="path">{outputFolder}</code>` 뒤에 인라인 `(+ .cbz)`(`completed.bothSuffix`, `--text-secondary`, `whitespace-nowrap`, `margin-left: 4px`, `title={outputArchive}`, 시각 표시는 `aria-hidden="true"`로 두고 `.sr-only`에 `같은 위치에 같은 이름의 .cbz 파일 함께 저장됨` 제공)를 붙인다.<br>• **둘 다 `null`:** 저장 위치 생략.<br>오른쪽(`flex-shrink: 0`): `이미지 {count}장` (`--text-secondary`). | 경로를 클릭해 `Ctrl+C`로 복사(둘 다 있을 때 `(+ .cbz)`에 마우스를 올리면 `.cbz` 전체 경로 확인). |
+| **`failed`** | `실패` (`--status-failed-bg` / `--status-failed-text`) | `metadata.title` 원문 또는 `작품 #{articleId}`. | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: `error?.code === 'article_changed'`이면 **`처음부터 다시 받기`**, 그 외에는 **`재시도`**. | 인라인 오류 상자(`.callout`, `--status-failed-bg`, 왼쪽 직선 `3px` `--status-failed-border`): (1) 7절 표에서 `error.code`로 찾은 한국어 문구(`--status-failed-text`, weight `500`), (2) 선택적 한국어 맥락 줄(`--text-secondary`): `error.slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `progress.completed > 0`이면 ` · `로 이어 부분 진행(`이미지 {total}장 중 {completed}장 저장 후 중단됨` 또는 `이미지 {completed}장 저장 후 중단됨`), `progress.completed > 0`이고 `outputFolder` 또는 `outputArchive`가 있으면 `completed`와 같은 규칙으로 저장 위치 표시(단, 현재 엔진 계약상 공개 전에 실패한 작업—`.cbz` 생성·검증 실패와 `article_changed` 포함—은 `outputFolder === null`이고 `outputArchive === null`이므로 저장 위치가 나오지 않는다), `error.path`가 있으면 `문제 경로:` 줄, (3) 보조 영문 기술 상세(`text-tech`, `--font-mono`, `--text-muted`, `lang="en"`): `{code} · {message}`. | 오류를 확인한 뒤 `재시도`(이어받기) 또는 `article_changed`일 때 `처음부터 다시 받기`. |
 | **`cancelled`** | `취소` (`--bg-subtle` / `--text-muted`, `1px solid var(--border-subtle)`) | `metadata.title` 원문 또는 `작품 #{articleId}` (`--text-secondary`). | `metadata`가 있으면 메타데이터, 없으면 `sourceUrl`(고정폭, `--text-muted`, `word-break: break-all`). 동작: 없음(#7 범위). | 진행 막대와 받은 이미지 수를 표시하지 않는다(임시 파일이 삭제됨). 차분한 1줄 안내(`--text-muted`): `취소한 작업입니다. 다시 받으려면 작품 URL을 추가해 주세요.` | 필요하면 상단 입력란에 같은 작품 URL을 다시 추가. |
 
 ### 3-1. 작업별 제어 동작 (Issue #7)
@@ -324,6 +324,10 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 - 모든 진행 막대(`queued`, `resolving`, `downloading`, `paused`)에 `role="progressbar"`와 `aria-label="다운로드 진행률: <title or fallback>"`을 설정한다:
   - **확정 (`queued`, 전체 수량 있음 `downloading`, 전체 수량 있음 `paused`, 전체 수량 미정 + `completed === 0` `paused`, 그리고 보류 중이면서 전체 수량 미정 + `completed === 0` `downloading`):** `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, `aria-valuetext`(`queued`이면서 전체 수량 있음 + `completed > 0`: 보류 중이면 `보류 중, 이미지 {total}장 중 {completed}장 완료, {percent}%` 아니면 `이미지 {total}장 중 {completed}장 완료, {percent}%`, 그 밖의 `queued`: `대기 중`, `downloading` 평시: `이미지 {total}장 중 {completed}장 완료, {percent}%`, `downloading` 보류 중 수량 있음: `보류 중, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `downloading` 보류 중 수량 미정 `0`장: `보류 중`, `paused` 수량 있음: `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 미정 `0`장: `일시정지됨`).
   - **미확정 (`resolving`, 전체 수량 미정 `downloading`(보류 중 `completed === 0` 제외), 전체 수량 미정 + `completed > 0` `paused`):** `aria-valuenow`, `aria-valuemin`, `aria-valuemax`를 생략하고 `aria-valuetext`만 설정한다(`resolving` 평시: `작품 확인 중`, `resolving` 보류 중: `보류 중`, `downloading` 평시: `이미지 {completed}장 다운로드됨, 전체 수량 미정`, `downloading` 보류 중 `completed > 0`: `보류 중, 이미지 {completed}장 다운로드됨, 전체 수량 미정`, `paused`: `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정`).
+- **완료된 작업의 저장 위치 화면 낭독 (Issue #11):**
+  - `folder`만 있거나 `cbz`만 있으면 기존처럼 `저장 위치:`와 경로 원문(`<code>`)을 그대로 읽는다.
+  - 둘 다 있을 때는 시각적 기호 `(+ .cbz)`에 `aria-hidden="true"`를 붙이고 바로 뒤에 `.sr-only`로 `같은 위치에 같은 이름의 .cbz 파일 함께 저장됨`(`completed.bothSuffixSr`)을 두어 화면 낭독기가 기호(`플러스 점 씨비지`) 대신 자연스러운 한국어로 읽게 한다.
+  - 공유 `role="status"` 완료 알림(`sr.completedCount`: `다운로드 완료: {title}, 이미지 {count}장 저장됨.`, `sr.completedNoCount`: `다운로드 완료: {title}.`)은 폴더를 전제하지 않으므로 그대로 유지한다.
 - **단일 공유 알림 영역과 사용자 동작 vs 자동 변화 구분:** 작업 목록이나 진행 숫자에는 절대 `aria-live`를 붙이지 않는다. `inert` 메인 창 바깥의 **단일 숨김 polite 영역**(`<div role="status" aria-live="polite" aria-atomic="true" class="sr-only">`) 하나만 유지하며 [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region)와 공유한다.
   1. **사용자가 직접 누른 동작의 결과 (즉시 발화, `3초` 진행률 정숙 구간 `QUIET_WINDOW` 활성화):**
      - 제출 요약·빈 드롭 안내([url-intake.md](./url-intake.md)), 설정 닫힘 뒤 지연된 제출·보안 인증·작업 제어 오류(`sr.submitFailed`, `sr.clearanceOpenFailed`, `sr.jobActionFailed`), 설정 저장(`sr.settingsSaved`), 그리고 아래 **5개 작업 제어 성공 결과**:
@@ -477,7 +481,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `boot.error.retry` | `다시 연결` | Startup error recovery button (idle) |
 | `boot.error.retrying` | `연결 중...` | Startup error recovery button (pending) |
 | `empty.title` | `다운로드 작업이 없습니다` | Empty state card heading |
-| `empty.body` | *(Updated in [url-intake.md](./url-intake.md#5-centralized-interface-wording-table))* | Empty state card body |
+| `empty.body` *(Issue #11에서 갱신)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 목록 안내 본문(폴더만 가정하지 않도록 갱신) |
 | `queue.heading` | `다운로드 작업` | Queue section `<h2>` heading |
 | `queue.summaryActive` | `진행 중 {count}건` | Queue header summary segment when active > 0 |
 | `queue.summaryCompleted` | `완료 {count}건` | Queue header summary segment when completed > 0 |
@@ -506,7 +510,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `progress.knownCount` | `이미지 {completed} / {total} · {percent}%` | 전체 수량 있음인 `downloading`·`paused` 행, 그리고 전체 수량 있음 + `completed > 0`인 `queued` 행의 Row 3 문구 |
 | `progress.ariaKnown` | `이미지 {total}장 중 {completed}장 완료, {percent}%` | 전체 수량 있음인 `downloading` 행과 전체 수량 있음 + `completed > 0`인 `queued` 행의 진행 막대 `aria-valuetext` |
 | `progress.ariaUnknown` | `이미지 {completed}장 다운로드됨, 전체 수량 미정` | Progress bar `aria-valuetext` when total unknown |
-| `completed.savedLabel` | `저장 위치:` | Row 3 prefix on `completed` rows (when `outputFolder` is non-null) and on `failed` rows (when `progress.completed > 0` and `outputFolder` is non-null) |
+| `completed.savedLabel` | `저장 위치:` | `completed` 행(`outputFolder` 또는 `outputArchive`가 있을 때)과 `failed` 행(`progress.completed > 0`이고 둘 중 하나가 있을 때)의 Row 3 앞표지 |
 | `completed.slideCount` | `이미지 {count}장` | Row 3 Slide count on `completed` row |
 | `failed.slideContext` | `오류 위치: 이미지 #{slideIndex}` | Row 3 context label when `error.slideIndex` is present |
 | `failed.pathLabel` | `문제 경로:` | Row 3 context prefix when `error.path` is present (`io_error`, `storage_error`, or Settings errors) |
@@ -596,6 +600,16 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `sr.holdClearanceCleared` | `보안 인증이 완료되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`clearanceRequired` 보류가 풀리고 활성 작업이 남아 있을 때) |
 | `sr.holdNetworkCleared` | `서버에 다시 연결되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`networkBlocked` 보류가 풀리고 활성 작업이 남아 있을 때) |
 
+#### 저장 형식·완료 저장 위치 문구 (Issue #11, 2026-12-28 확정)
+
+*(기존 `sr.completedCount`, `sr.completedNoCount`, `io_error`, `failed.stoppedKnown`·`failed.stoppedUnknown`은 폴더만 가정하지 않으므로 검토 후 그대로 유지한다. 설정 모달의 `저장 형식` 문구와 `settings.metadataSidecars.help`, `output_template_invalid_path` 갱신은 [settings.md 6절](./settings.md#6-centralized-interface-wording-table)에 둔다.)*
+
+| Key | Korean text | 나오는 때 |
+| --- | --- | --- |
+| `empty.body` *(갱신)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 대기열 카드 본문(`이미지가 폴더에 저장됩니다`를 형식 중립 문구로 갱신) |
+| `completed.bothSuffix` *(추가)* | `(+ .cbz)` | 완료 행에서 `outputFolder`와 `outputArchive`가 모두 있을 때 폴더 경로 뒤에 붙는 시각 표시(`aria-hidden="true"`, `title={outputArchive}`) |
+| `completed.bothSuffixSr` *(추가)* | `같은 위치에 같은 이름의 .cbz 파일 함께 저장됨` | `completed.bothSuffix` 바로 뒤 `.sr-only` 화면 낭독 문구 |
+
 #### Backend `ErrorCode` strings (shared job codes plus unknown fallbacks)
 
 Translate exclusively from `EngineError.code` (serialized `snake_case`), never by parsing `EngineError.message`. Show `{code} · {message}` only as secondary technical detail (`text-tech`, `--text-muted`, `lang="en"`). Settings-specific download-root error codes (`download_root_*`) and Settings overrides for `storage_error` live in [settings.md Section 6](./settings.md#6-centralized-interface-wording-table). `invalid_article_url` was removed in Issue #13.
@@ -674,7 +688,7 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 |             |                                                |             |
 |             |  위 입력란에 작품 URL이나 글을 붙여넣고        |             |
 |             |  '다운로드'를 누르거나, 브라우저 링크를 창에   |             |
-|             |  끌어다 놓으면 이미지가 폴더에 저장됩니다.     |             |
+|             |  끌어다 놓으면 이미지가 저장됩니다.            |             |
 |             +------------------------------------------------+             |
 |                                                                            |
 |                                                                            |
@@ -874,6 +888,38 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +--------------------------------------------------------------+
 ```
 
+#### 완료된 작업의 저장 위치 변형 (Issue #11)
+
+**기본 창(`860px`) — `폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`:**
+
+```text
+| 다운로드 작업  3                                                  완료 3건 |
+| +------------------------------------------------------------------------+ |
+| | Quiet Harbor Sketches                                         [ 완료 ] | |
+| | Studio North · [한국어] · #984101                                      | |
+| | 저장 위치: [C:\Downloads\[Studio North] Quiet Harbor (984101)] 이미지 24장| |
+| +------------------------------------------------------------------------+ |
+| | Rainy Station Anthology                                       [ 완료 ] | |
+| | Artist B · [일본어] · #984102                                          | |
+| | 저장 위치: [C:\Downloads\[Artist B] Rainy Station (984102).cbz] 이미지 32장| |
+| +------------------------------------------------------------------------+ |
+| | Autumn Sketchbook                                             [ 완료 ] | |
+| | Artist C · [영어] · #984103                                            | |
+| | 저장 위치: [C:\Downloads\[Artist C] Autumn Sketch (984103)] (+ .cbz) 이미지 18장| |
+| +------------------------------------------------------------------------+ |
+```
+
+**최소 창(`560px`) — 긴 경로가 줄바꿈되어도 `(+ .cbz)`와 이미지 수가 자연스럽게 유지됨:**
+
+```text
++------------------------------------------------------------+
+| Autumn Sketchbook                                 [ 완료 ] |
+| Artist C · [영어] · #984103                                |
+| 저장 위치: [C:\Users\choi\Downloads\HentaiPaw\[Artist C]   |
+| Autumn Sketchbook (984103)] (+ .cbz)            이미지 18장 |
++------------------------------------------------------------+
+```
+
 #### Backend unreachable at start
 
 ```text
@@ -921,7 +967,10 @@ The committed Tauri and engine contract (`commands.rs`, `model.rs`, `error.rs`) 
 - **Snapshot revision gating (`EngineSnapshot.revision`):** Track `lastAppliedRevision: number | null` in the UI. Apply an incoming snapshot from `list_jobs`, `submit_text`, or an event only when `lastAppliedRevision === null || incoming.revision > lastAppliedRevision`, discarding older or duplicate snapshots.
 - **Submission ordering (`EngineSnapshot.jobs`):** The backend guarantees `jobs` is in submission order, oldest first, append-only, with no removal. Render `[...snapshot.jobs].reverse()` so the newest **Download Job** appears at the top. Never sort by `job.id`, because opaque string IDs such as `job-10` sort out of numeric order.
 - **Job identity and pre-metadata fields (`DownloadJob.id`, `articleId`, `sourceUrl`):** All three exist from job creation. Use `id` as the React list key, `작품 #{articleId}` as the title before `metadata` resolves, and `sourceUrl` as the hover tooltip on `작품 #{articleId}` and as Row 2 context on pre-metadata failures.
-- **저장 경로 (`DownloadJob.outputFolder`):** 모든 **Slide**를 받아 최종 폴더를 공개한 뒤에만 값이 있다. 그전(`queued`, `resolving`, `downloading`)과 공개 전에 실패한 작업은 `null`이다. 받는 중인 파일은 앱이 관리하는 숨은 작업 폴더에 있으므로 그 경로는 화면에 보여 주지 않는다. `completed` 행에서는 `저장 위치:` 아래에 값을 그대로 표시한다. `failed` 행도 값이 있을 때만 표시하므로, 공개 전에 실패한 행에는 `저장 위치:`가 나오지 않는다.
+- **저장 경로 (`DownloadJob.outputFolder`, `DownloadJob.outputArchive`, Issue #11):**
+  - 모든 **Slide**를 받고 선택한 **Output Mode**의 결과물을 모두 공개한 뒤에만 값이 채워진다. `outputFolder`는 폴더를 만들었을 때만, `outputArchive`는 `.cbz`를 만들었을 때만 경로를 담고, 아니면 `null`이다.
+  - 그전(`queued`, `resolving`, `downloading` — `.cbz` 생성·검증 중 포함)과 공개 전에 실패한 작업은 둘 다 `null`이다. 받는 중인 파일과 `.cbz.part` 임시 파일은 앱이 관리하는 숨은 작업 폴더에 있으므로 그 경로는 화면에 보여 주지 않는다.
+  - `completed` 행에서는 `outputFolder`만 있으면 폴더 경로를, `outputArchive`만 있으면 `.cbz` 경로를 `저장 위치:`로 표시한다. 둘 다 있으면(항상 같은 위치·같은 이름) 폴더 경로 뒤에 `(+ .cbz)`(`title={outputArchive}`, `.sr-only` 보충 문구)를 붙여 행이 길어지지 않게 한다. `failed` 행도 `progress.completed > 0`이면서 둘 중 하나가 있을 때만 같은 규칙으로 표시하므로, 공개 전에 실패한 행에는 저장 위치가 나오지 않는다.
 - **Structured errors (`EngineError`):** Both command rejections and `DownloadJob.error` always provide a `snake_case` `ErrorCode` (`code`) plus English `message` and optional `status`, `path`, `retryAfterSeconds`, and `slideIndex` fields.
 - **Tagged language (`ArticleMetadata.language`):** Tagged by `kind` (`mapped`, `unrecognized`, `missing`), with `TagRef { id, name }` entries for `artists` and `groups`.
 - **Empty window download root (dropped):** The empty window does not show the default download root in Issue #3. Because users cannot change the save directory until Settings arrives in Issue #4 and completed or partially saved jobs already show `outputFolder`, displaying a read-only default root on the empty screen adds non-actionable clutter.
@@ -937,7 +986,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] Shows `다운로드 작업을 불러오는 중...` and disables `#article-url-input` and `다운로드` while the initial `list_jobs` call is pending.
 - [ ] On initial `list_jobs` IPC failure (frontend-side transport error, not an `ErrorCode`), renders `다운로더에 연결할 수 없습니다`, shows the raw IPC message only as secondary technical detail (`lang="en"`), focuses `다시 연결`, and keeps `#article-url-input` disabled.
 - [ ] Clicking `다시 연결` disables the button (`연결 중...`), re-invokes `list_jobs`, and on success transitions to the empty or populated state and moves focus to `#article-url-input`.
-- [ ] When initial `list_jobs` returns zero jobs, displays `다운로드 작업이 없습니다` (without any download-root path line) and focuses `#article-url-input`.
+- [ ] 초기 `list_jobs`가 작업 0건을 돌려주면 `다운로드 작업이 없습니다`와 `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.`를 표시하고(기본 저장 폴더 경로는 생략) `#article-url-input`에 초점을 둔다.
 - [ ] When initial `list_jobs` returns persisted `completed` or `failed` jobs from earlier sessions (with unfinished jobs restarting from `0`), renders them without announcing pre-existing finished jobs on startup or on later unrelated snapshots.
 - [ ] Ignores any incoming `EngineSnapshot` (from command response or event) whose `revision <= lastAppliedRevision`.
 
@@ -954,8 +1003,8 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] Renders `대기 중`, `확인 중`, `다운로드 중`, `완료`, and `실패` badges and updates rows live when snapshot events arrive, displaying `작품 #{articleId}` with `sourceUrl` tooltip before `metadata` resolves.
 - [ ] While `resolving` or `downloading` with `progress.total === null` or `progress.total <= 0`, renders an indeterminate `role="progressbar"` with no `aria-valuenow` and displays `작품 확인 중...`, `다운로드 시작 중...`, or `이미지 {completed}장 다운로드됨` (never `0 / 0`, `0%`, or `NaN%`).
 - [ ] While `downloading` with numeric `progress.total`, renders a determinate `role="progressbar"` with `aria-valuenow` and `aria-valuemax`, computes percentage with `Math.floor` (so `99 / 100` shows `99%`), and displays `이미지 {completed} / {total} · {percent}%`.
-- [ ] On `completed`, removes the progress bar, displays `이미지 {count}장`, and renders `저장 위치:` with the unmodified selectable `outputFolder` path (or omits `저장 위치:` when `outputFolder` is `null`).
-- [ ] `failed` 행은 모든 `ErrorCode` 변형을 각 한국어 문구(알 수 없는 코드는 `알 수 없는 오류로 다운로드에 실패했습니다.`)로 표시하고, `rate_limited`의 `retryAfterSeconds`와 `http_error`의 `(HTTP {status})`를 치환하며, `slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `path`가 있으면 `문제 경로: {path}`, `progress.completed > 0`이고 `outputFolder`가 있으면 부분 진행과 선택 가능한 `저장 위치:`를 표시한다(`progress.completed === 0`이거나 `outputFolder`가 `null`이면 `저장 위치:` 생략). `{code} · {message}`는 보조 영문 기술 상세(`lang="en"`)로만 표시하며, `error.code`에 따라 `재시도` 또는 `처음부터 다시 받기`를 표시하고 `작업 제거` 버튼은 표시하지 않는다.
+- [ ] `completed` 행은 진행 막대를 없애고 `이미지 {count}장`을 표시하며, 결과물 조합에 따라 저장 위치를 보여 준다: `outputFolder`만 있으면 `저장 위치:` + 선택 가능한 `outputFolder`, `outputArchive`만 있으면 `저장 위치:` + 선택 가능한 `outputArchive`, 둘 다 있으면 `저장 위치:` + 선택 가능한 `outputFolder` + `(+ .cbz)`(`title={outputArchive}`, `.sr-only` `같은 위치에 같은 이름의 .cbz 파일 함께 저장됨`), 둘 다 `null`이면 저장 위치를 생략한다. 완료 시 공유 `role="status"`는 기존대로 `sr.completedCount` / `sr.completedNoCount`를 읽는다.
+- [ ] `failed` 행은 모든 `ErrorCode` 변형을 각 한국어 문구(알 수 없는 코드는 `알 수 없는 오류로 다운로드에 실패했습니다.`)로 표시하고, `rate_limited`의 `retryAfterSeconds`와 `http_error`의 `(HTTP {status})`를 치환하며, `slideIndex`가 있으면 `오류 위치: 이미지 #{slideIndex}`, `path`가 있으면 `문제 경로: {path}`, `progress.completed > 0`이고 `outputFolder` 또는 `outputArchive`가 있으면 부분 진행과 선택 가능한 저장 위치를 표시한다(`progress.completed === 0`이거나 둘 다 `null`이면—`.cbz` 생성·검증 실패 포함—저장 위치 생략). `{code} · {message}`는 보조 영문 기술 상세(`lang="en"`)로만 표시하며, `error.code`에 따라 `재시도` 또는 `처음부터 다시 받기`를 표시하고 `작업 제거` 버튼은 표시하지 않는다.
 
 #### Content edge cases and accessibility
 - [ ] Reads `.name` from `TagRef` items in `metadata.artists` and `metadata.groups` verbatim without translation; joins up to 2 artists with `, `, formats more than 2 as `{first}, {second} 외 {remaining}명`, falls back to `groups` when `artists` is empty, and shows `작가 미상` when both are empty.
@@ -1024,5 +1073,5 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | **Queue-level banners** | #8 *(본 문서 3-2절에 명세)* | Dedicated non-scrolling banner slot directly between the Input bar and the Main queue region (shows `보안 인증 필요`, `보안 인증 다시 필요`, `서버에 연결할 수 없음` holds when active jobs exist). | Keep Input bar and Main queue region as separate flex siblings so the single hold banner inserts cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #14 | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작(`일시정지`/`재개`, `재시도`/`처음부터 다시 받기`, `취소`)을 넣고, #14는 같은 슬롯의 왼쪽에 `폴더 열기`·`URL 복사`를, 맨 오른쪽에 `작업 제거`를 더한다. #14의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다. | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 썸네일과 #14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
-| **Settings** | #4, #9, #10 *([settings.md](./settings.md)에 명세)*; 후속 항목 #11, #12, #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `메타데이터 파일 저장`(#10)을 두며, 후속 티켓에서 `저장 형식`(#11), `완료 기록 초기화`(#12), 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
+| **Settings** | #4, #9, #10, #11 *([settings.md](./settings.md)에 명세)*; 후속 항목 #12, #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `저장 형식`(#11), `메타데이터 파일 저장`(#10)을 두며, 후속 티켓에서 `완료 기록 초기화`(#12), 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
 | **Listing selection window** | #16, #17, #18 | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `강제 재다운로드` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |

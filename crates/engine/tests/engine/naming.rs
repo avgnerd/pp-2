@@ -47,6 +47,7 @@ fn settings_for(download_root: &Path, output_template: &str) -> Settings {
         download_root: download_root.to_path_buf(),
         metadata_sidecars: true,
         output_template: output_template.to_string(),
+        output_mode: Default::default(),
     }
 }
 

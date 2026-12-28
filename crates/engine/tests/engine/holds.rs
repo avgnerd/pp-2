@@ -760,6 +760,7 @@ async fn an_exhausted_connection_budget_holds_the_queue_and_recovers_through_pro
             download_root: harness.download_root(),
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("save test settings");
@@ -852,6 +853,7 @@ async fn pausing_the_probing_job_hands_the_connection_check_to_another_waiting_j
             download_root: harness.download_root(),
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("save test settings");
@@ -983,6 +985,7 @@ impl ScriptedEngine {
                 download_root: downloads.path().join("downloads"),
                 metadata_sidecars: true,
                 output_template: "{id}".to_string(),
+                output_mode: Default::default(),
             })
             .await
             .expect("save test settings");

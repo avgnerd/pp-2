@@ -545,6 +545,7 @@ impl BlockedFinalMove {
                 download_root: harness.download_root(),
                 metadata_sidecars: true,
                 output_template: "nested/{id}".to_string(),
+                output_mode: Default::default(),
             })
             .await
             .expect("save the nested output template");
@@ -941,6 +942,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             download_root: root.clone(),
             metadata_sidecars: true,
             output_template: captured_template.to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("save captured settings");
@@ -1087,6 +1089,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             download_root: other_root.clone(),
             metadata_sidecars: false,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("change current settings");

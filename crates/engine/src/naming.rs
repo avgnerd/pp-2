@@ -351,6 +351,13 @@ fn archive_part_path(folder: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// 최종 폴더와 같은 위치에서 같은 이름을 쓰는 `.cbz` 파일 경로.
+pub(crate) fn archive_path(folder: &Path) -> PathBuf {
+    let mut name = folder.as_os_str().to_os_string();
+    name.push(".cbz");
+    PathBuf::from(name)
+}
+
 /// 가장 불리한 조건의 staging `.part` 경로다. 작업 id는 SQLite rowid의 최댓값,
 /// 무작위 이름은 32자리 16진수, 파일 이름은 가장 긴 **Slide** 파일 이름이다.
 /// 이보다 긴 작업 id나 파일 이름은 존재할 수 없으므로, 이 경로조차 예산을
@@ -494,8 +501,14 @@ pub(crate) fn resolve_output_folder_attempt(
 }
 
 /// 대소문자를 무시한 경로 비교용 키.
+///
+/// 비교하기 전에 [`std::path::absolute`]로 Windows가 파일을 열 때 쓰는 표기로
+/// 정리한다(`.`, `..`, 구간 끝의 점과 공백). 디스크에 접근하지 않으며, 절대
+/// 경로로 만들지 못하면 원래 경로를 쓴다. 저장된 경로나 화면에 보이는 경로는
+/// 바꾸지 않는다.
 pub(crate) fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy();
+    let normalized = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = normalized.to_string_lossy();
     #[cfg(windows)]
     let text = text.replace('/', "\\");
     text.to_uppercase()
@@ -1108,8 +1121,11 @@ mod tests {
     fn path_key_folds_case_and_slashes() {
         let key = path_key(Path::new(r"C:\Downloads\Foo (2)"));
         assert_eq!(key, path_key(Path::new("c:/downloads/foo (2)")));
+        assert_eq!(key, path_key(Path::new(r"C:\Downloads\.\Foo (2)")));
+        // POSIX의 `std::path::absolute`는 `..`을 남기므로 Windows 표기 정리만 본다.
+        #[cfg(windows)]
+        assert_eq!(key, path_key(Path::new(r"C:\Downloads\shared\..\Foo (2)")));
         assert_eq!(path_key(Path::new("XΣ")), path_key(Path::new("xσ")));
-        #[cfg(not(windows))]
-        assert_ne!(key, path_key(Path::new("/downloads/foo (2)")));
+        assert_ne!(key, path_key(Path::new(r"D:\Downloads\Foo (2)")));
     }
 }

@@ -74,6 +74,7 @@ async fn run_child_download(case: &str) {
             download_root: download_root.clone(),
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("save child output template");

@@ -91,13 +91,24 @@ export const text = {
   'settings.outputTemplate.token.language': '언어',
   'settings.outputTemplate.token.category': '분류',
   'settings.outputTemplate.previewLabel': '예시 작품 저장 경로',
+  'settings.outputTemplate.previewBothNote':
+    '같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.',
   'settings.outputTemplate.previewCalculating': '계산 중...',
   'settings.outputTemplate.previewNeedsRoot': '저장 폴더를 입력하면 예시 경로를 표시합니다.',
   'settings.outputTemplate.previewInvalidRoot':
     '저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.',
+  'settings.outputMode.label': '저장 형식',
+  'settings.outputMode.folder.label': '폴더만',
+  'settings.outputMode.folder.help': '이미지를 작품 폴더에 그대로 저장합니다.',
+  'settings.outputMode.cbz.label': '.cbz 파일만',
+  'settings.outputMode.cbz.help':
+    '이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.',
+  'settings.outputMode.folderAndCbz.label': '폴더와 .cbz 둘 다',
+  'settings.outputMode.folderAndCbz.help':
+    '작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.',
   'settings.metadataSidecars.label': '메타데이터 파일 저장',
   'settings.metadataSidecars.help':
-    '완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
+    '완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
   'settings.cancel': '취소',
   'settings.save': '저장',
   'settings.saving': '저장 중...',
@@ -145,7 +156,7 @@ export const text = {
 
   'empty.title': '다운로드 작업이 없습니다',
   'empty.body':
-    "위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.",
+    "위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.",
 
   'queue.heading': '다운로드 작업',
   'queue.summaryActive': (count: number) => `진행 중 ${count}건`,
@@ -200,6 +211,8 @@ export const text = {
     `일시정지됨, 이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
 
   'completed.savedLabel': '저장 위치:',
+  'completed.bothSuffix': '(+ .cbz)',
+  'completed.bothSuffixSr': '같은 위치에 같은 이름의 .cbz 파일 함께 저장됨',
   'completed.slideCount': (count: number) => `이미지 ${count}장`,
 
   'failed.slideContext': (slideIndex: number) => `오류 위치: 이미지 #${slideIndex}`,
@@ -361,7 +374,7 @@ const errorTexts: Required<ErrorTexts> = {
   output_template_unknown_token:
     '사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.',
   output_template_invalid_path:
-    '폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
+    '폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
   output_path_too_long:
     '저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.',
   internal_error: '앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.',

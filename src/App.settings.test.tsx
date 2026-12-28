@@ -2,6 +2,7 @@ import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import {
   button,
+  modeRadio,
   rootInput,
   rows,
   settingsButton,
@@ -43,7 +44,12 @@ describe('opening Settings', () => {
   it('메인 창을 가리고 저장된 설정을 보여 준다', async () => {
     const backend = new MemoryBackend()
     backend.addJob()
-    backend.settings = { ...backend.settings, downloadRoot: 'D:\\Comics', metadataSidecars: false }
+    backend.settings = {
+      ...backend.settings,
+      downloadRoot: 'D:\\Comics',
+      outputMode: 'cbz',
+      metadataSidecars: false,
+    }
     const release = backend.hold('getSettings')
     await startInSettings(backend)
 
@@ -64,9 +70,23 @@ describe('opening Settings', () => {
     expect(rootInput()).toHaveFocus()
     expect(rootInput()).toHaveAccessibleDescription(scopeCaption)
     expect(screen.getByText(scopeCaption)).toBeVisible()
+    const modes = within(screen.getByRole('group', { name: '저장 형식' })).getAllByRole('radio')
+    expect(modes).toEqual(['폴더만', '.cbz 파일만', '폴더와 .cbz 둘 다'].map(modeRadio))
+    expect(modes.map((radio) => (radio as HTMLInputElement).value)).toEqual([
+      'folder',
+      'cbz',
+      'folderAndCbz',
+    ])
+    expect(modeRadio('.cbz 파일만')).toBeChecked()
+    expect(modeRadio('.cbz 파일만')).toHaveAccessibleDescription(
+      '이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.',
+    )
+    expect(modeRadio('폴더와 .cbz 둘 다')).toHaveAccessibleDescription(
+      '작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.',
+    )
     expect(sidecarsCheckbox()).not.toBeChecked()
     expect(sidecarsCheckbox()).toHaveAccessibleDescription(
-      '완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
+      '완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
     )
     expect(screen.queryByText('설정을 불러오는 중...')).not.toBeInTheDocument()
     expect(button('저장')).toBeDisabled()

@@ -89,11 +89,26 @@ describe('a Download Job', () => {
     expect(row).toHaveTextContent('이미지 7장 저장 후 중단됨')
   })
 
-  it('omits the saved location when a completed job has none', async () => {
-    const { row } = await rowOf({
-      status: 'completed',
-      outputFolder: null,
-    })
+  it('완료한 작업은 실제로 만든 것의 위치를 보여 준다', async () => {
+    const folder = 'C:\\Out\\작품'
+    const archive = 'C:\\Out\\작품.cbz'
+    const { row, update } = await rowOf({ status: 'completed', outputFolder: folder })
+    expect(within(row).getByText(folder)).toBeVisible()
+    expect(row).not.toHaveTextContent('.cbz')
+
+    await update({ outputFolder: null, outputArchive: archive })
+    expect(row).toHaveTextContent(`저장 위치: ${archive}이미지 3장`)
+
+    // 둘 다 만들었으면 이름이 같으므로 경로를 되풀이하지 않는다.
+    await update({ outputFolder: folder, outputArchive: archive })
+    expect(within(row).getByText(folder)).toBeVisible()
+    expect(within(row).getByText('(+ .cbz)')).toHaveAttribute('aria-hidden', 'true')
+    expect(within(row).getByTitle(archive)).toHaveTextContent('(+ .cbz)')
+    expect(within(row).getByText('같은 위치에 같은 이름의 .cbz 파일 함께 저장됨')).toHaveClass(
+      'sr-only',
+    )
+
+    await update({ outputFolder: null, outputArchive: null })
     expect(row).toHaveTextContent('이미지 3장')
     expect(row).not.toHaveTextContent('저장 위치:')
   })
@@ -250,7 +265,7 @@ describe('a failed Download Job', () => {
   })
 
   it('says where it stopped and where the saved Slides are', async () => {
-    const { row } = await failed(
+    const { row, update } = await failed(
       { code: 'io_error', message: 'disk full', path: 'C:\\Out\\013.webp', slideIndex: 13 },
       { progress: { completed: 12, total: 45 }, outputFolder: 'C:\\Out', metadata: metadata() },
     )
@@ -259,12 +274,19 @@ describe('a failed Download Job', () => {
     expect(within(row).getByText('C:\\Out')).toBeVisible()
     expect(row).toHaveTextContent('문제 경로:')
     expect(within(row).getByText('C:\\Out\\013.webp')).toBeVisible()
+
+    await update({ outputFolder: null, outputArchive: 'C:\\Out.cbz' })
+    expect(row).toHaveTextContent('저장 위치: C:\\Out.cbz')
   })
 
   it('does not point at a folder when nothing was saved', async () => {
     const { row } = await failed(
       { code: 'not_found', message: 'gone', slideIndex: 1 },
-      { progress: { completed: 0, total: 45 }, outputFolder: 'C:\\Out' },
+      {
+        progress: { completed: 0, total: 45 },
+        outputFolder: 'C:\\Out',
+        outputArchive: 'C:\\Out.cbz',
+      },
     )
     expect(row).toHaveTextContent('오류 위치: 이미지 #1')
     expect(row).not.toHaveTextContent('중단됨')

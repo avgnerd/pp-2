@@ -62,7 +62,11 @@ async fn completing_a_job_writes_history_with_article_fields_and_utc_completion_
     );
     assert_eq!(
         record.output_folder,
-        harness.default_download_root.join(article_id.to_string())
+        Some(harness.default_download_root.join(article_id.to_string()))
+    );
+    assert_eq!(
+        record.output_archive, None,
+        "a folder-only completion reports no output archive"
     );
     assert_eq!(record.slide_count, 2);
     assert_eq!(
@@ -91,6 +95,7 @@ async fn completing_a_job_writes_history_with_article_fields_and_utc_completion_
             .to_string_lossy()
             .as_ref()
     );
+    assert!(json["outputArchive"].is_null());
     assert_eq!(json["slideCount"], 2);
     let completed_at = json["completedAt"]
         .as_str()
@@ -135,7 +140,10 @@ async fn completed_history_remains_after_files_are_moved_or_deleted_and_jobs_are
         .expect("read Completed History")
         .pop()
         .expect("one history record");
-    let folder = record.output_folder.clone();
+    let folder = record
+        .output_folder
+        .clone()
+        .expect("a folder-only history record has an output folder");
     assert!(folder.join("001.webp").is_file());
 
     let moved = harness
@@ -250,7 +258,8 @@ async fn a_later_completion_replaces_the_articles_history_record() {
         .default_download_root
         .join(format!("{article_id} (2)"));
     assert_eq!(
-        updated.output_folder, second_folder,
+        updated.output_folder,
+        Some(second_folder),
         "이미 있는 최종 폴더는 건드리지 않고 다음 이름을 쓴다"
     );
     assert_eq!(updated.slide_count, 2);
@@ -261,20 +270,31 @@ async fn a_later_completion_replaces_the_articles_history_record() {
         first_record.completed_at
     );
     assert_eq!(
-        std::fs::read(updated.output_folder.join("002.webp")).expect("read updated Slide"),
+        std::fs::read(
+            updated
+                .output_folder
+                .as_ref()
+                .expect("updated history has a folder")
+                .join("002.webp")
+        )
+        .expect("read updated Slide"),
         VALID_WEBP
     );
+    let first_folder = first_record
+        .output_folder
+        .as_ref()
+        .expect("first history has a folder");
     assert_eq!(
-        list_dir_sorted(&first_record.output_folder),
+        list_dir_sorted(first_folder),
         vec!["001.webp", "ComicInfo.xml", "info.json"],
         "먼저 완료된 결과물은 그대로 남아야 한다"
     );
     assert_eq!(
-        std::fs::read(first_record.output_folder.join("001.webp")).expect("read first Slide"),
+        std::fs::read(first_folder.join("001.webp")).expect("read first Slide"),
         VALID_WEBP
     );
     assert!(
-        !first_record.output_folder.join("002.webp").exists(),
+        !first_folder.join("002.webp").exists(),
         "두 번째 완료가 첫 번째 결과물에 파일을 더하면 안 된다"
     );
 
@@ -471,7 +491,7 @@ async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_wit
     assert_eq!(history[0].article_id, article_id);
     assert_eq!(
         history[0].output_folder,
-        harness.default_download_root.join(article_id.to_string())
+        Some(harness.default_download_root.join(article_id.to_string()))
     );
     assert_eq!(harness.engine().snapshot().jobs.len(), 1);
     harness.close().await;

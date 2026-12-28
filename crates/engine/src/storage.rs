@@ -14,7 +14,8 @@ use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
 use crate::model::{
-    ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus, Settings,
+    ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus, OutputMode,
+    Settings,
 };
 use crate::naming;
 use crate::staging::{self, OwnedFinalFolder, OwnedStagingFolder, SlideRecord};
@@ -27,7 +28,7 @@ pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 
 /// Latest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRIVE_REMOTE: u32 = 4;
@@ -432,6 +433,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (3, MIGRATION_3),
     (4, MIGRATION_4),
     (5, MIGRATION_5),
+    (6, MIGRATION_6),
 ];
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
@@ -575,6 +577,34 @@ ALTER TABLE job_slides_v5 RENAME TO job_slides;
 DROP TABLE jobs_v4;
 "#;
 
+/// **Output Mode**와 `.cbz` 결과물 경로를 더한다.
+///
+/// 기존 설정과 작업은 `folder`로 이어진다. `.cbz`만 만드는 작업은
+/// `output_folder`가 없으므로 완료 기록의 `output_folder`를 NULL 허용으로
+/// 다시 만들고, 두 출력 경로를 함께 옮긴다.
+const MIGRATION_6: &str = r#"
+ALTER TABLE settings ADD COLUMN output_mode TEXT NOT NULL DEFAULT 'folder'
+    CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz'));
+ALTER TABLE jobs ADD COLUMN output_mode TEXT NOT NULL DEFAULT 'folder'
+    CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz'));
+ALTER TABLE jobs ADD COLUMN output_archive TEXT;
+ALTER TABLE completed_history RENAME TO completed_history_v5;
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT,
+    output_archive TEXT,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+INSERT INTO completed_history
+    (article_id, title, source_url, output_folder, slide_count, completed_at)
+SELECT article_id, title, source_url, output_folder, slide_count, completed_at
+FROM completed_history_v5;
+DROP TABLE completed_history_v5;
+"#;
+
 /// 저장된 Download Job 하나와 만들 때 캡처한 Settings.
 pub(crate) struct LoadedJob {
     pub(crate) job: DownloadJob,
@@ -590,10 +620,12 @@ struct RawJobRow {
     progress_total: Option<i64>,
     metadata_json: Option<String>,
     output_folder: Option<String>,
+    output_archive: Option<String>,
     error_json: Option<String>,
     download_root: String,
     metadata_sidecars: bool,
     output_template: String,
+    output_mode: String,
 }
 
 fn status_as_str(status: JobStatus) -> &'static str {
@@ -617,6 +649,23 @@ fn parse_status(raw: &str) -> Option<JobStatus> {
         "completed" => Some(JobStatus::Completed),
         "failed" => Some(JobStatus::Failed),
         "cancelled" => Some(JobStatus::Cancelled),
+        _ => None,
+    }
+}
+
+fn output_mode_as_str(mode: OutputMode) -> &'static str {
+    match mode {
+        OutputMode::Folder => "folder",
+        OutputMode::Cbz => "cbz",
+        OutputMode::FolderAndCbz => "folderAndCbz",
+    }
+}
+
+fn parse_output_mode(raw: &str) -> Option<OutputMode> {
+    match raw {
+        "folder" => Some(OutputMode::Folder),
+        "cbz" => Some(OutputMode::Cbz),
+        "folderAndCbz" => Some(OutputMode::FolderAndCbz),
         _ => None,
     }
 }
@@ -668,11 +717,14 @@ pub(crate) fn load_and_recover_jobs(
     }
     for (index, loaded_job) in loaded.iter_mut().enumerate() {
         if loaded_job.job.status.is_terminal() {
-            // 계약상 실패한 Download Job의 output_folder는 null이다. 이전
+            // 계약상 실패한 Download Job의 출력 경로는 모두 null이다. 이전
             // 스키마가 남긴 실패 행도 첫 복구에서 이 규칙에 맞춘다.
-            if loaded_job.job.status == JobStatus::Failed && loaded_job.job.output_folder.is_some()
+            if loaded_job.job.status == JobStatus::Failed
+                && (loaded_job.job.output_folder.is_some()
+                    || loaded_job.job.output_archive.is_some())
             {
                 loaded_job.job.output_folder = None;
+                loaded_job.job.output_archive = None;
                 update_job_row(&transaction, db_path, &loaded_job.job)?;
             }
             continue;
@@ -688,6 +740,7 @@ pub(crate) fn load_and_recover_jobs(
         let newest = newest_by_article.get(&loaded_job.job.article_id) == Some(&index);
         let paused = loaded_job.job.status == JobStatus::Paused;
         loaded_job.job.output_folder = None;
+        loaded_job.job.output_archive = None;
         loaded_job.job.error = None;
         match record {
             StoredRecord::Absent => {
@@ -742,7 +795,7 @@ pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJ
         .prepare(
             "SELECT id, article_id, source_url, status, progress_completed, progress_total,
                     metadata_json, output_folder, error_json, download_root, metadata_sidecars,
-                    output_template
+                    output_template, output_archive, output_mode
              FROM jobs ORDER BY seq",
         )
         .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
@@ -761,6 +814,8 @@ pub(crate) fn load_jobs(conn: &Connection, db_path: &Path) -> Result<Vec<LoadedJ
                 download_root: row.get(9)?,
                 metadata_sidecars: row.get(10)?,
                 output_template: row.get(11)?,
+                output_archive: row.get(12)?,
+                output_mode: row.get(13)?,
             })
         })
         .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
@@ -827,6 +882,13 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             "the download root is empty or not an absolute path",
         )
     })?;
+    let output_mode = parse_output_mode(&raw.output_mode).ok_or_else(|| {
+        corrupt_job_error(
+            db_path,
+            &raw.id,
+            format!("the Output Mode {:?} is unknown", raw.output_mode),
+        )
+    })?;
     Ok(LoadedJob {
         job: DownloadJob {
             id: raw.id,
@@ -839,12 +901,14 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             },
             metadata,
             output_folder: raw.output_folder.map(PathBuf::from),
+            output_archive: raw.output_archive.map(PathBuf::from),
             error,
         },
         settings: Settings {
             download_root,
             metadata_sidecars: raw.metadata_sidecars,
             output_template: raw.output_template,
+            output_mode,
         },
     })
 }
@@ -1042,9 +1106,6 @@ fn validate_sequence(
             ));
         }
         let folded = row.filename.to_lowercase();
-        if folded.ends_with(".part") {
-            return Err(format!("the filename of Slide {index} ends with .part"));
-        }
         if !filenames.insert(folded) {
             return Err(format!(
                 "the filename of Slide {index} collides with another Slide filename when case is ignored"
@@ -1116,16 +1177,18 @@ fn insert_job_row(
     let download_root_sql = settings.download_root.to_string_lossy().into_owned();
     conn.execute(
         "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
-                           progress_total, metadata_json, output_folder, error_json,
-                           download_root, metadata_sidecars, output_template)
-         VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, ?4, ?5, ?6)",
+                           progress_total, metadata_json, output_folder, output_archive,
+                           error_json, download_root, metadata_sidecars, output_template,
+                           output_mode)
+         VALUES ('', ?1, ?2, ?3, 0, NULL, NULL, NULL, NULL, NULL, ?4, ?5, ?6, ?7)",
         rusqlite::params![
             article_id_sql,
             source_url.as_str(),
             status_as_str(status),
             download_root_sql,
             settings.metadata_sidecars,
-            settings.output_template
+            settings.output_template,
+            output_mode_as_str(settings.output_mode),
         ],
     )
     .map_err(|error| path_error(db_path, "save a Download Job in", error))?;
@@ -1144,6 +1207,7 @@ fn insert_job_row(
         progress: JobProgress::default(),
         metadata: None,
         output_folder: None,
+        output_archive: None,
         error: None,
     })
 }
@@ -1360,7 +1424,7 @@ pub(crate) fn reset_for_new_staging(
         .execute(
             "UPDATE jobs
              SET staging_folder = ?1, final_folder = NULL, progress_completed = 0,
-                 output_folder = NULL
+                 output_folder = NULL, output_archive = NULL
              WHERE id = ?2",
             rusqlite::params![staging_folder.to_string_lossy(), job_id],
         )
@@ -1385,14 +1449,21 @@ pub(crate) fn reset_for_new_staging(
 }
 
 /// 다른 활성 작업의 예약과 겹치지 않을 때만 최종 경로를 DB에 기록한다.
-/// 확인과 기록은 하나의 즉시 트랜잭션에서 하며 대소문자를 무시한다. 자기 자신이
-/// 이미 기록한 경로는 다시 기록할 수 있고, 겹치면 아무것도 쓰지 않고 `false`를
-/// 돌려준다. `output_folder`는 공개가 끝나 완료를 기록할 때만 값을 가진다.
+/// 확인과 기록은 하나의 즉시 트랜잭션에서 하며 [`crate::naming::path_key`]로
+/// 비교한다. 자기 자신이 이미 기록한 경로는 다시 기록할 수 있고, 겹치면
+/// 아무것도 쓰지 않고 `false`를 돌려준다. 같은 이름을 기록해 둔 실패한 다른
+/// 작업의 기록은 실패한 작업이 `.cbz`를 만드는 모드면 이 작업도 `.cbz`를 만들
+/// 때만, 실패한 작업이 `folder`면 이 작업이 폴더를 만들 때만 이 트랜잭션에서
+/// 비운다. 이 작업은 자기 Output Mode가 만드는 결과물만 디스크에서 확인하므로
+/// 확인하지 않은 결과물이 남아 있을 수 있는 기록은 남긴다. 다만 `folderAndCbz`
+/// 작업은 `.cbz`를 폴더보다 먼저 놓으므로 `.cbz`가 없는 이름에는 폴더도 남아
+/// 있지 않다. `output_folder`는 공개가 끝나 완료를 기록할 때만 값을 가진다.
 pub(crate) fn claim_final_folder(
     conn: &mut Connection,
     db_path: &Path,
     job_id: &str,
     final_folder: &Path,
+    mode: OutputMode,
 ) -> Result<bool, EngineError> {
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1404,6 +1475,7 @@ pub(crate) fn claim_final_folder(
     {
         return Ok(false);
     }
+    clear_failed_final_folder_claims(&transaction, db_path, job_id, &candidate, mode)?;
     let changed = transaction
         .execute(
             "UPDATE jobs SET final_folder = ?1, output_folder = NULL WHERE id = ?2",
@@ -1423,9 +1495,60 @@ pub(crate) fn claim_final_folder(
     Ok(true)
 }
 
+/// 같은 이름을 기록해 둔 실패한 다른 작업의 최종 경로 기록을 비운다.
+///
+/// 이 작업은 그 이름에 자기 Output Mode의 결과물이 없음을 디스크에서 이미
+/// 확인했다. 실패한 작업이 `.cbz`를 만드는 모드(`cbz`, `folderAndCbz`)면 이
+/// 작업도 `.cbz`를 만들 때만 기록을 비우고, 실패한 작업이 `folder`면 이 작업이
+/// 폴더를 만들 때만 비운다. `folder` 작업은 폴더만 확인하므로 실패한
+/// `folderAndCbz` 작업이 남긴 `.cbz`를 확인하지 못하고, `cbz` 작업은 `.cbz`만
+/// 확인하므로 실패한 `folder` 작업이 남긴 폴더를 확인하지 못한다. 확인하지 않은
+/// 결과물이 남아 있을 수 있는 기록을 비우면 재시도가 다른 작업의 결과물을 자기
+/// 것으로 가져갈 수 있다. 실패한 `folderAndCbz` 작업은 `.cbz`를 폴더보다 먼저
+/// 놓으므로 `.cbz`가 없는 이름에는 폴더도 남아 있지 않다.
+fn clear_failed_final_folder_claims(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    candidate: &str,
+    mode: OutputMode,
+) -> Result<(), EngineError> {
+    let (writes_folder, writes_archive) = (mode.writes_folder(), mode.writes_archive());
+    let mut statement = conn
+        .prepare(
+            "SELECT id, final_folder FROM jobs
+             WHERE id <> ?1 AND status = 'failed' AND final_folder IS NOT NULL
+               AND ((?2 AND output_mode = 'folder')
+                 OR (?3 AND output_mode IN ('cbz', 'folderAndCbz')))",
+        )
+        .map_err(|error| path_error(db_path, "read failed final folders from", error))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![job_id, writes_folder, writes_archive],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|error| path_error(db_path, "read failed final folders from", error))?;
+    let mut stale = Vec::new();
+    for row in rows {
+        let (other_id, recorded) =
+            row.map_err(|error| path_error(db_path, "read a failed final folder from", error))?;
+        if naming::path_key(Path::new(&recorded)) == candidate {
+            stale.push(other_id);
+        }
+    }
+    for other_id in stale {
+        conn.execute(
+            "UPDATE jobs SET final_folder = NULL WHERE id = ?1",
+            [&other_id],
+        )
+        .map_err(|error| path_error(db_path, "clear the failed final folder of", error))?;
+    }
+    Ok(())
+}
+
 /// 끝나지 않은 다른 작업이 최종 경로로 기록해 둔 폴더 목록.
 ///
-/// 대소문자를 무시한 비교는 호출자가 [`crate::naming::path_key`]로 한다.
+/// 경로 비교는 호출자가 [`crate::naming::path_key`]로 한다.
 pub(crate) fn reserved_final_folders(
     conn: &Connection,
     db_path: &Path,
@@ -1506,6 +1629,19 @@ pub(crate) struct StagingCleanupPlan {
     pub(crate) slide_filenames: Vec<String>,
 }
 
+/// 정리 계획에 넣을 안전한 **Slide** 파일 이름만 읽는다.
+fn cleanup_slide_filenames(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+) -> Result<Vec<String>, EngineError> {
+    Ok(read_slide_rows(conn, db_path, job_id)?
+        .into_iter()
+        .map(|row| row.filename)
+        .filter(|filename| is_plain_slide_filename(filename))
+        .collect())
+}
+
 /// 작업이 기록해 둔 staging 경로와 Slide 파일 이름을 정리 계획으로 읽는다.
 ///
 /// 소유가 확인되지 않은 staging 경로와 안전하지 않은 파일 이름은 정리하지
@@ -1532,15 +1668,83 @@ pub(crate) fn staging_cleanup_plan(
     else {
         return Ok(None);
     };
-    let slide_filenames = read_slide_rows(conn, db_path, job_id)?
-        .into_iter()
-        .map(|row| row.filename)
-        .filter(|filename| is_plain_slide_filename(filename))
-        .collect();
+    let slide_filenames = cleanup_slide_filenames(conn, db_path, job_id)?;
     Ok(Some(StagingCleanupPlan {
         staging,
         slide_filenames,
     }))
+}
+
+/// 저장 폴더 하나에서 시작 정리할 완료·취소 작업들의 staging 계획.
+pub(crate) struct TerminalStagingCleanup {
+    pub(crate) download_root: PathBuf,
+    pub(crate) plans: Vec<StagingCleanupPlan>,
+}
+
+/// 완료·취소로 끝난 작업의 staging 정리 계획을 저장 폴더별로 묶어 돌려준다.
+///
+/// 시작 정리가 저장 폴더마다 `.hentaipaw-staging`의 존재를 한 번만 확인하고
+/// 없으면 그 저장 폴더의 작업을 건너뛸 수 있게 한다. 실패한 작업의 staging은
+/// 재시도를 위해 남겨야 하므로 포함하지 않는다. 소유가 확인되지 않은 경로와
+/// 안전하지 않은 파일 이름은 정리하지 않는다. 파일은 건드리지 않는다.
+pub(crate) fn terminal_staging_cleanups(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Vec<TerminalStagingCleanup>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, staging_folder, download_root FROM jobs
+             WHERE status IN ('completed', 'cancelled')
+             ORDER BY seq",
+        )
+        .map_err(|error| path_error(db_path, "read terminal staging folders from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| path_error(db_path, "read terminal staging folders from", error))?;
+    let mut cleanups: Vec<TerminalStagingCleanup> = Vec::new();
+    let mut index_by_root: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let (job_id, staging_raw, download_root_raw) =
+            row.map_err(|error| path_error(db_path, "read a terminal staging folder from", error))?;
+        let Some(download_root) = parse_persisted_download_root(&download_root_raw) else {
+            continue;
+        };
+        let index = match index_by_root.get(&naming::path_key(&download_root)) {
+            Some(index) => *index,
+            None => {
+                cleanups.push(TerminalStagingCleanup {
+                    download_root: download_root.clone(),
+                    plans: Vec::new(),
+                });
+                index_by_root.insert(naming::path_key(&download_root), cleanups.len() - 1);
+                cleanups.len() - 1
+            }
+        };
+        let Some(staging_raw) = staging_raw else {
+            continue;
+        };
+        let Ok(staging) =
+            staging::recover_staging_folder(&download_root, &job_id, Path::new(&staging_raw))
+        else {
+            continue;
+        };
+        // 종료된 작업의 Slide 기록이 손상됐더라도 시작 자체를 막지 않도록 그
+        // 작업의 staging 정리만 건너뛴다.
+        let Ok(slide_filenames) = cleanup_slide_filenames(conn, db_path, &job_id) else {
+            continue;
+        };
+        cleanups[index].plans.push(StagingCleanupPlan {
+            staging,
+            slide_filenames,
+        });
+    }
+    Ok(cleanups)
 }
 
 /// 제어 명령의 상태 전이와 그로 인해 새로 클레임한 작업을 한 Immediate
@@ -1628,18 +1832,24 @@ fn update_job_row_typed(
         .output_folder
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned());
+    let output_archive = job
+        .output_archive
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
     let changed = conn
         .execute(
             "UPDATE jobs
              SET status = ?1, progress_completed = ?2, progress_total = ?3,
-                 metadata_json = ?4, output_folder = ?5, error_json = ?6
-             WHERE id = ?7",
+                 metadata_json = ?4, output_folder = ?5, output_archive = ?6,
+                 error_json = ?7
+             WHERE id = ?8",
             rusqlite::params![
                 status_as_str(job.status),
                 i64::from(job.progress.completed),
                 job.progress.total.map(i64::from),
                 metadata_json,
                 output_folder,
+                output_archive,
                 error_json,
                 job.id
             ],
@@ -1664,13 +1874,15 @@ pub(crate) fn load_settings(
 ) -> Result<Option<Settings>, EngineError> {
     let saved = conn
         .query_row(
-            "SELECT download_root, metadata_sidecars, output_template FROM settings WHERE id = 1",
+            "SELECT download_root, metadata_sidecars, output_template, output_mode
+             FROM settings WHERE id = 1",
             [],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, bool>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )
@@ -1678,18 +1890,28 @@ pub(crate) fn load_settings(
         .map_err(|error| path_error(db_path, "read Settings from", error))?;
     match saved {
         None => Ok(None),
-        Some((raw, metadata_sidecars, output_template)) => match parse_persisted_download_root(&raw) {
-            Some(download_root) => Ok(Some(Settings {
-                download_root,
-                metadata_sidecars,
-                output_template,
-            })),
-            None => Err(storage_error(format!(
-                "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
-                db_path.display()
-            ))
-            .with_path(db_path.to_string_lossy())),
-        },
+        Some((raw, metadata_sidecars, output_template, raw_output_mode)) => {
+            let output_mode = parse_output_mode(&raw_output_mode).ok_or_else(|| {
+                storage_error(format!(
+                    "The stored Settings Output Mode in {} is unknown (stored value: {raw_output_mode:?}).",
+                    db_path.display()
+                ))
+                .with_path(db_path.to_string_lossy())
+            })?;
+            match parse_persisted_download_root(&raw) {
+                Some(download_root) => Ok(Some(Settings {
+                    download_root,
+                    metadata_sidecars,
+                    output_template,
+                    output_mode,
+                })),
+                None => Err(storage_error(format!(
+                    "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
+                    db_path.display()
+                ))
+                .with_path(db_path.to_string_lossy())),
+            }
+        }
     }
 }
 
@@ -1700,13 +1922,19 @@ pub(crate) fn save_settings(
 ) -> Result<(), EngineError> {
     let saved = settings.download_root.to_string_lossy().into_owned();
     conn.execute(
-        "INSERT INTO settings (id, download_root, metadata_sidecars, output_template)
-         VALUES (1, ?1, ?2, ?3)
+        "INSERT INTO settings (id, download_root, metadata_sidecars, output_template, output_mode)
+         VALUES (1, ?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET
              download_root = excluded.download_root,
              metadata_sidecars = excluded.metadata_sidecars,
-             output_template = excluded.output_template",
-        rusqlite::params![saved, settings.metadata_sidecars, settings.output_template],
+             output_template = excluded.output_template,
+             output_mode = excluded.output_mode",
+        rusqlite::params![
+            saved,
+            settings.metadata_sidecars,
+            settings.output_template,
+            output_mode_as_str(settings.output_mode),
+        ],
     )
     .map_err(|error| path_error(db_path, "save Settings to", error))?;
     Ok(())
@@ -1731,13 +1959,14 @@ fn write_completed_job_and_history(
             ))
             .with_path(db_path.to_string_lossy())
         })?;
-    let output_folder = job.output_folder.as_ref().ok_or_else(|| {
-        storage_error(format!(
-            "Download Job {} cannot be completed without an output folder.",
+    if job.output_folder.is_none() && job.output_archive.is_none() {
+        return Err(storage_error(format!(
+            "Download Job {} cannot be completed without an output folder or archive.",
             job.id
         ))
         .with_path(db_path.to_string_lossy())
-    })?;
+        .into());
+    }
     let slide_count = job.progress.total.ok_or_else(|| {
         storage_error(format!(
             "Download Job {} cannot be completed without a Slide count.",
@@ -1752,7 +1981,14 @@ fn write_completed_job_and_history(
         ))
         .with_path(db_path.to_string_lossy())
     })?;
-    let output_folder_sql = output_folder.to_string_lossy().into_owned();
+    let output_folder_sql = job
+        .output_folder
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let output_archive_sql = job
+        .output_archive
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
     let completed_at_sql = completed_at
         .to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
@@ -1767,12 +2003,14 @@ fn write_completed_job_and_history(
     update_job_row_typed(conn, db_path, job)?;
     conn.execute(
         "INSERT INTO completed_history
-                 (article_id, title, source_url, output_folder, slide_count, completed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 (article_id, title, source_url, output_folder, output_archive, slide_count,
+                  completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(article_id) DO UPDATE SET
                  title = excluded.title,
                  source_url = excluded.source_url,
                  output_folder = excluded.output_folder,
+                 output_archive = excluded.output_archive,
                  slide_count = excluded.slide_count,
                  completed_at = excluded.completed_at",
         rusqlite::params![
@@ -1780,6 +2018,7 @@ fn write_completed_job_and_history(
             title,
             job.source_url.as_str(),
             output_folder_sql,
+            output_archive_sql,
             i64::from(slide_count),
             completed_at_sql
         ],
@@ -1866,6 +2105,7 @@ fn release_after_busy(mut ending: DownloadJob, error: StorageWriteError) -> Endi
         ending.status = JobStatus::Failed;
         ending.error = Some(error.clone());
         ending.output_folder = None;
+        ending.output_archive = None;
     }
     EndingPersistence::new(ending, EndingOutcome::Nothing, Some(error))
 }
@@ -1941,6 +2181,7 @@ pub(crate) fn persist_ending_with_fallback(
     ending.status = JobStatus::Failed;
     ending.error = Some(terminal_error.clone());
     ending.output_folder = None;
+    ending.output_archive = None;
     match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
         Ok(()) => EndingPersistence::new(
             ending,
@@ -1969,7 +2210,8 @@ struct RawHistoryRow {
     article_id: i64,
     title: String,
     source_url: String,
-    output_folder: String,
+    output_folder: Option<String>,
+    output_archive: Option<String>,
     slide_count: i64,
     completed_at: String,
 }
@@ -1993,7 +2235,8 @@ pub(crate) fn read_completed_history(
 ) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
     let mut statement = conn
         .prepare(
-            "SELECT article_id, title, source_url, output_folder, slide_count, completed_at
+            "SELECT article_id, title, source_url, output_folder, output_archive, slide_count,
+                    completed_at
              FROM completed_history ORDER BY article_id",
         )
         .map_err(|error| path_error(db_path, "read Completed History from", error))?;
@@ -2004,8 +2247,9 @@ pub(crate) fn read_completed_history(
                 title: row.get(1)?,
                 source_url: row.get(2)?,
                 output_folder: row.get(3)?,
-                slide_count: row.get(4)?,
-                completed_at: row.get(5)?,
+                output_archive: row.get(4)?,
+                slide_count: row.get(5)?,
+                completed_at: row.get(6)?,
             })
         })
         .map_err(|error| path_error(db_path, "read Completed History from", error))?;
@@ -2033,11 +2277,19 @@ pub(crate) fn read_completed_history(
                 format!("the completion time is invalid: {error}"),
             )
         })?;
+        if raw.output_folder.is_none() && raw.output_archive.is_none() {
+            return Err(corrupt_history_error(
+                db_path,
+                raw.article_id,
+                "the record has neither an output folder nor an output archive",
+            ));
+        }
         records.push(CompletedHistoryRecord {
             article_id,
             title: raw.title,
             source_url,
-            output_folder: PathBuf::from(raw.output_folder),
+            output_folder: raw.output_folder.map(PathBuf::from),
+            output_archive: raw.output_archive.map(PathBuf::from),
             slide_count,
             completed_at: completed_at.to_offset(time::UtcOffset::UTC),
         });
@@ -2512,6 +2764,117 @@ mod tests {
                 )
                 .is_err(),
             "the rebuilt job_slides must still reference jobs(id)"
+        );
+    }
+
+    #[test]
+    fn terminal_staging_cleanups_group_terminal_jobs_by_download_root() {
+        let temp = tempdir().expect("tempdir");
+        let download_root = temp.path().join("downloads");
+        let other_root = temp.path().join("other-downloads");
+        let staging_parent = download_root.join(".hentaipaw-staging");
+        let other_parent = other_root.join(".hentaipaw-staging");
+        let present = staging_parent.join("job-present-1");
+        let cancelled = staging_parent.join("job-cancelled-1");
+        let missing = staging_parent.join("job-missing-1");
+        let failed = staging_parent.join("job-failed-1");
+        let other = other_parent.join("job-other-1");
+        // 존재 확인은 백그라운드 정리 몫이므로 저장소는 디스크를 보지 않는다.
+        // 그래서 `missing`과 `other` 폴더는 만들지 않는다.
+
+        let database = Database::open(&temp.path().join("data")).expect("open database");
+        let connection = database.lock();
+        for (job_id, status, download_root, staging) in [
+            (
+                "job-present",
+                "completed",
+                download_root.as_path(),
+                Some(present.to_string_lossy().into_owned()),
+            ),
+            (
+                "job-cancelled",
+                "cancelled",
+                download_root.as_path(),
+                Some(cancelled.to_string_lossy().into_owned()),
+            ),
+            (
+                "job-missing",
+                "completed",
+                download_root.as_path(),
+                Some(missing.to_string_lossy().into_owned()),
+            ),
+            (
+                "job-failed",
+                "failed",
+                download_root.as_path(),
+                Some(failed.to_string_lossy().into_owned()),
+            ),
+            ("job-no-staging", "completed", download_root.as_path(), None),
+            (
+                "job-other",
+                "cancelled",
+                other_root.as_path(),
+                Some(other.to_string_lossy().into_owned()),
+            ),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO jobs
+                         (id, article_id, source_url, status, download_root, staging_folder)
+                     VALUES (?1, 1, 'https://hentaipaw.com/articles/1', ?2, ?3, ?4)",
+                    rusqlite::params![job_id, status, download_root.to_string_lossy(), staging],
+                )
+                .expect("insert job row");
+        }
+        for (job_id, filenames) in [
+            (
+                "job-present",
+                vec!["001.webp", "../escape.webp", r"dir\002.webp"],
+            ),
+            ("job-cancelled", vec!["003.webp"]),
+            ("job-missing", vec!["001.webp"]),
+            ("job-failed", vec!["001.webp"]),
+            ("job-other", vec!["004.webp"]),
+        ] {
+            for (position, filename) in filenames.into_iter().enumerate() {
+                connection
+                    .execute(
+                        "INSERT INTO job_slides (job_id, slide_index, url, filename)
+                         VALUES (?1, ?2, 'https://cdn.example/1.webp', ?3)",
+                        rusqlite::params![job_id, position as i64 + 1, filename],
+                    )
+                    .expect("insert Slide row");
+            }
+        }
+
+        let cleanups = terminal_staging_cleanups(&connection, database.path())
+            .expect("read terminal staging cleanups");
+        assert_eq!(cleanups.len(), 2, "one cleanup per download root");
+        let first = &cleanups[0];
+        assert_eq!(first.download_root, download_root);
+        assert_eq!(
+            first
+                .plans
+                .iter()
+                .map(|plan| plan.staging.path().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![present, cancelled, missing],
+            "completed and cancelled jobs are planned without checking the disk, and failed jobs are excluded"
+        );
+        assert_eq!(
+            first.plans[0].slide_filenames,
+            vec!["001.webp"],
+            "unsafe recorded filenames must not become cleanup targets"
+        );
+        assert_eq!(first.plans[1].slide_filenames, vec!["003.webp"]);
+        assert_eq!(cleanups[1].download_root, other_root);
+        assert_eq!(
+            cleanups[1]
+                .plans
+                .iter()
+                .map(|plan| plan.staging.path().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![other]
         );
     }
 }

@@ -342,7 +342,7 @@ describe('대기열 보류 알림', () => {
     const { backend, id, heard, holdWith } = await listenHeld(before)
     await holdWith(after)
     expect(heard).toEqual([message])
-    await settle(() => backend.updateJob(id, { outputFolder: 'C:\\Out' }))
+    await settle(() => backend.updateJob(id, { metadata: metadata() }))
     expect(heard).toHaveLength(1)
   })
 

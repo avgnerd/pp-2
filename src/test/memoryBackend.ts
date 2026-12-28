@@ -8,6 +8,7 @@ import {
   type EngineSnapshot,
   type JobCommand,
   type JobStatus,
+  type OutputMode,
   type QueueHold,
   type Settings,
   type SubmissionResult,
@@ -45,6 +46,7 @@ export class MemoryBackend implements BackendAdapter {
   settings: Settings = {
     downloadRoot: 'C:\\Downloads\\HentaiPaw',
     outputTemplate: defaultOutputTemplate,
+    outputMode: 'folder',
     metadataSidecars: true,
   }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
@@ -54,6 +56,8 @@ export class MemoryBackend implements BackendAdapter {
 
   #revision = 0
   #jobs: DownloadJob[] = []
+  /** 작업을 추가할 때의 저장 형식. 나중에 설정을 바꿔도 그대로다. */
+  #outputModes = new Map<string, OutputMode>()
   #queueHold: QueueHold | null = null
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
@@ -201,9 +205,11 @@ export class MemoryBackend implements BackendAdapter {
       progress: { completed: 0, total: null },
       metadata: null,
       outputFolder: null,
+      outputArchive: null,
       error: null,
     }
-    return change(job, fields)
+    this.#outputModes.set(job.id, this.settings.outputMode)
+    return this.#change(job, fields)
   }
 
   #append(jobs: DownloadJob[]): void {
@@ -219,9 +225,20 @@ export class MemoryBackend implements BackendAdapter {
   updateJob(id: string, fields: Partial<DownloadJob>): void {
     const before = this.#jobs.find((job) => job.id === id)
     if (!before) throw new Error(`There is no ${id}`)
-    this.#jobs = this.#jobs.map((job) => (job === before ? change(job, fields) : job))
+    this.#jobs = this.#jobs.map((job) => (job === before ? this.#change(job, fields) : job))
     this.#startWaitingJobs()
     this.#publish()
+  }
+
+  /**
+   * Applies `fields`, and whatever else the engine has set once a job is that far.
+   * The metadata always describes the job's own Article.
+   */
+  #change(job: DownloadJob, fields: Partial<DownloadJob>): DownloadJob {
+    const outputMode = this.#outputModes.get(job.id)!
+    const next = { ...job, ...(fields.status && setBy(fields.status, job, outputMode)), ...fields }
+    if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
+    return next
   }
 
   /** 대기열 보류를 걸거나 `null`로 푼다. 엔진처럼 작업의 상태는 그대로 둔다. */
@@ -351,7 +368,7 @@ const exampleValues: Record<string, string> = {
 }
 
 /** 저장과 미리보기가 함께 쓰는 검사와 이름 계산. 자세한 규칙은 엔진에서 시험한다. */
-function examplePath({ downloadRoot, outputTemplate }: Settings): string {
+function examplePath({ downloadRoot, outputTemplate, outputMode }: Settings): string {
   if (!/^([a-z]:[\\/]|\\\\[^\\])/i.test(downloadRoot)) {
     throw {
       code: 'download_root_not_absolute',
@@ -371,36 +388,35 @@ function examplePath({ downloadRoot, outputTemplate }: Settings): string {
       message: 'the output template has an empty segment',
     } satisfies EngineError
   }
-  const folders = outputTemplate.replace(/{[a-z]+}/g, (token) => exampleValues[token]!)
-  return [downloadRoot, ...folders.split('/')].join('\\')
+  const names = outputTemplate.replace(/{[a-z]+}/g, (token) => exampleValues[token]!)
+  const path = [downloadRoot, ...names.split('/')].join('\\')
+  return outputMode === 'cbz' ? `${path}.cbz` : path
 }
 
-/**
- * Applies `fields`, and whatever else the engine has set once a job is that far.
- * The metadata always describes the job's own Article.
- */
-function change(job: DownloadJob, fields: Partial<DownloadJob>): DownloadJob {
-  const next = { ...job, ...(fields.status && setBy(fields.status, job)), ...fields }
-  if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
-  return next
-}
-
-function setBy(status: JobStatus, job: DownloadJob): Partial<DownloadJob> {
+function setBy(
+  status: JobStatus,
+  job: DownloadJob,
+  outputMode: OutputMode,
+): Partial<DownloadJob> {
   if (status === 'failed') {
     return { error: { code: 'network_error', message: 'the connection was closed' } }
   }
   if (status !== 'downloading' && status !== 'completed') return {}
 
-  const { metadata: known, outputFolder, progress } = job.outputFolder
-    ? job
-    : {
-        metadata: job.metadata ?? metadata(),
-        outputFolder: `C:\\Downloads\\${job.articleId}`,
-        progress: { completed: 0, total: 3 },
-      }
-  if (status === 'downloading') return { metadata: known, outputFolder, progress }
-  const total = progress.total ?? progress.completed
-  return { metadata: known, outputFolder, progress: { completed: total, total } }
+  // 작품 정보가 이미 있으면 진행률도 정해져 있다.
+  const known = job.metadata ?? metadata()
+  const progress = job.metadata ? job.progress : { completed: 0, total: 3 }
+  if (status === 'downloading') return { metadata: known, progress }
+
+  // 엔진처럼 결과물의 경로는 완료된 작업에만 있다.
+  const output = `C:\\Downloads\\${job.articleId}`
+  const count = progress.total ?? progress.completed
+  return {
+    metadata: known,
+    outputFolder: outputMode === 'cbz' ? null : output,
+    outputArchive: outputMode === 'folder' ? null : `${output}.cbz`,
+    progress: { completed: count, total: count },
+  }
 }
 
 /** Article metadata with placeholder values. */
