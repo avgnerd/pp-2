@@ -3,7 +3,7 @@
 //! 제품 코드에는 시험 지점을 넣지 않는다. 종료 지점은 부모의 로컬 시험 서버
 //! gate, SQLite writer lock, staging 파일 핸들로만 만든다.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use crate::support::{
     TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
+    DownloaderEngine, EngineConfig, JobStatus, OutputMode, ReqwestSiteTransport, SiteOrigin,
 };
 
 const CHILD_TEST_NAME: &str = "crash_recovery::crash_child_engine";
@@ -30,6 +30,8 @@ const CHILD_DOWNLOAD_ROOT: &str = "HENTAIPAW_CRASH_TEST_DOWNLOAD_ROOT";
 const CHILD_ARTICLE_ID: &str = "HENTAIPAW_CRASH_TEST_ARTICLE_ID";
 const CHILD_READY_FILE: &str = "HENTAIPAW_CRASH_TEST_READY_FILE";
 const CHILD_OUTPUT_TEMPLATE: &str = "HENTAIPAW_CRASH_TEST_OUTPUT_TEMPLATE";
+const CHILD_OUTPUT_MODE: &str = "HENTAIPAW_CRASH_TEST_OUTPUT_MODE";
+const CHILD_EXTRA_ARTICLE_ID: &str = "HENTAIPAW_CRASH_TEST_EXTRA_ARTICLE_ID";
 
 /// 자식 쪽 작업. 표식 환경 변수가 없으면 아무것도 하지 않아 일반 시험 실행에서는
 /// 통과하는 빈 시험 하나가 된다.
@@ -91,12 +93,17 @@ async fn run_crash_child(case: &str) {
         "download" => {
             let output_template =
                 std::env::var(CHILD_OUTPUT_TEMPLATE).unwrap_or_else(|_| "{id}".to_string());
+            let output_mode = match std::env::var(CHILD_OUTPUT_MODE).ok().as_deref() {
+                Some("cbz") => OutputMode::Cbz,
+                Some("folderAndCbz") => OutputMode::FolderAndCbz,
+                _ => OutputMode::Folder,
+            };
             engine
                 .update_settings(hentaipaw_engine::Settings {
                     download_root: download_root.clone(),
                     metadata_sidecars: true,
                     output_template,
-                    output_mode: Default::default(),
+                    output_mode,
                 })
                 .await
                 .expect("save child output template");
@@ -105,6 +112,20 @@ async fn run_crash_child(case: &str) {
                 site_base.as_str().trim_end_matches('/')
             );
             let submitted = submit_one_article(&engine, &article_url).await;
+            // 추가 Article은 첫 작업이 끝나기 전에 대기열에 넣어 둔다. 첫 작업이
+            // 완료 기록을 커밋한 직후에도 이 프로세스가 살아 있게 해, 부모가
+            // 그 시점에 강제 종료할 수 있다.
+            let extra = match std::env::var(CHILD_EXTRA_ARTICLE_ID) {
+                Ok(extra_id) => {
+                    let extra_id: u64 = extra_id.parse().expect("numeric child extra article id");
+                    let extra_url = format!(
+                        "{}/articles/{extra_id}",
+                        site_base.as_str().trim_end_matches('/')
+                    );
+                    Some(submit_one_article(&engine, &extra_url).await)
+                }
+                Err(_) => None,
+            };
             let job = wait_for_terminal(&engine, &submitted.id).await;
             assert_eq!(
                 job.status,
@@ -114,6 +135,15 @@ async fn run_crash_child(case: &str) {
             );
             println!("CHILD_COMPLETED");
             let _ = std::io::stdout().flush();
+            if let Some(extra) = extra {
+                let extra_done = wait_for_terminal(&engine, &extra.id).await;
+                assert_eq!(
+                    extra_done.status,
+                    JobStatus::Completed,
+                    "child extra Download Job failed: {:?}",
+                    extra_done.error
+                );
+            }
             engine.shutdown().await;
         }
         "resume" => {
@@ -140,16 +170,30 @@ struct ChildProcess {
     exited: Option<ExitStatus>,
 }
 
+struct ChildLaunch<'a> {
+    case: &'a str,
+    article_id: u64,
+    ready_file: Option<&'a Path>,
+    output_template: Option<&'a str>,
+    output_mode: Option<OutputMode>,
+    extra_article_id: Option<u64>,
+}
+
 impl ChildProcess {
     fn spawn(
-        case: &str,
         site: &TestSite,
         data_root: &Path,
         download_root: &Path,
-        article_id: u64,
-        ready_file: Option<&Path>,
-        output_template: Option<&str>,
+        launch: ChildLaunch<'_>,
     ) -> Self {
+        let ChildLaunch {
+            case,
+            article_id,
+            ready_file,
+            output_template,
+            output_mode,
+            extra_article_id,
+        } = launch;
         let mut command = Command::new(std::env::current_exe().expect("current test executable"));
         command.args([
             "--exact",
@@ -169,6 +213,19 @@ impl ChildProcess {
         }
         if let Some(output_template) = output_template {
             command.env(CHILD_OUTPUT_TEMPLATE, output_template);
+        }
+        if let Some(output_mode) = output_mode {
+            command.env(
+                CHILD_OUTPUT_MODE,
+                match output_mode {
+                    OutputMode::Folder => "folder",
+                    OutputMode::Cbz => "cbz",
+                    OutputMode::FolderAndCbz => "folderAndCbz",
+                },
+            );
+        }
+        if let Some(extra_article_id) = extra_article_id {
+            command.env(CHILD_EXTRA_ARTICLE_ID, extra_article_id.to_string());
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command
@@ -343,6 +400,10 @@ fn article_path(article_id: u64) -> String {
     format!("/articles/{article_id}")
 }
 
+fn article_url(site: &TestSite, article_id: u64) -> String {
+    site.url(&article_path(article_id))
+}
+
 fn viewer_path(article_id: u64) -> String {
     format!("/viewer?articleId={article_id}&page=1")
 }
@@ -376,6 +437,182 @@ fn assert_complete_folder(folder: &Path, slide_count: u32) {
     }
 }
 
+const LARGE_SLIDE_BYTES: usize = 64 * 1024 * 1024;
+
+fn large_webp(size: usize) -> Vec<u8> {
+    assert!(size > VALID_WEBP.len());
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(VALID_WEBP);
+    bytes.resize(size, 0x5a);
+    bytes
+}
+
+fn naming_archive_path(base: &Path) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(".cbz");
+    PathBuf::from(name)
+}
+
+fn read_archive_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let file = std::fs::File::open(path)
+        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+    let mut archive = zip::ZipArchive::new(file).expect("parse .cbz archive");
+    let mut entries = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).expect("archive entry");
+        let name = entry.name().expect("archive entry name").into_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("read archive entry");
+        entries.push((name, bytes));
+    }
+    entries
+}
+
+fn stored_status(database_path: &Path) -> Option<String> {
+    job_status(database_path, "job-1")
+}
+
+fn job_status(database_path: &Path, job_id: &str) -> Option<String> {
+    let connection = Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    connection
+        .query_row("SELECT status FROM jobs WHERE id = ?1", [job_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+}
+
+/// DB가 아직 만들어지지 않았거나 작업 행이 아직 없을 수도 있는 관찰용 읽기.
+fn try_staging_folder(database_path: &Path, job_id: &str) -> Option<PathBuf> {
+    let connection = Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    connection
+        .query_row(
+            "SELECT staging_folder FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+}
+
+fn history_count(database_path: &Path) -> Option<i64> {
+    let connection = Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    connection
+        .query_row("SELECT COUNT(*) FROM completed_history", [], |row| {
+            row.get(0)
+        })
+        .ok()
+}
+
+fn assert_folder_contents(folder: &Path, slides: &[&[u8]]) {
+    let mut expected = (1..=slides.len())
+        .map(|number| format!("{number:03}.webp"))
+        .collect::<Vec<_>>();
+    expected.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
+    assert_eq!(
+        list_dir_sorted(folder),
+        expected,
+        "folder {} is not complete",
+        folder.display()
+    );
+    for (offset, bytes) in slides.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(folder.join(format!("{:03}.webp", offset + 1)))
+                .expect("read final Slide"),
+            *bytes,
+            "Slide {} bytes",
+            offset + 1
+        );
+    }
+}
+
+fn assert_archive_contents(archive: &Path, slides: &[&[u8]]) {
+    let entries = read_archive_entries(archive);
+    let mut expected_names = (1..=slides.len())
+        .map(|number| format!("{number:03}.webp"))
+        .collect::<Vec<_>>();
+    expected_names.extend(["ComicInfo.xml".to_string(), "info.json".to_string()]);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>(),
+        expected_names,
+        "archive {} entries",
+        archive.display()
+    );
+    for (offset, bytes) in slides.iter().enumerate() {
+        assert_eq!(
+            entries[offset].1,
+            *bytes,
+            "archive Slide {} bytes",
+            offset + 1
+        );
+    }
+}
+
+/// 세 모드 중 해당 모드가 약속한 결과물만 정확히 한 벌 있는지 확인한다.
+/// **Metadata Sidecar**는 켜 둔 자식 설정을 기준으로 포함한다.
+fn assert_published_deliverables(
+    case: &CrashCase,
+    article_id: u64,
+    mode: OutputMode,
+    slides: &[&[u8]],
+) {
+    let base = case.download_root.join(article_id.to_string());
+    let archive = naming_archive_path(&base);
+    let mut expected_root = vec!["keep.txt".to_string()];
+    match mode {
+        OutputMode::Folder => {
+            assert!(!archive.exists(), "folder mode must not create a .cbz");
+            assert_folder_contents(&base, slides);
+            expected_root.push(article_id.to_string());
+        }
+        OutputMode::Cbz => {
+            assert!(!base.exists(), "cbz mode must not create a folder");
+            assert!(
+                archive.is_file(),
+                "cbz mode must create {}",
+                archive.display()
+            );
+            assert_archive_contents(&archive, slides);
+            expected_root.push(format!("{article_id}.cbz"));
+        }
+        OutputMode::FolderAndCbz => {
+            assert_folder_contents(&base, slides);
+            assert_archive_contents(&archive, slides);
+            let entries = read_archive_entries(&archive);
+            for (name, bytes) in &entries {
+                assert_eq!(
+                    std::fs::read(base.join(name)).expect("read folder counterpart"),
+                    *bytes,
+                    "{name} must be byte-identical in the folder and the .cbz"
+                );
+            }
+            expected_root.push(article_id.to_string());
+            expected_root.push(format!("{article_id}.cbz"));
+        }
+    }
+    expected_root.sort();
+    assert_eq!(
+        list_dir_sorted(&case.download_root),
+        expected_root,
+        "the root must contain exactly one set of deliverables for {mode:?}"
+    );
+}
+
 fn verified_count(database_path: &Path) -> Option<u32> {
     let connection = Connection::open_with_flags(
         database_path,
@@ -403,14 +640,62 @@ async fn spawn_download_child_with_template(
     article_id: u64,
     output_template: Option<&str>,
 ) -> ChildProcess {
+    spawn_download_child_with_options(case, site, article_id, output_template, OutputMode::Folder)
+        .await
+}
+
+async fn spawn_download_child_with_mode(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    output_mode: OutputMode,
+) -> ChildProcess {
+    spawn_download_child_with_options(case, site, article_id, None, output_mode).await
+}
+
+async fn spawn_download_child_with_extra(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    extra_article_id: u64,
+    output_mode: OutputMode,
+) -> ChildProcess {
     let child = ChildProcess::spawn(
-        "download",
         site,
         &case.data_root,
         &case.download_root,
-        article_id,
-        None,
-        output_template,
+        ChildLaunch {
+            case: "download",
+            article_id,
+            ready_file: None,
+            output_template: None,
+            output_mode: Some(output_mode),
+            extra_article_id: Some(extra_article_id),
+        },
+    );
+    child.wait_for_stdout("CHILD_OPENED").await;
+    child
+}
+
+async fn spawn_download_child_with_options(
+    case: &CrashCase,
+    site: &TestSite,
+    article_id: u64,
+    output_template: Option<&str>,
+    output_mode: OutputMode,
+) -> ChildProcess {
+    let child = ChildProcess::spawn(
+        site,
+        &case.data_root,
+        &case.download_root,
+        ChildLaunch {
+            case: "download",
+            article_id,
+            ready_file: None,
+            output_template,
+            output_mode: Some(output_mode),
+            extra_article_id: None,
+        },
     );
     child.wait_for_stdout("CHILD_OPENED").await;
     child
@@ -750,13 +1035,17 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
     // 부모가 SQLite writer lock을 쥐어 완료 기록만 막는다.
     let ready = case.temp.path().join("child-ready");
     let mut resume_child = ChildProcess::spawn(
-        "resume",
         &site,
         &case.data_root,
         &case.download_root,
-        article_id,
-        Some(&ready),
-        None,
+        ChildLaunch {
+            case: "resume",
+            article_id,
+            ready_file: Some(&ready),
+            output_template: None,
+            output_mode: None,
+            extra_article_id: None,
+        },
     );
     resume_child.wait_for_stdout("CHILD_OPENED").await;
     let blocker = Connection::open(&database).expect("open blocker connection");
@@ -973,4 +1262,545 @@ async fn repeated_force_termination_at_varied_times_converges_and_keeps_verified
         drop(child);
         drop(case);
     }
+}
+
+/// `.cbz`를 만드는 도중 프로세스를 강제 종료하면 다음 시작에서 부분 파일을
+/// 지우고, 다시 받지 않고 완성된 결과물 한 벌로 수렴한다. `cbz`와
+/// `folderAndCbz` 모두 확인한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_during_cbz_build_recovers_both_modes_without_network() {
+    let site = TestSite::start().await;
+    let large = large_webp(LARGE_SLIDE_BYTES);
+    for (round, mode) in [OutputMode::Cbz, OutputMode::FolderAndCbz]
+        .into_iter()
+        .enumerate()
+    {
+        let case = CrashCase::new();
+        let sentinel = case.download_root.join("keep.txt");
+        std::fs::write(&sentinel, b"unrelated sentinel").expect("write sentinel");
+        let article_id = 9_710_001u64 + round as u64;
+        let paths = publish_slides(&site, article_id, 2);
+        site.serve(&paths[1], TestResponse::bytes(large.clone()));
+        let database = case.database_path();
+        let mut child = spawn_download_child_with_mode(&case, &site, article_id, mode).await;
+        wait_for_condition("자식이 .cbz.part를 만드는 중", || {
+            try_staging_folder(&database, "job-1")
+                .is_some_and(|staging| staging.join("archive.cbz.part").is_file())
+        })
+        .await;
+        let base = case.download_root.join(article_id.to_string());
+        let archive = naming_archive_path(&base);
+        assert!(
+            !archive.exists(),
+            "{mode:?}: part가 있는 동안 .cbz가 나타나면 안 된다"
+        );
+        assert!(
+            !base.exists(),
+            "{mode:?}: part가 있는 동안 최종 폴더가 나타나면 안 된다"
+        );
+        assert!(
+            child.kill_and_wait().await,
+            "{mode:?}: 만들어지는 중인 자식을 강제 종료해야 한다"
+        );
+        assert!(!archive.exists());
+        assert!(!base.exists());
+        let requests_at_kill = site.request_paths().len();
+        let staging = staging_folder(&database, "job-1");
+        assert!(
+            staging.join("archive.cbz.part").is_file(),
+            "{mode:?}: 강제 종료는 부분 파일을 남긴다"
+        );
+
+        let engine = open_parent_engine(&site, &case.data_root, &case.download_root).await;
+        let completed = wait_for_terminal(&engine, "job-1").await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{mode:?}: {:?}",
+            completed.error
+        );
+        assert_eq!(
+            completed.output_folder.as_deref(),
+            (mode == OutputMode::FolderAndCbz).then_some(base.as_path()),
+            "{mode:?}: outputFolder"
+        );
+        assert_eq!(
+            completed.output_archive.as_deref(),
+            Some(archive.as_path()),
+            "{mode:?}: outputArchive"
+        );
+        wait_for_condition("build crash 뒤 staging 정리", || {
+            !case.download_root.join(".hentaipaw-staging").exists()
+        })
+        .await;
+        assert_eq!(
+            site.request_paths().len(),
+            requests_at_kill,
+            "{mode:?}: 모든 Slide가 검증됐으므로 다시 요청하지 않는다"
+        );
+        assert!(!staging.exists(), "{mode:?}: staging이 남지 않는다");
+        assert_published_deliverables(&case, article_id, mode, &[VALID_WEBP, &large]);
+        let history = engine
+            .completed_history()
+            .await
+            .expect("read Completed History");
+        assert_eq!(history.len(), 1, "{mode:?}");
+        assert_eq!(history[0].output_folder, completed.output_folder);
+        assert_eq!(history[0].output_archive, completed.output_archive);
+        assert_eq!(
+            std::fs::read(&sentinel).expect("read sentinel"),
+            b"unrelated sentinel"
+        );
+        engine.shutdown().await;
+        drop(engine);
+        drop(child);
+        drop(case);
+    }
+}
+
+/// `folderAndCbz`에서 `.cbz`를 먼저 놓고 폴더를 옮기기 전에 프로세스가 죽으면,
+/// 다음 시작에서 이미 놓인 `.cbz`가 이 작업의 내용과 같을 때만 자기 것으로
+/// 보고 폴더만 마저 옮겨 완료로 수렴한다. Slide를 다시 받지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_after_placing_the_cbz_before_the_folder_move_recovers_both() {
+    let case = CrashCase::new();
+    std::fs::write(case.download_root.join("keep.txt"), b"unrelated sentinel")
+        .expect("write sentinel");
+    let site = TestSite::start().await;
+    let article_id = 9_710_101u64;
+    let paths = publish_slides(&site, article_id, 2);
+    let gate = site.hold_response(&paths[1]);
+    let mut child =
+        spawn_download_child_with_mode(&case, &site, article_id, OutputMode::FolderAndCbz).await;
+    wait_for_condition("Slide 1 검증 뒤 Slide 2 요청", || {
+        request_count(&site, &paths[1]) == 1 && verified_count(&case.database_path()) == Some(1)
+    })
+    .await;
+    let database = case.database_path();
+    let staging = staging_folder(&database, "job-1");
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    let base = case.download_root.join(article_id.to_string());
+    let archive = naming_archive_path(&base);
+    wait_for_condition("폴더 이동이 막힌 채 .cbz만 먼저 놓임", || {
+        stored_paths(&database, "job-1").1.as_deref() == Some(base.as_path())
+            && archive.is_file()
+            && !base.exists()
+    })
+    .await;
+    assert!(
+        child.kill_and_wait().await,
+        "폴더 이동을 기다리는 자식을 강제 종료해야 한다"
+    );
+    drop(handle);
+
+    assert!(archive.is_file());
+    assert!(!base.exists());
+    assert_eq!(
+        list_dir_sorted(&staging),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"],
+        "폴더를 옮기기 전 staging에는 Slide와 Sidecar만 있다"
+    );
+    let requests_at_kill = site.request_paths().len();
+    let engine = open_parent_engine(&site, &case.data_root, &case.download_root).await;
+    let completed = wait_for_terminal(&engine, "job-1").await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.output_folder.as_deref(), Some(base.as_path()));
+    assert_eq!(completed.output_archive.as_deref(), Some(archive.as_path()));
+    wait_for_condition("두 결과물 복구 뒤 staging 정리", || {
+        !case.download_root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(
+        site.request_paths().len(),
+        requests_at_kill,
+        "이미 놓인 .cbz와 검증된 Slide를 다시 요청하지 않는다"
+    );
+    assert!(!staging.exists());
+    assert_published_deliverables(
+        &case,
+        article_id,
+        OutputMode::FolderAndCbz,
+        &[VALID_WEBP, VALID_WEBP],
+    );
+    engine.shutdown().await;
+    drop(engine);
+    drop(child);
+    drop(case);
+}
+
+/// `cbz`만 만드는 작업에서 `.cbz`를 최종 위치에 놓은 뒤 완료 기록 트랜잭션이
+/// 끝나기 전에 프로세스가 죽으면, 다음 시작에서 기록된 경로의 `.cbz` 내용이
+/// 이 작업과 모두 맞을 때만 자기 것으로 보고 완료만 기록한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_after_placing_the_cbz_before_completion_record_recovers() {
+    let case = CrashCase::new();
+    std::fs::write(case.download_root.join("keep.txt"), b"unrelated sentinel")
+        .expect("write sentinel");
+    let site = TestSite::start().await;
+    let article_id = 9_710_201u64;
+    let paths = publish_slides(&site, article_id, 2);
+    let gate = site.hold_response(&paths[1]);
+    let mut child = spawn_download_child_with_mode(&case, &site, article_id, OutputMode::Cbz).await;
+    wait_for_condition("Slide 1 검증 뒤 Slide 2 요청", || {
+        request_count(&site, &paths[1]) == 1 && verified_count(&case.database_path()) == Some(1)
+    })
+    .await;
+    let database = case.database_path();
+    {
+        // 완료 기록 트랜잭션을 충분히 늦춰, `.cbz`가 놓인 뒤 기록이 커밋되기
+        // 전에 부모가 자식을 강제 종료할 수 있게 한다.
+        let setup = Connection::open(&database).expect("open database for slow completion trigger");
+        setup
+            .execute_batch(
+                "CREATE TABLE slow_completion(x INTEGER);
+                 WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 2000000)
+                 INSERT INTO slow_completion(x) SELECT x FROM cnt;
+                 CREATE TRIGGER slow_history_1 BEFORE INSERT ON completed_history
+                 BEGIN SELECT sum(x) FROM slow_completion; END;
+                 CREATE TRIGGER slow_history_2 BEFORE INSERT ON completed_history
+                 BEGIN SELECT sum(x) FROM slow_completion; END;",
+            )
+            .expect("install a deliberately slow Completed History trigger");
+    }
+    gate.release();
+    let base = case.download_root.join(article_id.to_string());
+    let archive = naming_archive_path(&base);
+    wait_for_condition(
+        "완료 기록 전에 .cbz가 최종 위치에 놓임",
+        || archive.is_file(),
+    )
+    .await;
+    assert_ne!(
+        stored_status(&database).as_deref(),
+        Some("completed"),
+        "the slow trigger must keep the completion transaction uncommitted"
+    );
+    assert!(
+        child.kill_and_wait().await,
+        "완료 기록 중인 자식을 강제 종료해야 한다"
+    );
+    let cleanup = Connection::open(&database).expect("open database to remove slow trigger");
+    cleanup
+        .execute_batch(
+            "DROP TRIGGER slow_history_1;
+             DROP TRIGGER slow_history_2;
+             DROP TABLE slow_completion;",
+        )
+        .expect("remove the slow completion trigger");
+    drop(cleanup);
+
+    assert!(archive.is_file());
+    assert!(!base.exists());
+    assert_eq!(
+        stored_status(&database).as_deref(),
+        Some("downloading"),
+        "the killed completion transaction must have rolled back"
+    );
+    assert_eq!(history_count(&database), Some(0));
+    let staging = staging_folder(&database, "job-1");
+    assert!(staging.join("001.webp").is_file());
+    assert!(!staging.join("archive.cbz.part").exists());
+    let requests_at_kill = site.request_paths().len();
+
+    let engine = open_parent_engine(&site, &case.data_root, &case.download_root).await;
+    let completed = wait_for_terminal(&engine, "job-1").await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.output_folder, None);
+    assert_eq!(completed.output_archive.as_deref(), Some(archive.as_path()));
+    wait_for_condition("완료 기록 전 종료 복구 뒤 staging 정리", || {
+        !case.download_root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(site.request_paths().len(), requests_at_kill);
+    assert!(!staging.exists());
+    assert_published_deliverables(
+        &case,
+        article_id,
+        OutputMode::Cbz,
+        &[VALID_WEBP, VALID_WEBP],
+    );
+    let history = engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].output_archive, completed.output_archive);
+    engine.shutdown().await;
+    drop(engine);
+    drop(child);
+    drop(case);
+}
+
+/// 완료 기록이 커밋된 직후 프로세스를 강제 종료해 `.cbz` 작업의 staging이
+/// 남으면 다음 시작 때 지운다. 두 번째 작업이 응답을 기다리는 동안 종료하므로
+/// 첫 작업의 완료 기록 직후임을 사건으로 고정한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_after_a_cbz_completion_record_cleans_leftover_staging_on_next_start() {
+    let case = CrashCase::new();
+    std::fs::write(case.download_root.join("keep.txt"), b"unrelated sentinel")
+        .expect("write sentinel");
+    let site = TestSite::start().await;
+    let first_id = 9_710_301u64;
+    let second_id = 9_710_302u64;
+    let first_paths = publish_slides(&site, first_id, 2);
+    let second_paths = publish_slides(&site, second_id, 2);
+    let first_gate = site.hold_response(&first_paths[1]);
+    let second_gate = site.hold_response(&second_paths[1]);
+    let mut child =
+        spawn_download_child_with_extra(&case, &site, first_id, second_id, OutputMode::Cbz).await;
+    let database = case.database_path();
+    wait_for_condition("두 작업의 첫 Slide와 staging이 준비됨", || {
+        try_staging_folder(&database, "job-1")
+            .is_some_and(|staging| staging.join("001.webp").is_file())
+            && try_staging_folder(&database, "job-2")
+                .is_some_and(|staging| staging.join("001.webp").is_file())
+            && request_count(&site, &first_paths[1]) == 1
+            && request_count(&site, &second_paths[1]) == 1
+    })
+    .await;
+    let first_staging = staging_folder(&database, "job-1");
+    // 완료 커밋 뒤 staging 삭제가 공유 위반으로 실패하도록 첫 작업의 파일을 잡는다.
+    let handle = open_handle_blocking_rename(&first_staging.join("001.webp"));
+    first_gate.release();
+    let first_archive = case.download_root.join(format!("{first_id}.cbz"));
+    wait_for_condition("첫 작업 완료 기록과 남은 staging", || {
+        job_status(&database, "job-1").as_deref() == Some("completed")
+            && history_count(&database) == Some(1)
+            && first_archive.is_file()
+            && first_staging.exists()
+    })
+    .await;
+    assert!(
+        child.kill_and_wait().await,
+        "두 번째 작업이 응답을 기다리는 동안 첫 작업 완료 기록 직후 자식을 강제 종료해야 한다: {}\n{}",
+        child.stdout_text(),
+        child.stderr_text()
+    );
+    drop(handle);
+    second_gate.release();
+    assert!(
+        first_staging.exists(),
+        "the blocked cleanup must leave staging behind"
+    );
+    assert!(first_staging.join("001.webp").is_file());
+    assert!(!first_staging.join("archive.cbz.part").exists());
+    let first_viewer_path = format!("/viewer?articleId={first_id}&page=1");
+    let first_requests = [
+        request_count(&site, &article_url(&site, first_id)),
+        request_count(&site, &first_viewer_path),
+        request_count(&site, &first_paths[0]),
+        request_count(&site, &first_paths[1]),
+    ];
+
+    let engine = open_parent_engine(&site, &case.data_root, &case.download_root).await;
+    let completed = wait_for_terminal(&engine, "job-1").await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.output_folder, None);
+    assert_eq!(
+        completed.output_archive.as_deref(),
+        Some(first_archive.as_path())
+    );
+    let second_done = wait_for_terminal(&engine, "job-2").await;
+    assert_eq!(
+        second_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        second_done.error
+    );
+    wait_for_condition("두 작업 완료 뒤 staging 정리", || {
+        !case.download_root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert!(
+        !first_staging.exists(),
+        "the next start must remove staging left after a committed cbz completion"
+    );
+    assert!(
+        !case.download_root.join(".hentaipaw-staging").exists(),
+        "the empty staging parent must be removed at the next start"
+    );
+    assert_eq!(
+        [
+            request_count(&site, &article_url(&site, first_id)),
+            request_count(&site, &first_viewer_path),
+            request_count(&site, &first_paths[0]),
+            request_count(&site, &first_paths[1]),
+        ],
+        first_requests,
+        "the completed first job must not run again or touch the network"
+    );
+    assert_archive_contents(&first_archive, &[VALID_WEBP, VALID_WEBP]);
+    let second_archive = case.download_root.join(format!("{second_id}.cbz"));
+    assert_archive_contents(&second_archive, &[VALID_WEBP, VALID_WEBP]);
+    let mut expected_root = vec![
+        "keep.txt".to_string(),
+        format!("{first_id}.cbz"),
+        format!("{second_id}.cbz"),
+    ];
+    expected_root.sort();
+    assert_eq!(list_dir_sorted(&case.download_root), expected_root);
+    let history = engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 2);
+    let first_history = history
+        .iter()
+        .find(|record| record.article_id == first_id)
+        .expect("first Completed History record");
+    assert_eq!(first_history.output_archive, completed.output_archive);
+    engine.shutdown().await;
+    drop(engine);
+    drop(child);
+    drop(case);
+}
+
+/// `folderAndCbz`의 완료 기록 직후 강제 종료해도 다음 시작에서 결과물이
+/// 정확히 한 벌이고 staging·부분 파일이 없으며, 완료된 작업을 다시 실행하지
+/// 않는다. 두 번째 작업이 응답을 기다리는 동안 종료해 시점을 사건으로 고정한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_right_after_a_both_completion_record_converges_with_exactly_one_set() {
+    let case = CrashCase::new();
+    std::fs::write(case.download_root.join("keep.txt"), b"unrelated sentinel")
+        .expect("write sentinel");
+    let site = TestSite::start().await;
+    let first_id = 9_710_401u64;
+    let second_id = 9_710_402u64;
+    let first_paths = publish_slides(&site, first_id, 2);
+    let second_paths = publish_slides(&site, second_id, 2);
+    let first_gate = site.hold_response(&first_paths[1]);
+    let second_gate = site.hold_response(&second_paths[1]);
+    let mut child = spawn_download_child_with_extra(
+        &case,
+        &site,
+        first_id,
+        second_id,
+        OutputMode::FolderAndCbz,
+    )
+    .await;
+    let database = case.database_path();
+    wait_for_condition("두 작업이 각자 Slide 2 응답을 기다림", || {
+        request_count(&site, &first_paths[1]) == 1
+            && request_count(&site, &second_paths[1]) == 1
+            && verified_count(&database) == Some(2)
+    })
+    .await;
+    first_gate.release();
+    let first_base = case.download_root.join(first_id.to_string());
+    let first_archive = naming_archive_path(&first_base);
+    wait_for_condition("첫 작업의 두 결과물과 완료 기록", || {
+        job_status(&database, "job-1").as_deref() == Some("completed")
+            && history_count(&database) == Some(1)
+            && first_base.join("001.webp").is_file()
+            && first_archive.is_file()
+    })
+    .await;
+    assert!(
+        child.kill_and_wait().await,
+        "두 번째 작업이 응답을 기다리는 동안 첫 작업 완료 기록 직후 자식을 강제 종료해야 한다: {}\n{}",
+        child.stdout_text(),
+        child.stderr_text()
+    );
+    second_gate.release();
+    let first_viewer_path = format!("/viewer?articleId={first_id}&page=1");
+    let first_requests = [
+        request_count(&site, &article_url(&site, first_id)),
+        request_count(&site, &first_viewer_path),
+        request_count(&site, &first_paths[0]),
+        request_count(&site, &first_paths[1]),
+    ];
+
+    let engine = open_parent_engine(&site, &case.data_root, &case.download_root).await;
+    let first_completed = wait_for_terminal(&engine, "job-1").await;
+    assert_eq!(
+        first_completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        first_completed.error
+    );
+    assert_eq!(
+        first_completed.output_folder.as_deref(),
+        Some(first_base.as_path())
+    );
+    assert_eq!(
+        first_completed.output_archive.as_deref(),
+        Some(first_archive.as_path())
+    );
+    let second_completed = wait_for_terminal(&engine, "job-2").await;
+    assert_eq!(
+        second_completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        second_completed.error
+    );
+    wait_for_condition("두 작업 완료 뒤 staging 정리", || {
+        !case.download_root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(
+        [
+            request_count(&site, &article_url(&site, first_id)),
+            request_count(&site, &first_viewer_path),
+            request_count(&site, &first_paths[0]),
+            request_count(&site, &first_paths[1]),
+        ],
+        first_requests,
+        "the completed first job must not run again or touch the network"
+    );
+    let second_base = case.download_root.join(second_id.to_string());
+    let second_archive = naming_archive_path(&second_base);
+    for (base, archive) in [
+        (&first_base, &first_archive),
+        (&second_base, &second_archive),
+    ] {
+        assert_folder_contents(base, &[VALID_WEBP, VALID_WEBP]);
+        assert_archive_contents(archive, &[VALID_WEBP, VALID_WEBP]);
+        for (name, bytes) in read_archive_entries(archive) {
+            assert_eq!(
+                std::fs::read(base.join(&name)).expect("read folder counterpart"),
+                bytes,
+                "{name} must match between folder and .cbz"
+            );
+        }
+    }
+    let mut expected_root = vec![
+        "keep.txt".to_string(),
+        first_id.to_string(),
+        format!("{first_id}.cbz"),
+        second_id.to_string(),
+        format!("{second_id}.cbz"),
+    ];
+    expected_root.sort();
+    assert_eq!(list_dir_sorted(&case.download_root), expected_root);
+    let history = engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 2);
+    let first_history = history
+        .iter()
+        .find(|record| record.article_id == first_id)
+        .expect("first Completed History record");
+    assert_eq!(first_history.output_folder, first_completed.output_folder);
+    assert_eq!(first_history.output_archive, first_completed.output_archive);
+    engine.shutdown().await;
+    drop(engine);
+    drop(child);
+    drop(case);
 }
