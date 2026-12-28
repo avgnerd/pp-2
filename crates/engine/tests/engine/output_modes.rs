@@ -1881,6 +1881,253 @@ async fn a_folder_job_claiming_the_base_name_keeps_a_failed_cbz_jobs_archive_rec
     harness.engine.shutdown().await;
 }
 
+/// `folderAndCbz` 작업이 `.cbz`를 놓은 채 폴더 이동과 되돌리기가 모두 막혀
+/// 실패한 뒤 같은 이름을 `folder` 작업이 맡아도 그 실패한 기록은 남는다.
+/// 폴더 작업은 폴더만 확인하므로 남아 있는 `.cbz`를 확인하지 못하기 때문이다.
+/// 재시도는 남은 자기 `.cbz`를 staging으로 되돌려 두 결과물을 다음 이름에
+/// 완성하고, 폴더 작업의 결과물과 그 이름은 그대로 둔다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_job_claiming_the_base_name_keeps_a_failed_folder_and_cbz_jobs_archive_record() {
+    use crate::support::open_handle_blocking_rename;
+
+    let harness = EngineHarness::start().await;
+    let root = harness.download_root();
+    use_settings(&harness, "shared", OutputMode::FolderAndCbz, false).await;
+    let a_id = 9_970_101u64;
+    let b_id = 9_970_102u64;
+    let slides: [&[u8]; 2] = [VALID_WEBP, VALID_PNG];
+    let a_paths = publish_slides(&harness.site, a_id, &slides);
+    let gate = harness.site.hold_response(&a_paths[1]);
+    let a = submit_one_article(&harness.engine, &article_url(&harness.site, a_id)).await;
+    wait_for_job(&harness.engine, &a.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let database = harness.database_path();
+    let staging = staging_folder(&database, &a.id);
+    let slide_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    let shared_folder = root.join("shared");
+    let shared_archive = root.join("shared.cbz");
+    wait_for_condition("archive is placed before the blocked folder move", || {
+        shared_archive.is_file()
+    })
+    .await;
+    let archive_handle = open_handle_blocking_rename(&shared_archive);
+
+    let failed = wait_for_terminal(&harness.engine, &a.id).await;
+    assert_eq!(failed.status, JobStatus::Failed, "{:?}", failed.error);
+    drop(slide_handle);
+    drop(archive_handle);
+    assert!(
+        shared_archive.is_file(),
+        "the archive that could not be rolled back stays at the recorded path"
+    );
+    assert!(!shared_folder.exists());
+    assert_eq!(
+        stored_paths(&database, &a.id).1.as_deref(),
+        Some(shared_folder.as_path()),
+        "a failed rollback leaves this job's archive at the recorded final path"
+    );
+
+    use_settings(&harness, "shared", OutputMode::Folder, false).await;
+    publish_slides(&harness.site, b_id, &slides);
+    let b = submit_one_article(&harness.engine, &article_url(&harness.site, b_id)).await;
+    let b_done = wait_for_terminal(&harness.engine, &b.id).await;
+    assert_eq!(b_done.status, JobStatus::Completed, "{:?}", b_done.error);
+    assert_eq!(
+        b_done.output_folder.as_deref(),
+        Some(shared_folder.as_path())
+    );
+    assert_eq!(b_done.output_archive, None);
+    assert_slide_only_folder(&shared_folder, &slides);
+    assert!(
+        shared_archive.is_file(),
+        "the folder claim must not delete or clear the failed job's archive"
+    );
+
+    let requests_before_retry = harness.site.request_paths().len();
+    harness
+        .engine
+        .retry_job(&a.id)
+        .await
+        .expect("retry the failed job");
+    let a_done = wait_for_terminal(&harness.engine, &a.id).await;
+    assert_eq!(a_done.status, JobStatus::Completed, "{:?}", a_done.error);
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_retry,
+        "A must reuse its placed archive and verified Slides without network requests"
+    );
+    let next_folder = root.join(format!("shared ({a_id})"));
+    let next_archive = naming_archive_path(&next_folder);
+    assert_eq!(a_done.output_folder.as_deref(), Some(next_folder.as_path()));
+    assert_eq!(
+        a_done.output_archive.as_deref(),
+        Some(next_archive.as_path())
+    );
+    assert!(
+        !shared_archive.exists(),
+        "A's old archive must be moved from the shared name, not left behind"
+    );
+    assert_slide_only_folder(&shared_folder, &slides);
+    assert_slide_only_folder(&next_folder, &slides);
+    assert_slide_only_archive(&next_archive, &slides);
+    let history = harness
+        .engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 2);
+    let record_for = |article_id: u64| {
+        history
+            .iter()
+            .find(|record| record.article_id == article_id)
+            .expect("Completed History record")
+    };
+    assert_eq!(record_for(b_id).output_folder, b_done.output_folder);
+    assert_eq!(record_for(b_id).output_archive, None);
+    assert_eq!(record_for(a_id).output_folder, a_done.output_folder);
+    assert_eq!(record_for(a_id).output_archive, a_done.output_archive);
+    wait_for_condition("failed folder-and-cbz retry staging cleanup", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(
+        list_dir_sorted(&root),
+        vec![
+            "shared".to_string(),
+            format!("shared ({a_id})"),
+            format!("shared ({a_id}).cbz"),
+        ]
+    );
+    harness.engine.shutdown().await;
+}
+
+/// 저장 폴더를 `root`에서 `root\.`으로 바꿔 같은 이름을 맡아도 두 표기는 한
+/// 이름으로 비교해야 한다. 그렇지 않으면 실패한 작업의 기록이 남아 재시도가
+/// 다른 작업이 그 이름에 놓은 `.cbz`를 자기 것으로 가져간다. 재시도는 자기
+/// 결과물을 다음 이름에 완성하고 다른 작업의 결과물은 그대로 둔다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_retry_does_not_take_an_archive_claimed_through_a_dotted_download_root() {
+    use crate::support::open_handle_blocking_rename;
+
+    let harness = EngineHarness::start().await;
+    let root = harness.download_root();
+    use_settings(&harness, "shared", OutputMode::FolderAndCbz, false).await;
+    let a_id = 9_970_111u64;
+    let b_id = 9_970_112u64;
+    let slides: [&[u8]; 2] = [VALID_WEBP, VALID_PNG];
+    let a_paths = publish_slides(&harness.site, a_id, &slides);
+    let gate = harness.site.hold_response(&a_paths[1]);
+    let a = submit_one_article(&harness.engine, &article_url(&harness.site, a_id)).await;
+    wait_for_job(&harness.engine, &a.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let database = harness.database_path();
+    let staging = staging_folder(&database, &a.id);
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+
+    let failed = wait_for_terminal(&harness.engine, &a.id).await;
+    assert_eq!(failed.status, JobStatus::Failed, "{:?}", failed.error);
+    drop(handle);
+    let shared_folder = root.join("shared");
+    let shared_archive = root.join("shared.cbz");
+    assert!(!shared_folder.exists());
+    assert!(!shared_archive.exists());
+    assert!(
+        staging.join("archive.cbz.part").is_file(),
+        "the archive must be back in staging after the rollback"
+    );
+
+    let dotted_root = root.join(".");
+    harness
+        .engine
+        .update_settings(settings_for(
+            &dotted_root,
+            "shared",
+            OutputMode::FolderAndCbz,
+            false,
+        ))
+        .await
+        .expect("save Settings with a dotted download root");
+    publish_slides(&harness.site, b_id, &slides);
+    let b = submit_one_article(&harness.engine, &article_url(&harness.site, b_id)).await;
+    let b_done = wait_for_terminal(&harness.engine, &b.id).await;
+    assert_eq!(b_done.status, JobStatus::Completed, "{:?}", b_done.error);
+    assert_eq!(
+        b_done.output_folder.as_deref(),
+        Some(shared_folder.as_path())
+    );
+    assert_eq!(
+        b_done.output_archive.as_deref(),
+        Some(shared_archive.as_path())
+    );
+    assert_slide_only_folder(&shared_folder, &slides);
+    assert_slide_only_archive(&shared_archive, &slides);
+
+    let requests_before_retry = harness.site.request_paths().len();
+    harness
+        .engine
+        .retry_job(&a.id)
+        .await
+        .expect("retry the failed job");
+    let a_done = wait_for_terminal(&harness.engine, &a.id).await;
+    assert_eq!(a_done.status, JobStatus::Completed, "{:?}", a_done.error);
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_retry,
+        "A must reuse its verified Slides without network requests"
+    );
+    let next_folder = root.join(format!("shared ({a_id})"));
+    let next_archive = naming_archive_path(&next_folder);
+    assert_eq!(a_done.output_folder.as_deref(), Some(next_folder.as_path()));
+    assert_eq!(
+        a_done.output_archive.as_deref(),
+        Some(next_archive.as_path())
+    );
+    assert!(
+        shared_archive.is_file(),
+        "B's archive must remain at its own path"
+    );
+    assert_slide_only_folder(&shared_folder, &slides);
+    assert_slide_only_archive(&shared_archive, &slides);
+    assert_slide_only_folder(&next_folder, &slides);
+    assert_slide_only_archive(&next_archive, &slides);
+    let history = harness
+        .engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 2);
+    let record_for = |article_id: u64| {
+        history
+            .iter()
+            .find(|record| record.article_id == article_id)
+            .expect("Completed History record")
+    };
+    assert_eq!(record_for(b_id).output_folder, b_done.output_folder);
+    assert_eq!(record_for(b_id).output_archive, b_done.output_archive);
+    assert_eq!(record_for(a_id).output_folder, a_done.output_folder);
+    assert_eq!(record_for(a_id).output_archive, a_done.output_archive);
+    wait_for_condition("dotted-root retry staging cleanup", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(
+        list_dir_sorted(&root),
+        vec![
+            "shared".to_string(),
+            format!("shared ({a_id})"),
+            format!("shared ({a_id}).cbz"),
+            "shared.cbz".to_string(),
+        ]
+    );
+    harness.engine.shutdown().await;
+}
+
 /// 폴더 공개가 겹쳐 `.cbz`를 되돌리려 했는데 되돌리기마저 실패하면 최종 경로
 /// 기록을 남긴다. 잠금을 푼 뒤 재시도하면 다시 받거나 만들지 않고 놓인 `.cbz`를
 /// 회수해 두 결과물을 다음 이름에 완성한다.

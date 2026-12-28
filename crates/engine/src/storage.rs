@@ -1449,11 +1449,15 @@ pub(crate) fn reset_for_new_staging(
 }
 
 /// 다른 활성 작업의 예약과 겹치지 않을 때만 최종 경로를 DB에 기록한다.
-/// 확인과 기록은 하나의 즉시 트랜잭션에서 하며 대소문자를 무시한다. 자기 자신이
-/// 이미 기록한 경로는 다시 기록할 수 있고, 겹치면 아무것도 쓰지 않고 `false`를
-/// 돌려준다. 같은 이름을 기록해 둔 실패한 다른 작업의 기록은 Output Mode가 같은
-/// 종류의 결과물을 하나라도 만들 때 이 트랜잭션에서 비운다. `output_folder`는
-/// 공개가 끝나 완료를 기록할 때만 값을 가진다.
+/// 확인과 기록은 하나의 즉시 트랜잭션에서 하며 [`crate::naming::path_key`]로
+/// 비교한다. 자기 자신이 이미 기록한 경로는 다시 기록할 수 있고, 겹치면
+/// 아무것도 쓰지 않고 `false`를 돌려준다. 같은 이름을 기록해 둔 실패한 다른
+/// 작업의 기록은 실패한 작업이 `.cbz`를 만드는 모드면 이 작업도 `.cbz`를 만들
+/// 때만, 실패한 작업이 `folder`면 이 작업이 폴더를 만들 때만 이 트랜잭션에서
+/// 비운다. 이 작업은 자기 Output Mode가 만드는 결과물만 디스크에서 확인하므로
+/// 확인하지 않은 결과물이 남아 있을 수 있는 기록은 남긴다. 다만 `folderAndCbz`
+/// 작업은 `.cbz`를 폴더보다 먼저 놓으므로 `.cbz`가 없는 이름에는 폴더도 남아
+/// 있지 않다. `output_folder`는 공개가 끝나 완료를 기록할 때만 값을 가진다.
 pub(crate) fn claim_final_folder(
     conn: &mut Connection,
     db_path: &Path,
@@ -1494,9 +1498,14 @@ pub(crate) fn claim_final_folder(
 /// 같은 이름을 기록해 둔 실패한 다른 작업의 최종 경로 기록을 비운다.
 ///
 /// 이 작업은 그 이름에 자기 Output Mode의 결과물이 없음을 디스크에서 이미
-/// 확인했다. 그래서 두 작업의 Output Mode가 같은 종류의 결과물을 하나라도
-/// 만들면, 실패한 작업이 겹치는 결과물을 거기에 놓아 둔 경우는 없다. 다른
-/// 종류의 결과물만 만드는 작업의 기록은 남긴다.
+/// 확인했다. 실패한 작업이 `.cbz`를 만드는 모드(`cbz`, `folderAndCbz`)면 이
+/// 작업도 `.cbz`를 만들 때만 기록을 비우고, 실패한 작업이 `folder`면 이 작업이
+/// 폴더를 만들 때만 비운다. `folder` 작업은 폴더만 확인하므로 실패한
+/// `folderAndCbz` 작업이 남긴 `.cbz`를 확인하지 못하고, `cbz` 작업은 `.cbz`만
+/// 확인하므로 실패한 `folder` 작업이 남긴 폴더를 확인하지 못한다. 확인하지 않은
+/// 결과물이 남아 있을 수 있는 기록을 비우면 재시도가 다른 작업의 결과물을 자기
+/// 것으로 가져갈 수 있다. 실패한 `folderAndCbz` 작업은 `.cbz`를 폴더보다 먼저
+/// 놓으므로 `.cbz`가 없는 이름에는 폴더도 남아 있지 않다.
 fn clear_failed_final_folder_claims(
     conn: &Connection,
     db_path: &Path,
@@ -1509,7 +1518,7 @@ fn clear_failed_final_folder_claims(
         .prepare(
             "SELECT id, final_folder FROM jobs
              WHERE id <> ?1 AND status = 'failed' AND final_folder IS NOT NULL
-               AND ((?2 AND output_mode IN ('folder', 'folderAndCbz'))
+               AND ((?2 AND output_mode = 'folder')
                  OR (?3 AND output_mode IN ('cbz', 'folderAndCbz')))",
         )
         .map_err(|error| path_error(db_path, "read failed final folders from", error))?;
@@ -1539,7 +1548,7 @@ fn clear_failed_final_folder_claims(
 
 /// 끝나지 않은 다른 작업이 최종 경로로 기록해 둔 폴더 목록.
 ///
-/// 대소문자를 무시한 비교는 호출자가 [`crate::naming::path_key`]로 한다.
+/// 경로 비교는 호출자가 [`crate::naming::path_key`]로 한다.
 pub(crate) fn reserved_final_folders(
     conn: &Connection,
     db_path: &Path,
