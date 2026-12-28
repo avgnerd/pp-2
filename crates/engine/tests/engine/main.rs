@@ -12,6 +12,7 @@ mod download_job;
 mod durable_queue;
 mod flight;
 mod history;
+mod holds;
 mod job_controls;
 mod journal_mode;
 mod naming;
