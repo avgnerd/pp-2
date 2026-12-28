@@ -25,21 +25,21 @@ mod text;
 mod transport;
 mod viewer;
 
-pub use clearance::{ClearanceOutcome, ClearanceProvider};
+pub use clearance::ClearanceProvider;
 pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
 pub use intake::{Listing, ListingKind};
 pub use model::{
     AddedJob, ArticleMetadata, CompletedHistoryRecord, DownloadJob, DuplicateArticle,
-    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, Settings, SubmissionResult,
-    TagRef,
+    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, QueueHold, Settings,
+    SubmissionResult, TagRef,
 };
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,
 };
 pub use transport::{
-    is_loopback_host, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest, SiteResponse,
-    SiteTransport, VerifiedSession,
+    is_loopback_host, FetchOutcome, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest,
+    SiteResponse, SiteTransport, VerifiedSession,
 };
 pub use url::Url;

@@ -6,8 +6,7 @@ import {
   useRef,
 } from 'react'
 import { rowButton, rowDangerButton } from './buttons'
-import { CloseIcon } from './CloseIcon'
-import { FailureCallout } from './ErrorDetails'
+import { DismissButton, FailureCallout } from './ErrorDetails'
 import { useFocusLoss } from './focus'
 import { isComposing, isJumpToInput } from './keyboard'
 import { commandText, text } from './text'
@@ -171,22 +170,14 @@ export function CancelConfirm({
 /** 명령이 거부된 이유. */
 export function RefusedAction({ title, control }: { title: string; control: JobControl }) {
   const { failure, alertId } = control.refusal!
-  const dismissButton = useRef<HTMLButtonElement>(null)
-  useFocusLoss(dismissButton, () => control.loseFocus('main'))
-
   return (
     <div className="mt-2">
       <FailureCallout failure={failure} alertId={alertId}>
-        <button
-          ref={dismissButton}
-          type="button"
-          aria-label={text['action.ariaLabel'](text['action.errorDismissAria'], title)}
-          title={text['action.errorDismissAria']}
-          onClick={control.dismissRefusal}
-          className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-current/10"
-        >
-          <CloseIcon />
-        </button>
+        <DismissButton
+          label={text['action.ariaLabel'](text['action.errorDismissAria'], title)}
+          onDismiss={control.dismissRefusal}
+          onFocusLost={() => control.loseFocus('main')}
+        />
       </FailureCallout>
     </div>
   )

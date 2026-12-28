@@ -11,8 +11,8 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineSnapshot,
-    ErrorCode, JobProgress, JobStatus, SubmissionResult,
+    DownloaderEngine, DuplicateArticle, DuplicateReason, EngineSnapshot, ErrorCode, JobProgress,
+    JobStatus, SubmissionResult,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -176,7 +176,7 @@ fn drop_trigger(harness: &DurableHarness, name: &str) {
 
 #[tokio::test]
 async fn a_failed_batch_insert_rolls_back_every_job_and_publishes_nothing() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_700_001u64;
     let second = 9_700_002u64;
@@ -274,7 +274,7 @@ async fn a_failed_batch_insert_rolls_back_every_job_and_publishes_nothing() {
 
 #[tokio::test]
 async fn restart_claims_only_two_jobs_and_waits_for_slots_in_order() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_ids = [9_700_010u64, 9_700_011, 9_700_012, 9_700_013];
     for article_id in article_ids {
@@ -432,7 +432,7 @@ async fn restart_claims_only_two_jobs_and_waits_for_slots_in_order() {
 
 #[tokio::test]
 async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let completed_id = 9_700_020u64;
     let failed_id = 9_700_021u64;
@@ -608,7 +608,7 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
 
 #[tokio::test]
 async fn a_history_write_failure_frees_the_slot_and_starts_the_next_job() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_700_030u64;
     let gated = 9_700_031u64;
@@ -721,7 +721,7 @@ async fn a_history_write_failure_frees_the_slot_and_starts_the_next_job() {
 
 #[tokio::test]
 async fn a_final_state_write_failure_frees_the_slot_and_leaves_the_job_recoverable() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_700_040u64;
     let gated = 9_700_041u64;
@@ -808,7 +808,7 @@ async fn a_final_state_write_failure_frees_the_slot_and_leaves_the_job_recoverab
 
 #[tokio::test]
 async fn a_failed_job_whose_failure_cannot_be_persisted_still_frees_its_slot() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let failing = 9_700_050u64;
     let gated = 9_700_051u64;
@@ -881,7 +881,7 @@ async fn a_failed_job_whose_failure_cannot_be_persisted_still_frees_its_slot() {
 
 #[tokio::test]
 async fn a_claim_write_failure_keeps_the_completion_and_frees_the_slot() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_700_055u64;
     let gated = 9_700_056u64;
@@ -968,7 +968,7 @@ async fn a_claim_write_failure_keeps_the_completion_and_frees_the_slot() {
 
 #[tokio::test]
 async fn shutdown_does_not_start_waiting_jobs_and_recovers_every_unfinished_job() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_ids = [9_700_060u64, 9_700_061, 9_700_062, 9_700_063];
     for article_id in article_ids {
@@ -1101,7 +1101,7 @@ async fn shutdown_does_not_start_waiting_jobs_and_recovers_every_unfinished_job(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_700_090u64;
     let gated = 9_700_091u64;
@@ -1247,7 +1247,7 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
 
 #[tokio::test]
 async fn recovery_does_not_run_two_unfinished_rows_for_one_article_together() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_700_095u64;
     let gated = 9_700_096u64;
@@ -1387,7 +1387,7 @@ async fn recovery_does_not_run_two_unfinished_rows_for_one_article_together() {
 
 #[tokio::test]
 async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_700_100u64;
     publish_article(&harness, article_id, 1);
@@ -1496,7 +1496,7 @@ async fn a_restart_does_not_rerun_an_older_attempt_over_newer_completed_history(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_submission_and_job_ending_preserve_slot_and_queue_order() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_ids = [9_700_070u64, 9_700_071, 9_700_072, 9_700_073];
     for article_id in article_ids {
@@ -1600,7 +1600,7 @@ async fn concurrent_submission_and_job_ending_preserve_slot_and_queue_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_duplicate_checks_and_job_endings_stay_consistent() {
     for round in 0..6u64 {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         harness.open().await;
         let article_ids = [9_700_080u64, 9_700_081, 9_700_082];
         for article_id in article_ids {

@@ -84,12 +84,29 @@ pub struct DownloadJob {
     pub error: Option<EngineError>,
 }
 
-/// A complete, ordered view of the engine's **Download Jobs**.
+/// 앱 전체에 한 번에 하나만 있는 대기열 보류.
+///
+/// [`EngineSnapshot::hold`]가 이 값을 싣는다. 대기열 보류는 `null`,
+/// `clearanceRequired`, `networkBlocked` 중 하나이며 바뀔 때마다 스냅샷
+/// `revision`이 커진다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum QueueHold {
+    /// 사이트 출처가 `cf-mitigated: challenge`로 응답해 보류했다. `rejected`는
+    /// 새 세션이 받아들여지지 않았다는 뜻이다.
+    ClearanceRequired { rejected: bool },
+    /// 한 호스트의 연결 수립 예산을 다 써 보류했다.
+    NetworkBlocked,
+}
+
+/// A complete, ordered view of the engine's **Download Jobs** and queue hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub revision: u64,
     pub jobs: Vec<DownloadJob>,
+    /// 대기열 보류. 없으면 `null`이다.
+    pub hold: Option<QueueHold>,
 }
 
 /// Persistent user Settings.

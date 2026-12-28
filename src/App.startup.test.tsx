@@ -97,9 +97,9 @@ describe('snapshots', () => {
     await start(backend)
 
     // Same revision, other content: only a second application could show it.
-    const { revision, jobs } = backend.snapshot()
+    const { jobs, ...rest } = backend.snapshot()
     await settle(() =>
-      backend.deliver({ revision, jobs: jobs.map((job) => ({ ...job, status: 'queued' })) }),
+      backend.deliver({ ...rest, jobs: jobs.map((job) => ({ ...job, status: 'queued' })) }),
     )
 
     expect(rows()[0]).toHaveTextContent('확인 중')

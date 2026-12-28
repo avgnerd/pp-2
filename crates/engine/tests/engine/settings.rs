@@ -9,7 +9,7 @@ use crate::support::{
     list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article,
     wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Settings};
+use hentaipaw_engine::{ErrorCode, JobStatus, Settings};
 
 fn temp_root(harness: &DurableHarness) -> PathBuf {
     harness
@@ -233,7 +233,7 @@ async fn wait_for_downloading_progress(
 
 #[tokio::test]
 async fn settings_default_to_the_configured_download_root() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
 
     let settings = harness.engine().settings();
@@ -265,7 +265,7 @@ async fn settings_default_to_the_configured_download_root() {
 
 #[tokio::test]
 async fn a_saved_download_root_survives_restart_and_wins_over_the_default() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let chosen = temp_root(&harness).join("chosen-downloads");
     assert!(!chosen.exists());
@@ -316,7 +316,7 @@ async fn a_saved_download_root_survives_restart_and_wins_over_the_default() {
 
 #[tokio::test]
 async fn saving_an_existing_folder_probes_without_disturbing_its_files() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let root = temp_root(&harness).join("existing-downloads");
     std::fs::create_dir_all(&root).expect("create existing folder");
@@ -338,7 +338,7 @@ async fn saving_an_existing_folder_probes_without_disturbing_its_files() {
 
 #[tokio::test]
 async fn rejects_unusable_download_roots_and_keeps_the_previous_setting() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let previous = temp_root(&harness).join("previous-valid-root");
     harness
@@ -416,7 +416,7 @@ async fn rejects_unusable_download_roots_and_keeps_the_previous_setting() {
 #[cfg(windows)]
 #[tokio::test]
 async fn rejects_an_existing_folder_that_cannot_be_written() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let previous = temp_root(&harness).join("writable-before");
     harness
@@ -462,7 +462,7 @@ async fn rejects_an_existing_folder_that_cannot_be_written() {
 #[cfg(windows)]
 #[tokio::test]
 async fn rejects_an_existing_folder_that_cannot_create_subdirectories() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let previous = temp_root(&harness).join("writable-before-subdirectory-probe");
     harness
@@ -509,7 +509,7 @@ async fn rejects_an_existing_folder_that_cannot_create_subdirectories() {
 #[cfg(windows)]
 #[tokio::test]
 async fn a_probe_that_cannot_create_its_file_removes_the_subdirectory() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let previous = temp_root(&harness).join("writable-before-file-probe");
     harness
@@ -550,7 +550,7 @@ async fn a_probe_that_cannot_create_its_file_removes_the_subdirectory() {
 
 #[tokio::test]
 async fn an_unavailable_saved_download_root_does_not_stop_startup() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let parent = temp_root(&harness).join("saved-parent");
     let saved_root = parent.join("downloads");
@@ -618,7 +618,7 @@ async fn an_unavailable_saved_download_root_does_not_stop_startup() {
 
 #[tokio::test]
 async fn settings_are_not_published_when_the_database_write_fails() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     assert_eq!(
         harness.engine().settings().download_root,
@@ -711,7 +711,7 @@ async fn settings_are_not_published_when_the_database_write_fails() {
 
 #[tokio::test]
 async fn a_busy_database_times_out_after_five_seconds_without_blocking_the_runtime() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let previous = harness.engine().settings().download_root.clone();
     let new_root = temp_root(&harness).join("busy-new-root");
@@ -773,7 +773,7 @@ async fn a_busy_database_times_out_after_five_seconds_without_blocking_the_runti
 
 #[tokio::test]
 async fn changing_the_download_root_only_affects_new_jobs() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let old_root = harness.default_download_root.clone();
     let new_root = temp_root(&harness).join("changed-root");
@@ -832,7 +832,7 @@ async fn changing_the_download_root_only_affects_new_jobs() {
 
 #[tokio::test]
 async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let old_root = harness.default_download_root.clone();
     let new_root = temp_root(&harness).join("changed-before-restart");

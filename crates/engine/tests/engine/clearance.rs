@@ -1,18 +1,17 @@
 //! 챌린지 URL에 따른 ClearanceProvider 호출 게이트와, 확인을 통과한
-//! **Clearance Session**을 넣은 뒤 같은 URL을 다시 추가했을 때의 다운로드 완료를
-//! 실제 loopback HTTP 서버로 검증한다.
+//! **Clearance Session**을 넣으면 보류가 풀리고 기다리던 다운로드가 사용자 조작
+//! 없이 이어지는 것을 실제 loopback HTTP 서버로 검증한다.
 
 use crate::support::{
-    list_dir_sorted, staging_folder, submit_one_article, wait_for_terminal, EngineHarness,
-    TestArticle, TestResponse, TestSite, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    install_verified_session, list_dir_sorted, staging_folder, submit_one_article, wait_for_hold,
+    wait_for_terminal, EngineHarness, TestArticle, TestResponse, TestSite, VALID_JPEG, VALID_PNG,
+    VALID_WEBP,
 };
-use hentaipaw_engine::{
-    ClearanceOutcome, ClearanceSession, ErrorCode, JobStatus, TransportError, Url,
-};
+use hentaipaw_engine::{ClearanceSession, ErrorCode, JobStatus, QueueHold, TransportError, Url};
 
 #[tokio::test]
 async fn cross_origin_slide_challenge_fails_without_asking_for_clearance() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let slides = TestSite::start().await;
     let article_id = 9_810_001;
@@ -76,7 +75,7 @@ async fn cross_origin_slide_challenge_fails_without_asking_for_clearance() {
 
 #[tokio::test]
 async fn challenge_on_a_cross_origin_redirect_hop_fails_without_asking_for_clearance() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     let other = TestSite::start().await;
     let article_id = 9_810_002;
     let article_path = format!("/articles/{article_id}");
@@ -117,12 +116,16 @@ async fn challenge_on_a_cross_origin_redirect_hop_fails_without_asking_for_clear
 
 #[tokio::test]
 async fn cross_origin_challenge_on_the_retry_after_renewal_fails_without_asking_again() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     let other = TestSite::start().await;
     let article_id = 9_810_003;
     let article_path = format!("/articles/{article_id}");
     let target_path = format!("/challenged-after-renewal-{article_id}");
+    let verify_path = format!("/verify-ok-{article_id}");
     let article_url = harness.site.url(&article_path);
+    harness
+        .site
+        .serve(&verify_path, TestResponse::bytes(b"verified".to_vec()));
 
     // 첫 요청은 같은 출처에서 챌린지를 받고, 갱신 뒤의 재시도는 다른 출처로
     // 리다이렉트되어 그곳에서 챌린지를 받는다.
@@ -134,6 +137,28 @@ async fn cross_origin_challenge_on_the_retry_after_renewal_fails_without_asking_
     other.serve(&target_path, TestResponse::challenge());
 
     let submitted = submit_one_article(&harness.engine, &article_url).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    assert_eq!(
+        harness.clearance.calls(),
+        1,
+        "the provider is asked once for the same-origin challenge"
+    );
+    assert_eq!(
+        harness.clearance.received_urls(),
+        vec![Url::parse(&article_url).expect("valid article URL")],
+        "the provider receives the original same-origin challenged URL"
+    );
+
+    // 확인을 통과한 세션을 설치하면 같은 출처의 챌린지는 풀리고 요청을 다시 보낸다.
+    install_verified_session(
+        &harness.transport,
+        &harness.site.url(&verify_path),
+        "renewed",
+    )
+    .await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -143,17 +168,13 @@ async fn cross_origin_challenge_on_the_retry_after_renewal_fails_without_asking_
     assert_eq!(
         harness.clearance.calls(),
         1,
-        "the provider is asked once for the same-origin challenge and never again for the cross-origin retry"
+        "the provider is never asked again for the cross-origin retry"
     );
-    assert_eq!(
-        harness.clearance.received_urls(),
-        vec![Url::parse(&article_url).expect("valid article URL")],
-        "the provider receives the original same-origin challenged URL"
-    );
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
     assert_eq!(
         harness.site.request_paths(),
-        vec![article_path.clone(), article_path],
-        "the same-origin Article is fetched once and retried once"
+        vec![article_path.clone(), verify_path, article_path],
+        "the same-origin Article is fetched once and retried once after verification"
     );
     assert_eq!(other.request_paths(), vec![target_path]);
     assert!(job.metadata.is_none());
@@ -163,17 +184,21 @@ async fn cross_origin_challenge_on_the_retry_after_renewal_fails_without_asking_
 
 #[tokio::test]
 async fn same_origin_challenge_on_a_redirect_hop_passes_the_hop_url_to_the_provider() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_810_004;
     let article_path = format!("/articles/{article_id}");
     let landing_path = format!("/landing/{article_id}");
     let viewer_path = format!("/viewer?articleId={article_id}&page=1");
     let slide_path = format!("/cdn/{article_id}/1.webp");
+    let verify_path = format!("/verify-ok-{article_id}");
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness
         .site
         .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness
+        .site
+        .serve(&verify_path, TestResponse::bytes(b"verified".to_vec()));
     harness.site.serve_html(&viewer_path, article.viewer_html());
     harness.site.serve(
         &article_path,
@@ -185,9 +210,10 @@ async fn same_origin_challenge_on_a_redirect_hop_passes_the_hop_url_to_the_provi
     harness.site.challenge_path_next(&landing_path, 1);
 
     let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
-    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
-
-    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
     let landing_url = Url::parse(&harness.site.url(&landing_path)).expect("valid landing URL");
     assert_eq!(
         harness.clearance.received_urls(),
@@ -195,24 +221,35 @@ async fn same_origin_challenge_on_a_redirect_hop_passes_the_hop_url_to_the_provi
         "the provider must receive the redirect hop that carried the challenge, not the original Article URL"
     );
     assert_eq!(harness.clearance.calls(), 1);
+
+    install_verified_session(
+        &harness.transport,
+        &harness.site.url(&verify_path),
+        "renewed",
+    )
+    .await;
+    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+
+    assert_eq!(job.status, JobStatus::Completed, "error: {:?}", job.error);
     assert_eq!(
         harness.site.request_paths(),
         vec![
             article_path.clone(),
             landing_path.clone(),
+            verify_path,
             article_path,
             landing_path,
             viewer_path,
             slide_path,
         ],
-        "the same-origin redirect is followed, challenged once, and retried from the original Article URL"
+        "the same-origin redirect is followed, challenged once, and retried from the original Article URL after verification"
     );
     harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inserted() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let article_id = 9_820_101;
     let article_path = format!("/articles/{article_id}");
@@ -239,31 +276,40 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
         .challenge_unless_cookie(cookie_name, cookie_value);
     let article_url = Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
 
-    // 1. 세션이 없으면 Article부터 챌린지를 받고, 인증을 제공할 수 없어 실패한다.
+    // 1. 세션이 없으면 Article이 챌린지를 받는다. 작업은 실패하지 않고 Clearance
+    // 보류에서 기다린다.
     let submitted = submit_one_article(&harness.engine, article_url.as_str()).await;
-    let failed = wait_for_terminal(&harness.engine, &submitted.id).await;
-    assert_eq!(failed.status, JobStatus::Failed);
-    let error = failed.error.expect("explicit job failure");
-    assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
+    let held = wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    let waiting = held
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert_eq!(waiting.status, JobStatus::Resolving);
+    assert!(waiting.error.is_none());
     assert_eq!(harness.clearance.calls(), 1);
     assert_eq!(
         harness.clearance.received_urls(),
         vec![article_url.clone()],
         "the provider must receive the challenged Article URL"
     );
-    let after_failure = harness.site.requests();
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
+    let after_challenge = harness.site.requests();
     assert_eq!(
-        after_failure.len(),
+        after_challenge.len(),
         1,
         "only the challenged Article may be requested without a session"
     );
-    assert_eq!(after_failure[0].path, article_path);
+    assert_eq!(after_challenge[0].path, article_path);
     assert!(
-        after_failure[0].cookie.is_none(),
+        after_challenge[0].cookie.is_none(),
         "no Cookie header may be sent before a Clearance Session exists: {:?}",
-        after_failure[0]
+        after_challenge[0]
     );
-    let app_user_agent = after_failure[0]
+    let app_user_agent = after_challenge[0]
         .user_agent
         .as_deref()
         .expect("every request sends a User-Agent");
@@ -272,7 +318,7 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
         "without a session the app User-Agent is used, not the WebView2 one: {app_user_agent:?}"
     );
 
-    // 2. 챌린지를 받은 URL로 확인한 세션을 다운로드용 연결에 넣는다.
+    // 2. 챌린지를 받은 URL로 확인한 세션을 다운로드용 연결에 넣으면 보류가 풀린다.
     let session = ClearanceSession::new([(cookie_name, cookie_value)], webview_user_agent);
     let verified = harness
         .transport
@@ -284,7 +330,7 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
         .install_session(verified)
         .expect("verified session installs on the site transport");
     let after_verification = harness.site.requests();
-    let verification_requests = &after_verification[after_failure.len()..];
+    let verification_requests = &after_verification[after_challenge.len()..];
     assert!(
         !verification_requests.is_empty(),
         "verification must actually request the challenged URL"
@@ -318,15 +364,11 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
             "the verification request must advertise gzip: {request:?}"
         );
     }
-    let before_readd = after_verification.len();
+    let before_continue = after_verification.len();
 
-    // 3. 같은 URL을 다시 추가하면 이번에는 모든 Slide가 저장되며 끝난다.
-    let resubmitted = submit_one_article(&harness.engine, article_url.as_str()).await;
-    assert_ne!(
-        resubmitted.id, submitted.id,
-        "re-adding a failed Article URL creates a new Download Job"
-    );
-    let completed = wait_for_terminal(&harness.engine, &resubmitted.id).await;
+    // 3. 보류가 풀리면 같은 작업이 챌린지 받은 Article 요청부터 이어서 모든
+    // Slide를 저장하며 끝난다. 사용자가 URL을 다시 추가할 필요가 없다.
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(
         completed.status,
         JobStatus::Completed,
@@ -337,7 +379,7 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
     assert_eq!(completed.progress.total, Some(3));
 
     let after_download = harness.site.requests();
-    let download_requests = &after_download[before_readd..];
+    let download_requests = &after_download[before_continue..];
     assert_eq!(
         download_requests
             .iter()
@@ -350,7 +392,7 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
             format!("/cdn/{article_id}/2.jpg"),
             format!("/cdn/{article_id}/3.png"),
         ],
-        "the re-added Download Job must fetch the Article, viewer and every Slide"
+        "the resumed Download Job must fetch the Article, viewer and every Slide"
     );
     let document_paths = [article_path.clone(), viewer_path.clone()];
     for request in download_requests {
@@ -425,7 +467,7 @@ async fn a_challenged_url_finishes_downloading_after_a_verified_session_is_inser
 
 #[tokio::test]
 async fn a_failed_verification_keeps_the_previous_session() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_820_201;
     let article_path = format!("/articles/{article_id}");
     let viewer_path = format!("/viewer?articleId={article_id}&page=1");
@@ -517,7 +559,7 @@ async fn a_failed_verification_keeps_the_previous_session() {
 
 #[tokio::test]
 async fn a_failed_verification_without_a_previous_session_does_not_insert_the_candidate() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_820_301;
     let article_path = format!("/articles/{article_id}");
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -546,10 +588,21 @@ async fn a_failed_verification_without_a_previous_session_does_not_insert_the_ca
     let before_submit = harness.site.requests().len();
 
     let submitted = submit_one_article(&harness.engine, article_url.as_str()).await;
-    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
-    assert_eq!(job.status, JobStatus::Failed);
-    let error = job.error.expect("explicit job failure");
-    assert_eq!(error.code, ErrorCode::ClearanceUnavailable);
+    let held = wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    let waiting = held
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert_eq!(
+        waiting.status,
+        JobStatus::Resolving,
+        "a challenge holds the job instead of failing it"
+    );
+    assert!(waiting.error.is_none());
     assert_eq!(harness.clearance.received_urls(), vec![article_url]);
 
     let after_download = harness.site.requests();

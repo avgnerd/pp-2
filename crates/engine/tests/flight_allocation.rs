@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus};
+use hentaipaw_engine::{ErrorCode, JobStatus};
 use serde_json::json;
 
 #[allow(dead_code)]
@@ -85,7 +85,7 @@ fn viewer_document(buffer: &str) -> String {
 #[tokio::test]
 async fn rejects_over_limit_shared_src_before_cloning_them() {
     let article_id = 1_000_039;
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let shared_path = format!("/cdn/1000039/{}.webp", "s".repeat(64 * 1024));
     let shared_url = harness.site.url(&shared_path);
     let slide_count = (16 * 1024 * 1024) / shared_url.len() + 1;

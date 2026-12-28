@@ -9,8 +9,7 @@ use crate::support::{
     TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, Settings,
-    SiteOrigin, Url,
+    DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, Settings, SiteOrigin, Url,
 };
 
 const CHILD_TEST_NAME: &str = "proxy::proxy_child_download";
@@ -66,7 +65,7 @@ async fn run_child_download(case: &str) {
         config,
         download_root.join("data"),
         Arc::new(transport),
-        TestClearanceProvider::new(ClearanceOutcome::Unavailable),
+        TestClearanceProvider::new(),
     )
     .await
     .expect("open child engine");

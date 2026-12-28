@@ -6,10 +6,16 @@
 //! 목적지 출처를 다시 비교한다.
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::hash::BuildHasher;
+use std::io;
 use std::io::ErrorKind;
-use std::sync::{Once, RwLock};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Once, RwLock, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,6 +25,9 @@ use reqwest::header::{
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tower_layer::Layer;
+use tower_service::Service;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
@@ -32,7 +41,8 @@ const DOCUMENT_ACCEPT: &str = "text/html";
 const SLIDE_ACCEPT: &str = "image/*,*/*;q=0.8";
 const ACCEPT_LANGUAGE_VALUE: &str = "ko,en;q=0.8";
 
-/// 성공한 응답을 기다리는 동안 한 번의 읽기 사이에 허용하는 시간.
+/// 응답 헤더를 기다리는 시간이자 본문의 한 번 읽기 사이에 허용하는 시간.
+/// 연결 차례·재시도 간격·연결 수립에 쓴 시간은 여기에 들지 않는다.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 세션 확인 전체에 허용하는 기본 마감 시간.
@@ -44,6 +54,8 @@ const DEFAULT_RESPONSE_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const MAX_RESPONSE_RETRIES: usize = 3;
 /// 이보다 긴 `Retry-After`는 기다리지 않고 바로 `rate_limited`로 끝낸다.
 const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(60);
+/// `Network blocked` 보류 중 기다리는 작업이 연결을 다시 확인하는 기본 간격.
+const DEFAULT_CONNECTION_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// 연결 수립 실패를 다시 시도하는 정책과 세션 확인 마감.
 ///
@@ -72,6 +84,10 @@ const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(60);
 /// `429`에 `Retry-After`가 있으면 그 값 이상 기다리되, 60초를 넘으면 기다리지
 /// 않고 바로 실패한다. 세션 확인 요청에는 이 응답 재시도를 적용하지 않는다.
 /// 테스트는 첫 지연 값을 줄여 자동 재시도를 빠르게 확인한다.
+///
+/// `connection_probe_interval`은 `Network blocked` 보류 중 기다리는 작업이
+/// 연결을 다시 확인하는 간격이다(기본 15초). 테스트는 이 값도 줄여 확인
+/// 요청이 실제로 15초를 기다리지 않게 한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// 새 연결 시도를 시작할 수 있는 시간. 마지막 시도는 이 시간을 넘겨 끝날 수 있다.
@@ -84,11 +100,14 @@ pub struct RetryPolicy {
     pub verification_timeout: Duration,
     /// 응답 실패 뒤 첫 자동 재시도까지 기다리는 시간. 0이면 쉬지 않는다.
     pub response_retry_initial_delay: Duration,
+    /// `Network blocked` 보류 중 연결을 다시 확인하는 간격. 기본값은 15초.
+    pub connection_probe_interval: Duration,
 }
 
 impl RetryPolicy {
-    /// 새 정책을 만든다. `verification_timeout`과 응답 재시도 첫 지연은
-    /// 기본값으로 채운다. 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
+    /// 새 정책을 만든다. `verification_timeout`, 응답 재시도 첫 지연,
+    /// 연결 확인 간격은 기본값으로 채운다. 값의 유효성은
+    /// [`ReqwestSiteTransport`]를 만들 때 검사한다.
     pub fn new(budget: Duration, interval: Duration, attempt_timeout: Duration) -> Self {
         Self {
             budget,
@@ -96,6 +115,7 @@ impl RetryPolicy {
             attempt_timeout,
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
             response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
+            connection_probe_interval: DEFAULT_CONNECTION_PROBE_INTERVAL,
         }
     }
 }
@@ -108,6 +128,7 @@ impl Default for RetryPolicy {
             attempt_timeout: Duration::from_secs(10),
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
             response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
+            connection_probe_interval: DEFAULT_CONNECTION_PROBE_INTERVAL,
         }
     }
 }
@@ -150,13 +171,54 @@ pub struct SiteResponse {
     pub final_url: Url,
 }
 
+/// 한 번의 `fetch` 결과와 그 요청에 실제로 쓴 세션의 세대.
+#[derive(Debug)]
+pub struct FetchOutcome {
+    /// 요청을 보낼 때 세션과 함께 읽은 세대. 세션이 없으면 0이다.
+    pub generation: u64,
+    pub result: Result<SiteResponse, TransportError>,
+}
+
 /// Port for fetching documents and **Slides**.
 ///
 /// The engine never assumes that a **Slide** shares the configured site origin:
 /// every **Slide** is fetched from the absolute URL found in the **Slide Sequence**.
 #[async_trait]
 pub trait SiteTransport: Send + Sync {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError>;
+    /// 요청 하나를 한 번 보낸다. 리다이렉트와 연결 수립 재시도는 안에서 처리하고,
+    /// 응답 실패 자동 재시도는 하지 않는다. 결과와 함께 그 요청에 실제로 쓴
+    /// 세션의 세대를 돌려준다.
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome;
+
+    /// 응답 실패 뒤 다음 시도까지 기다릴 시간. `retry_index`는 0부터 시작하는
+    /// 재시도 순번이고, 정책상 더 시도하지 않으면 `None`이다.
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration>;
+
+    /// 현재 **Clearance Session**의 세대 번호. 세션이 설치될 때마다 1씩 커지고
+    /// 설치 전에는 0이다. 이전 세대로 보낸 요청이 늦게 받은 챌린지를 지금 세션과
+    /// 구분하는 데 쓴다.
+    fn session_generation(&self) -> u64;
+
+    /// 세션 세대가 바뀔 때마다 새 값을 받는 구독을 만든다.
+    /// 지금 값은 반환된 수신자의 `borrow()`로 읽는다.
+    fn session_changes(&self) -> watch::Receiver<u64>;
+
+    /// `Network blocked` 보류 중 연결을 다시 확인하는 간격.
+    fn connection_probe_interval(&self) -> Duration;
+
+    /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.
+    ///
+    /// 연결 수립 예산을 쓰지 않고 한 번만 시도한다. 응답을 받았으면(상태나
+    /// 내용과 관계없이) `true`, 연결을 맺지 못했으면 `false`다.
+    async fn probe(&self, request: SiteRequest) -> bool;
+}
+
+/// 설치된 세션과 그 세대. 세션을 바꿀 때 세대도 함께 바꾸고, 요청은 둘을 함께
+/// 읽어 그 요청에 실제로 쓴 세션의 세대를 안다.
+#[derive(Default)]
+struct SessionState {
+    session: Option<ClearanceSession>,
+    generation: u64,
 }
 
 static INSTALL_RUSTLS_PROVIDER: Once = Once::new();
@@ -215,7 +277,12 @@ pub struct ReqwestSiteTransport {
     site_origin: SiteOrigin,
     loopback_only: bool,
     retry: RetryPolicy,
-    session: RwLock<Option<ClearanceSession>>,
+    read_timeout: Duration,
+    session: RwLock<SessionState>,
+    /// 세대가 바뀔 때마다 새 값을 보낸다.
+    session_changes: watch::Sender<u64>,
+    /// 호스트마다 하나씩 두는 연결 수립 조정자.
+    connections: ConnectionCoordinator,
 }
 
 impl ReqwestSiteTransport {
@@ -292,6 +359,11 @@ impl ReqwestSiteTransport {
                 "the verification timeout must be greater than zero".to_string(),
             ));
         }
+        if retry.connection_probe_interval.is_zero() {
+            return Err(TransportInitError(
+                "the connection probe interval must be greater than zero".to_string(),
+            ));
+        }
         let deadline_now = Instant::now();
         for (field, value) in [
             ("budget", retry.budget),
@@ -302,6 +374,7 @@ impl ReqwestSiteTransport {
                 "response_retry_initial_delay",
                 retry.response_retry_initial_delay,
             ),
+            ("connection_probe_interval", retry.connection_probe_interval),
         ] {
             if deadline_now.checked_add(value).is_none() {
                 return Err(TransportInitError(format!(
@@ -311,10 +384,13 @@ impl ReqwestSiteTransport {
         }
         let mut builder = reqwest::Client::builder()
             .user_agent(APP_USER_AGENT)
-            .connect_timeout(retry.attempt_timeout)
-            .read_timeout(read_timeout)
+            // 응답 제한은 헤더 마감과 본문 읽기에서 따로 건다. 클라이언트의
+            // `read_timeout`은 `send()`부터 재서 연결 차례·수립 시간까지 포함한다.
             // 리다이렉트는 직접 따라가며 홉마다 출처를 다시 검사한다.
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            // 연결 제한과 차례는 커넥터 층 안에서만 건다. 클라이언트의
+            // `connect_timeout`은 차례를 기다리는 시간까지 재므로 쓰지 않는다.
+            .connector_layer(ConnectionTurnLayer);
         if loopback_only {
             // Loopback fixtures are local; inherited environment/system proxies
             // must never divert them.
@@ -326,20 +402,26 @@ impl ReqwestSiteTransport {
         let client = builder
             .build()
             .map_err(|error| TransportInitError(error.without_url().to_string()))?;
+        let (session_changes, _) = watch::channel(0);
         Ok(Self {
             client,
             site_origin,
             loopback_only,
             retry,
-            session: RwLock::new(None),
+            read_timeout,
+            session: RwLock::new(SessionState::default()),
+            session_changes,
+            connections: ConnectionCoordinator::default(),
         })
     }
 
-    fn current_session(&self) -> Option<ClearanceSession> {
-        self.session
+    /// 설치된 세션과 세대를 한 잠금 안에서 함께 읽는다.
+    fn session_snapshot(&self) -> (Option<ClearanceSession>, u64) {
+        let state = self
+            .session
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.session.clone(), state.generation)
     }
 
     /// 후보 세션으로 `verify_url`에 실제 다운로드용 연결로 요청해 확인한다.
@@ -397,17 +479,24 @@ impl ReqwestSiteTransport {
     /// [`VerifiedSession`]은 [`Self::verify_session`]이 통과시킨 값만 만들 수
     /// 있으므로 확인되지 않은 세션은 설치할 수 없다. 확인한 출처가 이 전송의
     /// 사이트 출처와 다르면 설치하지 않고 `UnexpectedContent`를 돌려준다. 이전
-    /// 세션이 있으면 교체한다.
+    /// 세션이 있으면 교체하고 세대 번호를 1 올린다. 실패하면 세션과 세대는
+    /// 그대로다.
     pub fn install_session(&self, verified: VerifiedSession) -> Result<(), TransportError> {
         if verified.origin != self.site_origin {
             return Err(TransportError::UnexpectedContent(
                 "the clearance session was verified for another site origin".to_string(),
             ));
         }
-        *self
-            .session
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verified.session);
+        let generation = {
+            let mut state = self
+                .session
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.session = Some(verified.session);
+            state.generation += 1;
+            state.generation
+        };
+        self.session_changes.send_replace(generation);
         Ok(())
     }
 
@@ -466,6 +555,20 @@ impl ReqwestSiteTransport {
         Ok(builder)
     }
 
+    /// 요청 URL이 지원하는 스킴이고 `loopback_only` 제한을 지키는지 검사한다.
+    /// 첫 요청·리다이렉트 홉과 `probe`가 같은 곳에서 이 검사를 거친다.
+    fn check_url(&self, url: &Url, redirected: bool) -> Result<(), TransportError> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(TransportError::UnexpectedContent(
+                "unsupported URL scheme".to_string(),
+            ));
+        }
+        if self.loopback_only && !is_loopback_host(url) {
+            return Err(loopback_refusal(redirected));
+        }
+        Ok(())
+    }
+
     /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
     /// 리다이렉트를 따르지 않는다.
     ///
@@ -484,14 +587,7 @@ impl ReqwestSiteTransport {
         let mut url = request.url.clone();
         let mut redirects_followed = 0usize;
         loop {
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(TransportError::UnexpectedContent(
-                    "unsupported URL scheme".to_string(),
-                ));
-            }
-            if self.loopback_only && !is_loopback_host(&url) {
-                return Err(loopback_refusal(false));
-            }
+            self.check_url(&url, false)?;
             let response = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
             let headers = response.headers().clone();
@@ -534,9 +630,7 @@ impl ReqwestSiteTransport {
                             "too many redirects (more than {MAX_REDIRECTS})"
                         )));
                     }
-                    if self.loopback_only && !is_loopback_host(&next) {
-                        return Err(loopback_refusal(true));
-                    }
+                    self.check_url(&next, true)?;
                     redirects_followed += 1;
                     url = next;
                     continue;
@@ -565,13 +659,27 @@ impl ReqwestSiteTransport {
                 )));
             }
             let final_url = response.url().clone();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|error| {
+            let bytes = self.read_response_body(response).await?;
+            return Ok(SiteResponse { bytes, final_url });
+        }
+    }
+
+    /// 응답 본문을 읽는다. 각 읽기가 `read_timeout` 동안 멈추면
+    /// [`TransportError::ResponseTimeout`]으로 끝나고, 본문 전체 시간에는
+    /// 제한을 걸지 않는다.
+    async fn read_response_body(
+        &self,
+        mut response: reqwest::Response,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut bytes = Vec::new();
+        loop {
+            match tokio::time::timeout(self.read_timeout, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+                Ok(Ok(None)) => return Ok(bytes),
+                Ok(Err(error)) => {
                     let timed_out = error.is_timeout();
                     let error = error.without_url();
-                    if timed_out {
+                    return Err(if timed_out {
                         TransportError::ResponseTimeout(format!(
                             "timed out while reading the response body: {error}"
                         ))
@@ -579,80 +687,97 @@ impl ReqwestSiteTransport {
                         TransportError::RequestFailed(format!(
                             "could not read response body: {error}"
                         ))
-                    }
-                })?
-                .to_vec();
-            return Ok(SiteResponse { bytes, final_url });
+                    });
+                }
+                Err(_) => {
+                    return Err(TransportError::ResponseTimeout(format!(
+                        "timed out while reading the response body after {:?}",
+                        self.read_timeout
+                    )));
+                }
+            }
         }
     }
 
-    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 마감 전까지 순서대로 다시
-    /// 시도한다.
+    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 예산 안에서 다시 시도한다.
     ///
-    /// 첫 시도는 즉시 시작한다. 재시도 가능한 연결 수립 실패 뒤 `deadline`이
-    /// 지났으면 포기하고, 아니면 `interval`만큼 쉰 뒤에도 아직 마감 전일 때 다음
-    /// 시도를 시작한다. 마지막 시도는 마감을 넘겨 끝날 수 있지만, 그 시도 자체의
-    /// 연결 제한은 `attempt_timeout` 그대로다.
+    /// 첫 시도는 즉시 시작한다. 재시도 가능한 연결 수립 실패 뒤 예산의 마감이
+    /// 지났으면 포기하고, 아니면 `interval`만큼 쉰 뒤 다음 시도를 시작한다. 마지막
+    /// 시도는 마감을 넘겨 끝날 수 있지만, 그 시도 자체의 연결 제한은
+    /// `attempt_timeout` 그대로다.
+    ///
+    /// 호스트의 연결 수립은 커넥터 층이 한 번에 하나만 하도록 조정한다. 같은
+    /// 호스트의 다른 요청은 살아 있는 예산에 합류하고, 호스트가 다르면 서로
+    /// 기다리지 않는다. 예산을 다 쓰면 함께
+    /// [`TransportError::ConnectionResetExhausted`]로 끝난다.
     ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
-    /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
-    /// 태스크를 만들지 않는다. 응답 대기 중 시간 초과는 여기서 다시 시도하지
-    /// 않고 [`TransportError::ResponseTimeout`]으로 돌려준다.
+    /// 연결 시도와 `sleep`이 함께 즉시 취소된다.
     async fn send_with_retry(
         &self,
         url: &Url,
         kind: ResourceKind,
         session: Option<&ClearanceSession>,
     ) -> Result<reqwest::Response, TransportError> {
-        let deadline = Instant::now() + self.retry.budget;
+        let origin = self.connections.origin(url);
+        // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
+        // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
+        let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+        let mut retry_delay = Duration::ZERO;
         loop {
             let request = self.build_request(url, kind, session)?;
-            match request.send().await {
+            let result = self
+                .send_in_connection_context(&origin, &budget, retry_delay, request.send())
+                .await;
+            match result {
                 Ok(response) => return Ok(response),
-                Err(error) if is_retryable_connect_failure(&error) => {
-                    if Instant::now() >= deadline {
-                        return Err(TransportError::ConnectionResetExhausted);
-                    }
-                    if !self.retry.interval.is_zero() {
-                        tokio::time::sleep(self.retry.interval).await;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(TransportError::ConnectionResetExhausted);
-                    }
+                Err(SendFailure::HeaderTimeout) => {
+                    return Err(TransportError::ResponseTimeout(format!(
+                        "timed out while waiting for response headers after {:?}",
+                        self.read_timeout
+                    )));
                 }
-                Err(error) => return Err(map_request_error(error)),
+                Err(SendFailure::Request(error)) if is_retryable_connect_failure(&error) => {
+                    let current = budget
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                        .expect("a retryable connect failure must come from the connector layer");
+                    if Instant::now() >= current.deadline {
+                        return Err(TransportError::ConnectionResetExhausted);
+                    }
+                    retry_delay = self.retry.interval;
+                }
+                Err(SendFailure::Request(error)) => return Err(map_request_error(error)),
             }
         }
     }
 
-    /// 응답 실패를 정책에 따라 자동 재시도한다.
-    ///
-    /// 응답 시간 초과·`5xx`·`429`만 최대 [`MAX_RESPONSE_RETRIES`]번 더 시도한다.
-    /// `429`에 `Retry-After`가 있으면 그만큼 이상 기다리되 60초를 넘으면 기다리지
-    /// 않고 실패한다. 다른 오류는 바로 돌려준다.
-    async fn fetch_with_response_retries(
+    /// 한 번의 `request.send()`를 이 요청의 호스트·예산 문맥 안에서 보내고,
+    /// 응답 헤더를 연결 문맥이 정한 마감까지 기다린다.
+    async fn send_in_connection_context(
         &self,
-        request: &SiteRequest,
-    ) -> Result<SiteResponse, TransportError> {
-        let mut retry_index = 0usize;
-        loop {
-            let session = self.current_session();
-            match self
-                .fetch_with_session(request, session.as_ref(), RedirectScope::Any)
-                .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error) => {
-                    let Some(delay) = self.response_retry_delay(retry_index, &error) else {
-                        return Err(error);
-                    };
-                    tokio::time::sleep(delay).await;
-                    retry_index += 1;
-                }
-            }
-        }
+        origin: &Arc<OriginConnections>,
+        budget: &Arc<BudgetSlot>,
+        retry_delay: Duration,
+        send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    ) -> Result<reqwest::Response, SendFailure> {
+        let header = HeaderDeadline::new(self.read_timeout);
+        let deadlines = header.subscribe();
+        let context = ConnectionContext {
+            origin: Arc::clone(origin),
+            budget: Arc::clone(budget),
+            attempt_timeout: self.retry.attempt_timeout,
+            budget_duration: self.retry.budget,
+            retry_delay,
+            header,
+        };
+        wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await
     }
 
+    /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
+    /// [`MAX_RESPONSE_RETRIES`]번 더 시도하고, `429`에 `Retry-After`가 있으면 그만큼
+    /// 이상 기다리되 60초를 넘으면 기다리지 않는다.
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
         if retry_index >= MAX_RESPONSE_RETRIES {
             return None;
@@ -685,10 +810,394 @@ impl ReqwestSiteTransport {
     }
 }
 
+/// 한 번의 `request.send()` 결과.
+enum SendFailure {
+    /// 연결은 준비됐지만 응답 헤더가 `read_timeout` 안에 오지 않았다.
+    HeaderTimeout,
+    /// 전송·연결 오류.
+    Request(reqwest::Error),
+}
+
+/// `send()`가 응답 헤더를 받을 때까지 기다리되, 연결 문맥이 정한 마감을
+/// 넘기면 [`SendFailure::HeaderTimeout`]으로 끝낸다.
+async fn wait_for_headers<F>(
+    mut deadlines: watch::Receiver<Option<Instant>>,
+    send: F,
+) -> Result<reqwest::Response, SendFailure>
+where
+    F: Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    tokio::pin!(send);
+    loop {
+        let deadline = *deadlines.borrow_and_update();
+        match deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    result = &mut send => return result.map_err(SendFailure::Request),
+                    changed = deadlines.changed() => {
+                        changed.expect("the header deadline channel closes after the send");
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        if *deadlines.borrow_and_update() == Some(deadline)
+                            && Instant::now() >= deadline
+                        {
+                            return Err(SendFailure::HeaderTimeout);
+                        }
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    result = &mut send => return result.map_err(SendFailure::Request),
+                    changed = deadlines.changed() => {
+                        changed.expect("the header deadline channel closes after the send");
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 호스트별 연결 차례와 예산 (커넥터 층)
+// ---------------------------------------------------------------------------
+
+/// 한 호스트의 연결 수립 예산. 살아 있는 요청이 함께 쓰고, 마감만 둔다.
+struct Budget {
+    deadline: Instant,
+}
+
+/// 한 요청이 재시도 사이에도 들고 있는 예산 칸. 커넥터 층이 합류한 예산으로 채운다.
+type BudgetSlot = StdMutex<Option<Arc<Budget>>>;
+
+/// 호스트마다 하나씩 두는 연결 차례와 현재 예산. 호스트가 다르면 서로 기다리지 않는다.
+#[derive(Default)]
+struct ConnectionCoordinator {
+    origins: StdMutex<HashMap<String, Arc<OriginConnections>>>,
+}
+
+impl ConnectionCoordinator {
+    fn origin(&self, url: &Url) -> Arc<OriginConnections> {
+        let key = origin_key(url);
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(origins.entry(key).or_insert_with(OriginConnections::new))
+    }
+}
+
+/// 연결 풀이 호스트를 구분하는 키. 스킴·호스트·포트가 모두 같아야 같은 연결을 쓴다.
+fn origin_key(url: &Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// 호스트 하나의 새 연결 차례와 예산.
+struct OriginConnections {
+    /// 새 연결을 실제로 만들 때 한 번에 하나만 하도록 잡는 차례.
+    turn: tokio::sync::Mutex<()>,
+    /// 지금 살아 있는 예산. 요청이 모두 사라지면 `Weak`가 죽어 다음 요청이 새
+    /// 예산을 시작한다. 연결이 맺어지면 비운다.
+    budget: StdMutex<Weak<Budget>>,
+}
+
+impl OriginConnections {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            turn: tokio::sync::Mutex::new(()),
+            budget: StdMutex::new(Weak::new()),
+        })
+    }
+
+    /// 살아 있는 예산에 합류해 이 요청의 예산 칸(`slot`)에 적고 돌려준다.
+    /// 없으면 지금부터 `duration`만큼의 예산을 만든다.
+    fn join_budget(&self, slot: &BudgetSlot, duration: Duration) -> Arc<Budget> {
+        let budget = {
+            let mut current = self
+                .budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(budget) = current.upgrade() {
+                budget
+            } else {
+                let budget = Arc::new(Budget {
+                    deadline: Instant::now() + duration,
+                });
+                *current = Arc::downgrade(&budget);
+                budget
+            }
+        };
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&budget));
+        budget
+    }
+
+    /// 이 예산으로 연결이 맺어졌다. 다음 요청은 새 예산을 시작한다.
+    fn finish_budget(&self, budget: &Arc<Budget>) {
+        let mut current = self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, budget))
+        {
+            *current = Weak::new();
+        }
+    }
+}
+
+/// 요청의 `send()`에서 커넥터 층으로 넘기는 호스트와 예산.
+#[derive(Clone)]
+struct ConnectionContext {
+    origin: Arc<OriginConnections>,
+    /// 이 요청이 지금 쓰는 예산. 커넥터 층이 합류한 예산으로 바꿔 둔다.
+    budget: Arc<BudgetSlot>,
+    attempt_timeout: Duration,
+    budget_duration: Duration,
+    /// 이번 시도 전에 기다릴 간격. 첫 시도는 0이고, 재시도는 정책의 `interval`이다.
+    retry_delay: Duration,
+    /// 응답 헤더 제한 시각. 요청 전송과 커넥터 층이 함께 갱신한다.
+    header: Arc<HeaderDeadline>,
+}
+
+tokio::task_local! {
+    static CONNECTION_CONTEXT: ConnectionContext;
+}
+
+/// 응답 헤더를 기다릴 시각. 요청과 커넥터 층이 함께 갱신한다.
+///
+/// 풀의 연결을 바로 쓰면 만들 때부터 `read_timeout`이 걸린다. 커넥터가
+/// 불리면 새 연결을 기다리는 동안 제한을 풀고 연결이 준비됐을 때 다시 건다.
+/// 커넥터가 불렸지만 풀 체크아웃이 이겨 요청이 풀 연결로 나가면 그 사실을
+/// 알아채 마감을 건다.
+struct HeaderDeadline {
+    read_timeout: Duration,
+    deadline: watch::Sender<Option<Instant>>,
+    detached: AtomicBool,
+}
+
+impl HeaderDeadline {
+    fn new(read_timeout: Duration) -> Arc<Self> {
+        let (deadline, _) = watch::channel(Some(Instant::now() + read_timeout));
+        Arc::new(Self {
+            read_timeout,
+            deadline,
+            detached: AtomicBool::new(false),
+        })
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Option<Instant>> {
+        self.deadline.subscribe()
+    }
+
+    /// 커넥터가 새 연결을 만들기 시작했다. 연결이 준비될 때까지 응답 제한을 푼다.
+    fn connecting(&self) {
+        if !self.detached.load(Ordering::SeqCst) && self.deadline.borrow().is_some() {
+            self.deadline.send_replace(None);
+        }
+    }
+
+    /// 새 연결이 준비됐다. 지금부터 응답 헤더에 `read_timeout` 전체를 준다.
+    fn connected(&self) {
+        if !self.detached.load(Ordering::SeqCst) {
+            self.deadline
+                .send_replace(Some(Instant::now() + self.read_timeout));
+        }
+    }
+
+    /// 커넥터가 불렸지만 풀의 연결이 먼저 준비되어 요청이 그 연결로 나간다.
+    fn detached(&self) {
+        if !self.detached.swap(true, Ordering::SeqCst) {
+            self.deadline
+                .send_replace(Some(Instant::now() + self.read_timeout));
+        }
+    }
+}
+
+/// 커넥터 호출 future. 폴링될 때마다 아직 `send()`를 부른 태스크 안인지
+/// 확인한다. 풀 체크아웃 경합에서 이기면 hyper-util이 커넥터 호출을 별도
+/// 태스크로 넘기므로 task-local이 사라진 것으로 그 경로를 알아챈다.
+struct ConnectorCall<F> {
+    inner: Pin<Box<F>>,
+    header: Option<Arc<HeaderDeadline>>,
+}
+
+impl<F: Future> Future for ConnectorCall<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(header) = &self.header {
+            let in_send_task = CONNECTION_CONTEXT
+                .try_with(|current| Arc::ptr_eq(&current.header, header))
+                .unwrap_or(false);
+            if in_send_task {
+                header.connecting();
+            } else {
+                header.detached();
+            }
+        }
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+/// 새 연결을 실제로 만들 때만 reqwest가 부르는 커넥터 층.
+///
+/// 요청 대상은 볼 수 없으므로 `request.send()`가 task-local로 넘긴 호스트와
+/// 예산을 `call`에서 읽어 둔다. 풀에 쓸 수 있는 연결이 있으면 커넥터가 불리지
+/// 않으므로 차례를 기다리지 않는다.
+#[derive(Clone, Copy)]
+struct ConnectionTurnLayer;
+
+impl<S> Layer<S> for ConnectionTurnLayer {
+    type Service = ConnectionTurnService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ConnectionTurnService { inner }
+    }
+}
+
+#[derive(Clone)]
+struct ConnectionTurnService<S> {
+    inner: S,
+}
+
+impl<S, Req> Service<Req> for ConnectionTurnService<S>
+where
+    S: Service<Req> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+    S::Error: From<io::Error> + Send + 'static,
+    Req: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Req) -> Self::Future {
+        // task-local은 여기(요청 future의 poll 안)서 읽어 두고, 커넥터 작업이
+        // 백그라운드로 넘어가도 값이 따라가게 한다.
+        let context = CONNECTION_CONTEXT.try_with(Clone::clone).ok();
+        let header = context.as_ref().map(|context| Arc::clone(&context.header));
+        let mut inner = self.inner.clone();
+        let work = async move {
+            let Some(context) = context else {
+                return inner.call(request).await;
+            };
+            let ConnectionContext {
+                origin,
+                budget,
+                attempt_timeout,
+                budget_duration,
+                retry_delay,
+                header,
+            } = context;
+            // turn을 기다리는 동안 예산을 붙들려고 먼저 합류하고, 차례 뒤에는 그사이 성공으로 예산이 바뀌었을 수 있어 다시 합류한다.
+            let _joined_before_turn = origin.join_budget(&budget, budget_duration);
+            let _turn = origin.turn.lock().await;
+            // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
+            // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
+            if !retry_delay.is_zero() {
+                tokio::time::sleep(retry_delay).await;
+            }
+            // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
+            // 예산에 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
+            let current = origin.join_budget(&budget, budget_duration);
+            if Instant::now() >= current.deadline {
+                return Err(connection_timed_out().into());
+            }
+
+            match tokio::time::timeout(attempt_timeout, inner.call(request)).await {
+                Ok(Ok(response)) => {
+                    origin.finish_budget(&current);
+                    header.connected();
+                    Ok(response)
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_elapsed) => Err(connection_timed_out().into()),
+            }
+        };
+        Box::pin(ConnectorCall {
+            inner: Box::pin(work),
+            header,
+        })
+    }
+}
+
+/// 연결을 시작하지 않았거나 시도 제한을 넘긴 경우의 연결 시간 초과.
+fn connection_timed_out() -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, "the connection attempt timed out")
+}
+
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
-    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
-        self.fetch_with_response_retries(&request).await
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+        let (session, generation) = self.session_snapshot();
+        let result = self
+            .fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
+            .await;
+        FetchOutcome { generation, result }
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        ReqwestSiteTransport::response_retry_delay(self, retry_index, error)
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.session
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.session_changes.subscribe()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.retry.connection_probe_interval
+    }
+
+    async fn probe(&self, request: SiteRequest) -> bool {
+        if self.check_url(&request.url, false).is_err() {
+            return false;
+        }
+        let (session, _) = self.session_snapshot();
+        let origin = self.connections.origin(&request.url);
+        let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+        let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
+            Ok(builder) => builder,
+            Err(_) => return false,
+        };
+        match self
+            .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send())
+            .await
+        {
+            Ok(response) => {
+                // 연결은 맺어졌다. 내용은 필요 없으므로 본문을 읽지 않고 버린다.
+                drop(response);
+                true
+            }
+            Err(SendFailure::HeaderTimeout) => {
+                // 연결은 준비됐고 응답 헤더만 늦었다. 연결 자체는 맺어진 것이다.
+                true
+            }
+            Err(SendFailure::Request(error)) => {
+                // 연결 단계의 실패만 "연결되지 않음"이다. 연결 뒤 응답을
+                // 기다리다 시간 초과된 것은 연결 자체가 맺어진 것이다.
+                !error.is_connect()
+            }
+        }
     }
 }
 
@@ -867,6 +1376,7 @@ mod tests {
         assert_eq!(policy.interval, Duration::from_millis(400));
         assert_eq!(policy.verification_timeout, Duration::from_secs(90));
         assert_eq!(policy.response_retry_initial_delay, Duration::from_secs(1));
+        assert_eq!(policy.connection_probe_interval, Duration::from_secs(15));
         assert_eq!(
             RetryPolicy::new(
                 Duration::from_secs(60),
@@ -940,9 +1450,26 @@ mod tests {
             )
         };
         assert!(
-            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_verification)
-                .is_err(),
+            ReqwestSiteTransport::with_policy(
+                origin.clone(),
+                Duration::from_secs(1),
+                zero_verification
+            )
+            .is_err(),
             "a zero verification timeout must be rejected"
+        );
+        let zero_probe_interval = RetryPolicy {
+            connection_probe_interval: Duration::ZERO,
+            ..RetryPolicy::new(
+                Duration::from_secs(1),
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+        };
+        assert!(
+            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_probe_interval)
+                .is_err(),
+            "a zero connection probe interval must be rejected"
         );
     }
 
@@ -987,6 +1514,13 @@ mod tests {
                 "response_retry_initial_delay",
                 RetryPolicy {
                     response_retry_initial_delay: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "connection_probe_interval",
+                RetryPolicy {
+                    connection_probe_interval: Duration::MAX,
                     ..base
                 },
             ),
@@ -1216,10 +1750,9 @@ mod tests {
         )
         .expect("build transport with local test root");
 
-        let response = tokio::time::timeout(
-            Duration::from_secs(6),
-            transport.fetch(SiteRequest::document(url)),
-        )
+        let response = tokio::time::timeout(Duration::from_secs(6), async {
+            transport.fetch(SiteRequest::document(url)).await.result
+        })
         .await
         .expect("TLS retry must not hang")
         .expect("a later TLS attempt succeeds");
@@ -1228,6 +1761,671 @@ mod tests {
             server.accepts.load(Ordering::SeqCst),
             3,
             "two cut TLS handshakes are retried in order before the third succeeds"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // 호스트별 연결 차례·공유 예산·호스트 독립·연결 확인
+    // -----------------------------------------------------------------
+
+    struct ScriptedTlsServer {
+        port: u16,
+        root_der: Vec<u8>,
+        accepts: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        reused: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for ScriptedTlsServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// 로컬 TLS 서버. `fail_first`개의 첫 연결은 `fail_delay`를 기다렸다가
+    /// TLS 핸드셰이크 전에 끊는다(동시 연결 시도를 관찰하려고 일부러 늦춘다).
+    /// 그 뒤 연결은 `handshake_delay` 뒤에 핸드셰이크를 하고, `/slow` 요청에만
+    /// `slow_delay`를 기다렸다가 200 `cleared`를 돌려주고 연결을 닫는다
+    /// (`Connection: close`).
+    async fn start_scripted_tls_server(
+        fail_first: usize,
+        fail_delay: Duration,
+        slow_delay: Duration,
+    ) -> ScriptedTlsServer {
+        start_scripted_tls_server_with_handshake_delay(
+            fail_first,
+            fail_delay,
+            slow_delay,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    async fn start_scripted_tls_server_with_handshake_delay(
+        fail_first: usize,
+        fail_delay: Duration,
+        slow_delay: Duration,
+        handshake_delay: Duration,
+    ) -> ScriptedTlsServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted TLS server");
+        let port = listener.local_addr().expect("TLS address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let reused = Arc::new(AtomicUsize::new(0));
+        let (root_der, acceptor) = local_tls_material();
+        let task = {
+            let accepts = Arc::clone(&accepts);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let connection = accepts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let acceptor = acceptor.clone();
+                    let active = Arc::clone(&active);
+                    let max_active = Arc::clone(&max_active);
+                    tokio::spawn(async move {
+                        let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now_active, Ordering::SeqCst);
+                        if connection <= fail_first {
+                            tokio::time::sleep(fail_delay).await;
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(stream);
+                            return;
+                        }
+                        if !handshake_delay.is_zero() {
+                            tokio::time::sleep(handshake_delay).await;
+                        }
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        };
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match tls.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => {
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if String::from_utf8_lossy(&buffer).contains(" /slow ") {
+                            tokio::time::sleep(slow_delay).await;
+                        }
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncleared",
+                            )
+                            .await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            })
+        };
+        ScriptedTlsServer {
+            port,
+            root_der,
+            accepts,
+            max_active,
+            reused,
+            task,
+        }
+    }
+
+    /// 체크아웃 경합 시험용 TLS 서버. `handshake_delay` 뒤 핸드셰이크를 하고,
+    /// `/keep` 요청에는 `slow_delay` 뒤 연결을 유지한 채 응답해 다음 요청을
+    /// 받는다. `/stall` 요청에는 답하지 않는다.
+    async fn start_pooled_race_tls_server(
+        handshake_delay: Duration,
+        slow_delay: Duration,
+    ) -> ScriptedTlsServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind pooled race TLS server");
+        let port = listener.local_addr().expect("TLS address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let reused = Arc::new(AtomicUsize::new(0));
+        let (root_der, acceptor) = local_tls_material();
+        let task = {
+            let accepts = Arc::clone(&accepts);
+            let reused = Arc::clone(&reused);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let acceptor = acceptor.clone();
+                    let reused = Arc::clone(&reused);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(handshake_delay).await;
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let mut served = 0usize;
+                        loop {
+                            let mut buffer = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match tls.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(read) => {
+                                        buffer.extend_from_slice(&chunk[..read]);
+                                        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            served += 1;
+                            if served > 1 {
+                                reused.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if String::from_utf8_lossy(&buffer).contains(" /stall ") {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                return;
+                            }
+                            tokio::time::sleep(slow_delay).await;
+                            if tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ncleared")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let _ = tls.flush().await;
+                        }
+                    });
+                }
+            })
+        };
+        ScriptedTlsServer {
+            port,
+            root_der,
+            accepts,
+            max_active,
+            reused,
+            task,
+        }
+    }
+
+    fn scripted_tls_transport(
+        server: &ScriptedTlsServer,
+        retry: RetryPolicy,
+    ) -> ReqwestSiteTransport {
+        scripted_tls_transport_with_read_timeout(server, Duration::from_secs(3), retry)
+    }
+
+    fn scripted_tls_transport_with_read_timeout(
+        server: &ScriptedTlsServer,
+        read_timeout: Duration,
+        retry: RetryPolicy,
+    ) -> ReqwestSiteTransport {
+        let url = tls_url(server.port);
+        let origin = SiteOrigin::from_url(&url).expect("valid origin");
+        let root =
+            reqwest::Certificate::from_der(&server.root_der).expect("valid local root certificate");
+        ReqwestSiteTransport::with_policy_and_extra_roots(origin, read_timeout, retry, vec![root])
+            .expect("build transport with local test root")
+    }
+
+    /// 호스트마다 연결 수립은 한 번에 하나만 한다(계약 12). 쓸 수 있는 연결이
+    /// 없으면 요청 하나가 먼저 연결을 만들고 나머지는 그 뒤에 나간다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connection_establishment_is_single_flight_per_host() {
+        let server = start_scripted_tls_server(2, Duration::from_millis(30), Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                Duration::from_millis(300),
+            ),
+        );
+        let url = tls_url(server.port);
+        let (a, b, c, d) = tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+        );
+        for response in [a, b, c, d] {
+            let response = response.result.expect("every request eventually connects");
+            assert_eq!(response.bytes, b"cleared");
+        }
+        assert_eq!(
+            server.max_active.load(Ordering::SeqCst),
+            1,
+            "같은 호스트로 TLS 핸드셰이크가 동시에 두 개 진행되면 안 된다"
+        );
+        assert!(
+            server.accepts.load(Ordering::SeqCst) >= 6,
+            "실패한 연결 시도 두 번과 성공 연결들"
+        );
+    }
+
+    /// 기다리던 요청은 같은 예산을 함께 쓰고, 예산이 다 되면 함께 실패한다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_requests_share_one_connection_budget_and_fail_together() {
+        let server = start_scripted_tls_server(100_000, Duration::ZERO, Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_millis(250),
+                Duration::from_millis(10),
+                Duration::from_millis(80),
+            ),
+        );
+        let url = tls_url(server.port);
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+        );
+        let elapsed = started.elapsed();
+        for result in [a, b, c] {
+            assert!(matches!(
+                result.result,
+                Err(TransportError::ConnectionResetExhausted)
+            ));
+        }
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "예산을 다 쓰기 전에는 실패하지 않는다: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "세 요청이 각자 예산을 쓰지 않고 함께 실패한다: {elapsed:?}"
+        );
+        let accepts = server.accepts.load(Ordering::SeqCst);
+        assert!(
+            accepts <= 45,
+            "기다리던 요청은 같은 예산 하나만 함께 쓴다: accepts={accepts}"
+        );
+        assert_eq!(server.max_active.load(Ordering::SeqCst), 1);
+    }
+
+    /// 차례를 기다리는 요청도 예산에 먼저 합류해, 예산을 다 쓴 요청과 함께
+    /// 실패한다(계약 12). 합류를 turn 뒤로 미루면 새 예산으로 다시 시도한다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_waiting_for_the_turn_shares_the_exhausted_budget() {
+        // TLS 핸드셰이크에 답하지 않아 각 시도가 attempt_timeout에서 끝나는 서버.
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_secs(60), Duration::ZERO).await;
+        let retry = RetryPolicy::new(
+            Duration::from_millis(2600),
+            Duration::from_millis(100),
+            Duration::from_millis(1500),
+        );
+        let transport = scripted_tls_transport(&server, retry);
+        let url = tls_url(server.port);
+        let started = Instant::now();
+        let a = async {
+            let result = transport.fetch(SiteRequest::document(url.clone())).await;
+            (result, started.elapsed())
+        };
+        let c = async {
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            while server.accepts.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "A must reach its last connection attempt: accepts={}",
+                    server.accepts.load(Ordering::SeqCst)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let result = transport.fetch(SiteRequest::document(url.clone())).await;
+            (result, started.elapsed())
+        };
+        let ((a_result, a_elapsed), (c_result, c_elapsed)) = tokio::join!(a, c);
+        assert!(
+            matches!(
+                a_result.result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "A must exhaust the connection budget: {:?}",
+            a_result.result
+        );
+        assert!(
+            matches!(
+                c_result.result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "C must fail together on A's budget, not start a new one: {:?}",
+            c_result.result
+        );
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            2,
+            "C waited for the turn and must not start a fresh budget with new connections: A={a_elapsed:?} C={c_elapsed:?}"
+        );
+        assert!(
+            c_elapsed < a_elapsed + Duration::from_millis(1300),
+            "C must end with A's budget, not another full budget later: A={a_elapsed:?} C={c_elapsed:?}"
+        );
+    }
+
+    /// 호스트가 다르면 서로 기다리지 않는다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failing_host_does_not_delay_another_host() {
+        let failing =
+            start_scripted_tls_server(100_000, Duration::from_millis(20), Duration::ZERO).await;
+        let healthy = start_scripted_tls_server(0, Duration::ZERO, Duration::ZERO).await;
+        let retry = RetryPolicy::new(
+            Duration::from_millis(1200),
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        );
+        let failing_url = tls_url(failing.port);
+        let healthy_url = tls_url(healthy.port);
+        let origin = SiteOrigin::from_url(&failing_url).expect("valid origin");
+        let roots = [&failing.root_der, &healthy.root_der]
+            .into_iter()
+            .map(|der| reqwest::Certificate::from_der(der).expect("valid local root certificate"))
+            .collect();
+        // 두 호스트를 같은 전송 객체로 시험해야 호스트별 조정이 실제로 검증된다.
+        let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
+            origin,
+            Duration::from_secs(3),
+            retry,
+            roots,
+        )
+        .expect("build one transport trusting both local roots");
+
+        let started = Instant::now();
+        let (healthy_result, failing_result) = tokio::join!(
+            async {
+                let healthy_started = Instant::now();
+                let result = transport
+                    .fetch(SiteRequest::document(healthy_url))
+                    .await
+                    .result;
+                (result, healthy_started.elapsed())
+            },
+            transport.fetch(SiteRequest::document(failing_url)),
+        );
+        let total = started.elapsed();
+        let (healthy_result, healthy_elapsed) = healthy_result;
+        let failing_result = failing_result.result;
+        assert_eq!(
+            healthy_result.expect("the healthy host is reachable").bytes,
+            b"cleared"
+        );
+        assert!(
+            healthy_elapsed < Duration::from_millis(500),
+            "다른 호스트의 예산을 기다리지 않는다: {healthy_elapsed:?}"
+        );
+        assert!(
+            matches!(
+                failing_result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "실패한 호스트는 자기 예산을 다 쓴다"
+        );
+        assert!(
+            total >= Duration::from_millis(900),
+            "실패한 호스트의 예산 소진과 겹쳐서 진행된다: {total:?}"
+        );
+        assert_eq!(healthy.accepts.load(Ordering::SeqCst), 1);
+        assert!(failing.accepts.load(Ordering::SeqCst) >= 3);
+    }
+
+    /// 연결 확인 요청은 예산을 쓰지 않고 한 번만 시도하며, 응답을 받으면 연결된
+    /// 것이다. 확인 뒤 일반 요청은 새 연결로 이어진다(계약 10).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_checks_one_connection_without_spending_the_budget() {
+        let healthy = start_scripted_tls_server(0, Duration::ZERO, Duration::ZERO).await;
+        let healthy_transport = scripted_tls_transport(
+            &healthy,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            ),
+        );
+        let healthy_url = tls_url(healthy.port);
+        assert!(
+            healthy_transport
+                .probe(SiteRequest::document(healthy_url.clone()))
+                .await,
+            "연결되면 응답 내용과 관계없이 참이다"
+        );
+        assert_eq!(healthy.accepts.load(Ordering::SeqCst), 1);
+        let response = healthy_transport
+            .fetch(SiteRequest::document(healthy_url))
+            .await
+            .result
+            .expect("a normal request still connects after a probe");
+        assert_eq!(response.bytes, b"cleared");
+
+        let failing = start_scripted_tls_server(100_000, Duration::ZERO, Duration::ZERO).await;
+        let failing_transport = scripted_tls_transport(
+            &failing,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            ),
+        );
+        let started = Instant::now();
+        assert!(
+            !failing_transport
+                .probe(SiteRequest::document(tls_url(failing.port)))
+                .await
+        );
+        assert_eq!(
+            failing.accepts.load(Ordering::SeqCst),
+            1,
+            "확인은 연결 예산 루프를 돌지 않고 한 번만 시도한다"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let slow = start_scripted_tls_server(0, Duration::ZERO, Duration::from_millis(400)).await;
+        let slow_transport = scripted_tls_transport_with_read_timeout(
+            &slow,
+            Duration::from_millis(100),
+            RetryPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            ),
+        );
+        let slow_url =
+            Url::parse(&format!("https://127.0.0.1:{}/slow", slow.port)).expect("slow URL");
+        let started = Instant::now();
+        assert!(
+            slow_transport.probe(SiteRequest::document(slow_url)).await,
+            "연결된 뒤 응답 헤더가 늦어도 연결 확인은 참이다"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "probe는 응답을 기다리다 읽기 제한에서 끝나야 한다: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 응답이 느린 요청 하나가 같은 호스트의 다른 요청이 자기 연결을 만드는 것을
+    /// 막지 않는다. 연결 제한 시간을 넘기도록 실패를 보고하지 않으면 연결은 이미
+    /// 맺어졌다고 본다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_response_does_not_block_another_request_from_connecting() {
+        let server = start_scripted_tls_server(0, Duration::ZERO, Duration::from_millis(700)).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(10),
+                Duration::from_millis(120),
+            ),
+        );
+        let slow_url =
+            Url::parse(&format!("https://127.0.0.1:{}/slow", server.port)).expect("slow URL");
+        let fast_url =
+            Url::parse(&format!("https://127.0.0.1:{}/fast", server.port)).expect("fast URL");
+
+        let (slow, fast) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let result = transport
+                    .fetch(SiteRequest::document(slow_url))
+                    .await
+                    .result;
+                (result, started.elapsed())
+            },
+            async {
+                // 느린 요청이 먼저 연결을 만들고 응답을 기다리는 동안 도착한다.
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let started = Instant::now();
+                let result = transport
+                    .fetch(SiteRequest::document(fast_url))
+                    .await
+                    .result;
+                (result, started.elapsed())
+            },
+        );
+        let (slow_result, slow_elapsed) = slow;
+        let (fast_result, fast_elapsed) = fast;
+        assert_eq!(
+            slow_result.expect("the slow request completes").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            fast_result.expect("the fast request completes").bytes,
+            b"cleared"
+        );
+        assert!(
+            slow_elapsed >= Duration::from_millis(650),
+            "느린 응답은 실제로 기다린다: {slow_elapsed:?}"
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(450),
+            "느린 응답이 다른 요청의 연결 수립을 막지 않는다: {fast_elapsed:?}"
+        );
+        assert_eq!(server.max_active.load(Ordering::SeqCst), 1);
+    }
+
+    /// 연결 수립에 쓴 시간은 응답 헤더 제한에 들지 않는다. 연결이 거의
+    /// `read_timeout`만큼 걸려도 헤더를 기다릴 `read_timeout` 전체가 남는다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_establishment_time_is_not_counted_against_response_headers() {
+        let handshake = Duration::from_millis(700);
+        let slow = Duration::from_millis(700);
+        let read_timeout = Duration::from_millis(1000);
+        let server =
+            start_scripted_tls_server_with_handshake_delay(0, Duration::ZERO, slow, handshake)
+                .await;
+        let transport = scripted_tls_transport_with_read_timeout(
+            &server,
+            read_timeout,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(1500),
+            ),
+        );
+        let url = Url::parse(&format!("https://127.0.0.1:{}/slow", server.port)).expect("slow URL");
+        let started = Instant::now();
+        let response = transport
+            .fetch(SiteRequest::document(url))
+            .await
+            .result
+            .expect("connection establishment must not shorten the header wait");
+        assert_eq!(response.bytes, b"cleared");
+        assert!(
+            started.elapsed() >= handshake + slow,
+            "the request really spent that long connecting and waiting for headers: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 커넥터가 새 연결을 시작했지만 그사이 풀의 연결이 준비되어 요청이 그
+    /// 연결로 나가면, 응답 헤더 제한은 그 연결로 보낸 때부터 `read_timeout`이다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pooled_connection_that_wins_the_checkout_race_keeps_the_header_timeout() {
+        let handshake = Duration::from_millis(1200);
+        let slow = Duration::from_millis(200);
+        let read_timeout = Duration::from_millis(500);
+        let server = start_pooled_race_tls_server(handshake, slow).await;
+        let transport = scripted_tls_transport_with_read_timeout(
+            &server,
+            read_timeout,
+            RetryPolicy::new(
+                Duration::from_secs(4),
+                Duration::from_millis(50),
+                Duration::from_millis(2500),
+            ),
+        );
+        let keep_url =
+            Url::parse(&format!("https://127.0.0.1:{}/keep", server.port)).expect("keep URL");
+        let stall_url =
+            Url::parse(&format!("https://127.0.0.1:{}/stall", server.port)).expect("stall URL");
+        let first = async {
+            transport
+                .fetch(SiteRequest::document(keep_url.clone()))
+                .await
+                .result
+        };
+        let competing = async {
+            while server.accepts.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            transport
+                .fetch(SiteRequest::document(keep_url.clone()))
+                .await
+                .result
+        };
+        let raced = async {
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            while server.accepts.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "the competing request must take the connection turn: accepts={}",
+                    server.accepts.load(Ordering::SeqCst)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            transport
+                .fetch(SiteRequest::document(stall_url.clone()))
+                .await
+                .result
+        };
+        let (first_result, competing_result, raced_result) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(first, competing, raced)
+            })
+            .await
+            .expect("the checkout race must finish");
+        assert_eq!(
+            first_result.expect("the first request completes").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            competing_result
+                .expect("the competing request completes")
+                .bytes,
+            b"cleared"
+        );
+        assert!(
+            server.reused.load(Ordering::SeqCst) >= 1,
+            "the raced request must go out on the pooled connection"
+        );
+        assert!(
+            matches!(raced_result, Err(TransportError::ResponseTimeout(_))),
+            "the request served by the pooled connection must keep its header timeout: {raced_result:?}"
         );
     }
 
@@ -1248,10 +2446,9 @@ mod tests {
         .expect("build transport without the local root");
 
         let started = Instant::now();
-        let error = tokio::time::timeout(
-            Duration::from_secs(6),
-            transport.fetch(SiteRequest::document(url)),
-        )
+        let error = tokio::time::timeout(Duration::from_secs(6), async {
+            transport.fetch(SiteRequest::document(url)).await.result
+        })
         .await
         .expect("certificate failure must not hang")
         .expect_err("an untrusted local certificate must be rejected");
@@ -1269,5 +2466,101 @@ mod tests {
             1,
             "a certificate failure during connect must not be retried"
         );
+    }
+
+    /// 연결이 시도 제한 직전에 끊겨도 두 요청은 같은 예산을 함께 쓰고 예산 안에서
+    /// 함께 실패한다. 기다리던 요청이 마감을 새로 만들지 않는다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_share_the_budget_when_connections_are_cut_before_the_attempt_timeout() {
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_millis(140), Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_millis(600),
+                Duration::from_millis(110),
+                Duration::from_millis(200),
+            ),
+        );
+        let url = tls_url(server.port);
+        let started = Instant::now();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                transport.fetch(SiteRequest::document(url.clone())),
+                transport.fetch(SiteRequest::document(url.clone())),
+            )
+        })
+        .await
+        .expect("두 요청이 공유 예산 안에서 함께 끝나야 한다");
+        let elapsed = started.elapsed();
+        for result in [first, second] {
+            assert!(
+                matches!(result.result, Err(TransportError::ConnectionResetExhausted)),
+                "both requests must fail with the exhausted shared budget: {result:?}"
+            );
+        }
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "예산을 다 쓰기 전에는 실패하지 않는다: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "두 요청이 연결 차례를 지키며 예산 안에서 끝난다: {elapsed:?}"
+        );
+        assert_eq!(
+            server.max_active.load(Ordering::SeqCst),
+            1,
+            "연결 수립이 동시에 두 개 진행되면 안 된다"
+        );
+        assert!(server.accepts.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// verify_session과 probe가 같은 호스트에서 동시에 연결을 시도해도 차례를
+    /// 지켜 한 번에 하나만 연결한다. 차례를 `read_timeout`보다 오래 기다린
+    /// probe는 연결에 실패하면 `false`다(계약 10·12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probe_and_session_verification_share_the_host_connection_turn() {
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_millis(200), Duration::ZERO).await;
+        let read_timeout = Duration::from_millis(100);
+        let transport = scripted_tls_transport_with_read_timeout(
+            &server,
+            read_timeout,
+            RetryPolicy::new(
+                Duration::from_millis(600),
+                Duration::from_millis(20),
+                Duration::from_millis(300),
+            ),
+        );
+        let url = tls_url(server.port);
+        let candidate = ClearanceSession::new(
+            [("cf_clearance", "candidate")],
+            "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
+        );
+        let (verification, (probe, probe_elapsed)) =
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(transport.verify_session(candidate, &url), async {
+                    let started = Instant::now();
+                    let result = transport.probe(SiteRequest::document(url.clone())).await;
+                    (result, started.elapsed())
+                },)
+            })
+            .await
+            .expect("probe와 세션 확인이 연결 차례를 기다리다 멈추면 안 된다");
+        assert!(
+            verification.is_err(),
+            "the handshake keeps failing until the budget is exhausted"
+        );
+        assert!(
+            probe_elapsed > read_timeout,
+            "probe must wait past read_timeout for the connection turn: {probe_elapsed:?}"
+        );
+        assert!(!probe, "the probe cannot connect either");
+        assert_eq!(
+            server.max_active.load(Ordering::SeqCst),
+            1,
+            "probe와 verify_session의 연결 시도가 겹치면 안 된다"
+        );
+        assert!(server.accepts.load(Ordering::SeqCst) >= 2);
     }
 }

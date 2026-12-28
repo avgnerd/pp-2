@@ -1,6 +1,6 @@
 # Main window UX specification
 
-- **Target ticket:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**
+- **Target ticket:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**
 - **Parent spec:** Issue #1
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다. 제목 표시줄과 헤더의 앱 이름 `HentaiPaw Downloader`는 번역하지 않는다.
@@ -8,7 +8,7 @@
 
 This document is the shared baseline for the main window (originally built for Issue #3 and extended in Issue #7 for per-job controls, `paused`·`cancelled` states, and `article_changed`). Companion specifications extend or supersede specific regions:
 - [settings.md](./settings.md) — **Issue #4**, **Issue #9**, **Issue #10** (헤더 `설정` 버튼, 설정 모달, `저장 폴더`, `저장 경로 이름 규칙`·경로 미리보기, `메타데이터 파일 저장`, `storage_error` 처리).
-- [clearance.md](./clearance.md) — **Issue #5** (헤더 `보안 인증` 배지, 상태 팝오버, 인증 창 규격, `clearance_unavailable`·`challenge_required`·`connection_reset_exhausted` 오류 문구 갱신).
+- [clearance.md](./clearance.md) — **Issue #5**, **Issue #8** (헤더 `보안 인증` 배지, 상태 팝오버, 인증 창 규격, 대기열 보류 배너와의 역할 분담 및 자동 재개 문구·알림 조율).
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
 
 Part 2 at the end tracks remaining future layout slots that are not yet designed.
@@ -50,7 +50,7 @@ Map every glossary term that appears on screen to one consistent Korean display 
 
 #### Layout structure
 
-Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: hidden` so the entire window never scrolls as one block. Stack three vertical regions inside a flex column:
+Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: hidden` so the entire window never scrolls as one block. Stack three vertical regions (plus the conditional hold banner between Input bar and Main queue region) inside a flex column:
 
 1. **Header bar (fixed height `44px`, non-scrolling).**
    - Background: `--bg-card`. Bottom border: `1px solid var(--border-subtle)`. Reserve the same `scrollbar-gutter: stable` space as the Main queue region so right edges stay aligned.
@@ -59,7 +59,9 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 2. **Input bar (auto height, non-scrolling).**
    - Background: `--bg-window`. Padding: `12px 16px`. Bottom border: `1px solid var(--border-subtle)`. Reserve `scrollbar-gutter: stable` to align with the Main queue region.
    - Contains the **Article** URL `<form>` with visible label `작품 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
-3. **Main queue region (`flex: 1`, `min-height: 0`, vertically scrollable).**
+3. **대기열 보류 배너 (조건부, 비스크롤, Issue #8).**
+   - Input bar와 Main queue region 사이의 비스크롤 형제 영역(`shrink-0`, `scrollbar-gutter: stable`). 대기·진행 중인 **Download Job**이 1건 이상이고 `EngineSnapshot.hold !== null`일 때만 한 개의 보류 배너를 표시한다(3-2절 참조). 보류가 없거나 대기·진행 중인 작업이 없으면 DOM에서 생략한다.
+4. **Main queue region (`flex: 1`, `min-height: 0`, vertically scrollable).**
    - Background: `--bg-window`. Scroll settings: `overflow-y: auto` and `scrollbar-gutter: stable`. Padding: `16px`.
    - Renders exactly one of four window states: initial loading, startup error, empty queue, or the **Download Job** list.
 
@@ -97,7 +99,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
 | **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
 | **Empty queue** (`empty`) | Initial load succeeded and `EngineSnapshot.jobs` contains 0 **Download Jobs**. | Header bar and enabled, focused Input bar. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`) with heading `다운로드 작업이 없습니다` and body `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` Do not display a default download root here (see Section 9). | Paste an **Article** URL or text and press `Enter` or select `다운로드`, or drop a browser link onto the window. |
-| **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar. Main queue 영역 안에는 상단 요약 줄(`min-height: 32px`, `display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-bottom: 8px;`)을 둔다. 왼쪽에는 `다운로드 작업` (`<h2>`)과 전체 건수(예: `6`), 오른쪽(`margin-left: auto`)에는 `0`보다 큰 상태 건수만 `, `로 이어 표시한다: `진행 중 {count}건`(`queued`, `resolving`, `downloading`만 합산 — `paused` 제외), `일시정지 {count}건`, `완료 {count}건`, `실패 {count}건`, `취소 {count}건`. 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 완료 경로 복사, 목록 스크롤, 새 **Article** URL 추가. |
+| **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar(보류 중이면 사이에 보류 배너 표시). Main queue 영역 안에는 상단 요약 줄(`min-height: 32px`, `display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-bottom: 8px;`)을 둔다. 왼쪽에는 `다운로드 작업` (`<h2>`)과 전체 건수(예: `6`), 오른쪽(`margin-left: auto`)에는 `0`보다 큰 상태 건수만 `, `로 이어 표시한다: 평소에는 `진행 중 {count}건`(`queued`, `resolving`, `downloading`만 합산 — `paused` 제외), 대기열 보류 배너가 보일 때는 같은 합산 건수를 `보류 중 {count}건`으로 표시하며, 이어서 `일시정지 {count}건`, `완료 {count}건`, `실패 {count}건`, `취소 {count}건`. 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 보류 해제 대기·인증 창 열기, 완료 경로 복사, 목록 스크롤, 새 **Article** URL 추가. |
 
 #### Download Job row layout and metadata selection
 
@@ -112,6 +114,8 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 4. **Row 4 (선택적 인라인 확인·오류 자리, 평소에는 렌더링하지 않음):** 받아 둔 이미지가 있는 작업의 취소 확인 막대(`.cancel-confirm`)나 작업 제어 명령 거부 오류 상자(`.callout`)가 열렸을 때만 Row 3 바로 아래(`margin-top: 8px`)에 표시한다.
 
 #### 전체 일곱 가지 Download Job 행 상태
+
+*(대기열 보류 배너가 보일 때 `resolving`·`downloading` 행과 수량 있음·`completed > 0` `queued` 행의 비활성 보류 표시는 3-2절을 따른다.)*
 
 | 상태 | 상태 배지 (색상) | Row 1 (제목) | Row 2 (메타데이터 · 오른쪽 동작) | Row 3 (진행률 또는 결과) | 다음 행동 |
 | --- | --- | --- | --- | --- | --- |
@@ -183,6 +187,77 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 ---
 
+### 3-2. 대기열 보류 배너와 보류 중인 작업 표시 (Issue #8)
+
+보안 인증이 필요하거나 서버 연결 수립이 계속 실패하면 엔진은 **Download Job**을 실패시키지 않고 대기열 전체에 단일 보류(`EngineSnapshot.hold`)를 건다. 보류가 풀리면 기다리던 작업이 사용자 조작 없이 이어진다.
+
+#### 표시 조건과 단일 보류 원칙
+
+- **한 번에 최대 하나:** `EngineSnapshot.hold`는 `null`, `{ kind: 'clearanceRequired', rejected: boolean }`, `{ kind: 'networkBlocked' }` 중 하나다.
+- **활성 작업이 없으면 표시하지 않음:** `hasActiveJobs = jobs.some((job) => job.status === 'queued' || job.status === 'resolving' || job.status === 'downloading')`일 때만 보류를 화면에 노출한다(`visibleHold = phase === 'ready' && hasActiveJobs ? snapshot.hold : null`). 빈 대기열이거나 모든 작업이 `paused`·`completed`·`failed`·`cancelled` 상태이면 `snapshot.hold`와 관계없이 배너를 숨긴다.
+
+#### 배치, 크기, `560 × 440` 최소 창 보장
+
+- **위치:** `<main>` 안에서 입력 영역(`<section aria-label="작품 URL 입력">`) 바로 아래, 작업 목록 영역(`<section aria-labelledby="queue-heading">`) 바로 위의 비스크롤 형제 요소(`<section id="queue-hold-banner" role="region" aria-labelledby="queue-hold-title">`, `flex-shrink: 0`)로 둔다.
+- **외곽과 정렬:** 전체 폭 배경(`--status-warn-bg`, `--status-failed-bg`, `--status-active-bg` 중 하나)과 하단 경계선(`1px solid` 대응 테두리 색), 그리고 `[scrollbar-gutter:stable]`을 설정해 오른쪽 끝을 Header bar·Input bar·Main queue와 맞춘다. 내부 컨테이너는 다른 영역과 같은 `max-width: 1152px; margin-inline: auto; padding: 8px 16px;`를 쓴다.
+- **내부 구성:**
+  - **주 행:** `display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;`.
+    - **왼쪽 안내 묶음 (`display: flex; align-items: flex-start; gap: 8px; flex: 1 1 260px; min-width: 0;`):** 상태별 고유 아이콘(`14 × 14px` SVG 또는 `12 × 12px` `.spinner`, 모두 `aria-hidden="true"`, `flex-shrink: 0`, `margin-top: 2px`) + 텍스트 열(`min-width: 0; flex: 1;`): 제목(`<h2 id="queue-hold-title" class="text-meta font-semibold">` — `12px / 18px`)과 1–2줄 짧은 안내 문단(`text-meta`, `12px / 19px`, `--text-secondary`).
+    - **오른쪽 동작 자리 (`margin-left: auto; flex-shrink: 0;`):** `clearanceRequired` 보류에서만 단일 `compactPrimaryButton`(`height: 32px`, `padding: 0 12px`, `text-meta`, `font-weight: 500`, `white-space: nowrap`)을 둔다. `networkBlocked` 보류에서는 동작 자리를 렌더링하지 않는다(바로 다시 확인하는 버튼 금지).
+  - **선택적 오류 행 (`open_clearance_window` 거부 시에만 표시):** 배너의 동작 버튼을 눌러 거부되었을 때만 주 행 바로 아래(`margin-top: 8px`)에 표준 `.callout` 인라인 오류 상자를 표시한다(아래 거부 처리 규칙 참조).
+- **`560 × 440` 최소 창 검증:**
+  - `560px` 너비에서 스크롤바 여백(`~17px`)과 좌우 패딩(`32px`)을 뺀 배너 내부 가용 폭은 **`511px`**이다.
+  - `networkBlocked`(버튼 없음): 텍스트 열이 `487px`를 써서 제목 1줄 + 본문 2줄 + 상하 패딩 `16px` = 약 **`72px`**.
+  - `clearanceRequired`(버튼 포함): `인증 창 열기`·`인증 창 다시 열기`(약 `100–124px`) 옆에서 텍스트 열이 `351–375px`를 써서 제목 1줄 + 본문 2줄 = 약 **`72px`**(가장 긴 `인증 창 앞으로 가져오기` 약 `148px`가 줄바꿈돼도 약 `104px` 이내).
+  - 최소 창 높이 `440px`에서 헤더(`44px`) + 1줄 입력 영역(`~110px`) + 보류 배너(`~72px`)를 빼도 작업 목록 스크롤 영역에 약 **`214px`**(요약 줄과 패딩 제외 약 `150px`, 작업 행 1.5–2개)가 남아 스크롤과 행 제어가 충분히 가능하다.
+
+#### 세 가지 보류 상태와 `ClearanceStatus` 연계 표시
+
+색만으로 구분하지 않고 **고유 아이콘 + 명시적 제목 + 본문 + 버튼 유무**를 함께 조합한다. 새 색 토큰은 추가하지 않는다.
+
+| 보류 · `ClearanceStatus` 조합 | 아이콘 (`aria-hidden="true"`) | 배경 / 제목 색 / 하단 테두리 | 제목 (`#queue-hold-title`) | 본문 안내 (`--text-secondary`) | 오른쪽 버튼 (`compactPrimaryButton`) |
+| --- | --- | --- | --- | --- | --- |
+| **`clearanceRequired` (`rejected: false`)** + 창 미열림 (`idle`·`required`·`ready`) | `14×14` 느낌표 삼각형 (`--status-warn-text`) | `--status-warn-bg` / `--status-warn-text` / `--status-warn-border` | `보안 인증 필요` | `사이트에서 보안 인증을 요청해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.` | `인증 창 열기` (`clearance.action.open`) |
+| **`clearanceRequired` (`rejected: false` 또는 `true`)** + **`verifying`** (창 이미 열림) | `14×14` 외부 창 아이콘 (`--status-active-text`) | `--status-active-bg` / `--status-active-text` / `--accent` | `보안 인증 진행 중` | `열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 다운로드가 자동으로 이어집니다.` | `인증 창 앞으로 가져오기` (`clearance.action.focus`) |
+| **`clearanceRequired` (`rejected: false` 또는 `true`)** + **`checking`** (결과 확인 중) | `12×12` `.spinner` (`--status-active-text`, 모션 감소 시 정지) | `--status-active-bg` / `--status-active-text` / `--accent` | `보안 인증 확인 중` | `보안 인증 결과를 확인하는 중입니다. 통과하면 다운로드가 자동으로 이어집니다.` | `확인 중...` (`clearance.action.checking`, `12px` `.spinner`, `aria-disabled="true"`, `aria-busy="true"`, 클릭 무시) |
+| **`clearanceRequired` (`rejected: false`)** + **`failed`** (확인 실패로 보류 유지) | `14×14` `×` 원 아이콘 (`--status-failed-text`) | `--status-failed-bg` / `--status-failed-text` / `--status-failed-border` | `보안 인증 실패` | `보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요. 원인은 오른쪽 위 '보안 인증 실패'에서 확인할 수 있습니다.` | `인증 창 다시 열기` (`clearance.action.reopen`) |
+| **`clearanceRequired` (`rejected: true`)** + 창 미열림 (`idle`·`required`·`failed`·`ready`) | `14×14` `×` 원 아이콘 (`--status-failed-text`) | `--status-failed-bg` / `--status-failed-text` / `--status-failed-border` | `보안 인증 다시 필요` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.` | `인증 창 다시 열기` (`clearance.action.reopen`) |
+| **`networkBlocked`** | `14×14` 끊어진 연결 아이콘 (`--status-warn-text`) | `--status-warn-bg` / `--status-warn-text` / `--status-warn-border` | `서버에 연결할 수 없음` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.` | 없음 (자동 재확인; 수동 재확인 버튼 금지) |
+
+> **네트워크 보류 문구 제약:** 앱에는 아직 프록시 설정(#19)이 없고 Windows 프록시 설정을 자동으로 따른다고 확인되지도 않았으므로, 배너와 알림에서 앱이나 Windows 프록시 설정 변경을 안내하지 않는다. 차단 원인을 단정하지 않고, 확인 한 번이 1분 넘게 걸릴 수 있어 재확인 간격도 화면에 적지 않는다. 연결이 계속 실패했다는 사실과 VPN·프록시 연결 확인, 연결 시 자동 재개만 안내한다.
+
+#### 헤더 배지·팝오버와의 역할 분담과 `open_clearance_window` 거부 처리
+
+- **역할 분담 (중복 방지):**
+  - **보류 배너:** 대기·진행 중인 작업이 왜 기다리는지와 지금 바로 누를 단일 동작(`인증 창 열기`·`인증 창 앞으로 가져오기`·`인증 창 다시 열기`)을 목록 바로 위에 짧게 보여 준다.
+  - **헤더 `보안 인증` 배지·팝오버 ([clearance.md](./clearance.md)):** 작업이 없거나 모두 멈춘 상태에서도 항상 보이는 **Clearance Session** 상시 진입점이며, `ClearanceStatus.state === 'failed'`의 오류 코드별 상세 사유·`문제 경로:`·영문 기술 상세(`{code} · {message}`)는 팝오버에만 둔다. 배너에 확인 실패의 영문 기술 상세를 중복 표시하지 않는다.
+  - **팝오버 자동 열림 억제:** `clearanceRequired` 보류 배너가 활성 상태이거나 방금 해제된 경우에는 `verifying`·`checking` → `ready`·`failed` 전환에서 헤더 팝오버를 자동으로 열지 않는다(입력란·`다운로드` 버튼·배너 버튼을 가리지 않기 위함). 사용자가 배지를 직접 클릭해 팝오버를 열면 배너를 숨기지 않고 함께 보이며, 두 곳의 버튼은 같은 `opening`·`checking` 상태를 공유한다.
+- **버튼 대기 상태 (`opening`):** 배너 버튼을 눌러 `open_clearance_window()` 응답을 기다리는 동안 해당 버튼은 `창 여는 중...`(`clearance.action.opening`)과 `12px` `.spinner`로 바꾸고 HTML `disabled` 대신 `aria-disabled="true"`·`aria-busy="true"`를 설정해 초점을 유지하며 중복 클릭을 무시한다.
+- **`open_clearance_window` 거부 시 (호출 지점 한 곳에만 표시):**
+  - **배너 버튼에서 호출해 거부됐고 배너가 여전히 보이며 설정이 닫혀 있을 때:** 헤더 팝오버를 열지 않고, 배너 주 행 바로 아래에 표준 `.callout` 오류 상자(`id="queue-hold-open-error"`)를 표시한다. 오른쪽 위에 닫기 아이콘 버튼(`×`, `width: 24px`, `height: 24px`, `aria-label="오류 닫기"`, `title="오류 닫기"`, `action.errorDismissAria`)을 두고, 한국어 문구(`<p key={openFailureId} role="alert">`, [clearance.md 6절](./clearance.md#인증-창-열기open_clearance_window-거부-전용-오류-문구-clearanceopenerrortext) `clearanceOpenErrorText` 재사용)와 `role="alert"` 바깥의 선택 `문제 경로:`·영문 기술 상세(`{code} · {message}` 또는 원시 IPC 메시지, `lang="en"`, `text-tech`, `--text-muted`)를 표시한다. 초점은 배너의 동작 버튼에 유지한다.
+  - **팝오버 버튼에서 호출해 거부됐을 때:** [clearance.md](./clearance.md#open_clearance_window-거부-시-표시-위치와-문구)대로 팝오버 안에만 표시하고 배너에는 중복 표시하지 않는다.
+  - **호출 지점 소멸 또는 설정 열림 시:** 배너에서 호출한 뒤 응답 전에 배너가 사라졌으면 설정 닫힘 시 팝오버를 초점 뺏지 않고 열어 표시한다. 설정 대화상자가 열린 상태면 어느 쪽에서 호출했든 모달 뒤에 팝오버를 열지 않고 공유 `role="status"` 지연 큐에 `sr.clearanceOpenFailed`를 넣는다.
+  - **배너 거부 오류 해제 시점:** (1) 배너의 `오류 닫기`(`×`) 클릭(초점을 배너 동작 버튼으로 이동), (2) 배너 또는 팝오버에서 `open_clearance_window` 다시 실행, (3) `clearance-changed`로 `verifying`·`checking`·`ready` 도착, (4) `visibleHold`가 `null` 또는 `networkBlocked`로 바뀔 때.
+
+#### 보류 중 작업 행 표시 (`resolving`·`downloading` 최소 표시)
+
+`visibleHold !== null`인 동안 엔진의 `job.status`는 `resolving`·`downloading` 그대로지만 실제 요청은 기다리고 있다. 받은 **Slide**와 진행률은 그대로 유지하면서, 진행 중처럼 보이지 않도록 아래 최소 표시를 적용한다.
+
+1. **대기열 상단 요약 줄:** `진행 중 {count}건` 대신 **`보류 중 {count}건`**(`queue.summaryHeld`, `queued`·`resolving`·`downloading` 합산)을 표시한다. `일시정지`, `완료`, `실패`, `취소` 건수는 그대로 둔다.
+2. **Row 1 상태 배지 (`resolving`·`downloading` 행):** 파란색 `확인 중`·`다운로드 중` 배지 대신 중립 회색 **`보류 중`**(`status.held`, `--status-queued-bg` / `--status-queued-text`) 배지를 표시한다. 활성 진행 중(파랑)과 사용자가 직접 멈춘 `일시정지`(주황) 모두와 색·글자로 구분된다.
+3. **Row 2 메타데이터와 동작:**
+   - `resolving`이면서 `metadata === null`이면 진행형 문구(`작품 정보와 이미지 구성을 확인하는 중...`) 대신 대기 문구 **`작품 정보 확인 대기 중`**(`row.queuedMeta`, `--text-muted`)을 표시한다.
+   - Row 2 오른쪽 동작 **`일시정지`, `취소`는 평소와 똑같이 활성화되어 바로 통한다.**
+4. **Row 3 진행 막대와 진행 문구:**
+   - 모든 슬라이딩 애니메이션(`.indeterminate`)을 멈추고, 진행 막대에 `.progress.held`(`--progress-fill: var(--text-muted)`, `--progress-track` 대비 밝음 `4.78:1` / 어두움 `4.10:1`, 고대비 `ButtonText`)를 적용한다. 수량 있음·`completed > 0`인 `queued` 행의 확정 막대에도 `.progress.held`를 적용해 보류 중 목록에 활성 파란 막대가 남지 않게 한다.
+   - **`resolving`:** 정지된 `45deg` 대각선 줄무늬(`.striped`) + 오른쪽 **`보류 중`**(`progress.held`, `--text-muted`), `aria-valuetext="보류 중"`.
+   - **`downloading` (전체 수량 있음 `total > 0`):** 정지된 `{percent}%` 확정 채움 + 오른쪽 **`이미지 {completed} / {total} · {percent}%`**(`--text-secondary`), `aria-valuetext="보류 중, 이미지 {total}장 중 {completed}장 완료, {percent}%"` (`progress.ariaHeldKnown`).
+   - **`downloading` (전체 수량 미정, `completed > 0`):** 정지된 `.striped` + 오른쪽 **`이미지 {completed}장 다운로드됨`**(`--text-secondary`), `aria-valuetext="보류 중, 이미지 {completed}장 다운로드됨, 전체 수량 미정"` (`progress.ariaHeldUnknown`).
+   - **`downloading` (전체 수량 미정, `completed === 0`):** 빈 `0%` 트랙 + 오른쪽 **`보류 중`**(`progress.held`, `--text-muted`), `aria-valuetext="보류 중"`.
+5. **보류에 영향받지 않는 행:** `paused`(주황색 `일시정지`, 주황 정지 막대, `재개`·`취소`), `completed`, `failed`, `cancelled` 행은 보류 중에도 모양과 동작이 전혀 바뀌지 않는다. `queued` 행도 `대기 중` 배지와 `일시정지`·`취소`를 그대로 유지한다.
+
+---
+
 ### 4. Content edge cases and CJK handling
 
 - **Site-provided text shown verbatim:** Render all site-provided **Article** text (`title`, `artists`, `groups`, `parodies`, `characters`, `tags`, `category`) exactly as received from the backend. Never translate, re-case, or alter site strings; localize only UI labels, overflow suffixes, empty fallbacks, and BCP 47 language names.
@@ -214,11 +289,12 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 - **`empty`·`populated` 상태의 `Tab` 순서 (설정·팝오버 닫힘):**
   1. 헤더 `보안 인증` 배지 버튼 ([clearance.md](./clearance.md), 비활성일 때 건너뜀; 비모달 팝오버가 열리면 팝오버 컨트롤이 바로 이어짐)
   2. 헤더 `설정` 버튼 ([settings.md](./settings.md), 비활성일 때 건너뜀)
-  3. `#article-url-input` (보이는 `<label htmlFor="article-url-input">작품 URL</label>` 연결; 앱 준비 시 초기 초점 유지)
+  3. `#article-url-input` (보이는 `<label htmlFor="article-url-input">작품 URL</label>` 연결; 앱 준비 시 초기 초점 유지 — 보류 배너가 나타나도 초점을 뺏지 않음)
   4. `다운로드` 버튼 (비활성일 때 자동 건너뜀)
   5. 제출 요약 `결과 닫기` (`×`) 버튼 (요약이 보일 때만; [url-intake.md](./url-intake.md))
-  6. 메인 작업 목록 스크롤 영역 (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, `populated` 상태에서만 존재)
-  7. **작업 행 안의 동작 버튼들 (최신순, DOM 순):** 각 행마다 Row 2 동작 버튼(왼쪽 → 오른쪽: `일시정지` → `취소`, `재개` → `취소`, `재시도`, `처음부터 다시 받기`) → 열린 취소 확인 막대(`작업 유지` → `이미지 지우고 취소`) → 열린 행 동작 오류(`오류 닫기`). 동작이 없는 `completed`·`cancelled` 행과 `<li tabIndex={-1}>`는 `Tab` 순서에 정류장을 만들지 않는다.
+  6. **대기열 보류 배너 컨트롤 (`#queue-hold-banner`, `visibleHold !== null`이고 버튼이 있을 때만):** `clearanceRequired` 보류의 동작 버튼(`인증 창 열기`·`인증 창 앞으로 가져오기`·`인증 창 다시 열기`·`확인 중...`·`창 여는 중...` — `aria-disabled="true"`를 쓰므로 확인 중·창 여는 중에도 초점 유지) → 배너 안 거부 오류 `오류 닫기`(`×`) 버튼(오류가 보일 때만). `networkBlocked` 배너에는 버튼이 없으므로 `Tab` 정류장을 만들지 않는다.
+  7. 메인 작업 목록 스크롤 영역 (`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`, `populated` 상태에서만 존재)
+  8. **작업 행 안의 동작 버튼들 (최신순, DOM 순):** 각 행마다 Row 2 동작 버튼(왼쪽 → 오른쪽: `일시정지` → `취소`, `재개` → `취소`, `재시도`, `처음부터 다시 받기`) → 열린 취소 확인 막대(`작업 유지` → `이미지 지우고 취소`) → 열린 행 동작 오류(`오류 닫기`). 동작이 없는 `completed`·`cancelled` 행과 `<li tabIndex={-1}>`는 `Tab` 순서에 정류장을 만들지 않는다.
 - **Tab sequence in `startup_error` state:**
   1. `다시 연결` button
 - **Focus indicator:** Never suppress focus outlines. Apply `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }` on inputs and buttons. On the full-bleed Main queue scroll container and programmatically focused `<li tabIndex={-1}>` job rows, draw the focus ring inside the box (`outline-offset: -2px`) so all four edges stay visible inside the viewport and card border.
@@ -229,6 +305,12 @@ Every startup and runtime window state is mutually exclusive inside the Main que
   4. `cancelled` 또는 `completed`로 바뀜(행에 남은 동작 버튼이 없음): 같은 행의 `<li tabIndex={-1}>`. 이 상태에서 `Tab`을 누르면 다음 행의 첫 동작 버튼으로, `Shift+Tab`을 누르면 이전 행의 마지막 동작 버튼으로 자연스럽게 이어진다.
   5. 취소 확인 막대 열림 → `작업 유지`; `작업 유지` 또는 확인 막대 안에서 `Escape` → 그 행의 `취소` 버튼.
   6. 행 동작 오류 `오류 닫기`(`×`) 클릭 → 그 행의 첫 동작 버튼(없으면 `<li tabIndex={-1}>`).
+- **보류 배너가 사라질 때의 초점 복구 (Issue #8):**
+  - 보류 배너(`#queue-hold-banner`)가 새로 나타나거나 상태가 바뀔 때, 배너 바깥(예: `#article-url-input`, 헤더 버튼, 작업 행)에 있는 초점은 **절대 뺏지 않는다.**
+  - 배너 버튼은 `opening`·`checking` 동안 `aria-disabled="true"`를 유지하므로, `인증 창 열기` → `창 여는 중...` → `인증 창 앞으로 가져오기` → `확인 중...` 전 과정에서 초점이 떨어지지 않는다.
+  - 보류가 풀려 배너가 DOM에서 사라지거나, 버튼이 있는 `clearanceRequired`에서 버튼이 없는 `networkBlocked`로 바뀔 때, **설정 모달이 닫혀 있고 초점이 `#queue-hold-banner` 안에 있었으면** 바로 아래 형제인 **메인 작업 목록 스크롤 영역**(`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`)으로 초점을 옮긴다(목록이 `populated`가 아닌 예외 폴백은 `#article-url-input`).
+  - 배너 안 거부 오류의 `오류 닫기`(`×`) 클릭 시에는 같은 배너의 동작 버튼으로 초점을 되돌린다.
+  - 보류 배너는 엔진의 활성 보류 상태를 표시하므로 `Escape`로 닫히지 않는다.
 - **최소 키보드 규칙 (Issue #7):**
   - 모든 행 동작 버튼은 기본 `Enter`·`Space`로 실행한다.
   - **`Escape`** (설정·보안 인증 팝오버 닫힘, 한국어 IME 비조합, 취소 명령 대기 중이 아닐 때): 열린 취소 확인 막대를 닫는다. 초점이 확인 막대 안에 있었으면 그 행의 `취소` 버튼으로 되돌리고, 바깥에 있었으면 현재 초점을 유지한다.
@@ -240,8 +322,8 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 - Link `#article-url-input` via `aria-describedby` to the helper caption id when valid, or to `#article-url-error` (the Korean message `<p role="alert">` alone, excluding the English detail line) when invalid, toggling `aria-invalid="true"` on rejection.
 - **행 동작 버튼의 접근 가능한 이름(WCAG 2.5.3):** 목록에 같은 이름의 버튼이 여러 행에 반복되므로 모든 행 동작 버튼·취소 확인 버튼·오류 닫기 버튼에 `aria-label="{화면 버튼 문구}: {title}"` (`action.ariaLabel`, 대기 중에는 대기 문구 사용, 예: `일시정지: 작품 #123`, `일시정지 중...: 작품 #123`, `오류 닫기: 작품 #123`)을 설정한다. 화면 글자를 앞에 두어 음성 제어 기준(Label in Name)을 지키고, 콜론을 써서 제목 뒤 조사를 피한다. 취소 확인 막대가 열린 행의 `취소` 버튼에는 `aria-expanded="true"`를 설정한다(`progress.completed > 0`으로 확인 막대를 여는 버튼일 때 닫힘은 `aria-expanded="false"`, 즉시 취소하는 `completed === 0`일 때는 `aria-expanded`를 생략).
 - 모든 진행 막대(`queued`, `resolving`, `downloading`, `paused`)에 `role="progressbar"`와 `aria-label="다운로드 진행률: <title or fallback>"`을 설정한다:
-  - **확정 (`queued`, 전체 수량 있음 `downloading`, 전체 수량 있음 `paused`, 그리고 전체 수량 미정 + `completed === 0` `paused`):** `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, `aria-valuetext`(`queued`이면서 전체 수량 있음 + `completed > 0`: `이미지 {total}장 중 {completed}장 완료, {percent}%`, 그 밖의 `queued`: `대기 중`, `downloading`: `이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 있음: `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 미정 `0`장: `일시정지됨`).
-  - **미확정 (`resolving`, 전체 수량 미정 `downloading`, 전체 수량 미정 + `completed > 0` `paused`):** `aria-valuenow`, `aria-valuemin`, `aria-valuemax`를 생략하고 `aria-valuetext`만 설정한다(`resolving`: `작품 확인 중`, `downloading`: `이미지 {completed}장 다운로드됨, 전체 수량 미정`, `paused`: `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정`).
+  - **확정 (`queued`, 전체 수량 있음 `downloading`, 전체 수량 있음 `paused`, 전체 수량 미정 + `completed === 0` `paused`, 그리고 보류 중이면서 전체 수량 미정 + `completed === 0` `downloading`):** `aria-valuemin="0"`, `aria-valuemax={total || 100}`, `aria-valuenow={clampedCompleted}`, `aria-valuetext`(`queued`이면서 전체 수량 있음 + `completed > 0`: 보류 중이면 `보류 중, 이미지 {total}장 중 {completed}장 완료, {percent}%` 아니면 `이미지 {total}장 중 {completed}장 완료, {percent}%`, 그 밖의 `queued`: `대기 중`, `downloading` 평시: `이미지 {total}장 중 {completed}장 완료, {percent}%`, `downloading` 보류 중 수량 있음: `보류 중, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `downloading` 보류 중 수량 미정 `0`장: `보류 중`, `paused` 수량 있음: `일시정지됨, 이미지 {total}장 중 {completed}장 완료, {percent}%`, `paused` 수량 미정 `0`장: `일시정지됨`).
+  - **미확정 (`resolving`, 전체 수량 미정 `downloading`(보류 중 `completed === 0` 제외), 전체 수량 미정 + `completed > 0` `paused`):** `aria-valuenow`, `aria-valuemin`, `aria-valuemax`를 생략하고 `aria-valuetext`만 설정한다(`resolving` 평시: `작품 확인 중`, `resolving` 보류 중: `보류 중`, `downloading` 평시: `이미지 {completed}장 다운로드됨, 전체 수량 미정`, `downloading` 보류 중 `completed > 0`: `보류 중, 이미지 {completed}장 다운로드됨, 전체 수량 미정`, `paused`: `일시정지됨, 이미지 {completed}장 다운로드됨, 전체 수량 미정`).
 - **단일 공유 알림 영역과 사용자 동작 vs 자동 변화 구분:** 작업 목록이나 진행 숫자에는 절대 `aria-live`를 붙이지 않는다. `inert` 메인 창 바깥의 **단일 숨김 polite 영역**(`<div role="status" aria-live="polite" aria-atomic="true" class="sr-only">`) 하나만 유지하며 [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa), [url-intake.md](./url-intake.md#4-accessibility-keyboard-path-and-shared-live-region)와 공유한다.
   1. **사용자가 직접 누른 동작의 결과 (즉시 발화, `3초` 진행률 정숙 구간 `QUIET_WINDOW` 활성화):**
      - 제출 요약·빈 드롭 안내([url-intake.md](./url-intake.md)), 설정 닫힘 뒤 지연된 제출·보안 인증·작업 제어 오류(`sr.submitFailed`, `sr.clearanceOpenFailed`, `sr.jobActionFailed`), 설정 저장(`sr.settingsSaved`), 그리고 아래 **5개 작업 제어 성공 결과**:
@@ -251,26 +333,41 @@ Every startup and runtime window state is mutually exclusive inside the Main que
        - `retry_job` 성공(기대 상태 `queued`·`resolving`·`downloading`) → `sr.jobRetried` (`재시도 시작: {title}.`)
        - `start_over_job` 성공(기대 상태 `queued`·`resolving`·`downloading`) → `sr.jobStartedOver` (`처음부터 다시 시작: {title}.`)
      - **판정과 경합·중복 방지 규칙:** 명령 응답 스냅샷과 이미 받은 `jobs-changed` 스냅샷 중 **`revision`이 더 새로운 쪽에서 해당 작업이 위 기대 상태이면** 동작 알림을 읽는다. 버튼은 맞는 상태에서만 표시되므로 누르기 전 상태는 비교하지 않는다. 예를 들어 `재시도` 명령 응답이 도착하기 전에 작업이 이미 실패로 끝난 더 새로운 `revision` 스냅샷을 받았다면 `재시도 시작`을 읽지 않아 `다운로드 실패` 뒤에 `재시도 시작`이 겹쳐 읽히지 않는다. 일시정지·취소가 완료와 경합해 `completed`가 되었거나 재개가 즉시 `completed`·`failed`로 끝난 경우에도 위 기대 상태가 아니므로 동작 알림을 생략해 기존 `다운로드 완료`·`다운로드 실패` 알림과 겹치지 않게 한다.
-  2. **저절로 바뀐 상태 (`announceChanges`):**
-     - 기존대로 **작업 완료**(`sr.completedCount` / `sr.completedNoCount`), **작업 실패**(`sr.failed`, 한국어 오류 문구만 낭독 — `article_changed` 문구 포함, 영문 기술 상세 제외), 그리고 **억제된 `downloading` 진행률**(수량 있음: `25%`/`50%`/`75%` 통과 + 직전 발화 후 `>= 10초`; 수량 미정: `completed` 증가 + `>= 15초`; 사용자 동작 알림 뒤 `3초` 억제)만 읽는다.
+  2. **저절로 바뀐 상태 (`announceChanges` 및 대기열 보류 전환):**
+     - 기존대로 **작업 완료**(`sr.completedCount` / `sr.completedNoCount`), **작업 실패**(`sr.failed`, 한국어 오류 문구만 낭독 — `article_changed` 문구 포함, 영문 기술 상세 제외), 그리고 **억제된 `downloading` 진행률**(수량 있음: `25%`/`50%`/`75%` 통과 + 직전 발화 후 `>= 10초`; 수량 미정: `completed` 증가 + `>= 15초`; 사용자 동작·보류 알림 뒤 `3초` 억제)을 읽는다.
      - `announceChanges`는 `paused`, `cancelled`, `queued`, `resolving` 전환을 읽지 않으므로 사용자 동작 알림과 겹치지 않는다.
      - 작업이 `paused`, `cancelled`, `completed`, `failed`에 들어가거나 `start_over_job`으로 진행이 `0`으로 초기화되면 해당 작업의 진행률 기록(`progressLog`)을 비워, 재개·처음부터 다시 받기 뒤 `25%`/`50%`/`75%` 알림이 정상 발화되게 한다.
-  3. **초기 기준선과 설정 모달 지연:** 앱 시작 시 초기 `list_jobs`에 이미 있던 `completed`, `failed`, `paused`, `cancelled` 작업은 시작 시점이나 이후 상태가 변하지 않는 스냅샷에서 읽지 않는다. 설정 모달이 열린 동안에는 진행률 틱을 버리고, 완료·실패 및 대기 중이던 작업 제어 결과·거부 알림을 지연 큐에 모았다가 [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa) 순서(`설정이 저장되었습니다.` → 지연된 보안 인증 알림 → 지연된 작업 알림)대로 `' '`로 이어 한 번에 읽는다.
-- **`role="alert"` 전용 대상(공유 `role="status"`와 중복 발화 금지):** 제출 백엔드/IPC 오류, 시작 연결 실패 카드, 설정 불러오기·저장·폴더 선택 오류와 미저장 확인 막대, **취소 확인 경고 문구(`.cancel-confirm`)**, **행 동작 거부 오류(`.callout`, 설정 닫힘 시)**.
+     - **대기열 보류 걸림·풀림 알림 (Issue #8, `visibleHold` 기준):** 보류 배너 본체(`#queue-hold-banner`)에는 `role="status"`나 `role="alert"`를 붙이지 않고, 아래 전환만 단일 공유 `role="status"`로 1회 알리며 `3초` 진행률 정숙 구간(`QUIET_WINDOW`)을 활성화한다:
+       - `null` 또는 `networkBlocked` → `clearanceRequired (rejected: false)`: `sr.holdClearance` (`보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.`)
+       - 그 밖의 상태 → `clearanceRequired (rejected: true)`: `sr.holdClearanceRejected` (`보안 인증을 마쳤지만 사이트에서 다시 인증을 요청해 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.`)
+       - `null` 또는 `clearanceRequired` → `networkBlocked`: `sr.holdNetworkBlocked` (`서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`)
+       - `clearanceRequired` → `null` (**실제 보류 해제**: `after.hold === null`이고 `hasActiveJobs`가 참): `sr.holdClearanceCleared` (`보안 인증이 완료되어 다운로드를 이어갑니다.`)
+       - `networkBlocked` → `null` (**실제 보류 해제**: `after.hold === null`이고 `hasActiveJobs`가 참): `sr.holdNetworkCleared` (`서버에 다시 연결되어 다운로드를 이어갑니다.`)
+       - **활성 작업이 0건이 되어 배너가 사라진 경우(`!hasActiveJobs`):** 이어갈 작업이 없으므로 해제 알림(`sr.holdClearanceCleared`·`sr.holdNetworkCleared`)을 읽지 않는다(사용자의 일시정지·취소 알림이나 작업 완료 알림으로 충분하다).
+     - **기존 보안 인증 알림(`clearance.md`)과의 중복 낭독 방지 규칙:**
+       1. **보류 시작 시:** `clearance-changed`의 `idle`·`ready`·`failed` → `required`와 `*` → `verifying`은 읽지 않으므로 `sr.holdClearance` / `sr.holdClearanceRejected`만 1회 읽힌다.
+       2. **보류 유지 중 창 닫기·확인 실패:** `visibleHold`가 변하지 않으므로 보류 알림은 나가지 않고 `clearance.md`의 `sr.clearanceIncomplete` / `sr.clearanceFailed`만 1회 읽힌다.
+       3. **보류 해제 시 (`clearance-changed(ready)`와 `jobs-changed(hold: null)` 경합 차단):** 두 이벤트는 어느 순서로 도착해도 `sr.holdClearanceCleared`만 1회 읽고 `sr.clearanceReady`는 억제한다.
+          - `clearance-changed(ready)`가 먼저 도착하면: `visibleHold?.kind === 'clearanceRequired'`가 아직 참이므로 `sr.clearanceReady`를 생략하고, 뒤따르는 `jobs-changed(hold: null)`가 `sr.holdClearanceCleared`를 읽는다.
+          - `jobs-changed(hold: null)`가 먼저 도착하면: `sr.holdClearanceCleared`를 읽고 `suppressNextClearanceReady` 플래그를 세운다. 이어 도착하는 `clearance-changed(ready)`는 플래그를 소비하며 `sr.clearanceReady`를 생략한다. 이후 `idle`·`required`·`verifying`·`failed`로 진입하면 플래그를 지워 다음 수동 인증의 `sr.clearanceReady`는 정상 낭독되게 한다.
+          - 보류 배너가 없던 상태에서 수동으로 인증을 마친 경우에만 `sr.clearanceReady`가 1회 읽힌다.
+  3. **초기 기준선과 설정 모달 지연:** 앱 시작 시 초기 `list_jobs`에 이미 있던 `completed`, `failed`, `paused`, `cancelled` 작업과 초기 `hold`는 시작 시점이나 이후 상태가 변하지 않는 스냅샷에서 읽지 않는다. 설정 모달이 열린 동안에는 진행률 틱을 버리고, 완료·실패·대기 중이던 작업 제어 결과·거부 알림을 지연 큐에 모은다. 보류 상태는 설정을 열기 직전의 `visibleHold`와 닫을 때의 `visibleHold`(`after.hold`·`hasActiveJobs` 포함)를 비교해 변화가 남아 있을 때만 최신 보류 알림 1건을 생성하며(설정 안에서 보류가 걸렸다가 그대로 풀려 원상태로 돌아온 일시적 변화는 생략), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa) 순서(`설정이 저장되었습니다.` → 지연된 보안 인증 알림 → 지연된 보류 알림 → 지연된 작업 알림)대로 `' '`로 이어 한 번에 읽는다.
+- **`role="alert"` 전용 대상(공유 `role="status"`와 중복 발화 금지):** 제출 백엔드/IPC 오류, 시작 연결 실패 카드, 설정 불러오기·저장·폴더 선택 오류와 미저장 확인 막대, **취소 확인 경고 문구(`.cancel-confirm`)**, **행 동작 거부 오류(`.callout`, 설정 닫힘 시)**, **보류 배너 안 `open_clearance_window` 거부 오류(`#queue-hold-open-error`, 설정 닫힘 시)**.
 
 #### High contrast and reduced motion
 
-- **색 외 구분 수단:** 모든 7개 상태는 명시적 한국어 배지(`대기 중`, `확인 중`, `다운로드 중`, `일시정지`, `완료`, `실패`, `취소`)를 쓰고, `failed`는 왼쪽 `3px` 강조선과 오류 상자, `completed`는 저장 위치 문구, `cancelled`는 취소 안내 문구를 함께 둔다.
+- **색 외 구분 수단:** 모든 7개 상태는 명시적 한국어 배지(`대기 중`, `확인 중`, `다운로드 중`, `일시정지`, `완료`, `실패`, `취소`)를 쓰고, 보류 중인 `resolving`·`downloading` 행은 `보류 중` 배지와 정지된 진행 막대로 구분한다. 세 가지 대기열 보류 배너는 서로 다른 아이콘(느낌표 삼각형·`×` 원·끊어진 연결 아이콘 / 진행 중 외부 창·스피너), 명시적 제목, 버튼 유무로 구분한다. `failed`는 왼쪽 `3px` 강조선과 오류 상자, `completed`는 저장 위치 문구, `cancelled`는 취소 안내 문구를 함께 둔다.
 - **Windows 고대비 (`@media (forced-colors: active)`):**
   - 입력란, 버튼, 배지(`.pill`), 진행 막대 트랙(`.progress`)에 `1px solid ButtonText`를 유지하고 `:focus-visible` 외곽선과 진행 중 채움(`downloading`·`resolving`)은 `Highlight`로 그린다.
-  - **`paused` 진행 막대:** 채움을 `ButtonText`(`forced-color-adjust: none`)로 그려 활성 `Highlight` 채움과 구분하고, 전체 수량 미정 + `completed > 0`일 때는 `ButtonText`와 `Canvas`의 정지된 `45deg` 대각선 줄무늬를 쓴다.
+  - **`paused`·보류 중(`.progress.held`) 진행 막대:** 채움을 `ButtonText`(`forced-color-adjust: none`, 트랙 `Canvas`)로 그려 활성 `Highlight` 채움과 구분하고, 미확정 정지 막대(`.striped`)는 `ButtonText`와 `Canvas`의 정지된 `45deg` 대각선 줄무늬를 쓴다.
+  - **대기열 보류 배너(`#queue-hold-banner`):** `border-bottom: 2px solid CanvasText; background: Canvas; color: CanvasText;`로 경계를 분명히 나눈다.
   - **취소 확인 막대(`.cancel-confirm`):** `border: 2px solid CanvasText; background: Canvas; color: CanvasText;`.
   - **대기·비활성 버튼(`button:disabled`, `button[aria-disabled='true']`):** `border-color: GrayText; color: GrayText;`로 비활성 상태를 뚜렷하게 구분한다.
   - **초점 받은 작업 행(`<li tabIndex={-1}>:focus-visible`):** `outline: 2px solid Highlight; outline-offset: -2px;`.
 - **모션 감소 (`@media (prefers-reduced-motion: reduce)`):**
   - `--duration-fast: 0ms`, `--duration-normal: 0ms`.
-  - `추가 중...` 및 행 동작 대기 버튼(`일시정지 중...`, `재개 중...`, `취소 중...`, `재시도 중...`, `다시 시작 중...`)의 `.spinner` 회전을 멈춘다(문구는 그대로 표시).
-  - 미확정 진행 막대 애니메이션을 정지된 `45deg` 대각선 줄무늬로 바꾼다(`paused` 막대는 평소에도 애니메이션이 없다).
+  - `추가 중...`, 행 동작 대기 버튼, 보류 배너의 `checking`·`opening` `.spinner` 회전을 멈춘다(문구는 그대로 표시).
+  - 미확정 진행 막대 애니메이션을 정지된 `45deg` 대각선 줄무늬로 바꾼다(`paused`와 보류 중 막대는 평소에도 애니메이션이 없다).
 
 ---
 
@@ -349,6 +446,13 @@ Every normal text pair meets `>= 4.5:1` and every UI boundary, focus ring, and p
 - `취소` 배지 (`--text-muted` / `--bg-subtle` + `1px solid var(--border-subtle)`): 밝음 `5.79:1` / 어두움 `5.24:1`
 - `취소` 행 제목 (`--text-secondary` / `--bg-card`): 밝음 `7.56:1` / 어두움 `8.57:1`
 - 취소 확인 막대(`.cancel-confirm`: `--status-warn-bg`, `--status-warn-text`, `--status-warn-border`)와 `이미지 지우고 취소` 호버(`--status-failed-text` / `--danger-hover-bg`): 밝음 `4.97:1` / 어두움 `7.07:1`
+
+**이슈 #8 보류 배너·보류 행 색 재사용과 검증된 WCAG 대비율 (새 색 토큰 추가 없음):**
+- 경고 톤 배너(`clearanceRequired` 초기·`networkBlocked`): 제목 `--status-warn-text` / `--status-warn-bg` (`6.24:1` / `9.74:1`), 본문 `--text-secondary` / `--status-warn-bg` (`6.93:1` / `7.66:1`), 하단 테두리 `--status-warn-border` / `--bg-window` (`4.05:1` / `8.11:1`), `compactPrimaryButton` `--accent` 및 `:focus-visible` `--focus-ring` / `--status-warn-bg` (`3.05:1` / `13.04:1` · `14.54:1`)
+- 실패 톤 배너(`clearanceRequired` `rejected: true`·`failed`): 제목 `--status-failed-text` / `--status-failed-bg` (`5.76:1` / `8.13:1`), 본문 `--text-secondary` / `--status-failed-bg` (`6.62:1` / `8.41:1`), 하단 테두리 `--status-failed-border` / `--bg-window` (`4.39:1` / `6.29:1`), `--accent` 및 `--focus-ring` / `--status-failed-bg` (`3.06:1` / `13.52:1` · `15.08:1`)
+- 활성 톤 배너(`verifying`·`checking`): 제목 `--status-active-text` / `--status-active-bg` (`7.68:1` / `7.93:1`), 본문 `--text-secondary` / `--status-active-bg` (`6.67:1` / `7.80:1`), 하단 테두리 `--accent` / `--bg-window` (`5.73:1` / `6.85:1`), `--accent` 및 `--focus-ring` / `--status-active-bg` (`3.26:1` / `9.50:1` · `10.60:1`)
+- 보류 행 `보류 중` 배지(`--status-queued-text` / `--status-queued-bg`): 밝음 `8.94:1` / 어두움 `8.72:1`
+- 보류 행 정지 진행 막대 채움(`.progress.held`: `--text-muted` / `--progress-track`): 밝음 `4.78:1` / 어두움 `4.10:1` (`--bg-card` 대비 `6.10:1` / `5.73:1`)
 
 ---
 
@@ -462,6 +566,35 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `sr.jobActionFailed` | `작업 제어 실패: {title}. {message}` | 설정 모달이 열려 메인 창이 `inert`인 동안 행 동작 명령이 거부되었을 때 공유 `role="status"` 지연 알림 |
 | `error.jobAction.storage` | `작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | 행 동작 명령이 `storage_error`로 거부되었을 때 행 하단 `.callout` |
 | `error.jobAction.unknown` | `알 수 없는 오류로 요청을 처리하지 못했습니다.` | 행 동작 명령이 알 수 없는 미래 `ErrorCode`로 거부되었을 때 행 하단 `.callout` |
+
+#### 대기열 보류 문구 (Issue #8, 2026-12-28 확정)
+
+*(인증 배너 버튼 문구는 [clearance.md 6절](./clearance.md#6-확정-한국어-문구-표-srctextts-반영-기준)의 `clearance.action.*` 5종을, 배너 안 거부 오류 닫기는 `action.errorDismissAria`(`오류 닫기`)를, 거부 사유는 `clearanceOpenErrorText`를 재사용한다.)*
+
+| Key | Korean text | 나오는 때 |
+| --- | --- | --- |
+| `queue.summaryHeld` | `보류 중 {count}건` | 대기열 보류 배너가 보일 때 대기열 요약 줄(`진행 중 {count}건` 대체) |
+| `status.held` | `보류 중` | 보류 중인 `resolving`·`downloading` 행 Row 1 상태 배지 |
+| `progress.held` | `보류 중` | 보류 중인 `resolving` 행과 수량 미정·`completed === 0` `downloading` 행의 Row 3 문구와 `aria-valuetext` |
+| `progress.ariaHeldKnown` | `보류 중, 이미지 {total}장 중 {completed}장 완료, {percent}%` | 보류 중인 수량 있음 `downloading` 행(및 수량 있음·`completed > 0` `queued` 행)의 진행 막대 `aria-valuetext` |
+| `progress.ariaHeldUnknown` | `보류 중, 이미지 {completed}장 다운로드됨, 전체 수량 미정` | 보류 중인 수량 미정·`completed > 0` `downloading` 행의 진행 막대 `aria-valuetext` |
+| `hold.clearance.title` | `보안 인증 필요` | 보안 인증 보류 배너 제목(`clearanceRequired`, `rejected: false`, 창 미열림·확인 실패 아님) |
+| `hold.clearance.body` | `사이트에서 보안 인증을 요청해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.` | 보안 인증 보류 배너 본문(`clearanceRequired`, `rejected: false`, 창 미열림·확인 실패 아님) |
+| `hold.clearanceVerifying.title` | `보안 인증 진행 중` | 보안 인증 보류 배너 제목(`clearanceRequired` + `verifying`) |
+| `hold.clearanceVerifying.body` | `열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 다운로드가 자동으로 이어집니다.` | 보안 인증 보류 배너 본문(`clearanceRequired` + `verifying`) |
+| `hold.clearanceChecking.title` | `보안 인증 확인 중` | 보안 인증 보류 배너 제목(`clearanceRequired` + `checking`) |
+| `hold.clearanceChecking.body` | `보안 인증 결과를 확인하는 중입니다. 통과하면 다운로드가 자동으로 이어집니다.` | 보안 인증 보류 배너 본문(`clearanceRequired` + `checking`) |
+| `hold.clearanceFailed.title` | `보안 인증 실패` | 보안 인증 보류 배너 제목(`clearanceRequired`, `rejected: false`, `ClearanceStatus.state === 'failed'`) |
+| `hold.clearanceFailed.body` | `보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요. 원인은 오른쪽 위 '보안 인증 실패'에서 확인할 수 있습니다.` | 보안 인증 보류 배너 본문(`clearanceRequired`, `rejected: false`, `ClearanceStatus.state === 'failed'`) |
+| `hold.clearanceRejected.title` | `보안 인증 다시 필요` | 보안 인증 재요청 보류 배너 제목(`clearanceRequired`, `rejected: true`, `verifying`·`checking` 아님) |
+| `hold.clearanceRejected.body` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 다운로드가 자동으로 이어집니다.` | 보안 인증 재요청 보류 배너 본문(`clearanceRequired`, `rejected: true`, `verifying`·`checking` 아님) |
+| `hold.network.title` | `서버에 연결할 수 없음` | 네트워크 보류 배너 제목(`networkBlocked`) |
+| `hold.network.body` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.` | 네트워크 보류 배너 본문(`networkBlocked`) |
+| `sr.holdClearance` | `보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.` | 공유 `role="status"` (`clearanceRequired`, `rejected: false` 보류 시작) |
+| `sr.holdClearanceRejected` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청해 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.` | 공유 `role="status"` (`clearanceRequired`, `rejected: true` 보류 시작) |
+| `sr.holdNetworkBlocked` | `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.` | 공유 `role="status"` (`networkBlocked` 보류 시작) |
+| `sr.holdClearanceCleared` | `보안 인증이 완료되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`clearanceRequired` 보류가 풀리고 활성 작업이 남아 있을 때) |
+| `sr.holdNetworkCleared` | `서버에 다시 연결되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`networkBlocked` 보류가 풀리고 활성 작업이 남아 있을 때) |
 
 #### Backend `ErrorCode` strings (shared job codes plus unknown fallbacks)
 
@@ -649,6 +782,98 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +------------------------------------------------------+
 ```
 
+#### 대기열 보류 배너와 보류 중인 작업 행 와이어프레임 (Issue #8)
+
+**기본 창(`860px`) — 보안 인증 보류(`clearanceRequired`, 창 닫힘) + 보류 중 행 vs `일시정지` 행 구분:**
+
+```text
++----------------------------------------------------------------------------+
+| HentaiPaw Downloader                        [ ! 보안 인증 필요 ]  [ 설정 ] |
++----------------------------------------------------------------------------+
+| 작품 URL                                                                   |
+| +---------------------------------------------------------+ +------------+ |
+| | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
+| +---------------------------------------------------------+ +------------+ |
+| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
++----------------------------------------------------------------------------+
+| (!) 보안 인증 필요                                                         |
+|     사이트에서 보안 인증을 요청해 다운로드를 보류했습니다.   [ 인증 창 열기 ]|
+|     인증을 마치면 자동으로 이어집니다.                                     |
++----------------------------------------------------------------------------+
+| 다운로드 작업  4                  보류 중 2건, 일시정지 1건, 완료 1건      |
+| +------------------------------------------------------------------------+ |
+| | 작품 #984209                                               [ 보류 중 ] | |
+| | 작품 정보 확인 대기 중                              [ 일시정지 ] [ 취소 ]| |
+| | [////////////////////////////////////////////]                 보류 중 | |
+| +------------------------------------------------------------------------+ |
+| | 봄날의 스케치북 (Korean Title Verbatim)                    [ 보류 중 ] | |
+| | 작가 미상 · [한국어] · #984188                      [ 일시정지 ] [ 취소 ]| |
+| | [==================..........................]  이미지 18 / 45 · 40%   | |
+| +------------------------------------------------------------------------+ |
+| | 夜のスケッチ集 (Japanese Title Verbatim)                  [ 일시정지 ] | |
+| | Artist A · [일본어] · #984195                           [ 재개 ] [ 취소 ]| |
+| | [############................................]  이미지 12 / 45 · 26%   | |
+| +------------------------------------------------------------------------+ |
++----------------------------------------------------------------------------+
+```
+
+**인증 재요청(`rejected: true`) · 창 열기 거부 오류 · `verifying` / `checking` · `networkBlocked` 배너 변형:**
+
+```text
++----------------------------------------------------------------------------+
+| (x) 보안 인증 다시 필요                                                    |
+|     보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다.              |
+|     인증 창을 다시 열어 주세요. 통과하면 다운로드가       [ 인증 창 다시 열기 ]|
+|     자동으로 이어집니다.                                                   |
+|     |! 이 환경에서는 보안 인증 창을 열 수 없습니다.                    [X] |
+|     |  clearance_unavailable · clearance window is unavailable             |
++----------------------------------------------------------------------------+
+
++----------------------------------------------------------------------------+
+| [↗] 보안 인증 진행 중                                                      |
+|     열린 인증 창에서 보안 인증을 마쳐 주세요.     [ 인증 창 앞으로 가져오기 ]|
+|     완료되면 다운로드가 자동으로 이어집니다.                               |
++----------------------------------------------------------------------------+
+
++----------------------------------------------------------------------------+
+| (o) 보안 인증 확인 중                                                      |
+|     보안 인증 결과를 확인하는 중입니다.                     [ (o) 확인 중... ]|
+|     통과하면 다운로드가 자동으로 이어집니다.                               |
++----------------------------------------------------------------------------+
+
++----------------------------------------------------------------------------+
+| (/o) 서버에 연결할 수 없음                                                 |
+|      서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을|
+|      확인해 주세요. 연결되면 자동으로 이어집니다.                          |
++----------------------------------------------------------------------------+
+```
+
+**최소 창(`560 × 440`) — 네트워크 보류 배너 위·아래로 입력란과 목록이 모두 유지됨:**
+
+```text
++--------------------------------------------------------------+
+| HentaiPaw Downloader            [ 보안 인증 ]       [ 설정 ] |
++--------------------------------------------------------------+
+| 작품 URL                                                     |
+| +-------------------------------------------+ +------------+ |
+| | https://hentaipaw.com/articles/123456     | |  다운로드  | |
+| +-------------------------------------------+ +------------+ |
+| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나  |
++--------------------------------------------------------------+
+| (/o) 서버에 연결할 수 없음                                   |
+|      서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나|
+|      프록시 연결을 확인해 주세요. 연결되면 자동으로          |
+|      이어집니다.                                             |
++--------------------------------------------------------------+
+| 다운로드 작업  2                                 보류 중 2건 |
+| +----------------------------------------------------------+ |
+| | 봄날의 스케치북                              [ 보류 중 ] | |
+| | 작가 미상 · [한국어] · #984188       [ 일시정지 ] [ 취소 ]| |
+| | [==============..................]  이미지 18 / 45 · 40% | |
+| +----------------------------------------------------------+ |
++--------------------------------------------------------------+
+```
+
 #### Backend unreachable at start
 
 ```text
@@ -685,7 +910,14 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 
 The committed Tauri and engine contract (`commands.rs`, `model.rs`, `error.rs`) supplies everything Part 1 requires. No backend changes are needed for Issue #3.
 
-- **Commands and snapshots:** `list_jobs()` returns `EngineSnapshot { revision, jobs }`. `submit_text({ input })` (replacing `submit_article_url`; see [url-intake.md](./url-intake.md#7-backend-contract-usage)) returns `Result<SubmissionResult, EngineError>`. Settings commands (`get_settings`, `update_settings`, `pick_download_root`) are specified in [settings.md](./settings.md#8-backend-contract-usage). Snapshot events carry `EngineSnapshot`.
+- **Commands and snapshots:** `list_jobs()` returns `EngineSnapshot { revision, jobs, hold }`. `submit_text({ input })` (replacing `submit_article_url`; see [url-intake.md](./url-intake.md#7-backend-contract-usage)) returns `Result<SubmissionResult, EngineError>`. Settings commands (`get_settings`, `update_settings`, `pick_download_root`) are specified in [settings.md](./settings.md#8-backend-contract-usage). Snapshot events carry `EngineSnapshot`.
+- **대기열 보류 필드 (`EngineSnapshot.hold`, Issue #8):**
+  ```ts
+  export type QueueHold =
+    | { kind: 'clearanceRequired'; rejected: boolean }
+    | { kind: 'networkBlocked' }
+  ```
+  `hold`는 `null` 또는 위 두 변형 중 하나이며, 바뀔 때마다 `EngineSnapshot.revision`이 커진다. 보류 상태는 앱을 다시 켠 뒤까지 저장되지 않는다(다시 켜면 작업이 이어지고, 여전히 막혀 있으면 새로 보류된다).
 - **Snapshot revision gating (`EngineSnapshot.revision`):** Track `lastAppliedRevision: number | null` in the UI. Apply an incoming snapshot from `list_jobs`, `submit_text`, or an event only when `lastAppliedRevision === null || incoming.revision > lastAppliedRevision`, discarding older or duplicate snapshots.
 - **Submission ordering (`EngineSnapshot.jobs`):** The backend guarantees `jobs` is in submission order, oldest first, append-only, with no removal. Render `[...snapshot.jobs].reverse()` so the newest **Download Job** appears at the top. Never sort by `job.id`, because opaque string IDs such as `job-10` sort out of numeric order.
 - **Job identity and pre-metadata fields (`DownloadJob.id`, `articleId`, `sourceUrl`):** All three exist from job creation. Use `id` as the React list key, `작품 #{articleId}` as the title before `metadata` resolves, and `sourceUrl` as the hover tooltip on `작품 #{articleId}` and as Row 2 context on pre-metadata failures.
@@ -741,6 +973,17 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] 버튼 실행으로 상태가 바뀌어 누른 버튼이 사라지면 초점을 대체 버튼(`일시정지`↔`재개`, `재시도`/`처음부터 다시 받기`→`일시정지`) 또는 남은 버튼이 없을 때 해당 행 `<li tabIndex={-1}>`로 옮긴다. `Escape`는 열린 취소 확인 막대를 닫고 초점이 안에 있었으면 `취소` 버튼으로 되돌린다.
 - [ ] 사용자가 누른 동작 결과(`일시정지됨`, `재개됨`, `취소됨`, `재시도 시작`, `처음부터 다시 시작`)는 명령 응답 스냅샷과 이미 받은 `jobs-changed` 스냅샷 중 `revision`이 더 새로운 쪽에서 작업이 기대 상태일 때만 공유 `role="status"`로 1회 알리고 3초간 진행률 알림을 억제한다. 응답보다 먼저 실패·완료로 끝난 더 새로운 스냅샷이 도착했거나 초기 `list_jobs`에 이미 있던 `paused`·`cancelled` 작업에서는 중복 알림을 내지 않는다.
 
+#### 대기열 보류 (Issue #8)
+- [ ] 대기·진행 중인 작업(`queued`·`resolving`·`downloading`)이 1건 이상이고 `EngineSnapshot.hold`가 비어 있지 않을 때만 입력 영역과 작업 목록 사이에 단일 보류 배너(`#queue-hold-banner`, `role="region"`)를 표시한다. 빈 대기열이거나 모든 작업이 `paused`·`completed`·`failed`·`cancelled`이면 `hold !== null`이어도 배너를 숨긴다.
+- [ ] 세 가지 보류 상태(`clearanceRequired` `rejected: false`, `clearanceRequired` `rejected: true`, `networkBlocked`)를 서로 다른 아이콘·제목·본문과 버튼 유무로 구분해 표시한다. `networkBlocked` 배너에는 바로 다시 확인하는 버튼이 없고, 앱·Windows 프록시 설정 변경·차단 원인 단정·재확인 간격 안내 없이 `서버에 연결할 수 없음` 제목과 `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`를 표시한다.
+- [ ] `clearanceRequired` 보류에서 `ClearanceStatus.state`에 따라 배너가 정확히 바뀐다: 창 미열림(`idle`·`required`·`ready`)은 `보안 인증 필요`(`rejected: true`는 `보안 인증 다시 필요`) + `인증 창 열기`(`인증 창 다시 열기`), `verifying`은 `보안 인증 진행 중` + `인증 창 앞으로 가져오기`, `checking`은 `보안 인증 확인 중` + `확인 중...`(`aria-disabled="true"`, `aria-busy="true"`, 클릭 무시), `failed`(`rejected: false`)는 `보안 인증 실패` + `인증 창 다시 열기`(영문 기술 상세는 배너에 중복 넣지 않음).
+- [ ] 배너의 동작 버튼을 누르면 `openClearanceWindow()`를 호출하고 대기 중 `창 여는 중...`(`aria-disabled="true"`, `aria-busy="true"`)을 표시한다. 호출이 거부되면 헤더 팝오버를 열지 않고 배너 안 `.callout`(`role="alert"`, `오류 닫기`)에만 1회 표시하며 초점을 배너 버튼에 유지한다(반대로 팝오버 버튼에서 호출해 거부됐으면 팝오버에만 표시한다). `오류 닫기` 클릭 시 배너 동작 버튼으로 초점을 되돌린다.
+- [ ] 보류 배너가 보일 때 대기열 요약 줄은 `진행 중 {count}건` 대신 `보류 중 {count}건`을 표시하고, `resolving`·`downloading` 행은 `보류 중` 배지(중립 회색)와 애니메이션 없는 `.progress.held` 진행 막대를 쓰며 받은 **Slide** 수와 퍼센트를 유지한다(`resolving`은 `작품 정보 확인 대기 중`과 `보류 중`, 수량 있음 `downloading`은 `이미지 {completed} / {total} · {percent}%`와 `progress.ariaHeldKnown`, 수량 미정 `completed > 0`은 `이미지 {completed}장 다운로드됨`과 `progress.ariaHeldUnknown`, 수량 미정 `0`장은 `보류 중`). `paused` 행은 주황색 `일시정지`와 `재개`·`취소`를 그대로 유지하고, 보류 중인 행의 `일시정지`·`취소` 버튼도 즉시 동작한다.
+- [ ] `Tab` 순서에서 보류 배너의 동작 버튼은 입력 영역(제출 요약 `결과 닫기`) 뒤, 메인 작업 목록 스크롤 영역 바로 앞에 놓인다. 배너가 새로 나타나도 바깥 초점을 뺏지 않으며, 배너가 사라지거나 버튼 없는 `networkBlocked`로 바뀔 때 초점이 배너 안에 있었으면 메인 작업 목록 스크롤 영역(`role="group"`, `tabIndex={0}`)으로 옮긴다(초점이 바깥에 있었으면 건드리지 않는다).
+- [ ] 보류가 걸리고 풀릴 때 단일 공유 `role="status"`로 정확한 한국어 문구(`sr.holdClearance`, `sr.holdClearanceRejected`, `sr.holdNetworkBlocked`, `sr.holdClearanceCleared`, `sr.holdNetworkCleared`)를 1회씩 알리고 3초간 진행률 알림을 억제한다. 초기 `list_jobs`에 이미 있던 보류나, 마지막 활성 작업을 일시정지·취소해 활성 작업이 0건이 된 경우에는 보류 해제 알림을 읽지 않는다.
+- [ ] `clearanceRequired` 보류가 풀릴 때 `clearance-changed(ready)`와 `jobs-changed(hold: null)`가 어느 순서로 도착하든 `보안 인증이 완료되어 다운로드를 이어갑니다.`만 1회 읽고 `sr.clearanceReady`를 중복 낭독하지 않으며, 팝오버를 자동으로 열지 않는다. 보류가 걸린 동안 창을 통과하지 않고 닫거나 확인에 실패하면 `sr.clearanceIncomplete`·`sr.clearanceFailed`만 1회 읽는다.
+- [ ] 설정 대화상자가 열린 동안 발생한 보류 전환은 모달 닫힘 시점의 최종 상태와 열기 전 상태를 비교해 유효한 최신 1건만 `설정이 저장되었습니다.`·지연된 보안 인증 알림 뒤로 이어 1회 읽는다.
+
 ---
 
 ## Part 2: Keep room for (later issues)
@@ -778,7 +1021,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | --- | --- | --- | --- |
 | **Header status badges** | #20 *(Header `보안 인증` badge designed in [clearance.md](./clearance.md), #5; Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
 | **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
-| **Queue-level banners** | #8 | Dedicated non-scrolling banner stack directly between the Input bar and the Main queue region (shows `보안 인증 필요` and `네트워크 차단됨` holds). | Keep Input bar and Main queue region as separate flex siblings so banners insert cleanly between them without overlapping rows. |
+| **Queue-level banners** | #8 *(본 문서 3-2절에 명세)* | Dedicated non-scrolling banner slot directly between the Input bar and the Main queue region (shows `보안 인증 필요`, `보안 인증 다시 필요`, `서버에 연결할 수 없음` holds when active jobs exist). | Keep Input bar and Main queue region as separate flex siblings so the single hold banner inserts cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14, #12 | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #14 | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작(`일시정지`/`재개`, `재시도`/`처음부터 다시 받기`, `취소`)을 넣고, #14는 같은 슬롯의 왼쪽에 `폴더 열기`·`URL 복사`를, 맨 오른쪽에 `작업 제거`를 더한다. #14의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다. | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 썸네일과 #14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
 | **Settings** | #4, #9, #10 *([settings.md](./settings.md)에 명세)*; 후속 항목 #11, #12, #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `메타데이터 파일 저장`(#10)을 두며, 후속 티켓에서 `저장 형식`(#11), `완료 기록 초기화`(#12), 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |

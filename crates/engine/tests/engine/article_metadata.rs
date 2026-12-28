@@ -1,7 +1,7 @@
 use crate::support::{
     submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language};
+use hentaipaw_engine::{ErrorCode, JobStatus, Language};
 
 const MAPPED_LANGUAGES: &[(&str, &str)] = &[
     ("中文", "zh"),
@@ -33,7 +33,7 @@ const MAPPED_LANGUAGES: &[(&str, &str)] = &[
 
 #[tokio::test]
 async fn maps_native_and_english_language_names_to_bcp47_codes() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     for (index, (label, expected_code)) in MAPPED_LANGUAGES.iter().enumerate() {
         let article_id = 9_100_000 + index as u64;
@@ -68,7 +68,7 @@ async fn maps_native_and_english_language_names_to_bcp47_codes() {
 
 #[tokio::test]
 async fn keeps_unrecognized_and_missing_languages_explicit() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     // Unrecognized label: keep the raw name, never guess a code.
     let article_id = 9_200_001;
@@ -125,7 +125,7 @@ async fn keeps_unrecognized_and_missing_languages_explicit() {
 
 #[tokio::test]
 async fn fails_explicitly_when_article_metadata_layout_is_missing() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_210_001;
     let html_without_metadata_block = format!(
         concat!(

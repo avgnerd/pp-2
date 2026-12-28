@@ -6,9 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
-};
+use hentaipaw_engine::{DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings};
 use rusqlite::Connection;
 use serde_json::json;
 
@@ -103,7 +101,7 @@ fn example_test_article() -> TestArticle {
 /// 미리보기는 예시 작품과 같은 메타데이터를 실제로 저장했을 때의 경로와 같다.
 #[tokio::test]
 async fn preview_matches_the_actual_saved_path_for_the_example_article() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     assert_eq!(
         harness.engine().settings().output_template,
@@ -170,7 +168,7 @@ async fn preview_matches_the_actual_saved_path_for_the_example_article() {
 /// 240 예산 안에 있고 `({id})`가 남는다.
 #[tokio::test]
 async fn a_long_korean_title_saves_within_the_utf16_budget() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let article_id = 9_640_101u64;
     let mut article = TestArticle::new(article_id);
@@ -215,7 +213,7 @@ async fn a_long_korean_title_saves_within_the_utf16_budget() {
 /// 통과하기 전에는 저장 폴더를 만들지 않는다. 미리보기는 디스크를 읽지 않는다.
 #[tokio::test]
 async fn settings_save_and_preview_share_template_length_errors_without_touching_disk() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let previous = harness.engine().settings();
     let base = temp_root(&harness);
@@ -300,7 +298,7 @@ async fn settings_save_and_preview_share_template_length_errors_without_touching
 /// 작업의 최종 경로를 바꾸지 않는다.
 #[tokio::test]
 async fn a_jobs_output_template_is_captured_and_survives_restart() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     let first_template = "by-artist/{artist}/{title} ({id})";
@@ -402,7 +400,7 @@ async fn hang_until_recovered_request(harness: &DurableHarness, job_id: &str, pa
 /// 마지막 구간에만 붙이고, 기존 폴더는 건드리지 않는다.
 #[tokio::test]
 async fn a_template_without_id_adds_the_id_suffix_then_numbered_suffixes_on_the_last_segment() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     harness
@@ -481,7 +479,7 @@ async fn a_template_without_id_adds_the_id_suffix_then_numbered_suffixes_on_the_
 /// 사용 중으로 보므로, 나중 작업이 같은 경로를 고르지 않는다.
 #[tokio::test]
 async fn an_active_jobs_recorded_final_path_reserves_that_name_case_insensitively() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     harness
@@ -575,7 +573,7 @@ async fn an_active_jobs_recorded_final_path_reserves_that_name_case_insensitivel
 /// 예약하고, 다른 작업은 다음 후보를 골라 서로 다른 폴더로 저장한다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_jobs_that_choose_the_same_name_record_and_save_different_paths() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     harness
@@ -687,7 +685,7 @@ async fn two_jobs_that_choose_the_same_name_record_and_save_different_paths() {
 /// 나지 않았다.
 #[tokio::test]
 async fn a_failed_subfolder_creation_fails_with_io_error_and_keeps_verified_slides_in_staging() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     harness
@@ -868,7 +866,7 @@ fn long_download_root(harness: &DurableHarness) -> PathBuf {
 }
 
 async fn check_schema_three_jobs(long_root: bool) {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     let root = if long_root {
         long_download_root(&harness)
     } else {
@@ -1001,7 +999,7 @@ async fn schema_three_jobs_keep_the_id_template_and_recorded_final_path_while_ne
 /// 작품의 이름이면 거부하고, 그 작업만 `storage_error`로 끝난다.
 #[tokio::test]
 async fn a_recorded_final_path_for_another_article_is_rejected_without_touching_its_folder() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     let template = "named/{artist}/{title} ({id})";

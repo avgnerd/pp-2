@@ -6,15 +6,16 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::article::parse_article_metadata;
-use crate::clearance::{ClearanceOutcome, ClearanceProvider};
+use crate::clearance::ClearanceProvider;
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
 use crate::intake::{extract_intake, Listing};
 use crate::model::{
     AddedJob, CompletedHistoryRecord, DownloadJob, DuplicateArticle, DuplicateReason,
-    EngineSnapshot, JobProgress, JobStatus, Settings, SubmissionResult,
+    EngineSnapshot, JobProgress, JobStatus, QueueHold, Settings, SubmissionResult,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::session::SiteOrigin;
@@ -176,6 +177,21 @@ impl From<EngineError> for JobError {
 enum JobEnding {
     Completed(PathBuf),
     Failed(EngineError),
+}
+
+/// 대기열 보류의 내부 상태.
+///
+/// 대기 중인 작업은 이 값으로 보류가 풀렸는지, 네트워크 보류의 확인 차례가
+/// 되었는지 판단한다. 스냅샷에는 `kind`가 그대로 나간다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveHold {
+    /// 보류 인스턴스 번호. 같은 종류의 새 보류와 구분한다.
+    serial: u64,
+    kind: QueueHold,
+    /// Network 보류: 다음 연결 확인 요청을 시작할 시각.
+    next_probe_at: Instant,
+    /// Network 보류: 지금 연결 확인 요청이 진행 중인지.
+    probing: bool,
 }
 
 /// 한 **Download Job**에 내릴 수 있는 제어 명령.
@@ -360,6 +376,9 @@ struct Inner {
     clearance: Arc<dyn ClearanceProvider>,
     state: Mutex<State>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
+    /// 보류가 바뀌거나 확인 차례 같은 내부 상태가 바뀔 때마다 새 값을 보낸다.
+    /// 기다리는 작업은 이 신호로 보류가 풀렸는지, 확인 차례가 되었는지 안다.
+    hold_tx: watch::Sender<Option<ActiveHold>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
     /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
@@ -445,6 +464,15 @@ struct State {
     /// 이전 시도가 아직 완전히 멈추지 않은 작업. 시도를 등록할 때 넣고,
     /// worker가 끝나 종료를 기록할 때 지운다.
     running: HashMap<String, Arc<Attempt>>,
+    /// 앱 전체에 하나뿐인 대기열 보류. 스냅샷의 `hold`가 이 값이다.
+    hold: Option<ActiveHold>,
+    /// 다음에 만들 보류에 붙일 번호.
+    next_hold_serial: u64,
+    /// 마지막으로 요청이 성공한 세션 세대. 아직 성공이 없으면 0이다.
+    ///
+    /// 새 세션으로 아직 한 번도 성공하지 못한 상태에서 챌린지를 받았는지
+    /// 판단하는 데 쓴다.
+    succeeded_generation: u64,
 }
 
 struct SubmissionPlan {
@@ -515,7 +543,9 @@ impl DownloaderEngine {
         let (snapshot_tx, _initial_receiver) = watch::channel(EngineSnapshot {
             revision: 0,
             jobs: loaded_jobs.clone(),
+            hold: None,
         });
+        let (hold_tx, _initial_hold_receiver) = watch::channel(None);
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -528,8 +558,12 @@ impl DownloaderEngine {
                 job_settings,
                 settings,
                 running: HashMap::new(),
+                hold: None,
+                next_hold_serial: 0,
+                succeeded_generation: 0,
             }),
             snapshot_tx,
+            hold_tx,
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
@@ -877,6 +911,7 @@ impl Inner {
                         snapshot: EngineSnapshot {
                             revision: state.revision,
                             jobs: state.jobs.clone(),
+                            hold: state.hold.map(|hold| hold.kind),
                         },
                         added: Vec::new(),
                         duplicates,
@@ -1495,6 +1530,7 @@ impl Inner {
         EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
+            hold: state.hold.map(|hold| hold.kind),
         }
     }
 
@@ -1531,6 +1567,119 @@ impl Inner {
             .job_settings
             .get(job_id)
             .cloned()
+    }
+
+    /// 보류가 바뀌면 스냅샷을 발행하고 기다리는 작업에 알린다.
+    /// 호출자는 상태 잠금을 쥐고 있어야 한다.
+    fn publish_hold_locked(&self, state: &mut State) {
+        self.hold_tx.send_replace(state.hold);
+        self.publish_locked(state);
+    }
+
+    /// 새 보류를 계획한다. 이미 보류가 있으면 `None`을 돌려주며, 부른 쪽은
+    /// 그 보류에 합류해 함께 기다린다. 호출자는 상태 잠금을 쥐고 있어야 한다.
+    fn start_hold_locked(&self, state: &mut State, kind: QueueHold) -> Option<ActiveHold> {
+        if state.hold.is_some() {
+            return None;
+        }
+        state.next_hold_serial += 1;
+        let hold = ActiveHold {
+            serial: state.next_hold_serial,
+            kind,
+            next_probe_at: Instant::now() + self.transport.connection_probe_interval(),
+            probing: false,
+        };
+        state.hold = Some(hold);
+        Some(hold)
+    }
+
+    /// 사이트 출처의 챌린지로 Clearance 보류를 건다. 이미 보류가 있으면 합류한다.
+    ///
+    /// `generation`은 요청을 보낼 때의 세션 세대다. 상태 잠금 안에서 지금 세대가
+    /// 더 크면 그 사이 새 세션이 설치된 것이므로 보류를 걸지 않고 돌아간다.
+    /// 새 보류를 걸었으면 세션 세대가 바뀔 때 보류를 풀 감시자를 띄우고, 셸에
+    /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다).
+    async fn report_challenge(
+        self: &Arc<Self>,
+        challenged_url: Url,
+        rejected: bool,
+        generation: u64,
+    ) {
+        let created = {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            if self.transport.session_generation() > generation {
+                return;
+            }
+            let hold =
+                self.start_hold_locked(&mut state, QueueHold::ClearanceRequired { rejected });
+            if hold.is_some() {
+                self.publish_hold_locked(&mut state);
+            }
+            hold
+        };
+        let Some(hold) = created else {
+            return;
+        };
+        self.spawn_clearance_watcher(hold.serial, generation);
+        Arc::clone(&self.clearance)
+            .challenge_received(challenged_url, rejected)
+            .await;
+    }
+
+    /// 호스트의 연결 수립 예산이 바닥났을 때 Network 보류를 건다.
+    fn report_connection_exhausted(&self) {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if self
+            .start_hold_locked(&mut state, QueueHold::NetworkBlocked)
+            .is_some()
+        {
+            self.publish_hold_locked(&mut state);
+        }
+    }
+
+    /// 이 번호의 보류를 푼다. 보류가 이미 다른 것으로 바뀌었으면 아무것도 하지 않는다.
+    fn finish_hold(&self, serial: u64) {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if state.hold.as_ref().map(|hold| hold.serial) != Some(serial) {
+            return;
+        }
+        state.hold = None;
+        self.publish_hold_locked(&mut state);
+    }
+
+    /// 이 세대로 요청이 하나라도 성공했는지.
+    fn session_succeeded(&self, generation: u64) -> bool {
+        self.state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .succeeded_generation
+            >= generation
+    }
+
+    /// 지금 세대로 성공한 요청이 있음을 기록한다. 세대가 바뀐 뒤 도착한 늦은
+    /// 성공은 새 세대의 성공으로 치지 않는다.
+    fn record_session_success(&self, generation: u64) {
+        if generation != self.transport.session_generation() {
+            return;
+        }
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        state.succeeded_generation = state.succeeded_generation.max(generation);
+    }
+
+    fn spawn_clearance_watcher(self: &Arc<Self>, serial: u64, generation: u64) {
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let handle = tokio::runtime::Handle::current().spawn(watch_clearance_hold(
+            Arc::clone(self),
+            serial,
+            generation,
+        ));
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
     }
 
     fn article_url(&self, article_id: u64) -> Result<Url, String> {
@@ -2421,62 +2570,237 @@ where
     }
 }
 
-/// 요청 하나를 수행하고, 챌린지를 받으면 설정된 사이트 출처일 때만
-/// [`ClearanceProvider`]에 묻는다.
+/// 새 세션이 적용될 때까지 기다렸다가 이 번호의 Clearance 보류를 푼다.
+/// 보류가 다른 것으로 바뀌었거나 사라졌으면 아무것도 하지 않는다.
+async fn watch_clearance_hold(inner: Arc<Inner>, serial: u64, generation: u64) {
+    let mut changes = inner.transport.session_changes();
+    loop {
+        if *changes.borrow_and_update() > generation {
+            inner.finish_hold(serial);
+            return;
+        }
+        let still_current = inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .hold
+            .as_ref()
+            .is_some_and(|hold| hold.serial == serial);
+        if !still_current {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 연결 확인 차례를 쥔 동안의 정리 책임.
+///
+/// 확인이 끝나면 `probing`을 풀어 다음 차례를 알린다. 확인하던 작업이 멈춰
+/// 차례를 놓으면 기다리는 다른 작업이 바로 이어서 확인할 수 있게 다음 확인
+/// 시각을 앞당긴다.
+struct ProbeTurn<'a> {
+    inner: &'a Arc<Inner>,
+    serial: u64,
+    abandoned: bool,
+}
+
+impl Drop for ProbeTurn<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned");
+        let Some(hold) = state.hold.as_mut() else {
+            return;
+        };
+        if hold.serial != self.serial || !hold.probing {
+            return;
+        }
+        hold.probing = false;
+        if self.abandoned {
+            hold.next_probe_at = Instant::now();
+        }
+        let hold = *hold;
+        self.inner.hold_tx.send_replace(Some(hold));
+    }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 보류가 풀릴 때까지 기다린다.
+///
+/// 네트워크 보류 중에는 기다리는 작업 하나가 차례를 맡아 `request`로 연결을
+/// 한 번 확인한다. 연결되면 보류를 풀고 돌아간다. 확인하던 작업이 멈추면
+/// 차례를 놓아 다른 기다리는 작업이 이어서 확인한다.
+async fn wait_for_hold_clear(
+    inner: &Arc<Inner>,
+    attempt: &Arc<Attempt>,
+    request: &SiteRequest,
+) -> Result<(), JobError> {
+    enum Turn {
+        Cleared,
+        Probe(u64),
+        Wait(Option<Instant>),
+    }
+
+    let mut hold_rx = inner.hold_tx.subscribe();
+    loop {
+        if attempt.is_cancelled() {
+            return Err(JobError::Stopped);
+        }
+        let _ = hold_rx.borrow_and_update();
+        let turn = {
+            let mut state = inner.state.lock().expect("engine state mutex poisoned");
+            match state.hold {
+                None => Turn::Cleared,
+                Some(hold) => match hold.kind {
+                    QueueHold::NetworkBlocked
+                        if !hold.probing && Instant::now() >= hold.next_probe_at =>
+                    {
+                        let mut hold = hold;
+                        hold.probing = true;
+                        hold.next_probe_at =
+                            Instant::now() + inner.transport.connection_probe_interval();
+                        state.hold = Some(hold);
+                        inner.hold_tx.send_replace(Some(hold));
+                        Turn::Probe(hold.serial)
+                    }
+                    QueueHold::NetworkBlocked if hold.probing => Turn::Wait(None),
+                    QueueHold::NetworkBlocked => Turn::Wait(Some(hold.next_probe_at)),
+                    QueueHold::ClearanceRequired { .. } => Turn::Wait(None),
+                },
+            }
+        };
+        match turn {
+            Turn::Cleared => return Ok(()),
+            Turn::Probe(serial) => {
+                let mut turn_guard = ProbeTurn {
+                    inner,
+                    serial,
+                    abandoned: false,
+                };
+                let connected = tokio::select! {
+                    biased;
+                    _ = attempt.cancelled() => {
+                        turn_guard.abandoned = true;
+                        return Err(JobError::Stopped);
+                    }
+                    connected = inner.transport.probe(request.clone()) => connected,
+                };
+                if connected {
+                    inner.finish_hold(serial);
+                    return Ok(());
+                }
+                // 연결되지 않았다. 차례를 놓고 다음 확인 시각까지 기다린다.
+            }
+            Turn::Wait(deadline) => {
+                tokio::select! {
+                    biased;
+                    _ = attempt.cancelled() => return Err(JobError::Stopped),
+                    changed = hold_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    _ = wait_until(deadline) => {}
+                }
+            }
+        }
+    }
+}
+
+/// 요청 하나를 보류 규칙과 함께 수행한다.
+///
+/// 보류 중에는 새 요청을 보내지 않고 보류가 풀릴 때까지 기다린다. 이미 보낸
+/// 요청이 설정된 사이트 출처의 챌린지나 연결 수립 예산 소진으로 끝나면 작업을
+/// 실패시키지 않고 보류를 건 뒤(또는 이미 걸린 보류에 합류한 뒤) 보류가 풀리면
+/// 같은 요청을 다시 보낸다.
 ///
 /// 챌린지를 받은 URL(리다이렉트 홉이면 그 홉)이 설정된 사이트 출처 밖이면 인증
-/// 창으로 풀 수 없으므로 provider를 부르지 않고 바로
-/// [`ErrorCode::ChallengeRequired`]로 실패시킨다. 같은 출처의 챌린지에
-/// `Renewed`를 받으면 정확히 한 번 다시 시도하며, 그 재시도가 어느 출처에서든
-/// 다시 챌린지를 받으면 provider를 다시 부르지 않고 `ChallengeRequired`로 끝낸다.
+/// 창으로 풀 수 없으므로 보류를 걸지 않고 지금처럼
+/// [`ErrorCode::ChallengeRequired`]로 실패시킨다.
 ///
-/// 응답 대기·인증 대기·재시도 대기 중에 일시정지·취소가 받아들여지면 그
-/// 요청을 즉시 버리고 [`JobError::Stopped`]로 끝난다.
+/// 이전 세대로 보낸 요청이 늦게 챌린지를 받으면 새 인증을 시작하지 않고 지금
+/// 세션으로 다시 보낸다. 같은 세대의 챌린지는 이 요청이 더 이전 세대에서 챌린지를
+/// 받은 적이 있거나 지금 세대로 성공한 요청이 없으면(세대 0 제외)
+/// `rejected: true` 보류다.
+///
+/// 응답 시간 초과·`5xx`·`429`는 전송이 정한 대기 시간만큼 기다린 뒤 이 루프가
+/// 다시 보낸다. 대기 횟수는 보류를 거쳐도 이어지고, 대기는 취소로 바로 끝난다.
+/// 대기가 끝나면 루프 맨 위에서 보류가 풀렸는지 먼저 확인한다.
+///
+/// 응답 대기·보류 대기·확인 중에 일시정지·취소가 받아들여지면 그 요청을 즉시
+/// 버리고 [`JobError::Stopped`]로 끝난다.
 async fn fetch_with_clearance(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     request: SiteRequest,
     label: &str,
     slide_index: Option<u32>,
     attempt: &Arc<Attempt>,
 ) -> Result<SiteResponse, JobError> {
-    let response = wait_unless_cancelled(attempt, inner.transport.fetch(request.clone())).await?;
-    match response {
-        Ok(response) => Ok(response),
-        Err(TransportError::ChallengeRequired(challenged_url)) => {
-            if !inner.site_origin.matches(&challenged_url) {
-                return Err(transport_engine_error(
-                    TransportError::ChallengeRequired(challenged_url),
-                    label,
-                    slide_index,
-                )
-                .into());
+    // 이 요청이 마지막으로 챌린지를 받은 세대.
+    let mut challenged_generation: Option<u64> = None;
+    // 응답 자동 재시도를 이미 몇 번 했는지. 보류를 거쳐도 유지한다.
+    let mut response_retries = 0usize;
+    loop {
+        wait_for_hold_clear(inner, attempt, &request).await?;
+        let fetched =
+            wait_unless_cancelled(attempt, inner.transport.fetch(request.clone())).await?;
+        let generation = fetched.generation;
+        match fetched.result {
+            Ok(response) => {
+                inner.record_session_success(generation);
+                return Ok(response);
             }
-            let outcome =
-                wait_unless_cancelled(attempt, inner.clearance.provide_clearance(challenged_url))
-                    .await?;
-            match outcome {
-                ClearanceOutcome::Renewed => {
-                    let retry =
-                        wait_unless_cancelled(attempt, inner.transport.fetch(request)).await?;
-                    retry.map_err(|error| {
-                        transport_engine_error(error, label, slide_index).into()
-                    })
+            Err(TransportError::ChallengeRequired(challenged_url)) => {
+                if !inner.site_origin.matches(&challenged_url) {
+                    return Err(transport_engine_error(
+                        TransportError::ChallengeRequired(challenged_url),
+                        label,
+                        slide_index,
+                    )
+                    .into());
                 }
-                ClearanceOutcome::Dismissed => Err(EngineError::new(
-                    ErrorCode::ClearanceRejected,
-                    "Clearance rejected: verification was dismissed before it completed.",
-                )
-                .with_optional_slide_index(slide_index)
-                .into()),
-                ClearanceOutcome::Unavailable => Err(EngineError::new(
-                    ErrorCode::ClearanceUnavailable,
-                    "Clearance unavailable: the site asked for verification and there is no usable Clearance Session.",
-                )
-                .with_optional_slide_index(slide_index)
-                .into()),
+                let current = inner.transport.session_generation();
+                if generation < current {
+                    // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 지금 세션으로
+                    // 다시 보낸다.
+                    challenged_generation = Some(generation);
+                    continue;
+                }
+                let rejected = challenged_generation.is_some_and(|challenged| challenged < current)
+                    || (current > 0 && !inner.session_succeeded(current));
+                challenged_generation = Some(generation);
+                inner
+                    .report_challenge(challenged_url, rejected, generation)
+                    .await;
+                continue;
+            }
+            Err(TransportError::ConnectionResetExhausted) => {
+                // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
+                inner.report_connection_exhausted();
+                continue;
+            }
+            Err(error) => {
+                let Some(delay) = inner
+                    .transport
+                    .response_retry_delay(response_retries, &error)
+                else {
+                    return Err(transport_engine_error(error, label, slide_index).into());
+                };
+                response_retries += 1;
+                wait_unless_cancelled(attempt, tokio::time::sleep(delay)).await?;
+                continue;
             }
         }
-        Err(error) => Err(transport_engine_error(error, label, slide_index).into()),
     }
 }
 

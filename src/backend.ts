@@ -85,11 +85,19 @@ export interface DownloadJob {
   error: EngineError | null
 }
 
+/** 모든 작업의 새 요청을 멈춘 이유. 풀리면 기다리던 작업이 저절로 이어진다. */
+export type QueueHold =
+  /** `rejected`이면 인증을 마쳤는데도 사이트가 다시 인증을 요청했다. */
+  | { kind: 'clearanceRequired'; rejected: boolean }
+  | { kind: 'networkBlocked' }
+
 export interface EngineSnapshot {
   /** Grows with every change; numbers may be skipped. */
   revision: number
   /** Submission order, oldest first, append-only. */
   jobs: DownloadJob[]
+  /** 앱 전체에 하나뿐이다. 이어 갈 작업이 없어도 남아 있을 수 있다. */
+  hold: QueueHold | null
 }
 
 export type ListingKind =

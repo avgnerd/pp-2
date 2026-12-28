@@ -1,5 +1,5 @@
-import type { DownloadJob, JobCommand, JobStatus } from './backend'
-import { isActive, jobTitle, knownProgress } from './job'
+import type { DownloadJob, EngineSnapshot, JobCommand, JobStatus, QueueHold } from './backend'
+import { isActive, jobTitle, knownProgress, visibleHold } from './job'
 import { errorText, text } from './text'
 
 /** The last progress announcement of each running job, by job id. */
@@ -40,6 +40,24 @@ export function announceChanges(
     }
   }
   return { messages, log: nextLog }
+}
+
+/** 보이던 보류 `before`가 `after`에서 달라졌으면 읽을 글. */
+export function holdNews(before: QueueHold | null, after: EngineSnapshot): string | null {
+  const hold = visibleHold(after)
+  if (hold?.kind === 'networkBlocked') {
+    return before?.kind === 'networkBlocked' ? null : text['sr.holdNetworkBlocked']
+  }
+  if (hold) {
+    const known = before?.kind === 'clearanceRequired' ? before : null
+    if (hold.rejected) return known?.rejected ? null : text['sr.holdClearanceRejected']
+    return known ? null : text['sr.holdClearance']
+  }
+  // 이어 갈 작업이 없어 배너만 사라졌으면 알리지 않는다.
+  if (!before || !after.jobs.some((job) => isActive(job.status))) return null
+  return before.kind === 'networkBlocked'
+    ? text['sr.holdNetworkCleared']
+    : text['sr.holdClearanceCleared']
 }
 
 const outcomes: Record<

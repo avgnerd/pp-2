@@ -12,8 +12,6 @@ use hentaipaw_engine::{
     ClearanceSession, ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport,
     TransportError, Url,
 };
-use time::format_description::well_known::Rfc2822;
-use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -411,10 +409,12 @@ async fn document_and_slide_requests_send_their_expected_headers() {
     let document = transport
         .fetch(SiteRequest::document(document_url.clone()))
         .await
+        .result
         .expect("document fetch succeeds");
     let slide = transport
         .fetch(SiteRequest::slide(slide_url.clone()))
         .await
+        .result
         .expect("slide fetch succeeds");
 
     assert_eq!(document.bytes, b"<html>article</html>");
@@ -490,12 +490,14 @@ async fn gzip_and_brotli_responses_are_decoded_for_the_caller() {
     let gzip = transport
         .fetch(SiteRequest::document(server.url("/gzip")))
         .await
+        .result
         .expect("gzip response decodes");
     assert_eq!(gzip.bytes, b"gzip clearance payload 0123456789");
 
     let brotli = transport
         .fetch(SiteRequest::document(server.url("/brotli")))
         .await
+        .result
         .expect("brotli response decodes");
     assert_eq!(brotli.bytes, b"brotli clearance payload abcdefghij");
 }
@@ -578,6 +580,7 @@ async fn cookies_follow_only_the_exact_site_origin_across_redirects() {
     let site_document = transport
         .fetch(SiteRequest::document(site.url("/doc")))
         .await
+        .result
         .expect("site document");
     assert_eq!(site_document.bytes, b"document");
 
@@ -586,12 +589,14 @@ async fn cookies_follow_only_the_exact_site_origin_across_redirects() {
     let other_document = transport
         .fetch(SiteRequest::document(other.url("/landing")))
         .await
+        .result
         .expect("other document");
     assert_eq!(other_document.bytes, b"other landing");
 
     let cross_origin_redirect = transport
         .fetch(SiteRequest::document(site.url("/redirect-to-other")))
         .await
+        .result
         .expect("cross-origin redirect is followed");
     assert_eq!(cross_origin_redirect.final_url, other.url("/landing"));
 
@@ -599,6 +604,7 @@ async fn cookies_follow_only_the_exact_site_origin_across_redirects() {
     let round_trip = transport
         .fetch(SiteRequest::document(site.url("/round-trip")))
         .await
+        .result
         .expect("round-trip redirect");
     assert_eq!(round_trip.final_url, site.url("/final"));
 
@@ -705,6 +711,7 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
     let document = transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("old session still works");
     assert_eq!(document.bytes, b"document for old");
     let document_request = server
@@ -745,6 +752,7 @@ async fn failed_session_verification_keeps_the_previous_session_and_leaks_nothin
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("previous session survives every rejected candidate");
 }
 
@@ -806,6 +814,7 @@ async fn a_redirect_off_the_site_origin_during_verification_is_not_followed() {
     let document = transport
         .fetch(SiteRequest::document(site.url("/doc")))
         .await
+        .result
         .expect("the previous session still works");
     assert_eq!(document.bytes, b"document for old");
     let document_request = site
@@ -854,6 +863,7 @@ async fn a_same_origin_redirect_during_verification_is_followed() {
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("document fetch uses the verified session");
     let document_request = server
         .requests_for("/doc")
@@ -1113,6 +1123,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = transport
         .fetch(SiteRequest::document(site.url("/go-offsite-broken")))
         .await
+        .result
         .expect_err("a body failure at the off-origin redirect target must fail the download");
     assert!(
         matches!(&error, TransportError::RequestFailed(_)),
@@ -1144,6 +1155,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = loopback
         .fetch(SiteRequest::document(site.url("/go-offsite-loopback")))
         .await
+        .result
         .expect_err("the loopback policy must refuse the off-origin redirect hop");
     assert!(
         matches!(&error, TransportError::UnexpectedContent(_)),
@@ -1155,6 +1167,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = transport
         .fetch(SiteRequest::document(site.url("/go-offsite-reset")))
         .await
+        .result
         .expect_err(
             "a connection failure at the off-origin redirect target must fail the download",
         );
@@ -1171,6 +1184,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = transport
         .fetch(SiteRequest::document(site.url("/go-http")))
         .await
+        .result
         .expect_err("an HTTP error after a same-origin redirect must fail the download");
     assert!(
         matches!(&error, TransportError::HttpError { status: 503 }),
@@ -1185,6 +1199,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = transport
         .fetch(SiteRequest::document(site.url("/go-body")))
         .await
+        .result
         .expect_err("a body read failure after a same-origin redirect must fail the download");
     assert!(
         matches!(&error, TransportError::RequestFailed(_)),
@@ -1206,6 +1221,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = transport
         .fetch(SiteRequest::document(site.url("/go-loop")))
         .await
+        .result
         .expect_err("a redirect loop must fail the download");
     assert!(
         matches!(&error, TransportError::RequestFailed(_)),
@@ -1238,6 +1254,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
         let error = transport
             .fetch(SiteRequest::document(site.url(path)))
             .await
+            .result
             .expect_err("an unusable redirect Location must fail the download");
         assert!(
             matches!(&error, TransportError::UnexpectedContent(_)),
@@ -1255,6 +1272,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
     let error = transport
         .fetch(SiteRequest::document(site.url("/go-challenge")))
         .await
+        .result
         .expect_err("a challenge after a same-origin redirect must fail the download");
     match &error {
         TransportError::ChallengeRequired(url) => {
@@ -1326,6 +1344,7 @@ async fn a_challenge_header_wins_over_an_off_origin_redirect_without_requesting_
     let error = transport
         .fetch(SiteRequest::document(download_url.clone()))
         .await
+        .result
         .expect_err("a challenged off-origin redirect response must fail the download");
     assert_eq!(
         error,
@@ -1479,6 +1498,7 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("document fetch succeeds without a session");
     let before_install = server
         .requests_for("/doc")
@@ -1507,6 +1527,7 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("document fetch uses the old session");
     let before_reinstall = server
         .requests_for("/doc")
@@ -1533,6 +1554,7 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("document fetch uses the installed session");
     let after_install = server
         .requests_for("/doc")
@@ -1544,6 +1566,79 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
         "install_session installs the verified candidate"
     );
     assert_eq!(after_install.user_agent(), Some(WEBVIEW_UA));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installing_a_session_bumps_a_monotonic_generation_and_notifies_subscribers() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => HttpReply::html("verified"),
+        "/verify-fail" => {
+            HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge")
+        }
+        _ => HttpReply::html("document"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let verify_url = server.url("/verify");
+    assert_eq!(
+        transport.session_generation(),
+        0,
+        "a transport without an installed session is generation 0"
+    );
+    let mut changes = transport.session_changes();
+    assert_eq!(*changes.borrow_and_update(), 0);
+
+    let first = transport
+        .verify_session(
+            session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA),
+            &verify_url,
+        )
+        .await
+        .expect("the first session verifies");
+    assert_eq!(
+        transport.session_generation(),
+        0,
+        "verification alone does not apply a session or bump the generation"
+    );
+    transport
+        .install_session(first)
+        .expect("the verified session installs");
+    assert_eq!(transport.session_generation(), 1);
+    assert!(
+        changes.has_changed().expect("watch sender is alive"),
+        "installing a session notifies generation subscribers"
+    );
+    assert_eq!(*changes.borrow_and_update(), 1);
+
+    let failed = transport
+        .verify_session(
+            session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA),
+            &server.url("/verify-fail"),
+        )
+        .await;
+    assert!(failed.is_err(), "a challenged candidate fails verification");
+    assert_eq!(
+        transport.session_generation(),
+        1,
+        "a failed verification leaves the generation and session unchanged"
+    );
+    assert!(
+        !changes.has_changed().expect("watch sender is alive"),
+        "a failed verification does not notify generation subscribers"
+    );
+
+    let second = transport
+        .verify_session(
+            session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA),
+            &verify_url,
+        )
+        .await
+        .expect("the second session verifies");
+    transport
+        .install_session(second)
+        .expect("the second verified session installs");
+    assert_eq!(transport.session_generation(), 2);
+    assert_eq!(*changes.borrow_and_update(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1608,6 +1703,7 @@ async fn a_verified_session_cannot_be_installed_into_another_origin_transport() 
     let other_document = other_transport
         .fetch(SiteRequest::document(other.url("/doc")))
         .await
+        .result
         .expect("the other transport still downloads with its old session");
     assert_eq!(other_document.bytes, b"other document");
     let other_request = other
@@ -1623,6 +1719,7 @@ async fn a_verified_session_cannot_be_installed_into_another_origin_transport() 
     let site_document = site_transport
         .fetch(SiteRequest::document(site.url("/doc")))
         .await
+        .result
         .expect("the site transport downloads without a session");
     assert_eq!(site_document.bytes, b"site document");
     let site_request = site
@@ -1688,6 +1785,7 @@ async fn verification_timeout_fails_fast_and_leaves_no_candidate_installed() {
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("a download still works without a session");
     let document_request = server
         .requests_for("/doc")
@@ -1761,6 +1859,7 @@ async fn verification_timeout_keeps_the_previous_session_while_downloads_keep_th
     transport
         .fetch(SiteRequest::document(server.url("/doc")))
         .await
+        .result
         .expect("the previous session still works");
     let document_request = server
         .requests_for("/doc")
@@ -1779,6 +1878,7 @@ async fn verification_timeout_keeps_the_previous_session_while_downloads_keep_th
     let slow = transport
         .fetch(SiteRequest::document(server.url("/slow")))
         .await
+        .result
         .expect("download read timeout must not be replaced by verification_timeout");
     assert_eq!(slow.bytes, b"slow document");
     assert!(
@@ -1925,7 +2025,8 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
     assert_eq!(
         transport
             .fetch(SiteRequest::document(challenge_url.clone()))
-            .await,
+            .await
+            .result,
         Err(TransportError::ChallengeRequired(challenge_url))
     );
 
@@ -1933,7 +2034,8 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/challenge-redirect")))
-            .await,
+            .await
+            .result,
         Err(TransportError::ChallengeRequired(
             server.url("/challenge-target")
         ))
@@ -1942,25 +2044,29 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/not-a-challenge")))
-            .await,
+            .await
+            .result,
         Err(TransportError::AccessDenied)
     );
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/denied")))
-            .await,
+            .await
+            .result,
         Err(TransportError::AccessDenied)
     );
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/missing")))
-            .await,
+            .await
+            .result,
         Err(TransportError::NotFound)
     );
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/limited")))
-            .await,
+            .await
+            .result,
         Err(TransportError::RateLimited {
             retry_after: Some(Duration::from_secs(61))
         })
@@ -1968,25 +2074,29 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/limited-without-header")))
-            .await,
+            .await
+            .result,
         Err(TransportError::RateLimited { retry_after: None })
     );
     assert_eq!(
         transport
             .fetch(SiteRequest::document(server.url("/server-error")))
-            .await,
+            .await
+            .result,
         Err(TransportError::HttpError { status: 500 })
     );
     assert!(matches!(
         transport
             .fetch(SiteRequest::document(server.url("/no-content")))
-            .await,
+            .await
+            .result,
         Err(TransportError::UnexpectedContent(_))
     ));
     assert!(matches!(
         transport
             .fetch(SiteRequest::document(server.url("/created")))
-            .await,
+            .await
+            .result,
         Err(TransportError::UnexpectedContent(_))
     ));
 
@@ -1996,6 +2106,7 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         transport
             .fetch(SiteRequest::document(server.url("/challenge")))
             .await
+            .result
             .unwrap_err()
     );
     assert!(!error_text.contains("challenged"), "{error_text}");
@@ -2085,11 +2196,21 @@ fn https_transport(
     interval: Duration,
     attempt: Duration,
 ) -> ReqwestSiteTransport {
+    https_transport_with_read_timeout(port, Duration::from_secs(2), budget, interval, attempt)
+}
+
+fn https_transport_with_read_timeout(
+    port: u16,
+    read_timeout: Duration,
+    budget: Duration,
+    interval: Duration,
+    attempt: Duration,
+) -> ReqwestSiteTransport {
     let url = Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid URL");
     let origin = SiteOrigin::from_url(&url).expect("valid origin");
     ReqwestSiteTransport::with_policy(
         origin,
-        Duration::from_secs(2),
+        read_timeout,
         RetryPolicy::new(budget, interval, attempt),
     )
     .expect("build transport")
@@ -2119,6 +2240,7 @@ async fn a_dns_failure_fails_immediately_without_retrying() {
     let error = transport
         .fetch(SiteRequest::document(url))
         .await
+        .result
         .expect_err("invalid hostname does not resolve");
     let elapsed = started.elapsed();
     assert!(
@@ -2144,10 +2266,9 @@ async fn connect_timeouts_are_retried_in_order_until_the_budget_is_exhausted() {
     let url = transport_url(server.port);
 
     let started = Instant::now();
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        transport.fetch(SiteRequest::document(url)),
-    )
+    let error = tokio::time::timeout(Duration::from_secs(5), async {
+        transport.fetch(SiteRequest::document(url)).await.result
+    })
     .await
     .expect("connect timeout must bound each attempt, not hang")
     .expect_err("every attempt times out");
@@ -2182,10 +2303,9 @@ async fn a_retry_starts_before_the_deadline_even_when_it_will_finish_after_the_b
     let url = transport_url(server.port);
 
     let started = Instant::now();
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        transport.fetch(SiteRequest::document(url)),
-    )
+    let error = tokio::time::timeout(Duration::from_secs(5), async {
+        transport.fetch(SiteRequest::document(url)).await.result
+    })
     .await
     .expect("the last attempt must still be bounded by attempt_timeout")
     .expect_err("every attempt times out");
@@ -2219,6 +2339,7 @@ async fn tls_handshake_eof_is_retried_until_the_budget_is_exhausted() {
     let error = transport
         .fetch(SiteRequest::document(url))
         .await
+        .result
         .expect_err("TLS handshake is cut off");
     let elapsed = started.elapsed();
 
@@ -2247,6 +2368,7 @@ async fn tls_handshake_reset_is_retried_until_the_budget_is_exhausted() {
     let error = transport
         .fetch(SiteRequest::document(url))
         .await
+        .result
         .expect_err("TLS handshake is reset");
     let elapsed = started.elapsed();
 
@@ -2274,7 +2396,7 @@ async fn dropping_the_fetch_future_stops_the_retries_immediately() {
     let url = transport_url(server.port);
     let handle = tokio::spawn({
         let transport = Arc::clone(&transport);
-        async move { transport.fetch(SiteRequest::document(url)).await }
+        async move { transport.fetch(SiteRequest::document(url)).await.result }
     });
 
     let wait_started = Instant::now();
@@ -2300,250 +2422,6 @@ async fn dropping_the_fetch_future_stops_the_retries_immediately() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_times() {
-    let server = TestServer::start(|request| match request.path.as_str() {
-        "/broken" => HttpReply::text(200, "short")
-            .with_declared_length(100)
-            .close(),
-        "/slow" => HttpReply::text(200, "late").delay(Duration::from_millis(500)),
-        _ => HttpReply::text(404, "missing"),
-    })
-    .await;
-    let transport = ReqwestSiteTransport::with_policy(
-        server.origin(),
-        Duration::from_millis(150),
-        RetryPolicy {
-            response_retry_initial_delay: Duration::from_millis(10),
-            ..RetryPolicy::new(
-                Duration::from_millis(900),
-                Duration::from_millis(20),
-                Duration::from_millis(250),
-            )
-        },
-    )
-    .expect("build transport");
-
-    let broken = transport
-        .fetch(SiteRequest::document(server.url("/broken")))
-        .await
-        .expect_err("a body cut off mid-stream is an error");
-    assert!(
-        matches!(broken, TransportError::RequestFailed(_)),
-        "{broken:?}"
-    );
-    assert_eq!(
-        server.requests_for("/broken").len(),
-        1,
-        "a body read failure must not be retried"
-    );
-
-    let started = Instant::now();
-    let slow = transport
-        .fetch(SiteRequest::document(server.url("/slow")))
-        .await
-        .expect_err("a delayed response times out");
-    assert!(
-        matches!(slow, TransportError::ResponseTimeout(_)),
-        "response timeout must be ResponseTimeout, got {slow:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the response retries must use the shortened response delays, not the connect budget; took {:?}",
-        started.elapsed()
-    );
-    assert_eq!(
-        server.requests_for("/slow").len(),
-        4,
-        "a response timeout gets the initial attempt plus three retries"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stalled_response_body_times_out_and_is_retried_three_more_times() {
-    let server = TestServer::start(|request| match request.path.as_str() {
-        "/stalled" => HttpReply::text(200, "partial").with_declared_length(1000),
-        _ => HttpReply::text(404, "missing"),
-    })
-    .await;
-    let transport = ReqwestSiteTransport::with_policy(
-        server.origin(),
-        Duration::from_millis(120),
-        RetryPolicy {
-            response_retry_initial_delay: Duration::from_millis(10),
-            ..RetryPolicy::new(
-                Duration::from_millis(900),
-                Duration::from_millis(20),
-                Duration::from_millis(250),
-            )
-        },
-    )
-    .expect("build transport");
-
-    let error = transport
-        .fetch(SiteRequest::document(server.url("/stalled")))
-        .await
-        .expect_err("a body that never completes times out");
-    assert!(
-        matches!(error, TransportError::ResponseTimeout(_)),
-        "a stalled response body must be ResponseTimeout, got {error:?}"
-    );
-    assert_eq!(
-        server.requests_for("/stalled").len(),
-        4,
-        "a body-read timeout gets the initial attempt plus three retries"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
-    let server = TestServer::start(|request| match request.path.as_str() {
-        "/imf-fixdate" => HttpReply::text(429, "slow down")
-            .with_header("retry-after", "Thu, 01 Jan 2060 00:00:00 GMT"),
-        "/rfc850" => HttpReply::text(429, "slow down")
-            .with_header("retry-after", "Thursday, 01-Jan-60 00:00:00 GMT"),
-        "/asctime" => {
-            HttpReply::text(429, "slow down").with_header("retry-after", "Thu Jan  1 00:00:00 2060")
-        }
-        _ => HttpReply::text(404, "missing"),
-    })
-    .await;
-    let transport = ReqwestSiteTransport::with_policy(
-        server.origin(),
-        Duration::from_secs(1),
-        RetryPolicy {
-            response_retry_initial_delay: Duration::from_millis(10),
-            ..RetryPolicy::default()
-        },
-    )
-    .expect("build transport");
-
-    let started = Instant::now();
-    for path in ["/imf-fixdate", "/rfc850", "/asctime"] {
-        let error = transport
-            .fetch(SiteRequest::document(server.url(path)))
-            .await
-            .expect_err("a Retry-After HTTP date beyond 60 seconds must fail");
-        assert!(
-            matches!(
-                error,
-                TransportError::RateLimited {
-                    retry_after: Some(retry_after)
-                } if retry_after > Duration::from_secs(60)
-            ),
-            "{path}: a far-future HTTP date must carry its retry-after, got {error:?}"
-        );
-        assert_eq!(
-            server.requests_for(path).len(),
-            1,
-            "{path}: a Retry-After over 60 seconds must not be retried"
-        );
-    }
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a Retry-After over 60 seconds must not be waited for"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retry_after_http_date_waits_until_that_time() {
-    let retry_at =
-        OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp() + 2)
-            .expect("valid future timestamp");
-    let retry_after = retry_at
-        .format(&Rfc2822)
-        .expect("format Retry-After HTTP date")
-        .replace(" +0000", " GMT");
-    assert!(retry_after.ends_with(" GMT"), "{retry_after}");
-
-    let arrivals = Arc::new(Mutex::new(Vec::<OffsetDateTime>::new()));
-    let handler_arrivals = Arc::clone(&arrivals);
-    let server = TestServer::start(move |request| match request.path.as_str() {
-        "/dated" => {
-            let mut arrivals = handler_arrivals.lock().expect("arrivals lock");
-            arrivals.push(OffsetDateTime::now_utc());
-            if arrivals.len() == 1 {
-                HttpReply::text(429, "slow down").with_header("retry-after", &retry_after)
-            } else {
-                HttpReply::text(200, "ok")
-            }
-        }
-        _ => HttpReply::text(404, "missing"),
-    })
-    .await;
-    let transport = ReqwestSiteTransport::with_policy(
-        server.origin(),
-        Duration::from_secs(1),
-        RetryPolicy {
-            response_retry_initial_delay: Duration::from_millis(10),
-            ..RetryPolicy::new(
-                Duration::from_secs(2),
-                Duration::from_millis(20),
-                Duration::from_millis(500),
-            )
-        },
-    )
-    .expect("build transport");
-
-    let response = transport
-        .fetch(SiteRequest::document(server.url("/dated")))
-        .await
-        .expect("the retry after the HTTP date succeeds");
-    assert_eq!(response.bytes, b"ok");
-    let arrivals = arrivals.lock().expect("arrivals lock");
-    assert_eq!(arrivals.len(), 2, "the first request is retried once");
-    assert!(
-        arrivals[0] < retry_at,
-        "test setup must send the first request before the Retry-After date"
-    );
-    assert!(
-        arrivals[1] >= retry_at,
-        "the retry must not arrive before the Retry-After date: {:?} < {:?}",
-        arrivals[1],
-        retry_at
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retry_after_past_http_date_is_treated_as_zero() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let handler_attempts = Arc::clone(&attempts);
-    let server = TestServer::start(move |request| match request.path.as_str() {
-        "/past" => {
-            if handler_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                HttpReply::text(429, "slow down")
-                    .with_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")
-            } else {
-                HttpReply::text(200, "ok")
-            }
-        }
-        _ => HttpReply::text(404, "missing"),
-    })
-    .await;
-    let transport = ReqwestSiteTransport::with_policy(
-        server.origin(),
-        Duration::from_secs(1),
-        RetryPolicy {
-            response_retry_initial_delay: Duration::from_millis(10),
-            ..RetryPolicy::default()
-        },
-    )
-    .expect("build transport");
-
-    let started = Instant::now();
-    let response = transport
-        .fetch(SiteRequest::document(server.url("/past")))
-        .await
-        .expect("a past Retry-After date retries after the normal backoff");
-    assert_eq!(response.bytes, b"ok");
-    assert_eq!(server.requests_for("/past").len(), 2);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "a past Retry-After date must not wait: {:?}",
-        started.elapsed()
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_connections_are_reused_between_requests() {
     const REQUEST_COUNT: usize = 20;
     let server = TestServer::start(|_| HttpReply::html("<html>reused</html>")).await;
@@ -2553,6 +2431,7 @@ async fn warm_connections_are_reused_between_requests() {
         let response = transport
             .fetch(SiteRequest::document(server.url(&format!("/warm/{index}"))))
             .await
+            .result
             .expect("요청이 성공해야 한다");
         assert_eq!(
             response.bytes, b"<html>reused</html>",
@@ -2572,6 +2451,75 @@ async fn warm_connections_are_reused_between_requests() {
         connections < REQUEST_COUNT,
         "연결 재사용이 일어나면 열린 연결 수가 요청 수보다 적어야 한다: \
          연결 {connections}개, 요청 {REQUEST_COUNT}개"
+    );
+}
+
+/// 같은 호스트로 요청 셋이 동시에 연결을 세우면 예산을 함께 쓰고, 서버가 TLS
+/// 핸드셰이크에 응답하지 않아도 연결에 쓴 시간이 읽기 제한에 끼지 않아 예산
+/// 안에서 함께 `ConnectionResetExhausted`로 끝난다(계약 10·11·12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_share_one_connection_budget_when_tls_handshakes_stall() {
+    let server = stalling_tcp_server().await;
+    let budget = Duration::from_millis(600);
+    let read_timeout = Duration::from_millis(120);
+    let attempt_timeout = Duration::from_millis(200);
+    let transport = Arc::new(https_transport_with_read_timeout(
+        server.port,
+        read_timeout,
+        budget,
+        Duration::from_millis(40),
+        attempt_timeout,
+    ));
+    assert!(read_timeout < attempt_timeout && attempt_timeout < budget);
+    let url = transport_url(server.port);
+    let started = Instant::now();
+    let (first, second, third) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+        )
+    })
+    .await
+    .expect("세 요청이 공유 예산 안에서 함께 끝나야 한다");
+    let elapsed = started.elapsed();
+    for result in [first, second, third] {
+        assert!(
+            matches!(result.result, Err(TransportError::ConnectionResetExhausted)),
+            "all three requests must fail together with the exhausted budget: {result:?}"
+        );
+    }
+    assert!(
+        elapsed >= budget,
+        "예산을 다 쓰기 전에는 실패하지 않는다: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "세 요청이 각자 예산을 쓰지 않고 함께 끝난다: {elapsed:?}"
+    );
+    assert!(
+        server.accepts.load(Ordering::SeqCst) >= 2,
+        "요청들이 같은 예산으로 연결을 시도한다"
+    );
+}
+
+/// loopback 전용 전송의 probe도 fetch와 같은 주소 제한을 거친다. 로컬로 풀리는
+/// loopback 밖 호스트 이름도 거부하므로 연결을 시도하지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_obeys_the_loopback_only_address_restriction() {
+    let server = TestServer::start(|_| HttpReply::html("local response")).await;
+    let loopback =
+        ReqwestSiteTransport::loopback_only(server.origin()).expect("loopback transport");
+    let port = server.origin.port().expect("server port");
+    let outside = Url::parse(&format!("http://localhost.:{port}/")).expect("valid URL");
+    assert!(
+        !loopback.probe(SiteRequest::document(outside)).await,
+        "loopback 전용 전송의 probe는 loopback 밖 주소를 거부해야 한다"
+    );
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "거부한 probe는 서버에 요청하지 않는다"
     );
 }
 

@@ -1,5 +1,7 @@
 import { type ReactNode, useLayoutEffect, useRef } from 'react'
+import { CloseIcon } from './CloseIcon'
 import type { Failure } from './failure'
+import { useFocusLoss } from './focus'
 import { text } from './text'
 
 /** The path an error is about. */
@@ -17,6 +19,33 @@ export function TechnicalDetail({ children }: { children: string }) {
     <p lang="en" className="font-mono text-tech wrap-anywhere text-muted">
       {children}
     </p>
+  )
+}
+
+/** `FailureCallout`의 오른쪽 위에서 오류를 지운다. */
+export function DismissButton({
+  label,
+  onDismiss,
+  onFocusLost,
+}: {
+  label: string
+  onDismiss(): void
+  /** 초점을 가진 채 사라진다. */
+  onFocusLost(): void
+}) {
+  const button = useRef<HTMLButtonElement>(null)
+  useFocusLoss(button, onFocusLost)
+  return (
+    <button
+      ref={button}
+      type="button"
+      aria-label={label}
+      title={text['action.errorDismissAria']}
+      onClick={onDismiss}
+      className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-current/10"
+    >
+      <CloseIcon />
+    </button>
   )
 }
 

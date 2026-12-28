@@ -153,7 +153,9 @@ fn clamp_axis(desired: f64, area_start: f64, area_size: f64, window_size: f64) -
 /// 넘기고, 결과를 다시 물리 px로 되돌린다. 메인 창이 최소화되어 있으면 위치·크기를
 /// 쓰지 않고(최소화된 창 좌표는 화면 밖을 가리킬 수 있다) 그 모니터의 중앙에 둔다.
 /// 모니터 정보를 얻지 못하면 `None`을 돌려주고, 호출자는 Tauri 기본 배치를 쓴다.
-pub fn clearance_window_placement(main: &WebviewWindow) -> Option<PhysicalPosition<i32>> {
+pub fn clearance_window_placement<R: tauri::Runtime>(
+    main: &WebviewWindow<R>,
+) -> Option<PhysicalPosition<i32>> {
     let monitor = main
         .current_monitor()
         .ok()

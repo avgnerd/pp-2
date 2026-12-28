@@ -1,6 +1,7 @@
 @import "tailwindcss" source(none);
 @source "./**/*.tsx";
 @source "./buttons.ts";
+@source "./layout.ts";
 
 /* 디자인 토큰: docs/ux/main-window.md 6절에 docs/ux/url-intake.md 4절,
    docs/ux/settings.md 5절, docs/ux/clearance.md 5절의 추가분을 더했다. */
@@ -280,6 +281,9 @@
 .progress.paused {
   --progress-fill: var(--status-warn-border);
 }
+.progress.held {
+  --progress-fill: var(--text-muted);
+}
 .progress > div {
   --stripes: repeating-linear-gradient(
     45deg,
@@ -349,6 +353,10 @@
   .clearance-popover {
     border: 2px solid CanvasText;
   }
+  .hold-banner {
+    border-bottom: 2px solid CanvasText;
+    background: Canvas;
+  }
   .cancel-confirm {
     border: 2px solid CanvasText;
     background: Canvas;
@@ -383,7 +391,8 @@
     --progress-track: Canvas;
     forced-color-adjust: none;
   }
-  .progress.paused > div {
+  .progress.paused > div,
+  .progress.held > div {
     --progress-fill: ButtonText;
   }
 }

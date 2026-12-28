@@ -9,7 +9,7 @@ use crate::support::{
     TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
+    DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
     CURRENT_SCHEMA_VERSION,
 };
 
@@ -94,7 +94,7 @@ fn assert_saved_one_slide(harness: &DurableHarness, job: &DownloadJob) {
 
 #[tokio::test]
 async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
 
     let completed_id = 9_300_001;
@@ -205,7 +205,7 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
 
 #[tokio::test]
 async fn a_queued_job_survives_restart_and_starts_automatically() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_ids = [9_300_010u64, 9_300_011, 9_300_012];
     for article_id in article_ids {
@@ -305,7 +305,7 @@ async fn a_queued_job_survives_restart_and_starts_automatically() {
 
 #[tokio::test]
 async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_automatically() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_300_011;
     publish_one_slide(&harness, article_id, "Interrupted While Resolving");
@@ -359,7 +359,7 @@ async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_autom
 
 #[tokio::test]
 async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_restart() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_300_012;
     let slide_paths = (1..=3)
@@ -545,7 +545,7 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
 
 #[tokio::test]
 async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
 
     let first_id = 9_300_020;
@@ -609,7 +609,7 @@ async fn job_ids_stay_unique_across_restarts_even_after_rows_are_removed() {
 
 #[tokio::test]
 async fn a_job_is_not_published_when_the_database_insert_fails() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_300_030;
     publish_one_slide(&harness, article_id, "Blocked Insert");
@@ -675,7 +675,7 @@ async fn a_job_is_not_published_when_the_database_insert_fails() {
 
 #[tokio::test]
 async fn reopening_a_newer_database_is_refused_without_modifying_it() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_300_040;
     publish_one_slide(&harness, article_id, "Existing Before Newer Schema");
@@ -736,7 +736,7 @@ async fn reopening_a_newer_database_is_refused_without_modifying_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_submissions_are_persisted_in_snapshot_order() {
     const JOB_COUNT: u64 = 24;
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     for index in 0..JOB_COUNT {
         publish_one_slide(
@@ -819,7 +819,7 @@ async fn concurrent_submissions_are_persisted_in_snapshot_order() {
 
 #[tokio::test]
 async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publishing() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_300_050;
     publish_one_slide(&harness, article_id, "Submitted After Shutdown");
@@ -872,7 +872,7 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let blocked_article = 9_300_060u64;
     let rejected_article = 9_300_061u64;

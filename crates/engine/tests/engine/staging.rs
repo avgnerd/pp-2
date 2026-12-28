@@ -9,7 +9,7 @@ use crate::support::{
     wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_JPEG,
     VALID_PNG, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus};
+use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus};
 
 fn publish_slides(harness: &DurableHarness, article_id: u64, slides: &[&[u8]]) -> Vec<String> {
     let mut article = TestArticle::new(article_id);
@@ -32,7 +32,7 @@ fn article_url(harness: &DurableHarness, article_id: u64) -> String {
 
 #[tokio::test]
 async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_101u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_JPEG, VALID_PNG]);
@@ -163,7 +163,7 @@ async fn never_overwrites_an_existing_final_path_and_uses_numbered_names() {
     .into_iter()
     .enumerate()
     {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         harness.open().await;
         let article_id = 9_600_200 + index as u64;
         let root = harness.default_download_root.clone();
@@ -247,7 +247,7 @@ async fn never_overwrites_an_existing_final_path_and_uses_numbered_names() {
 
 #[tokio::test]
 async fn brief_sharing_violation_during_publication_succeeds_after_release() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_301u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
@@ -311,7 +311,7 @@ async fn brief_sharing_violation_during_publication_succeeds_after_release() {
 
 #[tokio::test]
 async fn brief_sharing_violation_during_slide_rename_retries_and_succeeds() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_304u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
@@ -376,7 +376,7 @@ async fn brief_sharing_violation_during_slide_rename_retries_and_succeeds() {
 
 #[tokio::test]
 async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_302u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
@@ -456,7 +456,7 @@ async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() 
 
 #[tokio::test]
 async fn rechooses_and_records_the_next_name_when_a_target_appears_before_the_move() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_303u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
@@ -520,7 +520,7 @@ async fn rechooses_and_records_the_next_name_when_a_target_appears_before_the_mo
 
 #[tokio::test]
 async fn final_size_recheck_clears_the_mismatched_record_and_fails_with_slide_details() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_401u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
@@ -598,7 +598,7 @@ async fn final_size_recheck_clears_the_mismatched_record_and_fails_with_slide_de
 
 #[tokio::test]
 async fn leaves_a_non_empty_staging_parent_in_place() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_402u64;
     let staging_parent = harness.default_download_root.join(".hentaipaw-staging");
@@ -634,7 +634,7 @@ async fn leaves_a_non_empty_staging_parent_in_place() {
 
 #[tokio::test]
 async fn a_junction_staging_parent_blocks_a_fresh_job_without_touching_its_target() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     std::fs::create_dir_all(&harness.default_download_root).expect("create download root");
     let target = harness
         .default_download_root
@@ -685,7 +685,7 @@ async fn a_junction_staging_parent_blocks_a_fresh_job_without_touching_its_targe
 
 #[tokio::test]
 async fn writing_a_slide_does_not_modify_a_hard_linked_part_file() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_502u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
@@ -728,7 +728,7 @@ async fn writing_a_slide_does_not_modify_a_hard_linked_part_file() {
 
 #[tokio::test]
 async fn a_slide_write_refuses_a_staging_folder_replaced_by_a_junction() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_503u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
@@ -785,7 +785,7 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
     damage: impl FnOnce(&Path),
     expected_slide_two: Option<Vec<u8>>,
 ) {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_504u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
@@ -910,7 +910,7 @@ async fn a_slide_resized_during_publish_retry_fails_as_a_mismatch() {
 
 #[tokio::test]
 async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_507u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP]);
@@ -1008,7 +1008,7 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_waits_for_an_in_progress_folder_move() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_505u64;
     let paths = publish_slides(&harness, article_id, &[VALID_WEBP, VALID_WEBP]);
@@ -1065,7 +1065,7 @@ async fn shutdown_waits_for_an_in_progress_folder_move() {
 
 #[tokio::test]
 async fn a_download_root_that_is_a_junction_is_allowed() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     let target = harness
         .default_download_root
         .with_file_name("root-junction-target");
