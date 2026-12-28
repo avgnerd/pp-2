@@ -297,26 +297,17 @@ There is one record per Article id; a later completion updates it.
 - **Journal mode**: `WAL` when the data root is on a local disk, `DELETE` when
   it is a UNC path or on a mapped network drive (`GetDriveTypeW` reports
   `DRIVE_REMOTE`).
-- **Migrations**: schema version is stored in `PRAGMA user_version` (currently
-  `1`) and changed only by the ordered, transactional migration list in
-  `crates/engine/src/storage.rs`. A database with a newer (or negative/unknown)
-  schema version is refused before SQLite opens it for writing, with a clear
-  startup error; its bytes are not modified. A version committed only to an
-  uncheckpointed WAL is checked through an isolated copy so the original files
-  are never recovered or checkpointed before the refusal.
-- **Schema v1**:
-  - `jobs(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, article_id
-    INTEGER, source_url TEXT, status TEXT, progress_completed INTEGER,
-    progress_total INTEGER, metadata_json TEXT, output_folder TEXT, error_json
-    TEXT, download_root TEXT)` — `seq` gives list order and never-reused
-    `job-{seq}` ids; `download_root` is the root captured when the job was
-    created.
-  - `settings(id INTEGER PRIMARY KEY CHECK (id = 1), download_root TEXT)` — a
-    single row exists only after the user saves Settings; later tickets add
-    fields by extending this row and adding a migration.
-  - `completed_history(article_id INTEGER PRIMARY KEY, title TEXT, source_url
-    TEXT, output_folder TEXT, slide_count INTEGER, completed_at TEXT)` — no
-    foreign key to `jobs`; files are never checked.
+- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `6`)
+  `crates/engine/src/storage.rs`의 순서 있는 트랜잭션 마이그레이션 목록으로만
+  바꾼다. 더 새 버전(또는 음수·알 수 없는 버전)의 데이터베이스는 SQLite가
+  쓰기용으로 열기 전에 분명한 시작 오류로 거부하고 바이트를 수정하지 않는다.
+  checkpoint되지 않은 WAL에만 커밋된 버전은 격리된 복사본으로 확인해 원본
+  파일을 복구하거나 checkpoint하지 않는다.
+- **Schema v6**: 현재 스키마의 테이블·열·제약은
+  `crates/engine/src/storage.rs`의 `MIGRATION_*`와 `CURRENT_SCHEMA_VERSION`을
+  기준으로 한다. 스키마 1의 `jobs`·`settings`·`completed_history`는
+  마이그레이션 2–6에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
+  규칙·Output Mode·`outputArchive`·`job_slides`를 더한다.
 - **Write serialization and publication order**: 모든 내구성 변경은 단일 SQLite
   연결 뮤텍스를 먼저 잡고 끝까지 유지한다. 두 락을 함께 잡을 때는 항상 SQLite
   연결 뮤텍스가 먼저고 엔진 상태 뮤텍스가 나중이며, 상태 뮤텍스는 계획 단계와
@@ -395,17 +386,15 @@ queue, Listing classification with query preservation, the fixed two-active-job
 scheduler, SQLite persistence, Settings, Completed History, and atomic
 submission/ending transactions with the recovery and shutdown rules above.
 
-Not implemented yet: Completed History duplicate checks (#12), Listing
-collection, configurable scheduling (#15), the full multi-chunk Flight
-decoder, retries / connection budgets / automatic clearance holds, the
-interactive verification window (production `ClearanceProvider` reports
-`Unavailable`), staging, CRC and full image-format validation (the walking
-skeleton only checks the leading signature), `.cbz`, Metadata Sidecars, naming
-templates, pause/cancel/open-folder, and the system tray.
+아직 구현하지 않은 것: Completed History 중복 검사(#12), Listing 수집, 설정
+가능한 스케줄링(#15), 결과물 폴더 열기, 시스템 트레이.
 
-Downloads write directly to `<captured download root>\<articleId>\NNN.ext`; a
-failed or interrupted job can leave partial files, and re-submitting the same
-Article overwrites that folder. CI on Windows runs the engine + shell tests, the
+작업은 `<캡처한 저장 폴더>\.hentaipaw-staging\<무작위 이름>`에 **Slide**를
+`.part`로 써서 검증한 뒤 이름을 바꾸고, 완료되면 캡처한 Output Mode에 따라
+`<캡처한 저장 폴더>\<이름>` 폴더나 `<이름>.cbz`로 덮어쓰지 않는 이름 바꾸기로
+공개한다. 이미 있는 폴더·`.cbz`는 건드리지 않고 접미사 규칙으로 다음 이름을
+쓰며, 실패하거나 취소된 작업의 staging 파일은 재시도·정리를 위해 남을 수
+있다. CI on Windows runs the engine + shell tests, the
 frontend test suite, the NSIS build, a smoke test of the raw executable, a
 silent per-user NSIS install into a temporary directory, the same smoke against
 the installed executable, and a silent uninstall.
