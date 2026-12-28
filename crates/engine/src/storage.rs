@@ -1451,12 +1451,15 @@ pub(crate) fn reset_for_new_staging(
 /// 다른 활성 작업의 예약과 겹치지 않을 때만 최종 경로를 DB에 기록한다.
 /// 확인과 기록은 하나의 즉시 트랜잭션에서 하며 대소문자를 무시한다. 자기 자신이
 /// 이미 기록한 경로는 다시 기록할 수 있고, 겹치면 아무것도 쓰지 않고 `false`를
-/// 돌려준다. `output_folder`는 공개가 끝나 완료를 기록할 때만 값을 가진다.
+/// 돌려준다. 같은 이름을 기록해 둔 실패한 다른 작업의 기록은 Output Mode가 같은
+/// 종류의 결과물을 하나라도 만들 때 이 트랜잭션에서 비운다. `output_folder`는
+/// 공개가 끝나 완료를 기록할 때만 값을 가진다.
 pub(crate) fn claim_final_folder(
     conn: &mut Connection,
     db_path: &Path,
     job_id: &str,
     final_folder: &Path,
+    mode: OutputMode,
 ) -> Result<bool, EngineError> {
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1468,6 +1471,7 @@ pub(crate) fn claim_final_folder(
     {
         return Ok(false);
     }
+    clear_failed_final_folder_claims(&transaction, db_path, job_id, &candidate, mode)?;
     let changed = transaction
         .execute(
             "UPDATE jobs SET final_folder = ?1, output_folder = NULL WHERE id = ?2",
@@ -1485,6 +1489,52 @@ pub(crate) fn claim_final_folder(
         .commit()
         .map_err(|error| path_error(db_path, "commit the recorded final folder to", error))?;
     Ok(true)
+}
+
+/// 같은 이름을 기록해 둔 실패한 다른 작업의 최종 경로 기록을 비운다.
+///
+/// 이 작업은 그 이름에 자기 Output Mode의 결과물이 없음을 디스크에서 이미
+/// 확인했다. 그래서 두 작업의 Output Mode가 같은 종류의 결과물을 하나라도
+/// 만들면, 실패한 작업이 겹치는 결과물을 거기에 놓아 둔 경우는 없다. 다른
+/// 종류의 결과물만 만드는 작업의 기록은 남긴다.
+fn clear_failed_final_folder_claims(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    candidate: &str,
+    mode: OutputMode,
+) -> Result<(), EngineError> {
+    let (writes_folder, writes_archive) = (mode.writes_folder(), mode.writes_archive());
+    let mut statement = conn
+        .prepare(
+            "SELECT id, final_folder FROM jobs
+             WHERE id <> ?1 AND status = 'failed' AND final_folder IS NOT NULL
+               AND ((?2 AND output_mode IN ('folder', 'folderAndCbz'))
+                 OR (?3 AND output_mode IN ('cbz', 'folderAndCbz')))",
+        )
+        .map_err(|error| path_error(db_path, "read failed final folders from", error))?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![job_id, writes_folder, writes_archive],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|error| path_error(db_path, "read failed final folders from", error))?;
+    let mut stale = Vec::new();
+    for row in rows {
+        let (other_id, recorded) =
+            row.map_err(|error| path_error(db_path, "read a failed final folder from", error))?;
+        if naming::path_key(Path::new(&recorded)) == candidate {
+            stale.push(other_id);
+        }
+    }
+    for other_id in stale {
+        conn.execute(
+            "UPDATE jobs SET final_folder = NULL WHERE id = ?1",
+            [&other_id],
+        )
+        .map_err(|error| path_error(db_path, "clear the failed final folder of", error))?;
+    }
+    Ok(())
 }
 
 /// 끝나지 않은 다른 작업이 최종 경로로 기록해 둔 폴더 목록.
@@ -1616,20 +1666,26 @@ pub(crate) fn staging_cleanup_plan(
     }))
 }
 
-/// 완료·취소로 끝난 작업 중 staging 정리를 마치지 못한 작업의 정리 계획.
+/// 저장 폴더 하나에서 시작 정리할 완료·취소 작업들의 staging 계획.
+pub(crate) struct TerminalStagingCleanup {
+    pub(crate) download_root: PathBuf,
+    pub(crate) plans: Vec<StagingCleanupPlan>,
+}
+
+/// 완료·취소로 끝난 작업의 staging 정리 계획을 저장 폴더별로 묶어 돌려준다.
 ///
-/// 완료·취소된 작업 중 기록된 staging 폴더가 실제로 있는 작업만 대상으로
-/// 한다. 실패한 작업의 staging은 재시도를 위해 남겨야 하므로 포함하지 않는다.
-/// 소유가 확인되지 않은 경로와 안전하지 않은 파일 이름은 정리하지 않는다.
-/// staging 폴더가 이미 없으면 Slide 행을 읽지 않고 건너뛴다.
-pub(crate) fn terminal_staging_cleanup_plans(
+/// 시작 정리가 저장 폴더마다 `.hentaipaw-staging`의 존재를 한 번만 확인하고
+/// 없으면 그 저장 폴더의 작업을 건너뛸 수 있게 한다. 실패한 작업의 staging은
+/// 재시도를 위해 남겨야 하므로 포함하지 않는다. 소유가 확인되지 않은 경로와
+/// 안전하지 않은 파일 이름은 정리하지 않는다. 파일은 건드리지 않는다.
+pub(crate) fn terminal_staging_cleanups(
     conn: &Connection,
     db_path: &Path,
-) -> Result<Vec<StagingCleanupPlan>, EngineError> {
+) -> Result<Vec<TerminalStagingCleanup>, EngineError> {
     let mut statement = conn
         .prepare(
             "SELECT id, staging_folder, download_root FROM jobs
-             WHERE status IN ('completed', 'cancelled') AND staging_folder IS NOT NULL
+             WHERE status IN ('completed', 'cancelled')
              ORDER BY seq",
         )
         .map_err(|error| path_error(db_path, "read terminal staging folders from", error))?;
@@ -1637,16 +1693,31 @@ pub(crate) fn terminal_staging_cleanup_plans(
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(1)?,
                 row.get::<_, String>(2)?,
             ))
         })
         .map_err(|error| path_error(db_path, "read terminal staging folders from", error))?;
-    let mut plans = Vec::new();
+    let mut cleanups: Vec<TerminalStagingCleanup> = Vec::new();
+    let mut index_by_root: HashMap<String, usize> = HashMap::new();
     for row in rows {
         let (job_id, staging_raw, download_root_raw) =
             row.map_err(|error| path_error(db_path, "read a terminal staging folder from", error))?;
         let Some(download_root) = parse_persisted_download_root(&download_root_raw) else {
+            continue;
+        };
+        let index = match index_by_root.get(&naming::path_key(&download_root)) {
+            Some(index) => *index,
+            None => {
+                cleanups.push(TerminalStagingCleanup {
+                    download_root: download_root.clone(),
+                    plans: Vec::new(),
+                });
+                index_by_root.insert(naming::path_key(&download_root), cleanups.len() - 1);
+                cleanups.len() - 1
+            }
+        };
+        let Some(staging_raw) = staging_raw else {
             continue;
         };
         let Ok(staging) =
@@ -1654,53 +1725,17 @@ pub(crate) fn terminal_staging_cleanup_plans(
         else {
             continue;
         };
-        match staging.exists() {
-            Ok(true) => {}
-            Ok(false) | Err(_) => continue,
-        }
         // 종료된 작업의 Slide 기록이 손상됐더라도 시작 자체를 막지 않도록 그
         // 작업의 staging 정리만 건너뛴다.
         let Ok(slide_filenames) = cleanup_slide_filenames(conn, db_path, &job_id) else {
             continue;
         };
-        plans.push(StagingCleanupPlan {
+        cleanups[index].plans.push(StagingCleanupPlan {
             staging,
             slide_filenames,
         });
     }
-    Ok(plans)
-}
-
-/// 완료·취소된 작업들이 저장 폴더로 쓴 경로를 대소문자를 무시하고 중복 없이
-/// 돌려준다. 시작 때 빈 `.hentaipaw-staging` 부모를 저장 폴더마다 한 번만
-/// 정리하는 데 쓴다.
-pub(crate) fn terminal_download_roots(
-    conn: &Connection,
-    db_path: &Path,
-) -> Result<Vec<PathBuf>, EngineError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT download_root FROM jobs
-             WHERE status IN ('completed', 'cancelled')
-             ORDER BY download_root",
-        )
-        .map_err(|error| path_error(db_path, "read terminal download roots from", error))?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| path_error(db_path, "read terminal download roots from", error))?;
-    let mut roots = Vec::new();
-    let mut seen = HashSet::new();
-    for row in rows {
-        let raw =
-            row.map_err(|error| path_error(db_path, "read a terminal download root from", error))?;
-        let Some(root) = parse_persisted_download_root(&raw) else {
-            continue;
-        };
-        if seen.insert(naming::path_key(&root)) {
-            roots.push(root);
-        }
-    }
-    Ok(roots)
+    Ok(cleanups)
 }
 
 /// 제어 명령의 상태 전이와 그로 인해 새로 클레임한 작업을 한 Immediate
@@ -1993,7 +2028,6 @@ fn persist_job_ending(
     ending: &DownloadJob,
     claimed: &[DownloadJob],
     completed_at: OffsetDateTime,
-    clear_final_folder: bool,
 ) -> Result<(), StorageWriteError> {
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2004,16 +2038,6 @@ fn persist_job_ending(
         write_completed_job_and_history(&transaction, db_path, ending, completed_at)?;
     } else {
         update_job_row_typed(&transaction, db_path, ending)?;
-        if clear_final_folder {
-            transaction
-                .execute(
-                    "UPDATE jobs SET final_folder = NULL WHERE id = ?1",
-                    [&ending.id],
-                )
-                .map_err(|error| {
-                    StorageWriteError::sqlite(db_path, "clear the recorded final folder of", error)
-                })?;
-        }
     }
     for job in claimed {
         update_job_row_typed(&transaction, db_path, job)?;
@@ -2095,21 +2119,12 @@ pub(crate) fn persist_ending_with_fallback(
     requested_ending: &DownloadJob,
     claimed: &[DownloadJob],
     completed_at: OffsetDateTime,
-    clear_final_folder: bool,
 ) -> EndingPersistence {
     let requested_success = requested_ending.status == JobStatus::Completed;
-    let clear_final_folder = clear_final_folder && !requested_success;
     let mut ending = requested_ending.clone();
     let claims_requested = !claimed.is_empty();
 
-    let first_error = match persist_job_ending(
-        conn,
-        db_path,
-        &ending,
-        claimed,
-        completed_at,
-        clear_final_folder,
-    ) {
+    let first_error = match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
         Ok(()) => return EndingPersistence::new(ending, EndingOutcome::EndingAndClaims, None),
         Err(error) => error,
     };
@@ -2120,14 +2135,7 @@ pub(crate) fn persist_ending_with_fallback(
 
     // 클레임 행(또는 히스토리 삽입)이 거부되어도 터미널 상태는 쓸 수 있을 수
     // 있다. 종료의 의미를 바꾸기 전에 터미널 상태만 먼저 커밋한다.
-    let terminal_error = match persist_job_ending(
-        conn,
-        db_path,
-        &ending,
-        &[],
-        completed_at,
-        clear_final_folder,
-    ) {
+    let terminal_error = match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
         Ok(()) => {
             if !claims_requested {
                 return EndingPersistence::new(
@@ -2165,7 +2173,7 @@ pub(crate) fn persist_ending_with_fallback(
     ending.error = Some(terminal_error.clone());
     ending.output_folder = None;
     ending.output_archive = None;
-    match persist_job_ending(conn, db_path, &ending, claimed, completed_at, false) {
+    match persist_job_ending(conn, db_path, &ending, claimed, completed_at) {
         Ok(()) => EndingPersistence::new(
             ending,
             EndingOutcome::FailedInsteadOfCompletedAndClaims,
@@ -2174,7 +2182,7 @@ pub(crate) fn persist_ending_with_fallback(
         Err(error) if error.is_busy() => release_after_busy(ending, error),
         Err(error) => {
             let error = error.into_engine_error();
-            match persist_job_ending(conn, db_path, &ending, &[], completed_at, false) {
+            match persist_job_ending(conn, db_path, &ending, &[], completed_at) {
                 Ok(()) => EndingPersistence::new(
                     ending,
                     EndingOutcome::FailedInsteadOfCompletedOnly,
@@ -2751,42 +2759,54 @@ mod tests {
     }
 
     #[test]
-    fn terminal_staging_cleanup_plans_include_cancelled_jobs_with_an_existing_staging_folder() {
+    fn terminal_staging_cleanups_group_terminal_jobs_by_download_root() {
         let temp = tempdir().expect("tempdir");
         let download_root = temp.path().join("downloads");
+        let other_root = temp.path().join("other-downloads");
         let staging_parent = download_root.join(".hentaipaw-staging");
+        let other_parent = other_root.join(".hentaipaw-staging");
         let present = staging_parent.join("job-present-1");
         let cancelled = staging_parent.join("job-cancelled-1");
         let missing = staging_parent.join("job-missing-1");
         let failed = staging_parent.join("job-failed-1");
-        fs::create_dir_all(&present).expect("create present staging folder");
-        fs::create_dir_all(&cancelled).expect("create cancelled staging folder");
-        fs::create_dir_all(&failed).expect("create failed staging folder");
+        let other = other_parent.join("job-other-1");
+        // 존재 확인은 백그라운드 정리 몫이므로 저장소는 디스크를 보지 않는다.
+        // 그래서 `missing`과 `other` 폴더는 만들지 않는다.
 
         let database = Database::open(&temp.path().join("data")).expect("open database");
         let connection = database.lock();
-        for (job_id, status, staging) in [
+        for (job_id, status, download_root, staging) in [
             (
                 "job-present",
                 "completed",
+                download_root.as_path(),
                 Some(present.to_string_lossy().into_owned()),
             ),
             (
                 "job-cancelled",
                 "cancelled",
+                download_root.as_path(),
                 Some(cancelled.to_string_lossy().into_owned()),
             ),
             (
                 "job-missing",
                 "completed",
+                download_root.as_path(),
                 Some(missing.to_string_lossy().into_owned()),
             ),
             (
                 "job-failed",
                 "failed",
+                download_root.as_path(),
                 Some(failed.to_string_lossy().into_owned()),
             ),
-            ("job-no-staging", "completed", None),
+            ("job-no-staging", "completed", download_root.as_path(), None),
+            (
+                "job-other",
+                "cancelled",
+                other_root.as_path(),
+                Some(other.to_string_lossy().into_owned()),
+            ),
         ] {
             connection
                 .execute(
@@ -2805,6 +2825,7 @@ mod tests {
             ("job-cancelled", vec!["003.webp"]),
             ("job-missing", vec!["001.webp"]),
             ("job-failed", vec!["001.webp"]),
+            ("job-other", vec!["004.webp"]),
         ] {
             for (position, filename) in filenames.into_iter().enumerate() {
                 connection
@@ -2817,27 +2838,34 @@ mod tests {
             }
         }
 
-        let plans = terminal_staging_cleanup_plans(&connection, database.path())
-            .expect("read completed staging cleanup plans");
-
+        let cleanups = terminal_staging_cleanups(&connection, database.path())
+            .expect("read terminal staging cleanups");
+        assert_eq!(cleanups.len(), 2, "one cleanup per download root");
+        let first = &cleanups[0];
+        assert_eq!(first.download_root, download_root);
         assert_eq!(
-            plans.len(),
-            2,
-            "completed and cancelled jobs with an existing staging folder need cleanup"
+            first
+                .plans
+                .iter()
+                .map(|plan| plan.staging.path().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![present, cancelled, missing],
+            "completed and cancelled jobs are planned without checking the disk, and failed jobs are excluded"
         );
-        let present_plan = plans
-            .iter()
-            .find(|plan| plan.staging.path() == present.as_path())
-            .expect("completed job's cleanup plan");
         assert_eq!(
-            present_plan.slide_filenames,
+            first.plans[0].slide_filenames,
             vec!["001.webp"],
             "unsafe recorded filenames must not become cleanup targets"
         );
-        let cancelled_plan = plans
-            .iter()
-            .find(|plan| plan.staging.path() == cancelled.as_path())
-            .expect("cancelled job's cleanup plan");
-        assert_eq!(cancelled_plan.slide_filenames, vec!["003.webp"]);
+        assert_eq!(first.plans[1].slide_filenames, vec!["003.webp"]);
+        assert_eq!(cleanups[1].download_root, other_root);
+        assert_eq!(
+            cleanups[1]
+                .plans
+                .iter()
+                .map(|plan| plan.staging.path().to_path_buf())
+                .collect::<Vec<_>>(),
+            vec![other]
+        );
     }
 }

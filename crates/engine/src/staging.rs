@@ -426,35 +426,12 @@ impl OwnedStagingFolder {
     /// 폴더를 지운다.
     ///
     /// 이 작업이 기록한 파일 이름과 엔진이 만든 Sidecar 이름만 다룬다. 그 밖의
-    /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 취소와 처음부터
-    /// 다시 받기, 완료 뒤 정리에서 쓴다. staging 폴더가 이미 없으면 파일별
-    /// 삭제를 시도하지 않고 빈 부모만 정리한다.
+    /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 빈 부모 폴더
+    /// 정리는 호출자가 맡는다. staging 폴더가 이미 없으면 아무것도 하지 않는다.
     pub(crate) fn remove_owned_files(&self, slide_filenames: &[String]) -> Result<(), EngineError> {
-        self.remove_owned_files_inner(slide_filenames, true)
-    }
-
-    /// 파일과 작업별 staging 폴더만 지우고 빈 부모 정리는 호출자에게 맡긴다.
-    ///
-    /// 시작 정리처럼 저장 폴더마다 부모 정리를 한 번만 해야 할 때 쓴다.
-    pub(crate) fn remove_owned_files_without_parent_cleanup(
-        &self,
-        slide_filenames: &[String],
-    ) -> Result<(), EngineError> {
-        self.remove_owned_files_inner(slide_filenames, false)
-    }
-
-    fn remove_owned_files_inner(
-        &self,
-        slide_filenames: &[String],
-        remove_parent: bool,
-    ) -> Result<(), EngineError> {
         self.ensure_not_link()?;
         if !self.exists()? {
-            return if remove_parent {
-                self.remove_parent_if_empty()
-            } else {
-                Ok(())
-            };
+            return Ok(());
         }
         for filename in slide_filenames {
             remove_cleanup_file(&self.path.join(filename))?;
@@ -464,9 +441,6 @@ impl OwnedStagingFolder {
         remove_cleanup_file(&self.path.join(sidecar::INFO_JSON))?;
         remove_cleanup_file(&self.archive_part_path())?;
         let _ = fs::remove_dir(&self.path);
-        if remove_parent && !self.path.exists() {
-            self.remove_parent_if_empty()?;
-        }
         Ok(())
     }
 }

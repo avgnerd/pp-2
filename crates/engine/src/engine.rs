@@ -118,9 +118,6 @@ struct Attempt {
     cancelled: watch::Sender<bool>,
     finished: watch::Sender<()>,
     publishing: AtomicBool,
-    /// 이 시도가 실패로 끝날 때 기록된 최종 경로에 이 작업의 결과물이 남아
-    /// 있을 수 있는지. 준비 중에는 참이어야 기존 결과물의 기록을 지우지 않는다.
-    outputs_at_final: AtomicBool,
 }
 
 impl Attempt {
@@ -133,7 +130,6 @@ impl Attempt {
                 cancelled,
                 finished,
                 publishing: AtomicBool::new(false),
-                outputs_at_final: AtomicBool::new(true),
             }),
             worker_done,
         )
@@ -160,14 +156,6 @@ impl Attempt {
         self.publishing.load(Ordering::SeqCst)
     }
 
-    fn set_outputs_at_final(&self, value: bool) {
-        self.outputs_at_final.store(value, Ordering::SeqCst);
-    }
-
-    fn outputs_at_final(&self) -> bool {
-        self.outputs_at_final.load(Ordering::SeqCst)
-    }
-
     async fn wait_finished(&self) {
         self.finished.closed().await;
     }
@@ -191,10 +179,7 @@ impl From<EngineError> for JobError {
 /// worker가 끝난 뒤 적용할 결과. `None`은 종료 기록 없이 멈춘 시도다.
 enum JobEnding {
     Completed(CompletedOutputs),
-    Failed {
-        error: EngineError,
-        clear_final_folder: bool,
-    },
+    Failed(EngineError),
 }
 
 /// 완료된 **Download Job**이 실제로 만든 결과물 경로. 만들지 않은 쪽은 `None`이다.
@@ -540,6 +525,8 @@ impl DownloaderEngine {
     /// 패스가 시작하는 worker는 이 런타임에서 실행되므로 런타임 계약은
     /// [`DownloaderEngine`] 문서를 따르라. 블로킹 데이터베이스와 검증 작업은 Tokio worker가 아니라 blocking
     /// thread에서 실행된다.
+    /// 완료·취소된 작업이 남긴 staging 정리는 `open`이 끝난 뒤 백그라운드에서
+    /// 저장 폴더별로 이어지며, `shutdown`은 그 파일 작업이 끝날 때까지 기다린다.
     pub async fn open(
         config: EngineConfig,
         data_root: impl Into<PathBuf>,
@@ -566,8 +553,6 @@ impl DownloaderEngine {
             jobs: loaded_jobs,
             job_settings,
             settings,
-            stale_staging,
-            terminal_download_roots,
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
@@ -576,37 +561,9 @@ impl DownloaderEngine {
             .await
             .map_err(|error| join_error(&database_path, error))??
         };
-        if !stale_staging.is_empty() || !terminal_download_roots.is_empty() {
-            let cleanup = tokio::task::spawn_blocking(move || {
-                for cleanup in stale_staging {
-                    let stage = cleanup.staging.path().to_path_buf();
-                    if let Err(error) = cleanup
-                        .staging
-                        .remove_owned_files_without_parent_cleanup(&cleanup.slide_filenames)
-                    {
-                        eprintln!(
-                            "HentaiPaw Downloader: could not remove staging left by a finished Download Job at {}: {error}",
-                            stage.display()
-                        );
-                    }
-                }
-                for root in terminal_download_roots {
-                    let parent = staging::staging_parent(&root);
-                    if let Err(error) = staging::remove_staging_parent_if_empty(&root) {
-                        eprintln!(
-                            "HentaiPaw Downloader: could not remove the empty staging parent {}: {error}",
-                            parent.display()
-                        );
-                    }
-                }
-            })
-            .await;
-            if let Err(error) = cleanup {
-                eprintln!(
-                    "HentaiPaw Downloader: the staging cleanup of finished Download Jobs did not finish: {error}"
-                );
-            }
-        }
+        let has_staging_cleanup = loaded_jobs
+            .iter()
+            .any(|job| matches!(job.status, JobStatus::Completed | JobStatus::Cancelled));
         let has_queued = loaded_jobs
             .iter()
             .any(|job| job.status == JobStatus::Queued);
@@ -643,6 +600,10 @@ impl DownloaderEngine {
             shutdown_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         });
+        if has_staging_cleanup {
+            let scheduled = inner.spawn_staging_cleanup();
+            debug_assert!(scheduled, "a fresh engine must not be shutting down");
+        }
         if has_queued {
             let scheduled = inner.spawn_recovery_scheduler();
             debug_assert!(scheduled, "a fresh engine must not be shutting down");
@@ -1294,7 +1255,7 @@ impl Inner {
         let allow_claims = !self.shutdown_requested.load(Ordering::SeqCst)
             && !self.shutting_down.load(Ordering::SeqCst);
 
-        let (requested, claimed, clear_final_folder) = {
+        let (requested, claimed) = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
             // `finish_job`은 시도마다 한 번만 불리므로 등록은 항상 남아 있다.
             state
@@ -1308,7 +1269,6 @@ impl Inner {
                 state.jobs[index].status,
                 JobStatus::Resolving | JobStatus::Downloading
             );
-            let mut clear_final_folder = false;
             let requested = match (ending, active) {
                 (Some(ending), true) => {
                     let mut requested = state.jobs[index].clone();
@@ -1325,11 +1285,7 @@ impl Inner {
                             requested.output_folder = outputs.output_folder;
                             requested.output_archive = outputs.output_archive;
                         }
-                        JobEnding::Failed {
-                            error,
-                            clear_final_folder: clear,
-                        } => {
-                            clear_final_folder = clear;
+                        JobEnding::Failed(error) => {
                             requested.status = JobStatus::Failed;
                             requested.error = Some(error);
                             requested.output_folder = None;
@@ -1358,7 +1314,7 @@ impl Inner {
             } else {
                 Vec::new()
             };
-            (requested, claimed, clear_final_folder)
+            (requested, claimed)
         };
         let Some(requested) = requested else {
             return self.persist_and_apply_claims(&mut connection, &claimed);
@@ -1371,7 +1327,6 @@ impl Inner {
             &requested,
             &claimed,
             completed_at,
-            clear_final_folder,
         );
         let EndingPersistence {
             ending: final_ending,
@@ -1854,6 +1809,25 @@ impl Inner {
         true
     }
 
+    /// 완료·취소된 작업이 남긴 staging 정리를 백그라운드에서 시작한다.
+    ///
+    /// `open`은 이 작업을 기다리지 않는다. 작업 목록에 등록하므로 shutdown이
+    /// 중단하고, 파일 작업은 [`Self::run_file_op`]으로 추적되어 종료가 끝까지
+    /// 기다린다.
+    fn spawn_staging_cleanup(self: &Arc<Self>) -> bool {
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let handle =
+            tokio::runtime::Handle::current().spawn(cleanup_terminal_staging(Arc::clone(self)));
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+        true
+    }
+
     fn begin_shutdown(&self) -> Vec<JoinHandle<()>> {
         // 종료 표시를 먼저 세워 새 제출·클레임·시작을 막고, 그다음 진행 중인
         // 파일 작업(특히 `.cbz` 만들기·검증)이 취소 깃발을 보고 곧바로
@@ -1875,8 +1849,6 @@ struct StartupState {
     jobs: Vec<DownloadJob>,
     job_settings: HashMap<String, Settings>,
     settings: Settings,
-    stale_staging: Vec<storage::StagingCleanupPlan>,
-    terminal_download_roots: Vec<PathBuf>,
 }
 
 fn load_startup_state(
@@ -1892,8 +1864,6 @@ fn load_startup_state(
         output_mode: OutputMode::Folder,
     });
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
-    let stale_staging = storage::terminal_staging_cleanup_plans(&connection, database_path)?;
-    let terminal_download_roots = storage::terminal_download_roots(&connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
     for LoadedJob {
@@ -1908,8 +1878,6 @@ fn load_startup_state(
         jobs,
         job_settings,
         settings,
-        stale_staging,
-        terminal_download_roots,
     })
 }
 
@@ -1927,10 +1895,64 @@ fn join_error(path: &Path, error: tokio::task::JoinError) -> EngineError {
 /// 성공으로 끝난다.
 async fn cleanup_staging(inner: &Arc<Inner>, cleanup: storage::StagingCleanupPlan) {
     let result = inner
-        .run_file_op(move || cleanup.staging.remove_owned_files(&cleanup.slide_filenames))
+        .run_file_op(move || {
+            cleanup
+                .staging
+                .remove_owned_files(&cleanup.slide_filenames)
+                .and_then(|()| cleanup.staging.remove_parent_if_empty())
+        })
         .await;
     if let Err(error) = result {
         eprintln!("HentaiPaw Downloader: could not remove temporary staging files: {error}");
+    }
+}
+
+/// 완료·취소된 작업이 남긴 staging을 저장 폴더별로 정리한다.
+///
+/// `open`은 이 작업을 기다리지 않는다. 저장 폴더마다 `.hentaipaw-staging`의
+/// 존재를 한 번만 확인하고, 없으면 그 저장 폴더의 작업은 건너뛴다. 각 파일
+/// 작업은 [`Inner::run_file_op`]으로 추적되므로 shutdown이 끝을 기다린다.
+async fn cleanup_terminal_staging(inner: Arc<Inner>) {
+    let cleanups = match inner
+        .run_db_op(|inner| {
+            let connection = inner.db.lock();
+            storage::terminal_staging_cleanups(&connection, inner.db.path())
+        })
+        .await
+    {
+        Ok(cleanups) => cleanups,
+        Err(error) => {
+            eprintln!(
+                "HentaiPaw Downloader: could not read staging left by finished Download Jobs: {error}"
+            );
+            return;
+        }
+    };
+    for cleanup in cleanups {
+        let root = cleanup.download_root;
+        let plans = cleanup.plans;
+        let result = inner
+            .run_file_op(move || {
+                if !staging::staging_parent(&root).exists() {
+                    return Ok(());
+                }
+                for plan in plans {
+                    let stage = plan.staging.path().to_path_buf();
+                    if let Err(error) = plan.staging.remove_owned_files(&plan.slide_filenames) {
+                        eprintln!(
+                            "HentaiPaw Downloader: could not remove staging left by a finished Download Job at {}: {error}",
+                            stage.display()
+                        );
+                    }
+                }
+                staging::remove_staging_parent_if_empty(&root)
+            })
+            .await;
+        if let Err(error) = result {
+            eprintln!(
+                "HentaiPaw Downloader: the staging cleanup of finished Download Jobs did not finish: {error}"
+            );
+        }
     }
 }
 
@@ -1993,7 +2015,10 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
                 let slide_filenames = completed.slide_filenames;
                 let _ = inner
                     .run_file_op(move || {
-                        if let Err(error) = staging.remove_owned_files(&slide_filenames) {
+                        if let Err(error) = staging
+                            .remove_owned_files(&slide_filenames)
+                            .and_then(|()| staging.remove_parent_if_empty())
+                        {
                             eprintln!(
                                 "HentaiPaw Downloader: could not remove staging after completion: {error}"
                             );
@@ -2007,15 +2032,8 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
             inner.finish_job(attempt, None).await;
         }
         Err(JobError::Failed(error)) => {
-            let clear_final_folder = !attempt.outputs_at_final();
             inner
-                .finish_job(
-                    attempt,
-                    Some(JobEnding::Failed {
-                        error,
-                        clear_final_folder,
-                    }),
-                )
+                .finish_job(attempt, Some(JobEnding::Failed(error)))
                 .await;
         }
     }
@@ -2128,8 +2146,6 @@ async fn execute_job(
             recorded_final,
         } => (staging_folder, slides, verified, recorded_final),
     };
-    attempt.set_outputs_at_final(recorded_final.is_some() && mode.writes_archive());
-
     let pending = slides
         .iter()
         .enumerate()
@@ -2264,10 +2280,9 @@ async fn execute_job(
                     inner
                         .run_file_op(move || staging_for_restore.restore_archive_from(&source))
                         .await?;
-                    attempt.set_outputs_at_final(false);
                     archive_restored = true;
                 }
-                ArchiveMatch::Differs => attempt.set_outputs_at_final(false),
+                ArchiveMatch::Differs => {}
                 ArchiveMatch::Cancelled => {
                     drop(turn);
                     return Err(JobError::Stopped);
@@ -2361,9 +2376,21 @@ async fn execute_job(
             .await?;
         if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
             let candidate_for_claim = candidate.clone();
-            if claim_final_folder_for_attempt(inner, job_id, candidate.path(), attempt).await? {
+            let candidate_path = candidate.path().to_path_buf();
+            let job_id_owned = job_id.to_string();
+            let claimed = inner
+                .run_db_for_attempt(attempt, move |inner, connection| {
+                    storage::claim_final_folder(
+                        connection,
+                        inner.db.path(),
+                        &job_id_owned,
+                        &candidate_path,
+                        mode,
+                    )
+                })
+                .await?;
+            if claimed {
                 recorded_final = Some(candidate_for_claim);
-                attempt.set_outputs_at_final(false);
             } else {
                 continue;
             }
@@ -2386,7 +2413,6 @@ async fn execute_job(
             match outcome {
                 ArchiveMove::Moved => {
                     placed_archive = Some(naming::archive_path(candidate.path()));
-                    attempt.set_outputs_at_final(true);
                 }
                 ArchiveMove::TargetExists => continue,
                 ArchiveMove::Failed(error) => return Err(error.into()),
@@ -2418,17 +2444,17 @@ async fn execute_job(
                 // 않고 staging으로 되돌린 뒤 둘 다 새 이름으로 간다.
                 if let Some(archive) = &placed_archive {
                     restore_published_archive(inner, &staging_folder, archive).await?;
-                    attempt.set_outputs_at_final(false);
                 }
                 continue;
             }
             FolderMove::Mismatch(mismatch) => {
                 if let Some(archive) = &placed_archive {
-                    match restore_published_archive(inner, &staging_folder, archive).await {
-                        Ok(()) => attempt.set_outputs_at_final(false),
-                        Err(error) => eprintln!(
+                    if let Err(error) =
+                        restore_published_archive(inner, &staging_folder, archive).await
+                    {
+                        eprintln!(
                             "HentaiPaw Downloader: could not restore the archive after a Slide mismatch: {error}"
-                        ),
+                        );
                     }
                 }
                 return Err(report_slide_mismatch(
@@ -2443,11 +2469,12 @@ async fn execute_job(
             }
             FolderMove::Failed(error) => {
                 if let Some(archive) = &placed_archive {
-                    match restore_published_archive(inner, &staging_folder, archive).await {
-                        Ok(()) => attempt.set_outputs_at_final(false),
-                        Err(restore_error) => eprintln!(
+                    if let Err(restore_error) =
+                        restore_published_archive(inner, &staging_folder, archive).await
+                    {
+                        eprintln!(
                             "HentaiPaw Downloader: could not restore the archive after a folder publish failure: {restore_error}"
-                        ),
+                        );
                     }
                 }
                 return Err(error.into());
@@ -2488,21 +2515,6 @@ fn archive_entries(slides: &[SlideRecord], sidecars: &[(String, Vec<u8>)]) -> Ve
         entries.push(ArchiveEntry::from_bytes(name, bytes));
     }
     entries
-}
-
-async fn claim_final_folder_for_attempt(
-    inner: &Arc<Inner>,
-    job_id: &str,
-    candidate: &Path,
-    attempt: &Arc<Attempt>,
-) -> Result<bool, JobError> {
-    let job_id_owned = job_id.to_string();
-    let candidate = candidate.to_path_buf();
-    inner
-        .run_db_for_attempt(attempt, move |inner, connection| {
-            storage::claim_final_folder(connection, inner.db.path(), &job_id_owned, &candidate)
-        })
-        .await
 }
 
 /// **Slide** 하나의 검증 기록을 커밋하고 진행률을 같은 DB 잠금 안에서 맞춘다.

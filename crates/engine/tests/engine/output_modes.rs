@@ -53,6 +53,36 @@ async fn use_durable_settings(
         .expect("save the durable test Settings");
 }
 
+/// 완료 기록은 커밋됐지만 정리가 막힌 `cbz` 작업의 staging을 남긴다.
+///
+/// 돌려준 핸들을 쥐고 있는 동안에는 완료 뒤 정리와 빈 부모 삭제가 막힌다.
+async fn leave_completed_cbz_staging(
+    harness: &DurableHarness,
+    article_id: u64,
+) -> (String, PathBuf, std::fs::File) {
+    use crate::support::open_handle_blocking_rename;
+
+    let paths = publish_slides(&harness.site, article_id, &[VALID_WEBP, VALID_PNG]);
+    let gate = harness.site.hold_response(&paths[1]);
+    let submitted =
+        submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
+    wait_for_job(harness.engine(), &submitted.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &submitted.id);
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    (submitted.id, staging, handle)
+}
+
 fn output_folder(job: &DownloadJob) -> PathBuf {
     assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
     job.output_folder
@@ -1431,8 +1461,8 @@ async fn completion_record_failure_leaves_deliverables_and_retry_completes_witho
 }
 
 /// `folderAndCbz`에서 폴더 옮기기가 실패해 `.cbz`를 staging으로 되돌린 작업은
-/// 최종 경로 기록을 비운다. 그 이름을 다른 작업이 완료한 뒤 재시도해도 다른
-/// 작업의 결과물을 가져가지 않고, 자기 결과물은 다음 이름에 만든다.
+/// 그 이름을 다른 작업이 맡아 완료한 뒤 재시도해도 다른 작업의 결과물을
+/// 가져가지 않고, 자기 결과물은 다음 이름에 만든다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_folder_and_cbz_job_does_not_take_another_jobs_archive_after_retry() {
     use crate::support::open_handle_blocking_rename;
@@ -1457,11 +1487,6 @@ async fn a_failed_folder_and_cbz_job_does_not_take_another_jobs_archive_after_re
 
     let failed = wait_for_terminal(&harness.engine, &a.id).await;
     assert_eq!(failed.status, JobStatus::Failed, "{:?}", failed.error);
-    assert_eq!(
-        stored_paths(&database, &a.id).1,
-        None,
-        "nothing this job placed is left at the recorded final path"
-    );
     assert!(!root.join("shared").exists());
     assert!(!root.join("shared.cbz").exists());
     assert!(
@@ -1538,9 +1563,9 @@ async fn a_failed_folder_and_cbz_job_does_not_take_another_jobs_archive_after_re
     harness.engine.shutdown().await;
 }
 
-/// `cbz`에서 `.cbz`를 놓기 전에 실패한 작업은 최종 경로 기록을 비운다. 다른
-/// 작업이 그 이름의 `.cbz`를 완료한 뒤 재시도해도 그 파일을 자기 결과물로
-/// 기록하지 않고 다음 이름에 자기 `.cbz`를 만든다.
+/// `cbz`에서 `.cbz`를 놓기 전에 실패한 작업은 그 이름을 다른 작업이 맡아
+/// 완료한 뒤 재시도해도 그 파일을 자기 결과물로 기록하지 않고 다음 이름에
+/// 자기 `.cbz`를 만든다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_cbz_job_does_not_claim_another_jobs_archive_after_retry() {
     use crate::support::open_handle_blocking_rename;
@@ -1571,11 +1596,6 @@ async fn a_failed_cbz_job_does_not_claim_another_jobs_archive_after_retry() {
     .await;
     let failed = wait_for_terminal(&harness.engine, &a.id).await;
     assert_eq!(failed.status, JobStatus::Failed, "{:?}", failed.error);
-    assert_eq!(
-        stored_paths(&database, &a.id).1,
-        None,
-        "failed before placing anything, so the final path record must be cleared"
-    );
     assert!(!root.join("shared.cbz").exists());
     assert!(part.is_file(), "the unpublished part must stay in staging");
     drop(handle);
@@ -1633,6 +1653,228 @@ async fn a_failed_cbz_job_does_not_claim_another_jobs_archive_after_retry() {
     assert_eq!(record_for(b_id).output_archive, b_done.output_archive);
     assert_eq!(record_for(a_id).output_archive, a_done.output_archive);
     assert_eq!(request_count(&harness.site, &paths_a[0]), 1);
+    harness.engine.shutdown().await;
+}
+
+/// 이름을 맡은 뒤 결과물을 놓기 전에 앱이 멈춘 `cbz` 작업이 이어받다가 기존
+/// `.cbz`와 비교하기 전에 staging **Slide** 읽기 오류로 실패해도, 그 이름을
+/// 다른 작업이 맡으면 실패한 기록을 비운다. 그 뒤 재시도는 다른 작업의
+/// `.cbz`를 자기 것으로 기록하지 않고 다음 이름에 자기 결과물을 만든다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_stopped_after_claiming_a_name_does_not_take_the_next_jobs_archive() {
+    use crate::support::{open_handle_blocking_rename, open_handle_denying_read};
+
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    use_durable_settings(&harness, "shared", OutputMode::Cbz, false).await;
+    let a_id = 9_970_061u64;
+    let b_id = 9_970_062u64;
+    let large = large_webp(LARGE_SLIDE_BYTES);
+    let slides: [&[u8]; 2] = [VALID_WEBP, &large];
+    publish_slides(&harness.site, a_id, &slides);
+    let a = submit_one_article(harness.engine(), &article_url(&harness.site, a_id)).await;
+    let database = harness.database_path();
+
+    wait_for_condition("A의 .cbz.part가 준비됨", || {
+        try_staging_folder(&database, &a.id)
+            .is_some_and(|staging| staging.join("archive.cbz.part").is_file())
+    })
+    .await;
+    let staging = staging_folder(&database, &a.id);
+    let handle = open_handle_blocking_rename(&staging.join("archive.cbz.part"));
+    wait_for_condition("A가 공유 이름을 맡음", || {
+        stored_paths(&database, &a.id).1.as_deref() == Some(root.join("shared").as_path())
+    })
+    .await;
+
+    // 이름을 맡은 뒤 결과물을 놓기 전에 엔진이 멈춘 상태를 만든다.
+    harness.close().await;
+    drop(handle);
+    assert!(!root.join("shared.cbz").exists());
+    assert!(staging.join("001.webp").is_file());
+
+    // 이어받은 A가 기존 .cbz와 비교하기 전에 staging Slide를 읽지 못해 실패한다.
+    let deny = open_handle_denying_read(&staging.join("001.webp"));
+    harness.open().await;
+    let failed = wait_for_terminal(harness.engine(), &a.id).await;
+    assert_eq!(failed.status, JobStatus::Failed, "{:?}", failed.error);
+    assert_eq!(
+        failed.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::IoError)
+    );
+    drop(deny);
+
+    // B가 같은 이름과 같은 내용으로 완료한다.
+    publish_slides(&harness.site, b_id, &slides);
+    let b = submit_one_article(harness.engine(), &article_url(&harness.site, b_id)).await;
+    let b_done = wait_for_terminal(harness.engine(), &b.id).await;
+    assert_eq!(b_done.status, JobStatus::Completed, "{:?}", b_done.error);
+    let shared_archive = root.join("shared.cbz");
+    assert_eq!(
+        b_done.output_archive.as_deref(),
+        Some(shared_archive.as_path())
+    );
+    assert_slide_only_archive(&shared_archive, &slides);
+
+    // A를 재시도해도 B의 결과물을 가져가지 않고 다음 이름에 자기 .cbz를 만든다.
+    let requests_before_retry = harness.site.request_paths().len();
+    harness
+        .engine()
+        .retry_job(&a.id)
+        .await
+        .expect("retry the failed job");
+    let a_done = wait_for_terminal(harness.engine(), &a.id).await;
+    assert_eq!(a_done.status, JobStatus::Completed, "{:?}", a_done.error);
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_retry,
+        "A must reuse its verified Slides without network requests"
+    );
+    let next_archive = root.join(format!("shared ({a_id}).cbz"));
+    assert_eq!(
+        a_done.output_archive.as_deref(),
+        Some(next_archive.as_path()),
+        "A must not record B's archive as its own output"
+    );
+    assert_eq!(a_done.output_folder, None);
+    assert_slide_only_archive(&shared_archive, &slides);
+    assert_slide_only_archive(&next_archive, &slides);
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 2);
+    let archive_for = |article_id: u64| {
+        history
+            .iter()
+            .find(|record| record.article_id == article_id)
+            .expect("Completed History record")
+            .output_archive
+            .clone()
+    };
+    assert_eq!(archive_for(b_id), b_done.output_archive);
+    assert_eq!(archive_for(a_id), a_done.output_archive);
+    wait_for_condition("failed-job retry staging cleanup", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    harness.close().await;
+}
+
+/// `cbz` 작업이 `.cbz`를 놓은 뒤 완료 기록에 실패한 기록은 같은 기본 이름을
+/// `folder` 작업이 맡아도 지우지 않는다. 두 작업이 함께 만드는 결과물 종류가
+/// 없기 때문이다. 그러면 재시도는 이미 놓인 자기 `.cbz`를 다시 받거나 만들지
+/// 않고 완료한다.
+#[tokio::test]
+async fn a_folder_job_claiming_the_base_name_keeps_a_failed_cbz_jobs_archive_record() {
+    let harness = EngineHarness::start().await;
+    let root = harness.download_root();
+    use_settings(&harness, "shared", OutputMode::Cbz, false).await;
+    let cbz_id = 9_970_071u64;
+    let folder_id = 9_970_072u64;
+    let slides: [&[u8]; 2] = [VALID_WEBP, VALID_PNG];
+    publish_slides(&harness.site, cbz_id, &slides);
+    {
+        let connection =
+            rusqlite::Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse_history_insert BEFORE INSERT ON completed_history
+                 BEGIN SELECT RAISE(ABORT, 'history insert blocked'); END;",
+            )
+            .expect("install failing history trigger");
+    }
+    let cbz_job = submit_one_article(&harness.engine, &article_url(&harness.site, cbz_id)).await;
+    let cbz_failed = wait_for_terminal(&harness.engine, &cbz_job.id).await;
+    assert_eq!(cbz_failed.status, JobStatus::Failed);
+    assert_eq!(
+        cbz_failed.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::StorageError)
+    );
+    let shared_archive = root.join("shared.cbz");
+    assert_slide_only_archive(&shared_archive, &slides);
+    {
+        let connection =
+            rusqlite::Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch("DROP TRIGGER refuse_history_insert;")
+            .expect("drop failing history trigger");
+    }
+
+    use_settings(&harness, "shared", OutputMode::Folder, false).await;
+    publish_slides(&harness.site, folder_id, &slides);
+    let folder_job =
+        submit_one_article(&harness.engine, &article_url(&harness.site, folder_id)).await;
+    let folder_done = wait_for_terminal(&harness.engine, &folder_job.id).await;
+    assert_eq!(
+        folder_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        folder_done.error
+    );
+    let shared_folder = root.join("shared");
+    assert_eq!(
+        folder_done.output_folder.as_deref(),
+        Some(shared_folder.as_path())
+    );
+    assert_eq!(folder_done.output_archive, None);
+    assert_slide_only_folder(&shared_folder, &slides);
+
+    let requests_before_retry = harness.site.request_paths().len();
+    harness
+        .engine
+        .retry_job(&cbz_job.id)
+        .await
+        .expect("retry the failed cbz job");
+    let cbz_done = wait_for_terminal(&harness.engine, &cbz_job.id).await;
+    assert_eq!(
+        cbz_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        cbz_done.error
+    );
+    assert_eq!(
+        harness.site.request_paths().len(),
+        requests_before_retry,
+        "retry must reuse the placed archive and verified Slides"
+    );
+    assert_eq!(
+        cbz_done.output_archive.as_deref(),
+        Some(shared_archive.as_path()),
+        "a folder claim must not clear the failed cbz job's recorded archive"
+    );
+    assert_eq!(cbz_done.output_folder, None);
+    assert_slide_only_archive(&shared_archive, &slides);
+    assert_slide_only_folder(&shared_folder, &slides);
+    wait_for_condition("folder claim and cbz retry staging cleanup", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    assert_eq!(
+        list_dir_sorted(&root),
+        vec!["shared".to_string(), "shared.cbz".to_string()]
+    );
+    let history = harness
+        .engine
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 2);
+    let record_for = |article_id: u64| {
+        history
+            .iter()
+            .find(|record| record.article_id == article_id)
+            .expect("Completed History record")
+    };
+    assert_eq!(
+        record_for(folder_id).output_folder,
+        folder_done.output_folder
+    );
+    assert_eq!(record_for(folder_id).output_archive, None);
+    assert_eq!(record_for(cbz_id).output_folder, None);
+    assert_eq!(record_for(cbz_id).output_archive, cbz_done.output_archive);
     harness.engine.shutdown().await;
 }
 
@@ -2382,14 +2624,10 @@ async fn a_cancelled_jobs_blocked_archive_part_is_cleaned_at_next_start() {
 
     harness.close().await;
     harness.open().await;
-    assert!(
-        !staging.exists(),
-        "the next start must remove staging left by a cancelled job"
-    );
-    assert!(
-        !root.join(".hentaipaw-staging").exists(),
-        "the next start must remove the empty staging parent too"
-    );
+    wait_for_condition("next start cleanup of cancelled job staging", || {
+        !staging.exists() && !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
     harness.close().await;
 }
 
@@ -2442,12 +2680,185 @@ async fn a_single_completed_folder_job_removes_an_empty_staging_parent_on_next_s
         assert_eq!(list_dir_sorted(&staging_parent), Vec::<String>::new());
 
         harness.open().await;
-        assert!(
-            !staging_parent.exists(),
-            "{mode:?}: the next start must remove the empty staging parent for one completed job"
-        );
+        wait_for_condition("next start removes the empty staging parent", || {
+            !staging_parent.exists()
+        })
+        .await;
         harness.close().await;
     }
+}
+
+/// 시작 정리가 백그라운드에서 도는 동안 새 다운로드가 staging을 만들 수 있다.
+/// 정리는 새 작업의 staging이나 그것을 담은 부모 폴더를 지우지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_staging_cleanup_keeps_a_new_downloads_staging_while_it_runs() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    use_durable_settings(&harness, "{id}", OutputMode::Cbz, false).await;
+    let leftover_id = 9_970_081u64;
+    let (_leftover, old_staging, handle) = leave_completed_cbz_staging(&harness, leftover_id).await;
+    harness.close().await;
+    drop(handle);
+    assert!(old_staging.exists());
+    let staging_parent = root.join(".hentaipaw-staging");
+
+    let new_id = 9_970_082u64;
+    let new_paths = publish_slides(&harness.site, new_id, &[VALID_WEBP, VALID_PNG]);
+    let new_gate = harness.site.hold_response(&new_paths[0]);
+    harness.open().await;
+    let new_job = submit_one_article(harness.engine(), &article_url(&harness.site, new_id)).await;
+    let database = harness.database_path();
+    wait_for_condition("new job's staging folder is created", || {
+        try_staging_folder(&database, &new_job.id).is_some_and(|staging| staging.is_dir())
+    })
+    .await;
+    let new_staging = staging_folder(&database, &new_job.id);
+    wait_for_condition("startup cleanup finishes the old staging", || {
+        !old_staging.exists()
+    })
+    .await;
+    assert!(
+        new_staging.is_dir(),
+        "cleanup must not delete the new job's staging"
+    );
+    assert!(
+        staging_parent.is_dir(),
+        "cleanup must not remove the parent holding the new staging"
+    );
+
+    new_gate.release();
+    let new_done = wait_for_terminal(harness.engine(), &new_job.id).await;
+    assert_eq!(
+        new_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        new_done.error
+    );
+    assert_slide_only_archive(
+        &root.join(format!("{new_id}.cbz")),
+        &[VALID_WEBP, VALID_PNG],
+    );
+    wait_for_condition("new download staging cleanup", || !staging_parent.exists()).await;
+    let mut expected_root = vec![format!("{leftover_id}.cbz"), format!("{new_id}.cbz")];
+    expected_root.sort();
+    assert_eq!(list_dir_sorted(&root), expected_root);
+    harness.close().await;
+}
+
+/// 시작 정리가 백그라운드에서 도는 동안 실패 작업을 재시도하거나 처음부터
+/// 다시 받아도 새 staging을 지우지 않고 완료한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_staging_cleanup_keeps_retried_and_restarted_staging() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    use_durable_settings(&harness, "{id}", OutputMode::Cbz, false).await;
+    let database = harness.database_path();
+
+    // 재시도와 처음부터 다시 받기 대상이 될 실패 작업 둘. 두 번째 Slide가 500이다.
+    let retry_id = 9_970_091u64;
+    let retry_paths = publish_slides(&harness.site, retry_id, &[VALID_WEBP, VALID_PNG]);
+    harness
+        .site
+        .serve(&retry_paths[1], TestResponse::status(500));
+    let retried = submit_one_article(harness.engine(), &article_url(&harness.site, retry_id)).await;
+    assert_eq!(
+        wait_for_terminal(harness.engine(), &retried.id)
+            .await
+            .status,
+        JobStatus::Failed
+    );
+    let retried_staging = staging_folder(&database, &retried.id);
+    assert!(retried_staging.join("001.webp").is_file());
+
+    let start_over_id = 9_970_092u64;
+    let start_over_paths = publish_slides(&harness.site, start_over_id, &[VALID_WEBP, VALID_PNG]);
+    harness
+        .site
+        .serve(&start_over_paths[1], TestResponse::status(500));
+    let restarted =
+        submit_one_article(harness.engine(), &article_url(&harness.site, start_over_id)).await;
+    assert_eq!(
+        wait_for_terminal(harness.engine(), &restarted.id)
+            .await
+            .status,
+        JobStatus::Failed
+    );
+    let restarted_staging = staging_folder(&database, &restarted.id);
+    assert!(restarted_staging.join("001.webp").is_file());
+
+    let leftover_id = 9_970_093u64;
+    let (_leftover, leftover_staging, handle) =
+        leave_completed_cbz_staging(&harness, leftover_id).await;
+    harness.close().await;
+    drop(handle);
+    assert!(leftover_staging.exists());
+
+    harness
+        .site
+        .serve(&retry_paths[1], TestResponse::bytes(VALID_PNG.to_vec()));
+    harness.site.serve(
+        &start_over_paths[1],
+        TestResponse::bytes(VALID_PNG.to_vec()),
+    );
+
+    harness.open().await;
+    harness
+        .engine()
+        .retry_job(&retried.id)
+        .await
+        .expect("retry the failed job");
+    harness
+        .engine()
+        .start_over_job(&restarted.id)
+        .await
+        .expect("start over the failed job");
+    let retried_done = wait_for_terminal(harness.engine(), &retried.id).await;
+    assert_eq!(
+        retried_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        retried_done.error
+    );
+    let restarted_done = wait_for_terminal(harness.engine(), &restarted.id).await;
+    assert_eq!(
+        restarted_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        restarted_done.error
+    );
+
+    let retry_archive = root.join(format!("{retry_id}.cbz"));
+    let start_over_archive = root.join(format!("{start_over_id}.cbz"));
+    assert_eq!(
+        retried_done.output_archive.as_deref(),
+        Some(retry_archive.as_path())
+    );
+    assert_eq!(
+        restarted_done.output_archive.as_deref(),
+        Some(start_over_archive.as_path())
+    );
+    assert_slide_only_archive(&retry_archive, &[VALID_WEBP, VALID_PNG]);
+    assert_slide_only_archive(&start_over_archive, &[VALID_WEBP, VALID_PNG]);
+    assert!(!retried_staging.exists());
+    assert!(!restarted_staging.exists());
+    wait_for_condition("startup cleanup of completed leftover staging", || {
+        !leftover_staging.exists()
+    })
+    .await;
+    wait_for_condition("all staging parents removed", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    let mut expected_root = vec![
+        format!("{retry_id}.cbz"),
+        format!("{start_over_id}.cbz"),
+        format!("{leftover_id}.cbz"),
+    ];
+    expected_root.sort();
+    assert_eq!(list_dir_sorted(&root), expected_root);
+    harness.close().await;
 }
 
 fn utf16_units(path: &Path) -> usize {
