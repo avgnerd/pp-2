@@ -32,3 +32,13 @@ Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/
 - **최상위 오케스트레이터**: 작업을 시작하기 전에 `docs/agents/orchestration.md`, `docs/agents/review-brief.md`, `docs/agents/standards.md`를 읽고 따른다(세션 인계 문서에도 이 경로들을 적는다).
 
 규칙 개정 배경과 측정 기준은 `docs/agents/committee-2026-12-27-review-rules.md`, 문서 SSOT 구조 합의는 `docs/agents/committee-2026-12-27-shared-skill-ssot.md`에 있다.
+
+## 병합 후 확인
+
+이 저장소만의 규칙이며 최상위 오케스트레이터가 맡는다.
+
+- **병합 후 결함**: 병합된 기능에서 결함을 찾거나 사용자가 알리면, 먼저 재현하고 어느 PR에서 생겼는지 찾는다. 고칠 때 그 결함을 잡는 시험을 함께 넣고, 원인 PR의 `운영 기록:` 댓글에 병합 후 회귀로 더한다. 원인 PR을 찾지 못했으면 그렇게 적는다.
+- **`master` 병합 전 묶음 확인**: 통합 브랜치를 `master`에 합치는 승인을 요청하기 전에, 합칠 커밋으로 만든 릴리스 빌드에서 아래를 확인하고 결과를 요청과 함께 알린다.
+  - 직전 `master` 빌드와 그 뒤 스키마가 바뀐 빌드로 만든 데이터를 열어 설정, 작업, 진행률, 완료 기록이 남는지
+  - 작품 수백 개가 쌓인 목록에서 시작, 추가, 목록 조작이 되는지
+  - 병합된 티켓 전체의 앱 확인
