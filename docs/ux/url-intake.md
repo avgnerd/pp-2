@@ -53,7 +53,7 @@ Issue #13 replaces the single-line `<input id="article-url-input">` from [main-w
 
 ---
 
-> **Issue #12 확장 ([redownload.md](./redownload.md), 문구 승인 대기):** 제출한 **Article** 중 **Completed History**에 이미 있는 항목이 있으면 새 **Article**은 즉시 추가하고 중복 확인 모달을 연다. `건너뛰기`·`강제 재다운로드` 선택 뒤의 최종 요약 문구 조합과 모달 열림 중 드롭 차단 규칙은 [redownload.md 1절](./redownload.md#1-중복-확인-대화상자)을 따른다.
+> **Issue #12 확장 ([redownload.md](./redownload.md), 확정(#12, 2026-12-28)):** 제출한 **Article** 중 **Completed History**에 이미 있는 항목(`alreadyDownloaded`)이 있으면 새 **Article**은 즉시 추가하고 중복 확인 모달을 연다. `건너뛰기`·`다시 받기` 선택 뒤의 최종 요약 규칙(다시 받는 작품은 추가한 작품으로 합산)과 모달 열림 중 드롭 차단 규칙은 [redownload.md 1절](./redownload.md#1-중복-확인-대화상자)을 따른다.
 
 ## 2. Submission summary, outcomes, and input retention
 
