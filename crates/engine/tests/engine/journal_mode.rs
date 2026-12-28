@@ -6,8 +6,7 @@ use url::Url;
 
 use crate::support::TestClearanceProvider;
 use hentaipaw_engine::{
-    database_path, ClearanceOutcome, DownloaderEngine, EngineConfig, ReqwestSiteTransport,
-    SiteOrigin,
+    database_path, DownloaderEngine, EngineConfig, ReqwestSiteTransport, SiteOrigin,
 };
 
 async fn open_engine_on(data_root: &Path) -> DownloaderEngine {
@@ -19,7 +18,7 @@ async fn open_engine_on(data_root: &Path) -> DownloaderEngine {
     let origin = SiteOrigin::from_url(&base_url).expect("valid loopback origin");
     let config = EngineConfig::new(base_url, downloads).expect("valid engine config");
     let transport = Arc::new(ReqwestSiteTransport::new(origin).expect("build reqwest transport"));
-    let clearance = TestClearanceProvider::new(ClearanceOutcome::Unavailable);
+    let clearance = TestClearanceProvider::new();
     DownloaderEngine::open(config, data_root.to_path_buf(), transport, clearance)
         .await
         .expect("open engine on the test data root")

@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use crate::support::{
     submit_one_article, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, EngineError, ErrorCode, JobStatus, Settings};
+use hentaipaw_engine::{EngineError, ErrorCode, JobStatus, Settings};
 
 fn publish_one_slide(harness: &DurableHarness, article_id: u64) {
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -61,7 +61,7 @@ fn assert_storage_error(error: &EngineError, database_path: &std::path::Path) {
 #[tokio::test]
 async fn rejects_damaged_persisted_job_download_roots_at_open() {
     for (index, bad_root) in ["relative-corrupt", ""].into_iter().enumerate() {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         harness.open().await;
         let article_id = 9_720_000 + index as u64;
         publish_one_slide(&harness, article_id);
@@ -139,7 +139,7 @@ async fn rejects_damaged_persisted_job_download_roots_at_open() {
 #[tokio::test]
 async fn rejects_damaged_persisted_settings_download_roots_at_open() {
     for (index, bad_root) in ["relative-corrupt", ""].into_iter().enumerate() {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         harness.open().await;
         let article_id = 9_720_010 + index as u64;
         publish_one_slide(&harness, article_id);
@@ -209,7 +209,7 @@ async fn rejects_damaged_persisted_settings_download_roots_at_open() {
 
 #[tokio::test]
 async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_720_020u64;
     publish_one_slide(&harness, article_id);
@@ -269,7 +269,7 @@ async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
 
 #[tokio::test]
 async fn opening_a_non_sqlite_database_file_is_refused_without_modifying_it() {
-    let harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = DurableHarness::start().await;
     std::fs::create_dir_all(&harness.data_root).expect("create data root");
     let database_path = harness.database_path();
     std::fs::write(&database_path, b"this is not a sqlite database")

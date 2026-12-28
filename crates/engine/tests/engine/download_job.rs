@@ -1,17 +1,17 @@
 use std::time::Duration;
 
 use crate::support::{
-    collect_states_until_terminal, collect_states_until_terminal_with, list_dir_sorted,
-    slide_facts, staging_folder, submit_one_article, viewer_html_with_payload, wait_for_terminal,
-    EngineHarness, RawBodyServer, TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF,
-    VALID_JPEG, VALID_PNG, VALID_WEBP,
+    collect_states_until_terminal, collect_states_until_terminal_with, install_verified_session,
+    list_dir_sorted, request_count, slide_facts, staging_folder, submit_one_article,
+    viewer_html_with_payload, wait_for_hold, wait_for_terminal, EngineHarness, RawBodyServer,
+    TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus, Language, TagRef, Url};
+use hentaipaw_engine::{ErrorCode, JobStatus, Language, QueueHold, TagRef, Url};
 use serde_json::json;
 
 #[tokio::test]
 async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let site = &harness.site;
     let slide_paths = [
@@ -223,7 +223,7 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
 #[tokio::test]
 async fn progress_gate_release_works_before_or_after_the_request_arrives() {
     for release_before_request in [true, false] {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let harness = EngineHarness::start().await;
         let site = &harness.site;
         let article_id = if release_before_request {
             9_000_002
@@ -283,7 +283,7 @@ async fn progress_gate_release_works_before_or_after_the_request_arrives() {
 
 #[tokio::test]
 async fn expands_slide_filename_padding_for_a_thousand_slides() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let mut article = TestArticle::new(9001000);
     article.title = "Thousand Slides".to_string();
@@ -322,7 +322,7 @@ async fn expands_slide_filename_padding_for_a_thousand_slides() {
 
 #[tokio::test]
 async fn keeps_three_digit_padding_below_one_thousand_slides() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let mut article = TestArticle::new(9000999);
     article.title = "Nine Hundred Ninety-Nine Slides".to_string();
@@ -349,9 +349,9 @@ async fn keeps_three_digit_padding_below_one_thousand_slides() {
 }
 
 #[tokio::test]
-async fn renews_clearance_once_when_a_request_is_challenged() {
+async fn a_challenge_holds_the_job_and_a_verified_session_retries_the_challenged_request() {
     for target in ["article", "viewer", "slide"] {
-        let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+        let harness = EngineHarness::start().await;
         let article_id = 9_400_001;
         let slide_path = format!("/cdn/{article_id}/1.webp");
         harness
@@ -375,6 +375,46 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
             &harness.site.url(&format!("/articles/{article_id}")),
         )
         .await;
+
+        // 챌린지를 받으면 작업은 실패하지 않고 Clearance 보류에서 기다린다.
+        let held = wait_for_hold(&harness.engine, |hold| {
+            hold == Some(QueueHold::ClearanceRequired { rejected: false })
+        })
+        .await;
+        let waiting = held
+            .jobs
+            .iter()
+            .find(|job| job.id == submitted.id)
+            .expect("challenged job is in the snapshot");
+        assert!(
+            matches!(
+                waiting.status,
+                JobStatus::Resolving | JobStatus::Downloading
+            ),
+            "{target}: a held job must keep its status: {:?}",
+            waiting.status
+        );
+        assert!(waiting.error.is_none(), "{target}: {:?}", waiting.error);
+        assert_eq!(harness.clearance.calls(), 1, "{target}: one clearance flow");
+        assert_eq!(
+            harness.clearance.received_urls(),
+            vec![challenged_url.clone()],
+            "{target}: the provider must receive exactly the challenged URL"
+        );
+        assert_eq!(harness.clearance.rejecteds(), vec![false], "{target}");
+        assert_eq!(
+            request_count(&harness.site, &challenged_path),
+            1,
+            "{target}: no new request while held"
+        );
+
+        // 확인을 통과한 세션을 설치하면 보류가 풀리고 챌린지 받은 요청부터 다시 보낸다.
+        install_verified_session(
+            &harness.transport,
+            &harness.site.url(&challenged_path),
+            "renewed-session",
+        )
+        .await;
         let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
         assert_eq!(
@@ -389,19 +429,9 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
             "{target}: clearance should be requested once"
         );
         assert_eq!(
-            harness.clearance.received_urls(),
-            vec![challenged_url],
-            "{target}: the provider must receive exactly the challenged URL"
-        );
-        let challenged_requests = harness
-            .site
-            .request_paths()
-            .iter()
-            .filter(|path| path.as_str() == challenged_path)
-            .count();
-        assert_eq!(
-            challenged_requests, 2,
-            "{target}: the challenged request should be retried once"
+            request_count(&harness.site, &challenged_path),
+            3,
+            "{target}: the challenge, the session verification, and one retry"
         );
         let folder = job.output_folder.expect("output folder");
         assert_eq!(
@@ -413,72 +443,59 @@ async fn renews_clearance_once_when_a_request_is_challenged() {
 }
 
 #[tokio::test]
-async fn reports_clearance_refusal_without_retrying_or_downloading() {
-    for (outcome, expected_code, expected_word) in [
-        (
-            ClearanceOutcome::Dismissed,
-            ErrorCode::ClearanceRejected,
-            "dismissed",
-        ),
-        (
-            ClearanceOutcome::Unavailable,
-            ErrorCode::ClearanceUnavailable,
-            "unavailable",
-        ),
-    ] {
-        let harness = EngineHarness::start(outcome).await;
-        let article_id = 9_500_001;
-        let slide_path = format!("/cdn/{article_id}/1.webp");
-        harness
-            .site
-            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
-        let mut article = TestArticle::new(article_id);
-        article.slide_urls = vec![harness.site.url(&slide_path)];
-        harness.site.publish(&article);
-        let article_path = format!("/articles/{article_id}");
-        harness.site.challenge_path_next(&article_path, 1);
-        let article_url = Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
+async fn a_challenge_without_a_verified_session_keeps_the_hold_without_retrying_or_downloading() {
+    let harness = EngineHarness::start().await;
+    let article_id = 9_500_001;
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness.site.publish(&article);
+    let article_path = format!("/articles/{article_id}");
+    harness.site.challenge_path_next(&article_path, 1);
+    let article_url = Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
 
-        let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
-        let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+    let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
 
-        assert_eq!(job.status, JobStatus::Failed);
-        let error = job.error.expect("explicit job failure");
-        assert_eq!(error.code, expected_code);
-        assert_eq!(error.status, None);
-        assert_eq!(error.path, None);
-        assert_eq!(error.retry_after_seconds, None);
-        assert_eq!(error.slide_index, None);
-        let lower = error.message.to_lowercase();
-        assert!(
-            lower.contains("clearance"),
-            "message should mention Clearance: {}",
-            error.message
-        );
-        assert!(
-            lower.contains(expected_word),
-            "message should explain refusal: {}",
-            error.message
-        );
-        assert_eq!(harness.clearance.calls(), 1);
-        assert_eq!(harness.clearance.received_urls(), vec![article_url]);
-        assert_eq!(
-            harness.site.request_paths(),
-            vec![article_path],
-            "a refused challenge must not be retried or followed by Slide downloads"
-        );
-        assert!(job.metadata.is_none());
-        assert!(job.output_folder.is_none());
-        assert_eq!(job.progress.total, None);
-        assert_eq!(job.progress.completed, 0);
-        assert!(!harness.download_root().exists());
-        harness.engine.shutdown().await;
-    }
+    // 세션이 설치되기 전에는 요청도 늘지 않고 작업도 실패하지 않는다.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let snapshot = harness.engine.snapshot();
+    assert_eq!(
+        snapshot.hold,
+        Some(QueueHold::ClearanceRequired { rejected: false })
+    );
+    let job = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert_eq!(job.status, JobStatus::Resolving);
+    assert!(job.error.is_none());
+    assert_eq!(harness.clearance.calls(), 1);
+    assert_eq!(harness.clearance.received_urls(), vec![article_url]);
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path],
+        "a held challenge must not be retried or followed by Slide downloads"
+    );
+    assert!(job.metadata.is_none());
+    assert!(job.output_folder.is_none());
+    assert_eq!(job.progress.total, None);
+    assert_eq!(job.progress.completed, 0);
+    assert!(!harness.download_root().exists());
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn honors_absolute_slide_urls_on_another_origin() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let slides_site = TestSite::start().await;
     let article_id = 9_600_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -516,7 +533,7 @@ async fn honors_absolute_slide_urls_on_another_origin() {
 
 #[tokio::test]
 async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearance() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     let submitted =
         submit_one_article(&harness.engine, &harness.site.url("/articles/9999999")).await;
     let job = wait_for_terminal(&harness.engine, &submitted.id).await;
@@ -537,7 +554,7 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
     );
 
     harness.engine.shutdown().await;
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     harness
         .site
         .serve("/articles/9999998", TestResponse::status(403));
@@ -564,7 +581,7 @@ async fn reports_missing_article_and_plain_forbidden_without_asking_for_clearanc
 
 #[tokio::test]
 async fn fails_the_download_job_when_a_slide_response_fails() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let article_id = 9_700_001;
     let first = format!("/cdn/{article_id}/1.webp");
@@ -628,7 +645,7 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
 
 #[tokio::test]
 async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let cases = [
         (
             "no Flight payload",
@@ -697,7 +714,7 @@ async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
 
 #[tokio::test]
 async fn reports_rate_limits_with_status_and_retry_after_fields() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.site.serve(
         "/articles/9999997",
         TestResponse::status(429).with_header("retry-after", "61"),
@@ -734,7 +751,7 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
 
 #[tokio::test]
 async fn reports_io_errors_with_the_failing_path() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let article_id = 9_800_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -800,7 +817,7 @@ async fn reports_io_errors_with_the_failing_path() {
 
 #[tokio::test]
 async fn reports_slide_layout_errors_with_the_slide_index() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_800_002;
     let good = harness.site.url(&format!("/cdn/{article_id}/1.webp"));
     let no_extension = harness.site.url(&format!("/cdn/{article_id}/no-extension"));
@@ -838,7 +855,7 @@ async fn reports_slide_layout_errors_with_the_slide_index() {
 
 #[tokio::test]
 async fn reports_unexpected_content_for_non_utf8_documents() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.site.serve(
         "/articles/9999996",
         TestResponse::bytes(vec![0xff, 0xfe, 0xfd]),
@@ -859,8 +876,9 @@ async fn reports_unexpected_content_for_non_utf8_documents() {
 }
 
 #[tokio::test]
-async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+async fn a_challenge_after_a_renewed_session_holds_with_rejected_and_manual_verification_clears_it()
+{
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let article_id = 9_800_003;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -870,7 +888,17 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
     let mut article = TestArticle::new(article_id);
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
-    harness.site.challenge_path_next(&slide_path, 2);
+    // 슬라이드 요청 순서: 첫 요청 챌린지 → 확인 요청 통과 → 재시도 챌린지 →
+    // 두 번째 확인 요청 통과 → 재시도 성공.
+    harness.site.serve_sequence(
+        &slide_path,
+        vec![
+            TestResponse::challenge(),
+            TestResponse::bytes(VALID_WEBP.to_vec()),
+            TestResponse::challenge(),
+            TestResponse::bytes(VALID_WEBP.to_vec()),
+        ],
+    );
     let slide_url = Url::parse(&harness.site.url(&slide_path)).expect("valid Slide URL");
 
     let submitted = submit_one_article(
@@ -878,39 +906,46 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
         &harness.site.url(&format!("/articles/{article_id}")),
     )
     .await;
-    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
 
-    assert_eq!(job.status, JobStatus::Failed);
-    let error = job.error.expect("explicit job failure");
-    assert_eq!(error.code, ErrorCode::ChallengeRequired);
-    assert_eq!(error.slide_index, Some(1));
-    assert_eq!(error.status, None);
-    assert_eq!(error.path, None);
-    assert_eq!(error.retry_after_seconds, None);
+    // 첫 챌린지는 보통 Clearance 보류다.
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    assert_eq!(harness.clearance.calls(), 1);
+    assert_eq!(harness.clearance.received_urls(), vec![slide_url.clone()]);
+
+    // 새 세션을 설치하면 챌린지 받은 Slide를 다시 보낸다. 그 요청도 챌린지를 받으면
+    // rejected 보류이고, 저절로 다시 시도하지 않는다.
+    install_verified_session(&harness.transport, slide_url.as_ref(), "renewed-session").await;
+    let held = wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: true })
+    })
+    .await;
     assert_eq!(
         harness.clearance.calls(),
-        1,
-        "retry once, then stop; no looping"
-    );
-    assert_eq!(
-        harness.clearance.received_urls(),
-        vec![slide_url],
-        "the provider must receive the challenged Slide URL"
-    );
-    assert_eq!(
-        harness
-            .site
-            .request_paths()
-            .iter()
-            .filter(|path| path.as_str() == slide_path)
-            .count(),
         2,
-        "the challenged Slide request should be attempted exactly twice"
+        "the rejected hold is reported once"
     );
+    assert_eq!(harness.clearance.rejecteds(), vec![false, true]);
+    let job = held
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert_eq!(job.status, JobStatus::Downloading);
+    assert!(job.error.is_none());
     assert!(job.metadata.is_some());
     assert!(
         job.output_folder.is_none(),
-        "실패한 Download Job의 outputFolder는 null이어야 한다"
+        "실패하지 않은 대기 작업의 outputFolder는 null이어야 한다"
+    );
+    assert_eq!(job.progress.completed, 0);
+    assert_eq!(job.progress.total, Some(1));
+    assert_eq!(
+        request_count(&harness.site, &slide_path),
+        3,
+        "challenge, session verification, and one retry"
     );
     let staging = staging_folder(&harness.database_path(), &submitted.id);
     assert!(
@@ -922,8 +957,34 @@ async fn stops_with_challenge_required_when_renewal_does_not_clear_the_challenge
             .download_root()
             .join(article_id.to_string())
             .exists(),
-        "챌린지로 실패한 작업은 최종 폴더를 만들면 안 된다"
+        "보류 중인 작업은 최종 폴더를 만들면 안 된다"
     );
+
+    // 거절된 보류는 저절로 다시 시도하지 않는다.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(request_count(&harness.site, &slide_path), 3);
+
+    // 사용자가 직접 인증 창에서 다시 통과하면 보류가 풀리고 이어진다.
+    install_verified_session(&harness.transport, slide_url.as_ref(), "manual-session").await;
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "error: {:?}",
+        completed.error
+    );
+    assert_eq!(completed.progress.completed, 1);
+    assert_eq!(
+        request_count(&harness.site, &slide_path),
+        5,
+        "the retry after manual verification succeeds"
+    );
+    let folder = completed.output_folder.expect("output folder");
+    assert_eq!(
+        std::fs::read(folder.join("001.webp")).unwrap().as_slice(),
+        VALID_WEBP
+    );
+    assert_eq!(harness.clearance.calls(), 2);
     harness.engine.shutdown().await;
 }
 
@@ -932,7 +993,7 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
     const JOB_COUNT: u64 = 64;
     const SLIDES_PER_JOB: u32 = 3;
 
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let mut submitted_jobs = Vec::new();
     for job_index in 0..JOB_COUNT {
@@ -1017,7 +1078,7 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
 
 #[tokio::test]
 async fn accepts_slides_with_webp_jpeg_png_gif_or_avif_signatures() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_120_001;
     let formats: [(&str, &[u8]); 5] = [
         ("webp", VALID_WEBP),
@@ -1119,7 +1180,7 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
     for (index, (label, invalid_slide, invalid_response, message_fragment, expected_files)) in
         cases.into_iter().enumerate()
     {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let harness = EngineHarness::start().await;
         harness.use_id_template().await;
         let article_id = 9_130_000 + index as u64;
         let mut article = TestArticle::new(article_id);
@@ -1215,7 +1276,7 @@ async fn documents_require_status_200_ok() {
         ("article 204", "article", 204u16),
         ("viewer 206", "viewer", 206),
     ] {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let harness = EngineHarness::start().await;
         let article_id = 9_140_000 + status as u64;
         let slide_path = format!("/cdn/{article_id}/1.webp");
         harness
@@ -1269,11 +1330,7 @@ async fn documents_require_status_200_ok() {
 
 #[tokio::test]
 async fn reports_stalled_slide_bodies_as_network_error_via_read_timeout() {
-    let harness = EngineHarness::start_with_read_timeout(
-        ClearanceOutcome::Unavailable,
-        Duration::from_millis(150),
-    )
-    .await;
+    let harness = EngineHarness::start_with_read_timeout(Duration::from_millis(150)).await;
     harness.use_id_template().await;
     let stalled = RawBodyServer::stall().await;
     let article_id = 9_150_001;
@@ -1327,8 +1384,7 @@ async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
     // Keep a wide margin between the per-read timeout and the trickle gap so
     // this stays reliable when the whole test binary runs under load.
     let read_timeout = Duration::from_millis(800);
-    let harness =
-        EngineHarness::start_with_read_timeout(ClearanceOutcome::Unavailable, read_timeout).await;
+    let harness = EngineHarness::start_with_read_timeout(read_timeout).await;
     let trickling =
         RawBodyServer::trickle(VALID_WEBP.to_vec(), 9, Duration::from_millis(100)).await;
     let article_id = 9_150_002;
@@ -1367,7 +1423,7 @@ async fn read_timeout_resets_between_reads_so_a_slow_trickle_finishes() {
 
 #[tokio::test]
 async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() {
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     for (index, value) in ["challenge-not", "challenges", "prechallenge"]
         .into_iter()
         .enumerate()
@@ -1407,7 +1463,7 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
     );
 
     harness.engine.shutdown().await;
-    let harness = EngineHarness::start(ClearanceOutcome::Renewed).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_160_001;
     let path = format!("/articles/{article_id}");
     harness.site.serve(
@@ -1415,11 +1471,11 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
         TestResponse::status(403).with_header("cf-mitigated", "  ChAlLeNgE  "),
     );
     let submitted = submit_one_article(&harness.engine, &harness.site.url(&path)).await;
-    let job = wait_for_terminal(&harness.engine, &submitted.id).await;
+    let held = wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
 
-    assert_eq!(job.status, JobStatus::Failed);
-    let error = job.error.expect("explicit failure");
-    assert_eq!(error.code, ErrorCode::ChallengeRequired);
     assert_eq!(
         harness.clearance.calls(),
         1,
@@ -1431,91 +1487,128 @@ async fn treats_only_a_complete_trimmed_cf_mitigated_challenge_as_a_challenge() 
         "the provider must receive the challenged article URL"
     );
     assert_eq!(
-        harness
-            .site
-            .request_paths()
+        held.jobs
             .iter()
-            .filter(|requested| requested.as_str() == path)
-            .count(),
-        2
+            .find(|job| job.id == submitted.id)
+            .expect("submitted job")
+            .status,
+        JobStatus::Resolving,
+        "a recognized challenge holds the job instead of failing it"
+    );
+    assert_eq!(
+        request_count(&harness.site, &path),
+        1,
+        "a challenge is not retried before a new session is installed"
     );
     harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_challenge_on_a_redirect_is_handled_before_following_the_location() {
-    for (outcome, expected_code, expected_article_requests) in [
-        (
-            ClearanceOutcome::Unavailable,
-            ErrorCode::ClearanceUnavailable,
-            1usize,
-        ),
-        (ClearanceOutcome::Renewed, ErrorCode::ChallengeRequired, 2),
-    ] {
-        let harness = EngineHarness::start(outcome).await;
-        let article_id = 9_165_001;
-        let article_path = format!("/articles/{article_id}");
-        let viewer_path = format!("/viewer?articleId={article_id}&page=1");
-        let slide_path = format!("/cdn/{article_id}/1.webp");
-        let target_path = format!("/challenged-redirect-{article_id}");
-        let mut article = TestArticle::new(article_id);
-        article.slide_urls = vec![harness.site.url(&slide_path)];
-        harness
-            .site
-            .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
-        harness.site.serve_html(&viewer_path, article.viewer_html());
-        harness.site.serve(
-            &article_path,
-            TestResponse::status(302)
-                .with_header("location", &target_path)
-                .with_header("cf-mitigated", "challenge"),
-        );
-        harness
-            .site
-            .serve_html(&target_path, article.article_html());
-        let challenged_url =
-            Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
+    let harness = EngineHarness::start().await;
+    let article_id = 9_165_001;
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let slide_path = format!("/cdn/{article_id}/1.webp");
+    let target_path = format!("/challenged-redirect-{article_id}");
+    let verify_path = format!("/verify-ok-{article_id}");
+    let mut article = TestArticle::new(article_id);
+    article.slide_urls = vec![harness.site.url(&slide_path)];
+    harness
+        .site
+        .serve(&slide_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness.site.serve_html(&viewer_path, article.viewer_html());
+    harness.site.serve(
+        &article_path,
+        TestResponse::status(302)
+            .with_header("location", &target_path)
+            .with_header("cf-mitigated", "challenge"),
+    );
+    harness
+        .site
+        .serve_html(&target_path, article.article_html());
+    harness
+        .site
+        .serve(&verify_path, TestResponse::bytes(b"verified".to_vec()));
+    let challenged_url = Url::parse(&harness.site.url(&article_path)).expect("valid article URL");
 
-        let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
-        let job = tokio::time::timeout(
-            Duration::from_secs(5),
-            wait_for_terminal(&harness.engine, &submitted.id),
-        )
-        .await
-        .expect("a challenged redirect must not wait on clearance or the redirect target");
+    let submitted = submit_one_article(&harness.engine, &harness.site.url(&article_path)).await;
+    let held = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_hold(&harness.engine, |hold| {
+            hold == Some(QueueHold::ClearanceRequired { rejected: false })
+        }),
+    )
+    .await
+    .expect("a challenged redirect must enter the hold without waiting on the redirect target");
 
-        assert_eq!(job.status, JobStatus::Failed);
-        let error = job.error.expect("explicit challenge failure");
-        assert_eq!(error.code, expected_code, "{error:?}");
-        assert_eq!(error.slide_index, None);
-        assert_eq!(error.status, None);
-        assert_eq!(
-            harness.clearance.calls(),
-            1,
-            "the provider must be called once"
-        );
-        assert_eq!(
-            harness.clearance.received_urls(),
-            vec![challenged_url],
-            "the provider must receive the URL whose response carried the challenge"
-        );
-        assert_eq!(
-            harness.site.request_paths(),
-            vec![article_path.clone(); expected_article_requests],
-            "the redirect target must never be requested once its response carries a challenge"
-        );
-        assert!(!harness.site.request_paths().contains(&target_path));
-        assert_eq!(job.metadata, None);
-        assert_eq!(job.output_folder, None);
-        assert_eq!(job.progress.total, None);
-        assert!(!harness.download_root().exists());
-        harness.engine.shutdown().await;
-    }
+    assert_eq!(
+        harness.clearance.calls(),
+        1,
+        "the provider must be called once"
+    );
+    assert_eq!(
+        harness.clearance.received_urls(),
+        vec![challenged_url],
+        "the provider must receive the URL whose response carried the challenge"
+    );
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path.clone()],
+        "the redirect target must never be requested once its response carries a challenge"
+    );
+    assert!(!harness.site.request_paths().contains(&target_path));
+    let waiting = held
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert_eq!(waiting.status, JobStatus::Resolving);
+    assert_eq!(waiting.metadata, None);
+    assert_eq!(waiting.output_folder, None);
+    assert_eq!(waiting.progress.total, None);
+    assert!(!harness.download_root().exists());
+
+    // 확인을 통과한 세션을 설치해도 같은 응답이 또 챌린지를 보내면 rejected 보류다.
+    install_verified_session(
+        &harness.transport,
+        &harness.site.url(&verify_path),
+        "renewed-session",
+    )
+    .await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: true })
+    })
+    .await;
+    assert_eq!(
+        harness.clearance.calls(),
+        2,
+        "the rejected hold is reported once"
+    );
+    assert_eq!(harness.clearance.rejecteds(), vec![false, true]);
+    assert_eq!(
+        harness.site.request_paths(),
+        vec![article_path.clone(), verify_path, article_path.clone()],
+        "the session verification is followed by exactly one retry of the original Article URL"
+    );
+    assert!(!harness.site.request_paths().contains(&target_path));
+    assert_eq!(
+        harness
+            .engine
+            .snapshot()
+            .jobs
+            .iter()
+            .find(|job| job.id == submitted.id)
+            .map(|job| job.status),
+        Some(JobStatus::Resolving),
+        "the rejected hold keeps the job waiting rather than failing it"
+    );
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn loopback_override_allows_loopback_slides_on_another_port() {
-    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start_loopback_override().await;
     let slides_site = TestSite::start().await;
     let article_id = 9_170_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -1545,7 +1638,7 @@ async fn loopback_override_allows_loopback_slides_on_another_port() {
 
 #[tokio::test]
 async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
-    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start_loopback_override().await;
     harness.use_id_template().await;
     let article_id = 9_170_002;
     let article_path = format!("/articles/{article_id}");
@@ -1602,7 +1695,7 @@ async fn loopback_override_refuses_a_non_loopback_slide_url_before_dns() {
 
 #[tokio::test]
 async fn loopback_override_refuses_a_redirect_hop_to_a_non_loopback_host() {
-    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start_loopback_override().await;
     let article_id = 9_170_003;
     let first_hop = format!("/articles/{article_id}");
     let second_hop = format!("/redirected-{article_id}");
@@ -1692,7 +1785,7 @@ async fn mount_redirected_article(
 
 #[tokio::test]
 async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
-    let harness = EngineHarness::start_loopback_override(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start_loopback_override().await;
     let article_id = 9_170_004;
     let setup = mount_redirected_article(&harness, article_id, None).await;
 
@@ -1714,7 +1807,7 @@ async fn loopback_override_follows_a_redirect_to_another_loopback_port() {
 
 #[tokio::test]
 async fn normal_mode_follows_redirects_to_another_origin() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_170_005;
     let setup = mount_redirected_article(&harness, article_id, None).await;
 
@@ -1736,7 +1829,7 @@ async fn normal_mode_follows_redirects_to_another_origin() {
 
 #[tokio::test]
 async fn resolves_a_relative_cover_against_the_article_final_url() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_180_001;
     let setup = mount_redirected_article(&harness, article_id, Some("img/cover.webp")).await;
 
@@ -1758,7 +1851,7 @@ async fn resolves_a_relative_cover_against_the_article_final_url() {
 #[tokio::test]
 async fn ignores_article_ids_above_the_javascript_safe_integer_boundary() {
     const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let slide_path = format!("/cdn/{MAX_SAFE_INTEGER}/1.webp");
     harness
         .site

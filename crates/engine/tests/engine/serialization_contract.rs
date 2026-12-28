@@ -2,9 +2,7 @@ use crate::support::{
     submit_one_article, wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_PNG,
     VALID_WEBP,
 };
-use hentaipaw_engine::{
-    ClearanceOutcome, DuplicateReason, ErrorCode, JobStatus, Language, ListingKind,
-};
+use hentaipaw_engine::{DuplicateReason, ErrorCode, JobStatus, Language, ListingKind};
 use serde_json::json;
 
 /// Tauri 명령과 `jobs-changed` 이벤트가 UI에 노출하는 camelCase JSON 계약을
@@ -12,7 +10,7 @@ use serde_json::json;
 /// Download Job이 들어 있다. 실패한 작업의 `outputFolder`는 `null`이어야 한다.
 #[tokio::test]
 async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let site = &harness.site;
 
@@ -159,7 +157,8 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         .map(String::as_str)
         .collect::<Vec<_>>();
     top_level_keys.sort_unstable();
-    assert_eq!(top_level_keys, vec!["jobs", "revision"]);
+    assert_eq!(top_level_keys, vec!["hold", "jobs", "revision"]);
+    assert_eq!(json["hold"], json!(null));
 
     let mut job_keys = completed
         .as_object()
@@ -293,7 +292,7 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
 
 #[tokio::test]
 async fn serializes_the_submission_result_contract() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let article_id = 9_810_010u64;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -382,6 +381,54 @@ async fn serializes_the_submission_result_contract() {
 
     wait_for_terminal(&harness.engine, &job_id).await;
     harness.engine.shutdown().await;
+}
+
+/// 대기열 보류의 UI 계약. 스냅샷에는 언제나 `hold`가 있고, 값은 `null` 또는
+/// 두 보류 중 하나다. 보류의 종류와 `rejected`만 직렬화하며 내부 필드는 내보내지 않는다.
+#[test]
+fn serializes_every_queue_hold_variant_in_the_ui_contract() {
+    use hentaipaw_engine::{EngineSnapshot, QueueHold};
+
+    assert_eq!(
+        serde_json::to_value(QueueHold::ClearanceRequired { rejected: false })
+            .expect("serialize clearanceRequired hold"),
+        json!({"kind": "clearanceRequired", "rejected": false})
+    );
+    assert_eq!(
+        serde_json::to_value(QueueHold::ClearanceRequired { rejected: true })
+            .expect("serialize rejected clearance hold"),
+        json!({"kind": "clearanceRequired", "rejected": true})
+    );
+    assert_eq!(
+        serde_json::to_value(QueueHold::NetworkBlocked).expect("serialize networkBlocked hold"),
+        json!({"kind": "networkBlocked"})
+    );
+
+    for hold in [
+        None,
+        Some(QueueHold::ClearanceRequired { rejected: false }),
+        Some(QueueHold::ClearanceRequired { rejected: true }),
+        Some(QueueHold::NetworkBlocked),
+    ] {
+        let snapshot = EngineSnapshot {
+            revision: 7,
+            jobs: Vec::new(),
+            hold,
+        };
+        let json = serde_json::to_value(&snapshot).expect("serialize snapshot with hold");
+        assert_eq!(json["revision"], 7);
+        assert_eq!(json["jobs"], json!([]));
+        assert_eq!(
+            json["hold"],
+            match hold {
+                None => json!(null),
+                Some(hold @ QueueHold::ClearanceRequired { .. }) => {
+                    serde_json::to_value(hold).expect("hold JSON")
+                }
+                Some(QueueHold::NetworkBlocked) => json!({"kind": "networkBlocked"}),
+            }
+        );
+    }
 }
 
 #[test]

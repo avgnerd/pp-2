@@ -8,7 +8,7 @@ use crate::support::{
     collect_states_until_terminal, list_dir_sorted, staging_folder, submit_one_article,
     wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobStatus};
+use hentaipaw_engine::{ErrorCode, JobStatus};
 
 fn publish_article(harness: &DurableHarness, article_id: u64, title: &str, slide_count: u32) {
     let mut article = TestArticle::new(article_id);
@@ -37,7 +37,7 @@ async fn submit_and_wait(
 
 #[tokio::test]
 async fn completing_a_job_writes_history_with_article_fields_and_utc_completion_time() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_500_001;
     publish_article(&harness, article_id, "History Article", 2);
@@ -122,7 +122,7 @@ async fn completing_a_job_writes_history_with_article_fields_and_utc_completion_
 
 #[tokio::test]
 async fn completed_history_remains_after_files_are_moved_or_deleted_and_jobs_are_removed() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_500_002;
     publish_article(&harness, article_id, "Independence Article", 1);
@@ -196,7 +196,7 @@ async fn completed_history_remains_after_files_are_moved_or_deleted_and_jobs_are
 
 #[tokio::test]
 async fn a_later_completion_replaces_the_articles_history_record() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_500_003;
 
@@ -292,7 +292,7 @@ async fn a_later_completion_replaces_the_articles_history_record() {
 
 #[tokio::test]
 async fn completion_is_atomic_when_writing_completed_history_fails() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_500_004;
     publish_article(&harness, article_id, "Blocked History", 2);
@@ -388,7 +388,7 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
 
 #[tokio::test]
 async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_with_history() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_500_010u64;
     publish_article(

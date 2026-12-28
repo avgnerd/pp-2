@@ -5,8 +5,8 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig, ErrorCode,
-    JobStatus, Listing, ListingKind, ReqwestSiteTransport, SiteOrigin, SubmissionResult, Url,
+    DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig, ErrorCode, JobStatus,
+    Listing, ListingKind, ReqwestSiteTransport, SiteOrigin, SubmissionResult, Url,
 };
 
 fn site_base(site: &TestSite) -> String {
@@ -15,7 +15,7 @@ fn site_base(site: &TestSite) -> String {
 
 #[tokio::test]
 async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let article_id = 9_300_001;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -52,7 +52,7 @@ async fn submits_a_clean_article_url_and_returns_the_updated_snapshot() {
 
 #[tokio::test]
 async fn text_without_any_usable_url_is_a_normal_result_with_empty_lists() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     let base = site_base(&harness.site);
     let before = harness.engine.snapshot();
@@ -139,7 +139,7 @@ async fn submit_text_or_panic(
 
 #[tokio::test]
 async fn treats_article_and_viewer_url_forms_as_the_same_article() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let cases = [
         ("viewer with page", "{base}/viewer?articleId={a}&page=1"),
         (
@@ -206,7 +206,7 @@ async fn treats_article_and_viewer_url_forms_as_the_same_article() {
 
 #[tokio::test]
 async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let before = harness.engine.snapshot();
     let cases = [
         (
@@ -336,7 +336,7 @@ async fn classifies_listing_urls_with_kind_and_preserves_query_parameters() {
 
 #[tokio::test]
 async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     let base = site_base(&harness.site);
     let input = format!(
@@ -385,7 +385,7 @@ async fn deduplicates_listings_by_normalized_url_in_order_of_appearance() {
 
 #[tokio::test]
 async fn reports_listings_together_with_added_articles() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_300_003u64;
     let base = site_base(&harness.site);
     let input = format!(
@@ -424,7 +424,7 @@ async fn reports_listings_together_with_added_articles() {
 
 #[tokio::test]
 async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     let base = site_base(&harness.site);
     let first_id = 9_300_010u64;
@@ -506,7 +506,7 @@ async fn deduplicates_equivalent_articles_in_one_submission_with_one_snapshot() 
 
 #[tokio::test]
 async fn reports_already_active_once_and_still_adds_a_new_article() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     let base = site_base(&harness.site);
     let active_id = 9_300_020u64;
@@ -597,7 +597,7 @@ async fn reports_already_active_once_and_still_adds_a_new_article() {
 
 #[tokio::test]
 async fn rejects_resubmitting_an_article_while_its_job_is_downloading() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let article_id = 9_300_040u64;
     let slide_path = format!("/cdn/{article_id}/1.webp");
@@ -656,7 +656,7 @@ async fn rejects_resubmitting_an_article_while_its_job_is_downloading() {
 
 #[tokio::test]
 async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let completed_id = 9_300_030u64;
     let slide_path = format!("/cdn/{completed_id}/1.webp");
@@ -743,7 +743,7 @@ async fn completed_and_failed_jobs_do_not_block_a_new_submission() {
 
 #[tokio::test]
 async fn ignores_look_alike_origins_and_unroutable_site_paths() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let cases = [
         (
             "site host only in the userinfo",
@@ -832,7 +832,7 @@ async fn production_harness() -> ProductionHarness {
     let transport = Arc::new(
         ReqwestSiteTransport::loopback_only(origin).expect("build loopback-only transport"),
     );
-    let clearance = TestClearanceProvider::new(ClearanceOutcome::Unavailable);
+    let clearance = TestClearanceProvider::new();
     let engine = DownloaderEngine::open(
         config,
         downloads.path().join("data"),
@@ -1172,7 +1172,7 @@ async fn applies_the_url_extraction_contract() {
 
 #[tokio::test]
 async fn listing_paths_need_a_non_empty_identifier_segment() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
 
     let base = site_base(&harness.site);
     let before = harness.engine.snapshot();
@@ -1497,7 +1497,7 @@ async fn hostile_inputs_stay_linear_time() {
         LongListing(ListingKind, usize),
     }
 
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let base = site_base(&harness.site);
 
     let questions = format!("{base}/?{}", "?".repeat(100_000));

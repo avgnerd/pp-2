@@ -11,9 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloadJob, DownloaderEngine, EngineConfig, ErrorCode, JobStatus,
-    ReqwestSiteTransport, ResourceKind, Settings, SiteOrigin, SiteRequest, SiteResponse,
-    SiteTransport, TransportError, Url,
+    DownloadJob, DownloaderEngine, EngineConfig, ErrorCode, JobStatus, ReqwestSiteTransport,
+    ResourceKind, Settings, SiteOrigin, SiteRequest, SiteResponse, SiteTransport, TransportError,
+    Url,
 };
 
 use crate::support::{
@@ -126,7 +126,7 @@ async fn run_viewer<F>(
 where
     F: FnOnce(&[String]) -> String,
 {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let slide_urls = slide_paths
         .iter()
         .map(|path| harness.site.url(path))
@@ -158,7 +158,7 @@ where
 }
 
 async fn run_viewer_document(article_id: u64, viewer_html: String) -> (EngineHarness, DownloadJob) {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article = TestArticle::new(article_id);
     harness
         .site
@@ -288,40 +288,64 @@ struct LocalCdnTransport {
     local_base: Url,
 }
 
+impl LocalCdnTransport {
+    /// fixture의 Slide 호스트를 로컬 시험 서버로 바꾼다.
+    fn localize(&self, request: SiteRequest) -> Result<SiteRequest, TransportError> {
+        if request.kind != ResourceKind::Slide {
+            return Ok(request);
+        }
+        if request.url.host_str() != Some("cdn.imagedeliveries.com") {
+            return Err(TransportError::UnexpectedContent(format!(
+                "fixture test refused a non-fixture Slide host: {}",
+                request.url
+            )));
+        }
+        let mut local = request.url;
+        let host = self
+            .local_base
+            .host_str()
+            .expect("loopback base host")
+            .to_owned();
+        local
+            .set_scheme("http")
+            .expect("rewrite fixture Slide scheme");
+        local
+            .set_host(Some(&host))
+            .expect("rewrite fixture Slide host");
+        local
+            .set_port(self.local_base.port())
+            .expect("rewrite fixture Slide port");
+        Ok(SiteRequest {
+            url: local,
+            kind: request.kind,
+        })
+    }
+}
+
 #[async_trait]
 impl SiteTransport for LocalCdnTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
-        if request.kind == ResourceKind::Slide {
-            if request.url.host_str() != Some("cdn.imagedeliveries.com") {
-                return Err(TransportError::UnexpectedContent(format!(
-                    "fixture test refused a non-fixture Slide host: {}",
-                    request.url
-                )));
-            }
-            let mut local = request.url.clone();
-            let host = self
-                .local_base
-                .host_str()
-                .expect("loopback base host")
-                .to_owned();
-            local
-                .set_scheme("http")
-                .expect("rewrite fixture Slide scheme");
-            local
-                .set_host(Some(&host))
-                .expect("rewrite fixture Slide host");
-            local
-                .set_port(self.local_base.port())
-                .expect("rewrite fixture Slide port");
-            return self
-                .inner
-                .fetch(SiteRequest {
-                    url: local,
-                    kind: request.kind,
-                })
-                .await;
-        }
+        let request = self.localize(request)?;
         self.inner.fetch(request).await
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> std::time::Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    async fn probe(&self, request: SiteRequest) -> bool {
+        match self.localize(request) {
+            Ok(request) => self.inner.probe(request).await,
+            Err(_) => false,
+        }
     }
 }
 
@@ -356,7 +380,7 @@ impl LocalFixtureEngine {
             config,
             temp.path().join("data"),
             transport,
-            TestClearanceProvider::new(ClearanceOutcome::Unavailable),
+            TestClearanceProvider::new(),
         )
         .await
         .expect("open fixture engine");
@@ -1025,7 +1049,7 @@ async fn keeps_the_same_slide_url_at_both_positions() {
 #[tokio::test]
 async fn accepts_shared_slide_sources_whose_total_exceeds_the_flight_payload() {
     let article_id = 1_000_037;
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let origin_len = harness.site.base_url().as_str().trim_end_matches('/').len();
     let prefix = "/cdn/1000037/";
     let suffix = ".webp";
@@ -1087,7 +1111,7 @@ const SHARED_SRC_LEN: usize = 512;
 #[tokio::test]
 async fn accepts_shared_slide_sources_totaling_exactly_16_mib() {
     let article_id = 1_000_040;
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let (shared_path, shared_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN);
     let slide_count = SIXTEEN_MIB / shared_url.len();
     assert_eq!(
@@ -1135,7 +1159,7 @@ async fn accepts_shared_slide_sources_totaling_exactly_16_mib() {
 #[tokio::test]
 async fn rejects_shared_slide_sources_whose_total_length_exceeds_the_16_mib_limit() {
     let article_id = 1_000_041;
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let (_, shared_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN);
     let (_, longer_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN + 1);
     let repeated_slide_count = SIXTEEN_MIB / shared_url.len() - 1;

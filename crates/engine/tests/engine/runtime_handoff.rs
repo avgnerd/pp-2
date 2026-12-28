@@ -5,7 +5,7 @@ use crate::support::{
     wait_for_terminal, TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
+    DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
 };
 
 /// 여는 런타임에는 끝날 시점에 시작된 worker가 없다. 엔진이 연 런타임의
@@ -44,7 +44,7 @@ fn an_engine_opened_on_one_runtime_starts_jobs_on_the_submitting_runtime() {
             )
             .expect("build reqwest transport"),
         );
-        let clearance = TestClearanceProvider::new(ClearanceOutcome::Unavailable);
+        let clearance = TestClearanceProvider::new();
         DownloaderEngine::open(config, data_root.clone(), transport, clearance)
             .await
             .expect("open engine on the opening runtime")

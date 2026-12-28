@@ -3,10 +3,10 @@
 use std::time::{Duration, Instant};
 
 use crate::support::{
-    article_url, publish_article, request_count, submit_one_article, viewer_path,
+    article_url, publish_article, request_count, submit_one_article, viewer_path, wait_for_hold,
     wait_for_terminal, EngineHarness, TestResponse,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus, RetryPolicy};
+use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus, QueueHold, RetryPolicy};
 
 #[tokio::test]
 async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
@@ -14,12 +14,7 @@ async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
         response_retry_initial_delay: Duration::from_millis(20),
         ..RetryPolicy::default()
     };
-    let harness = EngineHarness::start_with_policy(
-        ClearanceOutcome::Unavailable,
-        Duration::from_millis(150),
-        retry,
-    )
-    .await;
+    let harness = EngineHarness::start_with_policy(Duration::from_millis(150), retry).await;
     harness.use_id_template().await;
     let site = &harness.site;
     let article_id = 9_802_001u64;
@@ -77,12 +72,7 @@ async fn honors_short_retry_after_and_does_not_retry_non_retryable_failures() {
         response_retry_initial_delay: Duration::from_millis(10),
         ..RetryPolicy::default()
     };
-    let harness = EngineHarness::start_with_policy(
-        ClearanceOutcome::Unavailable,
-        Duration::from_secs(5),
-        retry,
-    )
-    .await;
+    let harness = EngineHarness::start_with_policy(Duration::from_secs(5), retry).await;
     harness.use_id_template().await;
     let site = &harness.site;
     let engine = &harness.engine;
@@ -128,25 +118,6 @@ async fn honors_short_retry_after_and_does_not_retry_non_retryable_failures() {
     assert_eq!(denied_job.error.unwrap().code, ErrorCode::AccessDenied);
     assert_eq!(request_count(site, &format!("/articles/{denied_id}")), 1);
 
-    let challenged_id = 9_802_104u64;
-    site.serve(
-        &format!("/articles/{challenged_id}"),
-        TestResponse::challenge(),
-    );
-    let calls_before = harness.clearance.calls();
-    let challenged = submit_one_article(engine, &article_url(site, challenged_id)).await;
-    let challenged_job = wait_for_terminal(engine, &challenged.id).await;
-    assert_eq!(challenged_job.status, JobStatus::Failed);
-    assert_eq!(
-        challenged_job.error.unwrap().code,
-        ErrorCode::ClearanceUnavailable
-    );
-    assert_eq!(harness.clearance.calls(), calls_before + 1);
-    assert_eq!(
-        request_count(site, &format!("/articles/{challenged_id}")),
-        1
-    );
-
     let invalid_id = 9_802_105u64;
     let invalid_paths = publish_article(site, invalid_id, 1);
     site.serve(
@@ -170,6 +141,36 @@ async fn honors_short_retry_after_and_does_not_retry_non_retryable_failures() {
     assert_eq!(missing_slide_job.status, JobStatus::Failed);
     assert_eq!(missing_slide_job.error.unwrap().code, ErrorCode::NotFound);
     assert_eq!(request_count(site, &missing_slide_paths[0]), 1);
+
+    // 챌린지는 응답 자동 재시도 대상이 아니다. 보류를 걸고 요청을 한 번만 보낸다.
+    let challenged_id = 9_802_104u64;
+    site.serve(
+        &format!("/articles/{challenged_id}"),
+        TestResponse::challenge(),
+    );
+    let calls_before = harness.clearance.calls();
+    let challenged = submit_one_article(engine, &article_url(site, challenged_id)).await;
+    let held = wait_for_hold(engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    let challenged_job = held
+        .jobs
+        .iter()
+        .find(|job| job.id == challenged.id)
+        .expect("challenged job");
+    assert_eq!(
+        challenged_job.status,
+        JobStatus::Resolving,
+        "a challenge holds the job instead of failing it"
+    );
+    assert!(challenged_job.error.is_none());
+    assert_eq!(harness.clearance.calls(), calls_before + 1);
+    assert_eq!(
+        request_count(site, &format!("/articles/{challenged_id}")),
+        1,
+        "a challenge is not response-retried"
+    );
     harness.engine.shutdown().await;
 }
 
@@ -179,12 +180,7 @@ async fn response_retry_backoff_grows_and_exhausts_after_four_attempts() {
         response_retry_initial_delay: Duration::from_millis(80),
         ..RetryPolicy::default()
     };
-    let harness = EngineHarness::start_with_policy(
-        ClearanceOutcome::Unavailable,
-        Duration::from_secs(5),
-        retry,
-    )
-    .await;
+    let harness = EngineHarness::start_with_policy(Duration::from_secs(5), retry).await;
     let site = &harness.site;
     let article_id = 9_802_201u64;
     site.serve(

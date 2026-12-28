@@ -11,7 +11,7 @@ use crate::support::{
     stored_progress, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
     DurableHarness, StoredSlideFact, TestArticle, TestResponse, VALID_WEBP,
 };
-use hentaipaw_engine::{ClearanceOutcome, ErrorCode, JobProgress, JobStatus};
+use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus};
 
 fn publish_article(harness: &DurableHarness, article_id: u64, slide_count: u32) -> Vec<String> {
     let mut article = TestArticle::new(article_id);
@@ -368,7 +368,7 @@ PRAGMA user_version = 1;
 
 #[tokio::test]
 async fn an_unfinished_job_without_a_slide_sequence_resolves_from_scratch() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let article_id = 9_610_001u64;
     let paths = publish_article(&harness, article_id, 2);
@@ -426,7 +426,7 @@ async fn an_unfinished_job_without_a_slide_sequence_resolves_from_scratch() {
 
 #[tokio::test]
 async fn a_schema_one_unfinished_job_starts_from_scratch_and_clears_its_output_folder() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     let article_id = 9_610_002u64;
     let paths = publish_article(&harness, article_id, 2);
     let old_root = harness.default_download_root.clone();
@@ -516,7 +516,7 @@ async fn a_schema_one_unfinished_job_starts_from_scratch_and_clears_its_output_f
 
 #[tokio::test]
 async fn resumes_from_the_recorded_sequence_and_keeps_verified_slides() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_101u64;
     let (_, paths) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -593,7 +593,7 @@ async fn resumes_from_the_recorded_sequence_and_keeps_verified_slides() {
 
 #[tokio::test]
 async fn recovery_rechecks_crc32_size_and_deletes_only_owned_files() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_102u64;
     let (_, paths) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -667,7 +667,7 @@ async fn recovery_rechecks_crc32_size_and_deletes_only_owned_files() {
 
 #[tokio::test]
 async fn a_recorded_final_path_with_staging_republishes_after_rechoosing_a_name() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_103u64;
     let (_, paths) = stop_with_verified_slides(&mut harness, article_id, 2, 1).await;
@@ -720,7 +720,7 @@ async fn a_recorded_final_path_with_staging_republishes_after_rechoosing_a_name(
 
 #[tokio::test]
 async fn a_matching_final_folder_without_staging_completes_without_network_requests() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_104u64;
     let (_, paths) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
@@ -784,7 +784,7 @@ async fn a_matching_final_folder_without_staging_completes_without_network_reque
 
 #[tokio::test]
 async fn a_temporarily_unreadable_final_slide_fails_with_io_error_and_keeps_records() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_108u64;
     let (_, _) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
@@ -866,7 +866,7 @@ async fn a_temporarily_unreadable_final_slide_fails_with_io_error_and_keeps_reco
 
 #[tokio::test]
 async fn missing_staging_clears_verification_and_redownloads_into_a_new_staging() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_105u64;
     let (_, paths) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -958,7 +958,7 @@ async fn missing_staging_clears_verification_and_redownloads_into_a_new_staging(
 
 #[tokio::test]
 async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_under_the_next_name() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_106u64;
     let (_, paths) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
@@ -1046,7 +1046,7 @@ async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_und
 
 #[tokio::test]
 async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verification_records() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_107u64;
     let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 2).await;
@@ -1116,7 +1116,7 @@ async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verificatio
 
 #[tokio::test]
 async fn recovery_refuses_a_staging_folder_that_is_a_junction() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_230u64;
     let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -1166,7 +1166,7 @@ async fn recovery_refuses_a_staging_folder_that_is_a_junction() {
 
 #[tokio::test]
 async fn recovery_refuses_a_staging_parent_that_is_a_junction_without_resetting_records() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_231u64;
     let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -1233,7 +1233,7 @@ async fn recovery_refuses_a_staging_parent_that_is_a_junction_without_resetting_
 
 #[tokio::test]
 async fn a_failed_download_root_creation_records_no_slide_sequence() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     let root = harness.default_download_root.clone();
     std::fs::create_dir_all(root.parent().expect("download root has a parent"))
         .expect("create temporary parent");
@@ -1289,7 +1289,7 @@ async fn a_failed_download_root_creation_records_no_slide_sequence() {
 
 #[tokio::test]
 async fn clearing_verification_records_updates_progress_before_a_failed_cleanup() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_250u64;
     let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -1338,7 +1338,7 @@ async fn clearing_verification_records_updates_progress_before_a_failed_cleanup(
 
 #[tokio::test]
 async fn resetting_to_a_new_staging_updates_progress_before_a_failed_creation() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_251u64;
     let (_, _) = stop_with_verified_slides(&mut harness, article_id, 3, 1).await;
@@ -1385,7 +1385,7 @@ async fn resetting_to_a_new_staging_updates_progress_before_a_failed_creation() 
 
 #[tokio::test]
 async fn a_failed_completion_record_keeps_the_staging_parent_until_completion_succeeds() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_260u64;
     let (_, _) = publish_disk_but_block_completion_record(&harness, article_id, 2).await;
@@ -1428,7 +1428,7 @@ async fn a_failed_completion_record_keeps_the_staging_parent_until_completion_su
 
 #[tokio::test]
 async fn recovery_removes_unverified_staging_files_before_downloading_the_next_slide() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_610_280u64;
     let (_, paths) = stop_with_verified_slides(&mut harness, article_id, 3, 2).await;
@@ -1704,7 +1704,7 @@ async fn recovery_fails_only_the_damaged_job_for_each_invalid_stored_record() {
         DamagedRecord::MissingMetadata,
     ];
     for kind in cases {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         let pair = interrupt_two_jobs(&mut harness).await;
         {
             let connection = Connection::open(harness.database_path()).expect("open database");

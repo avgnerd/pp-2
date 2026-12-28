@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use crate::support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP};
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineSnapshot,
-    JobStatus,
+    DownloaderEngine, DuplicateArticle, DuplicateReason, EngineSnapshot, JobStatus,
 };
 
 fn active_count(snapshot: &EngineSnapshot) -> usize {
@@ -68,7 +67,7 @@ async fn collect_snapshots(
 
 #[tokio::test]
 async fn keeps_at_most_two_jobs_active_and_starts_queued_jobs_in_order() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let site = &harness.site;
     let article_ids = [9_300_101u64, 9_300_102, 9_300_103, 9_300_104];
     let mut slide_paths = Vec::new();
@@ -343,7 +342,7 @@ async fn keeps_at_most_two_jobs_active_and_starts_queued_jobs_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn simultaneous_submissions_of_the_same_article_create_one_job() {
     const TASKS: usize = 8;
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     let article_id = 9_300_201u64;
     let article_path = format!("/articles/{article_id}");
     let base = harness

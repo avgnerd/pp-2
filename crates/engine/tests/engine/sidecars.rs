@@ -2,9 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hentaipaw_engine::{
-    ClearanceOutcome, DownloadJob, ErrorCode, JobProgress, JobStatus, Settings,
-};
+use hentaipaw_engine::{DownloadJob, ErrorCode, JobProgress, JobStatus, Settings};
 use roxmltree::Document;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -152,7 +150,7 @@ async fn resume_after_first_slide(
 
 #[tokio::test]
 async fn completed_folder_contains_both_sidecars_with_contract_values() {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     assert!(
         harness.engine.settings().metadata_sidecars,
         "Metadata Sidecars are on by default"
@@ -266,7 +264,7 @@ async fn xml_text_handles_special_characters_invalid_controls_and_commas() {
     article.tags = tag_refs(500, &tags);
     article.category = Some((600, category.to_string()));
     article.language = Some("日本語".to_string());
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     publish_slides(&harness.site, &mut article, 1);
 
     let source_url = article_url(&harness.site, article_id);
@@ -316,7 +314,7 @@ async fn omits_absent_fields_empty_lists_and_unknown_language_codes() {
         (9_900_202u64, None, None),
     ];
     for (article_id, language, expected_language) in cases {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let harness = EngineHarness::start().await;
         let mut article = TestArticle::new(article_id);
         article.title = "빈 필드 시험".to_string();
         article.artists.clear();
@@ -360,7 +358,7 @@ async fn omits_absent_fields_empty_lists_and_unknown_language_codes() {
 
 #[tokio::test]
 async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
 
@@ -436,7 +434,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
 
 #[tokio::test]
 async fn resumed_job_rewrites_both_sidecars_from_scratch() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_900_401u64;
     let mut article = TestArticle::new(article_id);
@@ -515,7 +513,7 @@ async fn resumed_job_rewrites_both_sidecars_from_scratch() {
 #[tokio::test]
 async fn sidecar_write_failure_ends_the_job_with_io_error_and_publishes_nothing() {
     for blocked in ["ComicInfo.xml", "info.json"] {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         harness.open().await;
         let article_id = 9_900_501u64;
         let mut article = TestArticle::new(article_id);
@@ -617,7 +615,7 @@ PRAGMA user_version = 2;
 
 #[tokio::test]
 async fn opening_a_schema_two_database_enables_sidecars_and_resumes_existing_jobs() {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     let article_id = 9_900_601u64;
     let mut article = TestArticle::new(article_id);
     article.title = "스키마 2 이어받기".to_string();

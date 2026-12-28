@@ -6,10 +6,12 @@
 //! 목적지 출처를 다시 비교한다.
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::io::ErrorKind;
-use std::sync::{Once, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,6 +21,7 @@ use reqwest::header::{
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
@@ -44,6 +47,8 @@ const DEFAULT_RESPONSE_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const MAX_RESPONSE_RETRIES: usize = 3;
 /// 이보다 긴 `Retry-After`는 기다리지 않고 바로 `rate_limited`로 끝낸다.
 const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(60);
+/// `Network blocked` 보류 중 기다리는 작업이 연결을 다시 확인하는 기본 간격.
+const DEFAULT_CONNECTION_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// 연결 수립 실패를 다시 시도하는 정책과 세션 확인 마감.
 ///
@@ -72,6 +77,10 @@ const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(60);
 /// `429`에 `Retry-After`가 있으면 그 값 이상 기다리되, 60초를 넘으면 기다리지
 /// 않고 바로 실패한다. 세션 확인 요청에는 이 응답 재시도를 적용하지 않는다.
 /// 테스트는 첫 지연 값을 줄여 자동 재시도를 빠르게 확인한다.
+///
+/// `connection_probe_interval`은 `Network blocked` 보류 중 기다리는 작업이
+/// 연결을 다시 확인하는 간격이다(기본 15초). 테스트는 이 값도 줄여 확인
+/// 요청이 실제로 15초를 기다리지 않게 한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// 새 연결 시도를 시작할 수 있는 시간. 마지막 시도는 이 시간을 넘겨 끝날 수 있다.
@@ -84,11 +93,14 @@ pub struct RetryPolicy {
     pub verification_timeout: Duration,
     /// 응답 실패 뒤 첫 자동 재시도까지 기다리는 시간. 0이면 쉬지 않는다.
     pub response_retry_initial_delay: Duration,
+    /// `Network blocked` 보류 중 연결을 다시 확인하는 간격. 기본값은 15초.
+    pub connection_probe_interval: Duration,
 }
 
 impl RetryPolicy {
-    /// 새 정책을 만든다. `verification_timeout`과 응답 재시도 첫 지연은
-    /// 기본값으로 채운다. 값의 유효성은 [`ReqwestSiteTransport`]를 만들 때 검사한다.
+    /// 새 정책을 만든다. `verification_timeout`, 응답 재시도 첫 지연,
+    /// 연결 확인 간격은 기본값으로 채운다. 값의 유효성은
+    /// [`ReqwestSiteTransport`]를 만들 때 검사한다.
     pub fn new(budget: Duration, interval: Duration, attempt_timeout: Duration) -> Self {
         Self {
             budget,
@@ -96,6 +108,7 @@ impl RetryPolicy {
             attempt_timeout,
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
             response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
+            connection_probe_interval: DEFAULT_CONNECTION_PROBE_INTERVAL,
         }
     }
 }
@@ -108,6 +121,7 @@ impl Default for RetryPolicy {
             attempt_timeout: Duration::from_secs(10),
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
             response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
+            connection_probe_interval: DEFAULT_CONNECTION_PROBE_INTERVAL,
         }
     }
 }
@@ -157,6 +171,24 @@ pub struct SiteResponse {
 #[async_trait]
 pub trait SiteTransport: Send + Sync {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError>;
+
+    /// 현재 **Clearance Session**의 세대 번호. 세션이 설치될 때마다 1씩 커지고
+    /// 설치 전에는 0이다. 이전 세대로 보낸 요청이 늦게 받은 챌린지를 지금 세션과
+    /// 구분하는 데 쓴다.
+    fn session_generation(&self) -> u64;
+
+    /// 세션 세대가 바뀔 때마다 새 값을 받는 구독을 만든다.
+    /// 지금 값은 반환된 수신자의 `borrow()`로 읽는다.
+    fn session_changes(&self) -> watch::Receiver<u64>;
+
+    /// `Network blocked` 보류 중 연결을 다시 확인하는 간격.
+    fn connection_probe_interval(&self) -> Duration;
+
+    /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.
+    ///
+    /// 연결 수립 예산을 쓰지 않고 한 번만 시도한다. 응답을 받았으면(상태나
+    /// 내용과 관계없이) `true`, 연결을 맺지 못했으면 `false`다.
+    async fn probe(&self, request: SiteRequest) -> bool;
 }
 
 static INSTALL_RUSTLS_PROVIDER: Once = Once::new();
@@ -216,6 +248,12 @@ pub struct ReqwestSiteTransport {
     loopback_only: bool,
     retry: RetryPolicy,
     session: RwLock<Option<ClearanceSession>>,
+    /// 세션이 설치될 때마다 커지는 세대 번호. 설치 전에는 0이다.
+    session_generation: AtomicU64,
+    /// 세대가 바뀔 때마다 새 값을 보낸다.
+    session_changes: watch::Sender<u64>,
+    /// 호스트마다 하나씩 두는 연결 수립 조정자.
+    connections: ConnectionCoordinator,
 }
 
 impl ReqwestSiteTransport {
@@ -292,6 +330,11 @@ impl ReqwestSiteTransport {
                 "the verification timeout must be greater than zero".to_string(),
             ));
         }
+        if retry.connection_probe_interval.is_zero() {
+            return Err(TransportInitError(
+                "the connection probe interval must be greater than zero".to_string(),
+            ));
+        }
         let deadline_now = Instant::now();
         for (field, value) in [
             ("budget", retry.budget),
@@ -302,6 +345,7 @@ impl ReqwestSiteTransport {
                 "response_retry_initial_delay",
                 retry.response_retry_initial_delay,
             ),
+            ("connection_probe_interval", retry.connection_probe_interval),
         ] {
             if deadline_now.checked_add(value).is_none() {
                 return Err(TransportInitError(format!(
@@ -326,12 +370,16 @@ impl ReqwestSiteTransport {
         let client = builder
             .build()
             .map_err(|error| TransportInitError(error.without_url().to_string()))?;
+        let (session_changes, _) = watch::channel(0);
         Ok(Self {
             client,
             site_origin,
             loopback_only,
             retry,
             session: RwLock::new(None),
+            session_generation: AtomicU64::new(0),
+            session_changes,
+            connections: ConnectionCoordinator::default(),
         })
     }
 
@@ -397,7 +445,8 @@ impl ReqwestSiteTransport {
     /// [`VerifiedSession`]은 [`Self::verify_session`]이 통과시킨 값만 만들 수
     /// 있으므로 확인되지 않은 세션은 설치할 수 없다. 확인한 출처가 이 전송의
     /// 사이트 출처와 다르면 설치하지 않고 `UnexpectedContent`를 돌려준다. 이전
-    /// 세션이 있으면 교체한다.
+    /// 세션이 있으면 교체하고 세대 번호를 1 올린다. 실패하면 세션과 세대는
+    /// 그대로다.
     pub fn install_session(&self, verified: VerifiedSession) -> Result<(), TransportError> {
         if verified.origin != self.site_origin {
             return Err(TransportError::UnexpectedContent(
@@ -408,6 +457,8 @@ impl ReqwestSiteTransport {
             .session
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verified.session);
+        let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.session_changes.send_replace(generation);
         Ok(())
     }
 
@@ -492,9 +543,10 @@ impl ReqwestSiteTransport {
             if self.loopback_only && !is_loopback_host(&url) {
                 return Err(loopback_refusal(false));
             }
-            let response = self.send_with_retry(&url, request.kind, session).await?;
+            let (response, mut lease) = self.send_with_retry(&url, request.kind, session).await?;
             let status = response.status();
             let headers = response.headers().clone();
+            let reusable = response_is_reusable(&response);
             // 챌린지가 리다이렉트와 함께 올 수 있으므로 Location을 따르기 전에
             // 처리한다. 챌린지 URL은 이 홉의 URL이다.
             if is_challenge(&headers) {
@@ -582,6 +634,9 @@ impl ReqwestSiteTransport {
                     }
                 })?
                 .to_vec();
+            if reusable {
+                lease.mark_reusable();
+            }
             return Ok(SiteResponse { bytes, final_url });
         }
     }
@@ -594,6 +649,12 @@ impl ReqwestSiteTransport {
     /// 시도를 시작한다. 마지막 시도는 마감을 넘겨 끝날 수 있지만, 그 시도 자체의
     /// 연결 제한은 `attempt_timeout` 그대로다.
     ///
+    /// 호스트의 연결 수립은 한 번에 하나만 한다. 쓸 수 있는 연결이 있으면 빌려
+    /// 바로 보내고, 없으면 연결 수립 비행의 리더가 되어 예산을 쓴다. 그동안
+    /// 같은 호스트로 온 다른 요청은 그 비행에 합류해 같은 예산을 함께 쓰고,
+    /// 예산이 다 되면 함께 [`TransportError::ConnectionResetExhausted`]로 끝난다.
+    /// 호스트가 다르면 서로 기다리지 않는다.
+    ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
     /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
     /// 태스크를 만들지 않는다. 응답 대기 중 시간 초과는 여기서 다시 시도하지
@@ -603,24 +664,58 @@ impl ReqwestSiteTransport {
         url: &Url,
         kind: ResourceKind,
         session: Option<&ClearanceSession>,
-    ) -> Result<reqwest::Response, TransportError> {
-        let deadline = Instant::now() + self.retry.budget;
+    ) -> Result<(reqwest::Response, ConnectionLease), TransportError> {
+        let origin = self.connections.origin(url);
         loop {
-            let request = self.build_request(url, kind, session)?;
-            match request.send().await {
-                Ok(response) => return Ok(response),
-                Err(error) if is_retryable_connect_failure(&error) => {
-                    if Instant::now() >= deadline {
-                        return Err(TransportError::ConnectionResetExhausted);
-                    }
-                    if !self.retry.interval.is_zero() {
-                        tokio::time::sleep(self.retry.interval).await;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(TransportError::ConnectionResetExhausted);
+            match origin
+                .acquire(self.retry.budget, self.retry.attempt_timeout)
+                .await?
+            {
+                Acquire::Lease(lease) => {
+                    let request = self.build_request(url, kind, session)?;
+                    match request.send().await {
+                        Ok(response) => return Ok((response, lease)),
+                        Err(error) if is_retryable_connect_failure(&error) => {
+                            // 빌린 유휴 연결이 끊겼거나 연결이 필요했다. 연결 수립
+                            // 비행에 다시 참여해 예산 안에서 이어서 시도한다.
+                            drop(lease);
+                            continue;
+                        }
+                        Err(error) => return Err(map_request_error(error)),
                     }
                 }
-                Err(error) => return Err(map_request_error(error)),
+                Acquire::Lead(role) => {
+                    let deadline = role.deadline;
+                    'attempts: loop {
+                        let request = self.build_request(url, kind, session)?;
+                        match request.send().await {
+                            Ok(response) => {
+                                let lease = role.succeed();
+                                return Ok((response, lease));
+                            }
+                            Err(error) if is_retryable_connect_failure(&error) => {
+                                if Instant::now() >= deadline {
+                                    return Err(role.exhaust());
+                                }
+                                if !role.extend_grace() {
+                                    // 다른 요청이 이 비행을 넘겨받았다. 이 요청도
+                                    // 다시 줄을 선다.
+                                    break 'attempts;
+                                }
+                                if !self.retry.interval.is_zero() {
+                                    tokio::time::sleep(self.retry.interval).await;
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(role.exhaust());
+                                }
+                            }
+                            Err(error) => {
+                                role.abort();
+                                return Err(map_request_error(error));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -685,10 +780,446 @@ impl ReqwestSiteTransport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 호스트별 연결 수립 조정
+// ---------------------------------------------------------------------------
+
+/// 호스트마다 하나씩 두는 연결 수립 조정자. 호스트가 다르면 서로 기다리지 않는다.
+#[derive(Default)]
+struct ConnectionCoordinator {
+    origins: StdMutex<HashMap<String, Arc<OriginConnections>>>,
+}
+
+impl ConnectionCoordinator {
+    fn origin(&self, url: &Url) -> Arc<OriginConnections> {
+        let key = origin_key(url);
+        let mut origins = self
+            .origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(origins.entry(key).or_insert_with(OriginConnections::new))
+    }
+}
+
+/// 연결 풀이 호스트를 구분하는 키. 스킴·호스트·포트가 모두 같아야 같은 연결을 쓴다.
+fn origin_key(url: &Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// 호스트 하나의 연결 상태.
+struct OriginConnections {
+    state: StdMutex<OriginConnectionState>,
+    /// 상태가 바뀔 때마다 커지는 값. 기다리는 요청을 깨우는 데 쓴다.
+    changed: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct OriginConnectionState {
+    /// 풀에 돌아와 바로 쓸 수 있다고 보는 유휴 연결 수. 재사용할 수 있다고
+    /// 잘못 세는 쪽보다 없다고 세는 쪽이 안전하다(연결 수립을 더 직렬화할 뿐이다).
+    idle: usize,
+    /// 지금 진행 중인 연결 수립 비행.
+    flight: Option<ConnectFlight>,
+    next_flight_id: u64,
+}
+
+struct ConnectFlight {
+    id: u64,
+    /// 예산을 다 써 실패했다. 이 비행에 합류한 요청도 함께 실패한다.
+    exhausted: bool,
+    /// 이 비행을 기다리는 요청 수(리더 제외).
+    followers: usize,
+    /// 이 시각까지 리더가 실패를 보고하지 않으면 연결은 이미 맺어진 것으로 본다.
+    /// 연결하지 못했다면 connect timeout(`attempt_timeout`)이 먼저 끝났을 것이다.
+    release_at: Instant,
+}
+
+/// 연결을 쓸 차례의 결과.
+enum Acquire {
+    /// 유휴 연결을 빌렸다. 바로 보내면 된다.
+    Lease(ConnectionLease),
+    /// 연결 수립 비행의 리더가 되었다.
+    Lead(LeaderRole),
+}
+
+impl OriginConnections {
+    fn new() -> Arc<Self> {
+        let (changed, _) = watch::channel(0);
+        Arc::new(Self {
+            state: StdMutex::new(OriginConnectionState::default()),
+            changed,
+        })
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, OriginConnectionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn notify(&self) {
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// 요청 하나가 연결을 쓸 차례를 기다린다.
+    ///
+    /// 유휴 연결이 있으면 빌려 준다. 없으면 연결 수립 비행의 리더가 된다.
+    /// 다른 요청이 연결을 수립하는 중이면 그 비행에 합류해 기다리고, 그 비행이
+    /// 예산을 다 써 실패하면 함께 [`TransportError::ConnectionResetExhausted`]로
+    /// 끝난다.
+    ///
+    /// 리더가 한 번의 연결 제한(`grace`) 시간 동안 실패를 보고하지 않으면 연결은
+    /// 이미 맺어진 것으로 본다(연결하지 못했다면 connect timeout이 먼저 끝났을
+    /// 것이다). 그러면 기다리던 요청이 이어서 자기 연결을 만든다. 응답이 느린
+    /// 요청 하나가 같은 호스트의 다른 요청을 막지 않는다.
+    async fn acquire(
+        self: &Arc<Self>,
+        budget: Duration,
+        grace: Duration,
+    ) -> Result<Acquire, TransportError> {
+        enum Step {
+            Acquired(Acquire),
+            Exhausted,
+            Wait(Duration),
+        }
+
+        let mut notifications = self.changed.subscribe();
+        let mut follower: Option<FlightFollower> = None;
+        loop {
+            let _ = notifications.borrow_and_update();
+            // 잠금을 쥔 채 `FlightFollower`를 드롭하면 그 Drop이 다시 같은
+            // 잠금을 잡아 교착한다. 합류한 비행이 바뀌었을 때만 잠금 밖에서
+            // 놓도록 여기서 꺼내 둔다.
+            let mut previous = follower.take();
+            let step = {
+                let mut state = self.lock_state();
+                if state.idle > 0 {
+                    // 쓸 수 있는 연결이 있으면 다른 요청의 연결 수립을 기다리지 않는다.
+                    state.idle -= 1;
+                    Step::Acquired(Acquire::Lease(ConnectionLease::new(Arc::clone(self))))
+                } else if let Some(flight) = state.flight.as_mut() {
+                    if flight.exhausted {
+                        Step::Exhausted
+                    } else {
+                        let now = Instant::now();
+                        if now >= flight.release_at {
+                            // 리더가 한 번의 연결 제한 시간 동안 실패를 보고하지
+                            // 않았다. 연결은 이미 맺어졌다고 보고 이 요청이 이어서
+                            // 새 비행을 시작한다.
+                            state.next_flight_id += 1;
+                            let flight_id = state.next_flight_id;
+                            let deadline = now + budget;
+                            state.flight = Some(ConnectFlight {
+                                id: flight_id,
+                                exhausted: false,
+                                followers: 0,
+                                release_at: now + grace,
+                            });
+                            Step::Acquired(Acquire::Lead(LeaderRole::new(
+                                Arc::clone(self),
+                                flight_id,
+                                deadline,
+                                grace,
+                            )))
+                        } else {
+                            if previous.as_ref().map(|joined| joined.flight_id) == Some(flight.id) {
+                                follower = previous.take();
+                            } else {
+                                flight.followers += 1;
+                                follower = Some(FlightFollower {
+                                    origin: Arc::clone(self),
+                                    flight_id: flight.id,
+                                });
+                            }
+                            Step::Wait(flight.release_at.saturating_duration_since(now))
+                        }
+                    }
+                } else {
+                    state.next_flight_id += 1;
+                    let flight_id = state.next_flight_id;
+                    let now = Instant::now();
+                    let deadline = now + budget;
+                    state.flight = Some(ConnectFlight {
+                        id: flight_id,
+                        exhausted: false,
+                        followers: 0,
+                        release_at: now + grace,
+                    });
+                    Step::Acquired(Acquire::Lead(LeaderRole::new(
+                        Arc::clone(self),
+                        flight_id,
+                        deadline,
+                        grace,
+                    )))
+                }
+            };
+            drop(previous);
+            match step {
+                Step::Acquired(acquired) => return Ok(acquired),
+                Step::Exhausted => return Err(TransportError::ConnectionResetExhausted),
+                Step::Wait(duration) => {
+                    if let Ok(Err(_)) =
+                        tokio::time::timeout(duration, notifications.changed()).await
+                    {
+                        return Err(TransportError::ConnectionResetExhausted);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 유휴 연결이 있으면 하나 빌린다. 없으면 `None`.
+    fn take_idle(self: &Arc<Self>) -> Option<ConnectionLease> {
+        let mut state = self.lock_state();
+        if state.idle == 0 {
+            return None;
+        }
+        state.idle -= 1;
+        Some(ConnectionLease::new(Arc::clone(self)))
+    }
+
+    /// 예산을 다 써 실패한 비행이 남아 있으면 지운다. 연결 확인 요청은 새로
+    /// 시도해야 하므로 지난 예산 기간에 막히지 않는다.
+    fn clear_exhausted_flight(&self) {
+        let mut state = self.lock_state();
+        if state.flight.as_ref().is_some_and(|flight| flight.exhausted) {
+            state.flight = None;
+            drop(state);
+            self.notify();
+        }
+    }
+}
+
+/// 연결 수립 비행의 리더. 드롭될 때(취소 등) 비행을 정리한다.
+struct LeaderRole {
+    origin: Arc<OriginConnections>,
+    flight_id: u64,
+    deadline: Instant,
+    grace: Duration,
+    finished: bool,
+}
+
+impl LeaderRole {
+    fn new(
+        origin: Arc<OriginConnections>,
+        flight_id: u64,
+        deadline: Instant,
+        grace: Duration,
+    ) -> Self {
+        Self {
+            origin,
+            flight_id,
+            deadline,
+            grace,
+            finished: false,
+        }
+    }
+
+    /// 아직 이 비행을 쥐고 있으면 다음 연결 제한 시간만큼 유예를 늘인다.
+    /// 다른 요청이 비행을 넘겨받았거나 비행이 끝났으면 `false`다.
+    fn extend_grace(&self) -> bool {
+        let mut state = self.origin.lock_state();
+        let Some(flight) = state.flight.as_mut() else {
+            return false;
+        };
+        if flight.id != self.flight_id || flight.exhausted {
+            return false;
+        }
+        flight.release_at = Instant::now() + self.grace;
+        drop(state);
+        self.origin.notify();
+        true
+    }
+
+    /// 연결이 맺어졌다. 비행을 끝내고 기다리던 요청을 깨운다.
+    fn succeed(mut self) -> ConnectionLease {
+        self.finished = true;
+        let mut state = self.origin.lock_state();
+        if state
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.id == self.flight_id)
+        {
+            state.flight = None;
+        }
+        drop(state);
+        self.origin.notify();
+        ConnectionLease::new(Arc::clone(&self.origin))
+    }
+
+    /// 예산을 다 썼다. 기다리던 요청이 있으면 함께 실패하도록 표시하고, 없으면
+    /// 비행을 지운다.
+    fn exhaust(mut self) -> TransportError {
+        self.finished = true;
+        let mut state = self.origin.lock_state();
+        if let Some(flight) = state.flight.as_mut() {
+            if flight.id == self.flight_id {
+                if flight.followers == 0 {
+                    state.flight = None;
+                } else {
+                    flight.exhausted = true;
+                }
+            }
+        }
+        drop(state);
+        self.origin.notify();
+        TransportError::ConnectionResetExhausted
+    }
+
+    /// 다시 시도할 수 없는 연결 실패다. 비행을 지우고 기다리던 요청이 각자
+    /// 다시 시도하게 한다.
+    fn abort(mut self) {
+        self.finished = true;
+        let mut state = self.origin.lock_state();
+        if state
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.id == self.flight_id)
+        {
+            state.flight = None;
+        }
+        drop(state);
+        self.origin.notify();
+    }
+}
+
+impl Drop for LeaderRole {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = self.origin.lock_state();
+        if state
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.id == self.flight_id)
+        {
+            state.flight = None;
+        }
+        drop(state);
+        self.origin.notify();
+    }
+}
+
+/// 같은 비행에 합류한 요청. 드롭될 때(취소 포함) 합류 수를 줄이고, 마지막
+/// 대기자가 떠나면 실패한 비행을 지운다.
+struct FlightFollower {
+    origin: Arc<OriginConnections>,
+    flight_id: u64,
+}
+
+impl Drop for FlightFollower {
+    fn drop(&mut self) {
+        let mut state = self.origin.lock_state();
+        let Some(flight) = state.flight.as_mut() else {
+            return;
+        };
+        if flight.id != self.flight_id {
+            return;
+        }
+        flight.followers = flight.followers.saturating_sub(1);
+        if flight.exhausted && flight.followers == 0 {
+            state.flight = None;
+        }
+        drop(state);
+        self.origin.notify();
+    }
+}
+
+/// 요청 하나가 빌린 연결. 응답 본문까지 읽어 연결을 풀에 돌려줄 수 있을 때만
+/// [`Self::mark_reusable`]을 부른다. 그러면 드롭할 때 유휴 연결로 센다.
+struct ConnectionLease {
+    origin: Arc<OriginConnections>,
+    reusable: bool,
+}
+
+impl ConnectionLease {
+    fn new(origin: Arc<OriginConnections>) -> Self {
+        Self {
+            origin,
+            reusable: false,
+        }
+    }
+
+    fn mark_reusable(&mut self) {
+        self.reusable = true;
+    }
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        if !self.reusable {
+            return;
+        }
+        let mut state = self.origin.lock_state();
+        state.idle += 1;
+        drop(state);
+        self.origin.notify();
+    }
+}
+
+/// 응답을 끝까지 읽은 뒤 그 연결을 다른 요청이 재사용할 수 있는지.
+///
+/// `Connection: close`면 재사용할 수 없다고 본다. HTTP/1.0은 기본이 닫힘이라
+/// 연결 유지를 명시하지 않으면 재사용하지 않는다.
+fn response_is_reusable(response: &reqwest::Response) -> bool {
+    match response.headers().get(reqwest::header::CONNECTION) {
+        Some(value) => value
+            .to_str()
+            .map(|value| !value.eq_ignore_ascii_case("close"))
+            .unwrap_or(false),
+        None => response.version() != reqwest::Version::HTTP_10,
+    }
+}
+
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
         self.fetch_with_response_retries(&request).await
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.session_generation.load(Ordering::SeqCst)
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.session_changes.subscribe()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.retry.connection_probe_interval
+    }
+
+    async fn probe(&self, request: SiteRequest) -> bool {
+        let session = self.current_session();
+        let origin = self.connections.origin(&request.url);
+        origin.clear_exhausted_flight();
+        let lease = origin.take_idle();
+        let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
+            Ok(builder) => builder,
+            Err(_) => return false,
+        };
+        match builder.send().await {
+            Ok(response) => {
+                // 연결은 맺어졌다. 내용은 필요 없으므로 본문을 읽지 않고 버린다
+                // (그 연결은 재사용하지 않는다).
+                drop(response);
+                drop(lease);
+                true
+            }
+            Err(error) => {
+                drop(lease);
+                // 연결 단계의 실패만 "연결되지 않음"이다. 연결 뒤 응답을
+                // 기다리다 시간 초과된 것은 연결 자체가 맺어진 것이다.
+                !error.is_connect()
+            }
+        }
     }
 }
 
@@ -867,6 +1398,7 @@ mod tests {
         assert_eq!(policy.interval, Duration::from_millis(400));
         assert_eq!(policy.verification_timeout, Duration::from_secs(90));
         assert_eq!(policy.response_retry_initial_delay, Duration::from_secs(1));
+        assert_eq!(policy.connection_probe_interval, Duration::from_secs(15));
         assert_eq!(
             RetryPolicy::new(
                 Duration::from_secs(60),
@@ -940,9 +1472,26 @@ mod tests {
             )
         };
         assert!(
-            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_verification)
-                .is_err(),
+            ReqwestSiteTransport::with_policy(
+                origin.clone(),
+                Duration::from_secs(1),
+                zero_verification
+            )
+            .is_err(),
             "a zero verification timeout must be rejected"
+        );
+        let zero_probe_interval = RetryPolicy {
+            connection_probe_interval: Duration::ZERO,
+            ..RetryPolicy::new(
+                Duration::from_secs(1),
+                Duration::ZERO,
+                Duration::from_secs(1),
+            )
+        };
+        assert!(
+            ReqwestSiteTransport::with_policy(origin, Duration::from_secs(1), zero_probe_interval)
+                .is_err(),
+            "a zero connection probe interval must be rejected"
         );
     }
 
@@ -987,6 +1536,13 @@ mod tests {
                 "response_retry_initial_delay",
                 RetryPolicy {
                     response_retry_initial_delay: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "connection_probe_interval",
+                RetryPolicy {
+                    connection_probe_interval: Duration::MAX,
                     ..base
                 },
             ),
@@ -1229,6 +1785,354 @@ mod tests {
             3,
             "two cut TLS handshakes are retried in order before the third succeeds"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // 호스트별 연결 수립 조정: 단일 비행·공유 예산·호스트 독립·연결 확인
+    // -----------------------------------------------------------------
+
+    struct ScriptedTlsServer {
+        port: u16,
+        root_der: Vec<u8>,
+        accepts: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for ScriptedTlsServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// 로컬 TLS 서버. `fail_first`개의 첫 연결은 `fail_delay`를 기다렸다가
+    /// TLS 핸드셰이크 전에 끊는다(동시 연결 시도를 관찰하려고 일부러 늦춘다).
+    /// 그 뒤 연결은 `/slow` 요청에만 `slow_delay`를 기다렸다가 200 `cleared`를
+    /// 돌려주고 연결을 닫는다(`Connection: close`).
+    async fn start_scripted_tls_server(
+        fail_first: usize,
+        fail_delay: Duration,
+        slow_delay: Duration,
+    ) -> ScriptedTlsServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted TLS server");
+        let port = listener.local_addr().expect("TLS address").port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let (root_der, acceptor) = local_tls_material();
+        let task = {
+            let accepts = Arc::clone(&accepts);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let connection = accepts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let acceptor = acceptor.clone();
+                    let active = Arc::clone(&active);
+                    let max_active = Arc::clone(&max_active);
+                    tokio::spawn(async move {
+                        let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now_active, Ordering::SeqCst);
+                        if connection <= fail_first {
+                            tokio::time::sleep(fail_delay).await;
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            drop(stream);
+                            return;
+                        }
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        };
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match tls.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => {
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                    if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if String::from_utf8_lossy(&buffer).contains(" /slow ") {
+                            tokio::time::sleep(slow_delay).await;
+                        }
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncleared",
+                            )
+                            .await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            })
+        };
+        ScriptedTlsServer {
+            port,
+            root_der,
+            accepts,
+            max_active,
+            task,
+        }
+    }
+
+    fn scripted_tls_transport(
+        server: &ScriptedTlsServer,
+        retry: RetryPolicy,
+    ) -> ReqwestSiteTransport {
+        let url = tls_url(server.port);
+        let origin = SiteOrigin::from_url(&url).expect("valid origin");
+        let root =
+            reqwest::Certificate::from_der(&server.root_der).expect("valid local root certificate");
+        ReqwestSiteTransport::with_policy_and_extra_roots(
+            origin,
+            Duration::from_secs(3),
+            retry,
+            vec![root],
+        )
+        .expect("build transport with local test root")
+    }
+
+    /// 호스트마다 연결 수립은 한 번에 하나만 한다(계약 12). 쓸 수 있는 연결이
+    /// 없으면 요청 하나가 먼저 연결을 만들고 나머지는 그 뒤에 나간다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connection_establishment_is_single_flight_per_host() {
+        let server = start_scripted_tls_server(2, Duration::from_millis(30), Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                Duration::from_millis(300),
+            ),
+        );
+        let url = tls_url(server.port);
+        let (a, b, c, d) = tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+        );
+        for response in [a, b, c, d] {
+            let response = response.expect("every request eventually connects");
+            assert_eq!(response.bytes, b"cleared");
+        }
+        assert_eq!(
+            server.max_active.load(Ordering::SeqCst),
+            1,
+            "같은 호스트로 TLS 핸드셰이크가 동시에 두 개 진행되면 안 된다"
+        );
+        assert!(
+            server.accepts.load(Ordering::SeqCst) >= 6,
+            "실패한 연결 시도 두 번과 성공 연결들"
+        );
+    }
+
+    /// 기다리던 요청은 같은 예산을 함께 쓰고, 예산이 다 되면 함께 실패한다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_requests_share_one_connection_budget_and_fail_together() {
+        let server = start_scripted_tls_server(100_000, Duration::ZERO, Duration::ZERO).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_millis(250),
+                Duration::from_millis(10),
+                Duration::from_millis(80),
+            ),
+        );
+        let url = tls_url(server.port);
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+            transport.fetch(SiteRequest::document(url.clone())),
+        );
+        let elapsed = started.elapsed();
+        for result in [a, b, c] {
+            assert!(matches!(
+                result,
+                Err(TransportError::ConnectionResetExhausted)
+            ));
+        }
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "예산을 다 쓰기 전에는 실패하지 않는다: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "세 요청이 각자 예산을 쓰지 않고 함께 실패한다: {elapsed:?}"
+        );
+        let accepts = server.accepts.load(Ordering::SeqCst);
+        assert!(
+            accepts <= 45,
+            "기다리던 요청은 같은 예산 하나만 함께 쓴다: accepts={accepts}"
+        );
+        assert_eq!(server.max_active.load(Ordering::SeqCst), 1);
+    }
+
+    /// 호스트가 다르면 서로 기다리지 않는다(계약 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failing_host_does_not_delay_another_host() {
+        let failing =
+            start_scripted_tls_server(100_000, Duration::from_millis(20), Duration::ZERO).await;
+        let healthy = start_scripted_tls_server(0, Duration::ZERO, Duration::ZERO).await;
+        let retry = RetryPolicy::new(
+            Duration::from_millis(1200),
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        );
+        let failing_transport = scripted_tls_transport(&failing, retry);
+        let healthy_transport = scripted_tls_transport(&healthy, retry);
+        let failing_url = tls_url(failing.port);
+        let healthy_url = tls_url(healthy.port);
+
+        let started = Instant::now();
+        let (healthy_result, failing_result) = tokio::join!(
+            async {
+                let healthy_started = Instant::now();
+                let result = healthy_transport
+                    .fetch(SiteRequest::document(healthy_url))
+                    .await;
+                (result, healthy_started.elapsed())
+            },
+            failing_transport.fetch(SiteRequest::document(failing_url)),
+        );
+        let total = started.elapsed();
+        let (healthy_result, healthy_elapsed) = healthy_result;
+        assert_eq!(
+            healthy_result.expect("the healthy host is reachable").bytes,
+            b"cleared"
+        );
+        assert!(
+            healthy_elapsed < Duration::from_millis(500),
+            "다른 호스트의 예산을 기다리지 않는다: {healthy_elapsed:?}"
+        );
+        assert!(
+            matches!(
+                failing_result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "실패한 호스트는 자기 예산을 다 쓴다"
+        );
+        assert!(
+            total >= Duration::from_millis(900),
+            "실패한 호스트의 예산 소진과 겹쳐서 진행된다: {total:?}"
+        );
+        assert_eq!(healthy.accepts.load(Ordering::SeqCst), 1);
+        assert!(failing.accepts.load(Ordering::SeqCst) >= 3);
+    }
+
+    /// 연결 확인 요청은 예산을 쓰지 않고 한 번만 시도하며, 응답을 받으면 연결된
+    /// 것이다. 확인 뒤 일반 요청은 새 연결로 이어진다(계약 10).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_checks_one_connection_without_spending_the_budget() {
+        let healthy = start_scripted_tls_server(0, Duration::ZERO, Duration::ZERO).await;
+        let healthy_transport = scripted_tls_transport(
+            &healthy,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            ),
+        );
+        let healthy_url = tls_url(healthy.port);
+        assert!(
+            healthy_transport
+                .probe(SiteRequest::document(healthy_url.clone()))
+                .await,
+            "연결되면 응답 내용과 관계없이 참이다"
+        );
+        assert_eq!(healthy.accepts.load(Ordering::SeqCst), 1);
+        let response = healthy_transport
+            .fetch(SiteRequest::document(healthy_url))
+            .await
+            .expect("a normal request still connects after a probe");
+        assert_eq!(response.bytes, b"cleared");
+
+        let failing = start_scripted_tls_server(100_000, Duration::ZERO, Duration::ZERO).await;
+        let failing_transport = scripted_tls_transport(
+            &failing,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            ),
+        );
+        let started = Instant::now();
+        assert!(
+            !failing_transport
+                .probe(SiteRequest::document(tls_url(failing.port)))
+                .await
+        );
+        assert_eq!(
+            failing.accepts.load(Ordering::SeqCst),
+            1,
+            "확인은 연결 예산 루프를 돌지 않고 한 번만 시도한다"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// 응답이 느린 요청 하나가 같은 호스트의 다른 요청이 자기 연결을 만드는 것을
+    /// 막지 않는다. 연결 제한 시간을 넘기도록 실패를 보고하지 않으면 연결은 이미
+    /// 맺어졌다고 본다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_response_does_not_block_another_request_from_connecting() {
+        let server = start_scripted_tls_server(0, Duration::ZERO, Duration::from_millis(700)).await;
+        let transport = scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(10),
+                Duration::from_millis(120),
+            ),
+        );
+        let slow_url =
+            Url::parse(&format!("https://127.0.0.1:{}/slow", server.port)).expect("slow URL");
+        let fast_url =
+            Url::parse(&format!("https://127.0.0.1:{}/fast", server.port)).expect("fast URL");
+
+        let (slow, fast) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let result = transport.fetch(SiteRequest::document(slow_url)).await;
+                (result, started.elapsed())
+            },
+            async {
+                // 느린 요청이 먼저 연결을 만들고 응답을 기다리는 동안 도착한다.
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let started = Instant::now();
+                let result = transport.fetch(SiteRequest::document(fast_url)).await;
+                (result, started.elapsed())
+            },
+        );
+        let (slow_result, slow_elapsed) = slow;
+        let (fast_result, fast_elapsed) = fast;
+        assert_eq!(
+            slow_result.expect("the slow request completes").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            fast_result.expect("the fast request completes").bytes,
+            b"cleared"
+        );
+        assert!(
+            slow_elapsed >= Duration::from_millis(650),
+            "느린 응답은 실제로 기다린다: {slow_elapsed:?}"
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(450),
+            "느린 응답이 다른 요청의 연결 수립을 막지 않는다: {fast_elapsed:?}"
+        );
+        assert_eq!(server.max_active.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

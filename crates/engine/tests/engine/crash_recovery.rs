@@ -19,7 +19,7 @@ use crate::support::{
     TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
+    DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
 };
 
 const CHILD_TEST_NAME: &str = "crash_recovery::crash_child_engine";
@@ -80,7 +80,7 @@ async fn run_crash_child(case: &str) {
         config,
         &data_root,
         Arc::new(transport),
-        TestClearanceProvider::new(ClearanceOutcome::Unavailable),
+        TestClearanceProvider::new(),
     )
     .await
     .expect("open child engine");
@@ -319,7 +319,7 @@ async fn open_parent_engine(
         config,
         data_root.to_path_buf(),
         transport,
-        TestClearanceProvider::new(ClearanceOutcome::Unavailable),
+        TestClearanceProvider::new(),
     )
     .await
     .expect("open parent engine")

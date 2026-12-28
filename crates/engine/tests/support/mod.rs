@@ -12,8 +12,8 @@ use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
-    ClearanceOutcome, ClearanceProvider, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
-    EngineSnapshot, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, Url,
+    ClearanceProvider, ClearanceSession, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
+    EngineSnapshot, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, Url,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,10 +27,14 @@ pub const VALID_GIF: &[u8] = include_bytes!("../fixtures/images/slide.gif");
 pub const VALID_AVIF: &[u8] = include_bytes!("../fixtures/images/slide.avif");
 
 /// 기존 시험 서버가 `5xx`와 시간 초과를 돌려줄 때 자동 재시도가 빨리 끝나게
-/// 대기 시간만 줄인 정책이다. 연결 재시도와 읽기 제한은 기본값을 그대로 쓴다.
+/// 대기 시간을 줄인 정책이다. 연결 시도 제한도 2초로 줄여, 응답을 붙잡아 둔
+/// 시험에서 같은 호스트의 다른 요청이 연결을 이어 만들 때 오래 기다리지 않게
+/// 한다. `localhost`처럼 주소를 찾는 연결은 2초 안에 끝난다. 연결 예산과 읽기
+/// 제한은 기본값을 그대로 쓴다.
 pub fn fast_response_retry_policy() -> RetryPolicy {
     RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(2),
+        attempt_timeout: Duration::from_secs(2),
         ..RetryPolicy::default()
     }
 }
@@ -523,18 +527,19 @@ fn build_response(response: TestResponse) -> Response<Body> {
         .expect("valid test response")
 }
 
+/// 챌린지 알림만 기록하는 셸 대역. 세션 설치는 시험이 전송에 직접 한다.
 pub struct TestClearanceProvider {
-    outcome: ClearanceOutcome,
     calls: AtomicUsize,
     challenged_urls: Mutex<Vec<Url>>,
+    rejecteds: Mutex<Vec<bool>>,
 }
 
 impl TestClearanceProvider {
-    pub fn new(outcome: ClearanceOutcome) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            outcome,
             calls: AtomicUsize::new(0),
             challenged_urls: Mutex::new(Vec::new()),
+            rejecteds: Mutex::new(Vec::new()),
         })
     }
 
@@ -542,24 +547,32 @@ impl TestClearanceProvider {
         self.calls.load(Ordering::SeqCst)
     }
 
-    /// `provide_clearance`가 호출 순서대로 받은 챌린지 URL.
+    /// `challenge_received`가 호출 순서대로 받은 챌린지 URL.
     pub fn received_urls(&self) -> Vec<Url> {
         self.challenged_urls
             .lock()
             .expect("challenged URLs lock")
             .clone()
     }
+
+    /// `challenge_received`가 호출 순서대로 받은 `rejected` 값.
+    pub fn rejecteds(&self) -> Vec<bool> {
+        self.rejecteds.lock().expect("rejecteds lock").clone()
+    }
 }
 
 #[async_trait]
 impl ClearanceProvider for TestClearanceProvider {
-    async fn provide_clearance(&self, challenged_url: Url) -> ClearanceOutcome {
+    async fn challenge_received(self: Arc<Self>, challenged_url: Url, rejected: bool) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.challenged_urls
             .lock()
             .expect("challenged URLs lock")
             .push(challenged_url);
-        self.outcome
+        self.rejecteds
+            .lock()
+            .expect("rejecteds lock")
+            .push(rejected);
     }
 }
 
@@ -573,12 +586,12 @@ pub struct EngineHarness {
 }
 
 impl EngineHarness {
-    pub async fn start(outcome: ClearanceOutcome) -> Self {
+    pub async fn start() -> Self {
         let site = TestSite::start().await;
-        Self::with_site(site, outcome).await
+        Self::with_site(site).await
     }
 
-    pub async fn with_site(site: TestSite, outcome: ClearanceOutcome) -> Self {
+    pub async fn with_site(site: TestSite) -> Self {
         let transport = Arc::new(
             ReqwestSiteTransport::with_policy(
                 SiteOrigin::from_url(site.base_url()).expect("TestSite URL is an http origin"),
@@ -587,10 +600,10 @@ impl EngineHarness {
             )
             .expect("build reqwest transport"),
         );
-        Self::with_transport(site, outcome, transport).await
+        Self::with_transport(site, transport).await
     }
 
-    pub async fn start_loopback_override(outcome: ClearanceOutcome) -> Self {
+    pub async fn start_loopback_override() -> Self {
         let site = TestSite::start().await;
         let transport = Arc::new(
             ReqwestSiteTransport::loopback_only(
@@ -598,21 +611,14 @@ impl EngineHarness {
             )
             .expect("build loopback transport"),
         );
-        Self::with_transport(site, outcome, transport).await
+        Self::with_transport(site, transport).await
     }
 
-    pub async fn start_with_read_timeout(
-        outcome: ClearanceOutcome,
-        read_timeout: Duration,
-    ) -> Self {
-        Self::start_with_policy(outcome, read_timeout, fast_response_retry_policy()).await
+    pub async fn start_with_read_timeout(read_timeout: Duration) -> Self {
+        Self::start_with_policy(read_timeout, fast_response_retry_policy()).await
     }
 
-    pub async fn start_with_policy(
-        outcome: ClearanceOutcome,
-        read_timeout: Duration,
-        retry: RetryPolicy,
-    ) -> Self {
+    pub async fn start_with_policy(read_timeout: Duration, retry: RetryPolicy) -> Self {
         let site = TestSite::start().await;
         let transport = Arc::new(
             ReqwestSiteTransport::with_policy(
@@ -622,16 +628,12 @@ impl EngineHarness {
             )
             .expect("build reqwest transport"),
         );
-        Self::with_transport(site, outcome, transport).await
+        Self::with_transport(site, transport).await
     }
 
-    async fn with_transport(
-        site: TestSite,
-        outcome: ClearanceOutcome,
-        transport: Arc<ReqwestSiteTransport>,
-    ) -> Self {
+    async fn with_transport(site: TestSite, transport: Arc<ReqwestSiteTransport>) -> Self {
         let downloads = tempfile::tempdir().expect("create temporary download root");
-        let clearance = TestClearanceProvider::new(outcome);
+        let clearance = TestClearanceProvider::new();
         let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
             .expect("valid engine config");
         let data_root = downloads.path().join("data");
@@ -695,20 +697,17 @@ impl Drop for DurableHarness {
 }
 
 impl DurableHarness {
-    pub async fn start(outcome: ClearanceOutcome) -> Self {
-        Self::start_with_output_template(outcome, Some("{id}")).await
+    pub async fn start() -> Self {
+        Self::start_with_output_template(Some("{id}")).await
     }
 
     /// 엔진 기본 Settings(`[{artist}] {title} ({id})`)를 그대로 쓰는 시험.
     /// 기본값 시험, 마이그레이션 시험, 저장 폴더를 만들지 않는지 보는 시험에 쓴다.
-    pub async fn start_pristine(outcome: ClearanceOutcome) -> Self {
-        Self::start_with_output_template(outcome, None).await
+    pub async fn start_pristine() -> Self {
+        Self::start_with_output_template(None).await
     }
 
-    async fn start_with_output_template(
-        outcome: ClearanceOutcome,
-        pending_output_template: Option<&str>,
-    ) -> Self {
+    async fn start_with_output_template(pending_output_template: Option<&str>) -> Self {
         let temp = tempfile::tempdir().expect("create durable test root");
         let data_root = temp.path().join("data");
         let default_download_root = temp.path().join("downloads");
@@ -716,7 +715,7 @@ impl DurableHarness {
             site: TestSite::start().await,
             data_root,
             default_download_root,
-            clearance: TestClearanceProvider::new(outcome),
+            clearance: TestClearanceProvider::new(),
             pending_output_template: pending_output_template.map(str::to_string),
             _temp: temp,
             engine: None,
@@ -1008,6 +1007,55 @@ where
             .expect("timed out waiting for a snapshot")
             .expect("snapshot channel closed");
     }
+}
+
+/// 스냅샷의 대기열 보류가 조건을 만족할 때까지 기다린다.
+pub async fn wait_for_hold<F>(engine: &DownloaderEngine, mut predicate: F) -> EngineSnapshot
+where
+    F: FnMut(Option<QueueHold>) -> bool,
+{
+    let mut receiver = engine.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = receiver.borrow_and_update().clone();
+        if predicate(snapshot.hold) {
+            return snapshot;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for hold; last hold was {:?}",
+            snapshot.hold
+        );
+        tokio::time::timeout(remaining, receiver.changed())
+            .await
+            .expect("timed out waiting for a snapshot with the expected hold")
+            .expect("snapshot channel closed");
+    }
+}
+
+/// 시험용 **Clearance Session**을 `verify_url`로 실제 확인한 뒤 전송에 설치한다.
+///
+/// 세션 세대가 올라가므로 엔진의 `Clearance required` 보류가 풀린다. 확인 요청
+/// 자체가 시험 서버에 한 번 더 도착한다.
+pub async fn install_verified_session(
+    transport: &ReqwestSiteTransport,
+    verify_url: &str,
+    cookie_value: &str,
+) -> Url {
+    let verify_url = Url::parse(verify_url).expect("valid verify URL");
+    let session = ClearanceSession::new(
+        [("cf_clearance", cookie_value)],
+        "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
+    );
+    let verified = transport
+        .verify_session(session, &verify_url)
+        .await
+        .expect("the test session verifies against the test server");
+    transport
+        .install_session(verified)
+        .expect("the verified session installs on its transport");
+    verify_url
 }
 
 /// 로컬 시험 서버가 그 경로에 대해 받은 요청 수.

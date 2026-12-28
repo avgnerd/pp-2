@@ -14,8 +14,8 @@ use crate::support::{
     TestResponse, TestSite, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloadJob, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress,
-    JobStatus, RetryPolicy, Settings, Url,
+    DownloadJob, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus, RetryPolicy,
+    Settings, Url,
 };
 
 fn status_of(snapshot: &EngineSnapshot, job_id: &str) -> JobStatus {
@@ -66,7 +66,7 @@ fn job_id_for(snapshot: &EngineSnapshot, article_id: u64) -> String {
 }
 
 async fn id_harness() -> EngineHarness {
-    let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+    let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     harness
 }
@@ -351,7 +351,7 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
 
 #[tokio::test]
 async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_800_201u64;
     let paths = publish_article(&harness.site, article_id, 3);
@@ -417,7 +417,7 @@ async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
 
 #[tokio::test]
 async fn cancel_deletes_only_its_temp_files_and_it_can_be_added_again_after_restart() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let (a, b) = (9_800_301u64, 9_800_302u64);
     let a_paths = publish_article(&harness.site, a, 2);
@@ -538,7 +538,7 @@ struct BlockedFinalMove {
 
 impl BlockedFinalMove {
     async fn start(article_id: u64) -> Self {
-        let harness = EngineHarness::start(ClearanceOutcome::Unavailable).await;
+        let harness = EngineHarness::start().await;
         harness
             .engine
             .update_settings(Settings {
@@ -931,7 +931,7 @@ async fn retry_with_44_of_45_verified_requests_only_the_missing_slide_with_refre
 #[tokio::test]
 async fn changed_slide_sequence_fails_as_article_changed_and_start_over_downloads_the_new_revision()
 {
-    let mut harness = DurableHarness::start_pristine(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start_pristine().await;
     harness.open().await;
     let root = harness.default_download_root.clone();
     let captured_template = "captured/{artist}/{title} ({id})";
@@ -1482,12 +1482,8 @@ fn retry_wait_policy() -> RetryPolicy {
 }
 
 async fn start_waiting_on_retry(article_id: u64) -> (EngineHarness, DownloadJob, Instant) {
-    let harness = EngineHarness::start_with_policy(
-        ClearanceOutcome::Unavailable,
-        Duration::from_secs(5),
-        retry_wait_policy(),
-    )
-    .await;
+    let harness =
+        EngineHarness::start_with_policy(Duration::from_secs(5), retry_wait_policy()).await;
     harness.use_id_template().await;
     publish_article(&harness.site, article_id, 1);
     harness.site.serve_sequence(

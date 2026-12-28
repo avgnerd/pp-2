@@ -11,8 +11,7 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    ClearanceOutcome, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus,
-    SubmissionResult,
+    DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus, SubmissionResult,
 };
 
 fn publish_article(harness: &DurableHarness, article_id: u64, slides: u32) {
@@ -129,7 +128,7 @@ async fn block_completion_transaction(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submission() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let active_id = 9_710_001u64;
     let new_id = 9_710_002u64;
@@ -303,7 +302,7 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let ending_id = 9_710_010u64;
     let active_id = 9_710_011u64;
@@ -469,7 +468,7 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let ending_id = 9_710_020u64;
     let gated_id = 9_710_021u64;
@@ -599,7 +598,7 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_a_blocked_submission_still_starts_its_committed_jobs() {
-    let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+    let mut harness = DurableHarness::start().await;
     harness.open().await;
     let first = 9_710_030u64;
     let second = 9_710_031u64;
@@ -685,7 +684,7 @@ fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_panic(
     }));
 
     let final_snapshot = runtime.block_on(async {
-        let mut harness = DurableHarness::start(ClearanceOutcome::Unavailable).await;
+        let mut harness = DurableHarness::start().await;
         let first = 9_710_040u64;
         let second = 9_710_041u64;
         for article_id in [first, second] {

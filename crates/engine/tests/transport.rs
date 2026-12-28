@@ -1547,6 +1547,79 @@ async fn a_verified_session_is_only_installed_when_the_caller_installs_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installing_a_session_bumps_a_monotonic_generation_and_notifies_subscribers() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/verify" => HttpReply::html("verified"),
+        "/verify-fail" => {
+            HttpReply::text(403, "challenged").with_header("cf-mitigated", "challenge")
+        }
+        _ => HttpReply::html("document"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+    let verify_url = server.url("/verify");
+    assert_eq!(
+        transport.session_generation(),
+        0,
+        "a transport without an installed session is generation 0"
+    );
+    let mut changes = transport.session_changes();
+    assert_eq!(*changes.borrow_and_update(), 0);
+
+    let first = transport
+        .verify_session(
+            session(&[("cf_clearance", OLD_SECRET)], WEBVIEW_UA),
+            &verify_url,
+        )
+        .await
+        .expect("the first session verifies");
+    assert_eq!(
+        transport.session_generation(),
+        0,
+        "verification alone does not apply a session or bump the generation"
+    );
+    transport
+        .install_session(first)
+        .expect("the verified session installs");
+    assert_eq!(transport.session_generation(), 1);
+    assert!(
+        changes.has_changed().expect("watch sender is alive"),
+        "installing a session notifies generation subscribers"
+    );
+    assert_eq!(*changes.borrow_and_update(), 1);
+
+    let failed = transport
+        .verify_session(
+            session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA),
+            &server.url("/verify-fail"),
+        )
+        .await;
+    assert!(failed.is_err(), "a challenged candidate fails verification");
+    assert_eq!(
+        transport.session_generation(),
+        1,
+        "a failed verification leaves the generation and session unchanged"
+    );
+    assert!(
+        !changes.has_changed().expect("watch sender is alive"),
+        "a failed verification does not notify generation subscribers"
+    );
+
+    let second = transport
+        .verify_session(
+            session(&[("cf_clearance", NEW_SECRET)], WEBVIEW_UA),
+            &verify_url,
+        )
+        .await
+        .expect("the second session verifies");
+    transport
+        .install_session(second)
+        .expect("the second verified session installs");
+    assert_eq!(transport.session_generation(), 2);
+    assert_eq!(*changes.borrow_and_update(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_verified_session_cannot_be_installed_into_another_origin_transport() {
     let site = TestServer::start(|request| match request.path.as_str() {
         "/verify" => match request.cookie() {
