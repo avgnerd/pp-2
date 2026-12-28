@@ -795,20 +795,17 @@ impl<R: TauriRuntime> ClearanceProvider for ClearanceCoordinator<R> {
     /// 엔진 작업이 같은 출처에서 챌린지를 받아 새 `Clearance required` 보류를
     /// 걸 때 한 번 불린다.
     ///
-    /// 받은 URL을 상태 기계에 알려 `required`(창이 열려 있으면 `verifying`)나
-    /// `failed`(rejected)로 만들고 메인 창에 이벤트를 보낸다. `rejected`가
-    /// 아니면 인증 창을 저절로 한 번 연다. 앱 핸들이 아직 붙지 않았으면
-    /// `attach_app`이 불릴 때 한 번 연다. 열지 못해도 보류는 유지되고 저절로
-    /// 다시 시도하지 않는다.
+    /// 받은 URL을 상태 기계에 알려 `required`(창이 열려 있으면 `verifying`)로
+    /// 만들고 메인 창에 이벤트를 보낸다. 거부는 엔진의 `rejected` 보류가 알리므로
+    /// `challenge_received`와 같은 상태로 가고, `rejected`이면 인증 창을 저절로
+    /// 열지 않는다. 그 밖에는 인증 창을 저절로 한 번 연다. 앱 핸들이 아직 붙지
+    /// 않았으면 `attach_app`이 불릴 때 한 번 연다. 열지 못해도 보류는 유지되고
+    /// 저절로 다시 시도하지 않는다.
     async fn challenge_received(self: Arc<Self>, challenged_url: Url, rejected: bool) {
         let (before, status, open_automatically) = {
             let mut runtime = self.lock_runtime();
             let before = runtime.machine.status().revision;
-            let status = if rejected {
-                runtime.machine.challenge_rejected(challenged_url)
-            } else {
-                runtime.machine.challenge_received(challenged_url)
-            };
+            let status = runtime.machine.challenge_received(challenged_url);
             let mut open_automatically = false;
             if !rejected {
                 if self.app.get().is_some() {
@@ -1094,16 +1091,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_reports_a_rejected_challenge_as_failed_without_auto_open() {
+    async fn provider_reports_a_rejected_challenge_as_required_without_auto_open() {
         let coordinator = test_coordinator();
         Arc::clone(&coordinator)
             .challenge_received(url("http://127.0.0.1:48777/articles/42"), true)
             .await;
         let status = coordinator.status();
-        assert_eq!(status.state, ClearanceState::Failed);
-        assert_eq!(
-            status.error.as_ref().map(|error| error.code),
-            Some(ErrorCode::ClearanceRejected)
+        assert_eq!(status.state, ClearanceState::Required);
+        assert_eq!(status.revision, 1);
+        assert!(
+            status.error.is_none(),
+            "거부는 hold.rejected로 알리므로 clearance 오류를 함께 내지 않는다"
         );
         assert!(
             !coordinator.lock_runtime().auto_open_pending,
@@ -1194,7 +1192,8 @@ mod tests {
             .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(app.get_webview_window(CLEARANCE_WINDOW_LABEL).is_none());
-        assert_eq!(coordinator.status().state, ClearanceState::Failed);
+        assert_eq!(coordinator.status().state, ClearanceState::Required);
+        assert!(coordinator.status().error.is_none());
 
         coordinator
             .open_window()

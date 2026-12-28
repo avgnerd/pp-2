@@ -26,7 +26,7 @@
 
 use std::fmt;
 
-use hentaipaw_engine::{ClearanceSession, EngineError, ErrorCode, TransportError, Url};
+use hentaipaw_engine::{ClearanceSession, EngineError, TransportError, Url};
 use serde::{Deserialize, Serialize};
 
 /// 확인 실패를 화면용 오류로 바꿀 때 메시지에 넣는 대상.
@@ -290,31 +290,6 @@ impl ClearanceMachine {
             ClearanceState::Required
         };
         self.set_status(state, None);
-        self.status.clone()
-    }
-
-    /// 사이트가 새 세션으로 다시 챌린지를 보내 인증이 받아들여지지 않았다.
-    ///
-    /// 챌린지 URL은 기록해 사용자가 창을 열 때 그 주소로 안내한다. 확인 중
-    /// (`verifying`·`checking`)에는 URL만 기록하고 상태는 그대로 둔다. 그 밖에는
-    /// `failed`로 가며 오류는 [`ErrorCode::ClearanceRejected`]다. 저절로 창을
-    /// 다시 열지 않는 것은 셸이 엔진의 `rejected` 보류를 보고 정한다.
-    pub fn challenge_rejected(&mut self, challenged_url: Url) -> ClearanceStatus {
-        let unsettled = matches!(
-            self.status.state,
-            ClearanceState::Verifying | ClearanceState::Checking
-        );
-        self.record_challenge(challenged_url, !unsettled);
-        if unsettled {
-            return self.status.clone();
-        }
-        self.set_status(
-            ClearanceState::Failed,
-            Some(EngineError::new(
-                ErrorCode::ClearanceRejected,
-                "Clearance rejected: the site did not accept the renewed Clearance Session.",
-            )),
-        );
         self.status.clone()
     }
 
@@ -917,50 +892,6 @@ mod tests {
         assert_eq!(window.url, challenged());
         machine.window_opened(window);
         assert_eq!(machine.status().state, ClearanceState::Verifying);
-    }
-
-    #[test]
-    fn a_rejected_challenge_records_the_url_and_fails_with_clearance_rejected() {
-        let mut machine = new_machine();
-        let status = machine.challenge_rejected(challenged());
-        assert_eq!(status.state, ClearanceState::Failed);
-        assert_eq!(status.revision, 1);
-        let error = assert_failed(&status, ErrorCode::ClearanceRejected);
-        assert_eq!(error.status, None);
-        assert!(
-            error.message.contains("Clearance rejected"),
-            "{}",
-            error.message
-        );
-
-        // 사용자가 직접 창을 열면 기록한 챌린지 주소를 쓴다.
-        let OpenPlan::Create(window) = machine.begin_open() else {
-            panic!("expected Create");
-        };
-        assert_eq!(window.url, challenged());
-        machine.window_opened(window);
-        assert_eq!(machine.status().state, ClearanceState::Verifying);
-        assert_eq!(machine.status().error, None);
-    }
-
-    #[test]
-    fn a_rejected_challenge_while_a_check_runs_only_records_the_url() {
-        let mut machine = new_machine();
-        machine.challenge_received(challenged());
-        open_window(&mut machine);
-        let observation = with_cf("v1");
-        let outcome = machine.page_load_observed(observation.clone());
-        let (check_id, ..) = started_check(&outcome);
-        assert_eq!(outcome.status.state, ClearanceState::Checking);
-        let before = machine.status();
-
-        // 확인 중에는 상태와 revision을 바꾸지 않고 URL만 기록한다.
-        let status = machine.challenge_rejected(challenged());
-        assert_eq!(status, before);
-
-        let passed = machine.check_finished(check_id, Ok(()));
-        assert_eq!(passed.status.state, ClearanceState::Ready);
-        assert_eq!(passed.status.error, None);
     }
 
     #[test]
