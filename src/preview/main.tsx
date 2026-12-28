@@ -34,12 +34,14 @@ const longChinese =
   '[示例社团 (示例作者)] 用于确认很长的占位标题在超过两行时能够在字符之间自然换行并以省略号显示其余部分的中文示例句子，为了在较宽的窗口中也能超过两行，这里继续补充一些文字作为示例标题内容，直到长度足够为止'
 
 const paused = 'Paused Sketchbook'
+const broken = 'Broken Mirror Anthology'
+const rainy = 'Rainy Station Anthology'
 
 /** Every row state, oldest first. The engine never runs this many at once. */
 const everyState: Partial<DownloadJob>[] = [
   {
     status: 'failed',
-    metadata: metadata({ title: 'Broken Mirror Anthology', language: { kind: 'missing' } }),
+    metadata: metadata({ title: broken, language: { kind: 'missing' } }),
     progress: { completed: 12, total: 45 },
     error: {
       code: 'io_error',
@@ -65,7 +67,7 @@ const everyState: Partial<DownloadJob>[] = [
   },
   {
     status: 'completed',
-    metadata: metadata({ title: 'Rainy Station Anthology', language: ja }),
+    metadata: metadata({ title: rainy, language: ja }),
     progress: { completed: 24, total: 24 },
     outputFolder: null,
     outputArchive: 'C:\\Users\\sample\\Downloads\\HentaiPaw\\[Artist A] Rainy Station Anthology (984080).cbz',
@@ -78,6 +80,26 @@ const everyState: Partial<DownloadJob>[] = [
       'D:\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\또 하나의 긴 하위 폴더 이름\\984103',
     outputArchive:
       'D:\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\또 하나의 긴 하위 폴더 이름\\984103.cbz',
+  },
+  /** 파일을 휴지통으로 보낸 뒤. */
+  {
+    status: 'completed',
+    metadata: metadata({ title: 'Autumn Sketchbook' }),
+    progress: { completed: 18, total: 18 },
+    outputFolder: null,
+    outputArchive: null,
+  },
+  {
+    status: 'failed',
+    isReplacement: true,
+    metadata: metadata({ title: 'Replaced Anthology', language: ja }),
+    progress: { completed: 24, total: 24 },
+    error: {
+      code: 'replacement_backup_remaining',
+      message:
+        'could not restore the previous output: The process cannot access the file. (os error 32)',
+      path: 'C:\\Users\\sample\\Downloads\\HentaiPaw\\[Artist A] Replaced Anthology (984083).bak',
+    },
   },
   { status: 'cancelled' },
   {
@@ -104,6 +126,7 @@ const everyState: Partial<DownloadJob>[] = [
   },
   {
     status: 'downloading',
+    isReplacement: true,
     metadata: metadata({ title: longKorean, artists: [], language: ko }),
     progress: { completed: 18, total: 45 },
   },
@@ -178,6 +201,54 @@ const scenarios: Record<string, () => MemoryBackend> = {
       message: 'database is locked',
       path: 'C:\\Users\\sample\\AppData\\Local\\hentaipaw-downloader\\state.sqlite',
     })
+    return backend
+  },
+  // 목록 정리와 파일 삭제.
+  'remove-confirm': () => pressing(`목록에서 제거: ${broken}`),
+  'remove-error'() {
+    const backend = pressing(`목록에서 제거: ${broken}`, `임시 파일 지우고 제거: ${broken}`)
+    backend.failNext('controlJob', {
+      code: 'io_error',
+      message: 'The process cannot access the file. (os error 32)',
+      path: 'C:\\Users\\sample\\Downloads\\HentaiPaw\\.staging\\984077',
+    })
+    return backend
+  },
+  'delete-confirm': () => pressing(`파일 삭제: ${longChinese}`),
+  'delete-pending'() {
+    const backend = pressing(`파일 삭제: ${rainy}`, `휴지통으로 보내기: ${rainy}`)
+    backend.hold('controlJob')
+    backend.holdEvents()
+    return backend
+  },
+  'delete-error'() {
+    const backend = pressing(`파일 삭제: ${rainy}`, `휴지통으로 보내기: ${rainy}`)
+    backend.failNext('controlJob', {
+      code: 'trash_unavailable',
+      message: 'the drive has no recycle bin',
+      path: 'Z:\\HentaiPaw\\[Artist A] Rainy Station Anthology (984080).cbz',
+    })
+    return backend
+  },
+  'clear-error'() {
+    const backend = filled(everyState)
+    backend.failNext('clearCompletedJobs', { code: 'storage_error', message: 'database is locked' })
+    whenReady(() => press('완료 항목 비우기'))
+    return backend
+  },
+  // 중복 확인. 이미 받은 작품을 창에 놓은 것처럼 연다.
+  'duplicates-one': () => duplicating(1),
+  'duplicates-many': () => duplicating(120, article(900), article(901), article(902)),
+  'duplicates-pending'() {
+    const backend = duplicating(2)
+    backend.hold('forceRedownload')
+    whenShown('#duplicate-dialog-desc', () => press('모두 다시 받기'))
+    return backend
+  },
+  'duplicates-error'() {
+    const backend = duplicating(1)
+    backend.failNext('forceRedownload', { code: 'storage_error', message: 'database is locked' })
+    whenShown('#duplicate-dialog-desc', () => press('다시 받기'))
     return backend
   },
   // One state per summary sentence, reached by dropping a text on the window.
@@ -310,6 +381,19 @@ const scenarios: Record<string, () => MemoryBackend> = {
     return backend
   },
   'settings-discard': () => inSettings(startToDiscard),
+  // 설정의 완료 기록 묶음.
+  'settings-history': () => inSettings(() => showHistory()),
+  'settings-history-confirm': () => inSettings(() => showHistory('완료 기록 초기화')),
+  'settings-history-done': () =>
+    inSettings(() => showHistory('완료 기록 초기화', '완료 기록 지우기')),
+  'settings-history-error'() {
+    const backend = inSettings(() => showHistory('완료 기록 초기화', '완료 기록 지우기'))
+    backend.failNext('resetCompletedHistory', {
+      code: 'storage_error',
+      message: 'database is locked',
+    })
+    return backend
+  },
   // 보안 인증. 팝오버를 연 채로 상태마다 하나씩 둔다.
   'clearance-idle': () => inClearance('idle'),
   'clearance-required': () => inClearance('required'),
@@ -395,15 +479,41 @@ function passSoon(backend: MemoryBackend) {
 }
 
 /** 일시정지한 작업의 버튼을 차례로 누른다. */
-function controlling(...labels: string[]): MemoryBackend {
+const controlling = (...labels: string[]) =>
+  pressing(...labels.map((label) => `${label}: ${paused}`))
+
+/** 접근 가능한 이름으로 찾은 버튼을 차례로 누른다. */
+function pressing(...names: string[]): MemoryBackend {
   whenReady(() => {
-    for (const label of labels) {
-      const name = `${label}: ${paused}`
+    for (const name of names) {
       const button = document.querySelector<HTMLElement>(`[aria-label="${name}"]`)
       flushSync(() => button?.click())
     }
   })
   return filled(everyState)
+}
+
+/** 이미 받은 작품 `count`건을, 다른 `lines`와 함께 제출한다. */
+function duplicating(count: number, ...lines: string[]): MemoryBackend {
+  const ids = Array.from({ length: count }, (_, index) => index + 1)
+  const backend = dropping(...ids.map(article), ...lines)
+  for (const articleId of ids) {
+    const output = `C:\\Users\\sample\\Downloads\\HentaiPaw\\[Studio North] Quiet Harbor (${articleId})`
+    backend.history.set(articleId, {
+      articleId,
+      title: articleId % 4 === 2 ? longJapanese : `Quiet Harbor Sketches ${articleId}`,
+      completedAt: '2026-12-28T12:30:00Z',
+      outputFolder: articleId % 4 === 3 ? null : output,
+      outputArchive: articleId % 4 === 1 ? `${output}.cbz` : null,
+    })
+  }
+  return backend
+}
+
+/** 버튼을 차례로 누르고, 완료 기록 묶음이 보이게 내린다. */
+function showHistory(...labels: string[]) {
+  labels.forEach(press)
+  document.querySelector('[aria-labelledby="settings-group-history"]')?.scrollIntoView(false)
 }
 
 const longFolder =

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import type { DownloadedArticle, SubmissionResult } from './backend'
 import { explain, type Failure } from './failure'
-import { isSettled, type Summary, summarize } from './submission'
+import { isSettled, type Summary, summarize, type Tally, tally } from './submission'
 import { errorText, text } from './text'
 import type { Downloader } from './useDownloader'
 
@@ -17,6 +18,16 @@ export type Feedback =
       announced: boolean
     } & Failure)
 
+/** 제출한 것 중 이미 받은 작품을 어떻게 할지 묻는 물음. */
+export interface DuplicateQuestion {
+  articles: DownloadedArticle[]
+  /** 같은 제출에서 이미 추가한 새 작품의 수. */
+  added: number
+  skip(): void
+  /** 모두 다시 받는다. `BackendAdapter.forceRedownload`와 같이 거부되고, 그러면 계속 묻는다. */
+  redownload(): Promise<void>
+}
+
 export interface Intake {
   /** The text in the input. */
   draft: string
@@ -26,18 +37,31 @@ export interface Intake {
   submitDropped(input: string): void
   /** A submission is on its way. There is never more than one. */
   pending: boolean
+  /** 답을 기다리는 물음. 답하면 `feedback`이 정해진다. */
+  question: DuplicateQuestion | null
   feedback: Feedback | null
   dismissFeedback(): void
 }
 
 /** Takes text in, one submission at a time, and keeps track of what came of it. */
 export function useIntake(
-  { submit, tell }: Pick<Downloader, 'submit' | 'tell'>,
-  /** A dialog is open, and an alert in the main window would go unheard. */
-  covered: boolean,
+  { submit, forceRedownload, tell }: Pick<Downloader, 'submit' | 'forceRedownload' | 'tell'>,
+  {
+    covered,
+    onAsk,
+    onAnswered,
+  }: {
+    /** A dialog is open, and an alert in the main window would go unheard. */
+    covered: boolean
+    /** `question`이 생겼다. */
+    onAsk(): void
+    /** `question`에 답했고, 그 결과를 알렸다. */
+    onAnswered(): void
+  },
 ): Intake {
   const [draft, setDraft] = useState('')
   const [pending, setPending] = useState(false)
+  const [asked, setAsked] = useState<SubmissionResult | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const failureCount = useRef(0)
   // An answer has to know what is open when it arrives, not when it was asked for.
@@ -51,8 +75,12 @@ export function useIntake(
     setFeedback(null)
     try {
       const result = await submit(input)
-      setFeedback({ kind: 'summary', ...summarize(result) })
-      if (ofDraft && isSettled(result)) setDraft('')
+      const counts = tally(result)
+      if (ofDraft && isSettled(counts)) setDraft('')
+      if (counts.downloaded > 0) {
+        setAsked(result)
+        onAsk()
+      } else setFeedback({ kind: 'summary', ...summarize(counts) })
     } catch (reason) {
       failureCount.current += 1
       const failure = explain(reason, (error) => errorText(error, text['error.submit.unknown']))
@@ -62,6 +90,14 @@ export function useIntake(
     } finally {
       setPending(false)
     }
+  }
+
+  function answer(counts: Tally) {
+    const summary = summarize(counts)
+    setAsked(null)
+    setFeedback({ kind: 'summary', ...summary })
+    tell(summary.text)
+    onAnswered()
   }
 
   return {
@@ -82,6 +118,23 @@ export function useIntake(
       tell(notice)
     },
     pending,
+    question: asked && {
+      articles: asked.alreadyDownloaded,
+      added: asked.added.length,
+      skip: () => answer(tally(asked)),
+      async redownload() {
+        const forced = tally(
+          await forceRedownload(asked.alreadyDownloaded.map(({ articleId }) => articleId)),
+        )
+        const before = tally(asked)
+        answer({
+          added: before.added + forced.added,
+          duplicates: before.duplicates + forced.duplicates,
+          downloaded: 0,
+          listings: before.listings,
+        })
+      },
+    },
     feedback,
     dismissFeedback: () => setFeedback(null),
   }

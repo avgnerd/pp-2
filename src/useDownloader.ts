@@ -10,7 +10,8 @@ import type {
 } from './backend'
 import { describe } from './failure'
 import { visibleHold } from './job'
-import { summarize } from './submission'
+import { summarize, tally } from './submission'
+import { text } from './text'
 
 /** 사용자가 한 일의 결과나 보류 소식을 읽은 뒤 진행률을 읽지 않는 시간. */
 const QUIET_WINDOW = 3_000
@@ -52,13 +53,21 @@ type Action =
   | { type: 'connected'; snapshot: EngineSnapshot }
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
-  | { type: 'submitted'; result: SubmissionResult; now: number }
+  /** `message`는 결과를 알릴 글. 아직 물어볼 것이 있으면 `null`이다. */
+  | { type: 'submitted'; result: SubmissionResult; message: string | null; now: number }
   | { type: 'restarting'; jobId: string }
   | {
       type: 'controlled'
       command: JobCommand
       /** 명령을 보낼 때의 작업. */
       job: DownloadJob
+      snapshot: EngineSnapshot
+      now: number
+    }
+  | {
+      type: 'cleared'
+      /** 명령을 보낼 때 완료되어 있던 작업들. */
+      completed: DownloadJob[]
       snapshot: EngineSnapshot
       now: number
     }
@@ -94,7 +103,7 @@ function reduce(state: State, action: Action): State {
     case 'submitted':
       return receive(
         {
-          ...tellUser(state, summarize(action.result).text, action.now),
+          ...(action.message === null ? state : tellUser(state, action.message, action.now)),
           additionCount: state.additionCount + (action.result.added.length > 0 ? 1 : 0),
         },
         action.result.snapshot,
@@ -108,6 +117,16 @@ function reduce(state: State, action: Action): State {
       const outcome = commandOutcome(action.command, action.job, jobs, failedUnseen)
       return receive(
         outcome ? tellAboutJob(state, outcome, action.now) : state,
+        action.snapshot,
+        action.now,
+      )
+    }
+    case 'cleared': {
+      const { jobs } = newer(state.snapshot, action.snapshot)
+      const left = new Set(jobs.map(({ id }) => id))
+      const count = action.completed.filter(({ id }) => !left.has(id)).length
+      return receive(
+        count > 0 ? tellAboutJob(state, text['sr.completedCleared'](count), action.now) : state,
         action.snapshot,
         action.now,
       )
@@ -206,11 +225,18 @@ export interface Downloader {
   additionCount: number
   announcement: Announcement
   reconnect(): void
-  /** Settles like `BackendAdapter.submitText`. */
+  /**
+   * Settles like `BackendAdapter.submitText`. 이미 받은 것이 있으면 결과를 알리지
+   * 않으므로, 사용자가 고른 뒤에 알려야 한다.
+   */
   submit(input: string): Promise<SubmissionResult>
+  /** `BackendAdapter.forceRedownload`와 같이 끝난다. 결과는 알리지 않는다. */
+  forceRedownload(articleIds: number[]): Promise<SubmissionResult>
+  /** 완료된 작업을 목록에서 비우고 건수를 알린다. `controlJob`과 같이 거부된다. */
+  clearCompleted(): Promise<void>
   /** `BackendAdapter.controlJob`과 같이 끝난다. 뜻대로 되었으면 결과를 알린다. */
   control(command: JobCommand, job: DownloadJob): Promise<void>
-  /** 작업 하나에 관해 `message`를 알린다. 대화상자가 열려 있으면 닫힌 뒤에 알린다. */
+  /** 작업 목록에 관해 `message`를 알린다. 대화상자가 열려 있으면 닫힌 뒤에 알린다. */
   tellAboutJob(message: string): void
   /** Has a screen reader say `message`, an answer to something the user did. */
   tell(message: string): void
@@ -264,15 +290,34 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const submit = useCallback(
     async (input: string) => {
       const result = await backend.submitText(input)
-      dispatch({ type: 'submitted', result, now: performance.now() })
+      const message = result.alreadyDownloaded.length > 0 ? null : summarize(tally(result)).text
+      dispatch({ type: 'submitted', result, message, now: performance.now() })
       return result
     },
     [backend],
   )
 
+  const forceRedownload = useCallback(
+    async (articleIds: number[]) => {
+      const result = await backend.forceRedownload(articleIds)
+      dispatch({ type: 'submitted', result, message: null, now: performance.now() })
+      return result
+    },
+    [backend],
+  )
+
+  const { jobs } = state.snapshot
+  const clearCompleted = useCallback(async () => {
+    const completed = jobs.filter(({ status }) => status === 'completed')
+    const snapshot = await backend.clearCompletedJobs()
+    dispatch({ type: 'cleared', completed, snapshot, now: performance.now() })
+  }, [backend, jobs])
+
   const control = useCallback(
     async (command: JobCommand, job: DownloadJob) => {
-      if (job.status === 'failed') dispatch({ type: 'restarting', jobId: job.id })
+      if (command === 'retry_job' || command === 'start_over_job') {
+        dispatch({ type: 'restarting', jobId: job.id })
+      }
       const snapshot = await backend.controlJob(command, job.id)
       dispatch({ type: 'controlled', command, job, snapshot, now: performance.now() })
     },
@@ -303,12 +348,14 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   return {
     phase: state.phase,
     failureDetail: state.failureDetail,
-    jobs: state.snapshot.jobs,
+    jobs,
     hold: state.snapshot.hold,
     additionCount: state.additionCount,
     announcement: state.announcement,
     reconnect,
     submit,
+    forceRedownload,
+    clearCompleted,
     control,
     tellAboutJob,
     tell,

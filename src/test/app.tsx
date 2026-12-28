@@ -1,5 +1,5 @@
 import { act, render, screen } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
+import userEvent, { type UserEvent } from '@testing-library/user-event'
 import { App } from '../App'
 import type { MemoryBackend } from './memoryBackend'
 
@@ -44,6 +44,17 @@ export async function start(backend: MemoryBackend) {
   render(<App backend={backend} />)
   await settle(() => {})
   return user
+}
+
+/** 누른 뒤 백엔드의 응답이 화면과 알림에 반영될 때까지 기다린다. */
+export async function click(user: UserEvent, target: Element) {
+  await user.click(target)
+  await settle(() => {})
+}
+/** `click`처럼 기다리는 키 입력. */
+export async function type(user: UserEvent, keys: string) {
+  await user.keyboard(keys)
+  await settle(() => {})
 }
 
 export const settingsButton = () => screen.getByRole('button', { name: '설정' })

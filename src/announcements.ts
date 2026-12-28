@@ -1,4 +1,4 @@
-import type { DownloadJob, EngineSnapshot, JobCommand, JobStatus, QueueHold } from './backend'
+import type { DownloadJob, EngineSnapshot, JobCommand, QueueHold } from './backend'
 import { isActive, jobTitle, knownProgress, visibleHold } from './job'
 import { errorText, text } from './text'
 
@@ -62,13 +62,26 @@ export function holdNews(before: QueueHold | null, after: EngineSnapshot): strin
 
 const outcomes: Record<
   JobCommand,
-  { reached(status: JobStatus): boolean; say(title: string): string }
+  {
+    /** `job`은 목록에서 없어졌으면 `undefined`다. */
+    reached(job: DownloadJob | undefined): boolean
+    say(title: string): string
+  }
 > = {
-  pause_job: { reached: (status) => status === 'paused', say: text['sr.jobPaused'] },
-  resume_job: { reached: isActive, say: text['sr.jobResumed'] },
-  cancel_job: { reached: (status) => status === 'cancelled', say: text['sr.jobCancelled'] },
-  retry_job: { reached: isActive, say: text['sr.jobRetried'] },
-  start_over_job: { reached: isActive, say: text['sr.jobStartedOver'] },
+  pause_job: { reached: (job) => job?.status === 'paused', say: text['sr.jobPaused'] },
+  resume_job: { reached: runs, say: text['sr.jobResumed'] },
+  cancel_job: { reached: (job) => job?.status === 'cancelled', say: text['sr.jobCancelled'] },
+  retry_job: { reached: runs, say: text['sr.jobRetried'] },
+  start_over_job: { reached: runs, say: text['sr.jobStartedOver'] },
+  remove_job: { reached: (job) => job === undefined, say: text['sr.jobRemoved'] },
+  delete_job_files: {
+    reached: (job) => job?.outputFolder === null && job.outputArchive === null,
+    say: text['sr.filesDeleted'],
+  },
+}
+
+function runs(job: DownloadJob | undefined): boolean {
+  return job !== undefined && isActive(job.status)
 }
 
 /**
@@ -84,7 +97,7 @@ export function commandOutcome(
 ): string | null {
   const { reached, say } = outcomes[command]
   const current = after.find(({ id }) => id === job.id)
-  if (current && reached(current.status)) return say(jobTitle(job))
+  if (reached(current)) return say(jobTitle(job))
   return current?.status === 'failed' && failedUnseen ? ending(current) : null
 }
 

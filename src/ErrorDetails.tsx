@@ -5,10 +5,13 @@ import { useFocusLoss } from './focus'
 import { text } from './text'
 
 /** The path an error is about. */
-export function ProblemPath({ path }: { path: string }) {
+export function ProblemPath({ path }: { path: NonNullable<Failure['path']> }) {
   return (
     <p>
-      {text['failed.pathLabel']} <code className="path text-primary">{path}</code>
+      {path.label}{' '}
+      <code dir="ltr" className="path text-primary">
+        {path.value}
+      </code>
     </p>
   )
 }

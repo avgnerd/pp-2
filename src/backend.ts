@@ -38,6 +38,14 @@ export type ErrorCode =
   | 'output_template_unknown_token'
   | 'output_template_invalid_path'
   | 'output_path_too_long'
+  /** 교체하지 못해 이전 결과물을 원래 자리로 되돌렸다. */
+  | 'replacement_failed'
+  /** 이전 결과물을 되돌리지도 못했다. `path`가 그 백업의 위치다. */
+  | 'replacement_backup_remaining'
+  | 'trash_unavailable'
+  | 'shared_output_path'
+  | 'output_path_is_link'
+  | 'output_in_use_by_replacement'
 
 export interface EngineError {
   /** An `ErrorCode`, or a code added by an engine newer than this interface. */
@@ -78,6 +86,8 @@ export interface DownloadJob {
   id: string
   articleId: number
   sourceUrl: string
+  /** 이미 받은 **Article**을 다시 받아 이전 결과물을 교체한다. */
+  isReplacement: boolean
   status: JobStatus
   progress: { completed: number; total: number | null }
   metadata: ArticleMetadata | null
@@ -97,7 +107,7 @@ export type QueueHold =
 export interface EngineSnapshot {
   /** Grows with every change; numbers may be skipped. */
   revision: number
-  /** Submission order, oldest first, append-only. */
+  /** Submission order, oldest first. New jobs are appended. */
   jobs: DownloadJob[]
   /** 앱 전체에 하나뿐이다. 이어 갈 작업이 없어도 남아 있을 수 있다. */
   hold: QueueHold | null
@@ -114,6 +124,16 @@ export type ListingKind =
   | 'rank'
   | 'home'
 
+/** **Completed History**에 남은 **Article** 하나. 파일이 아직 그 자리에 있는지는 모른다. */
+export interface DownloadedArticle {
+  articleId: number
+  title: string
+  /** RFC 3339. */
+  completedAt: string
+  outputFolder: string | null
+  outputArchive: string | null
+}
+
 /** What the engine found in a submitted text. Finding nothing is no error. */
 export interface SubmissionResult {
   snapshot: EngineSnapshot
@@ -123,6 +143,8 @@ export interface SubmissionResult {
    * in the text is in both lists.
    */
   duplicates: { articleId: number; reason: 'repeated_in_submission' | 'already_active' }[]
+  /** 이미 받은 적이 있어 작업을 만들지 않았다. `forceRedownload`로만 다시 받는다. */
+  alreadyDownloaded: DownloadedArticle[]
   /** Recognised, but not supported yet. */
   listings: { kind: ListingKind; url: string }[]
 }
@@ -167,22 +189,35 @@ export type JobCommand =
   | 'cancel_job'
   | 'retry_job'
   | 'start_over_job'
+  /** 끝난 작업을 목록에서 없앤다. 결과물과 **Completed History**는 그대로다. */
+  | 'remove_job'
+  /** 완료된 작업의 결과물을 휴지통으로 보낸다. 작업은 저장 위치 없이 남는다. */
+  | 'delete_job_files'
 
 export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
   /**
    * Adds one job for each Article mentioned anywhere in `input`, skipping those
-   * that already have an unfinished job. Rejects with an `EngineError` when the
+   * that already have an unfinished job or are in the Completed History. Rejects with an `EngineError` when the
    * engine fails, and with anything else when the backend cannot be reached.
    */
   submitText(input: string): Promise<SubmissionResult>
+  /**
+   * 이미 받은 **Article**을 지금 설정으로 다시 받는 작업을 추가한다. 그사이 진행
+   * 중이 된 것은 `duplicates`에 들어간다. `submitText`와 같이 거부된다.
+   */
+  forceRedownload(articleIds: number[]): Promise<SubmissionResult>
   /**
    * 최신 스냅샷으로 이행한다. 그사이 상태가 바뀌어 통하지 않는 명령은 아무것도
    * 바꾸지 않는다. 거부되는 두 가지 경우는 `submitText`와 같고, 거부되면 작업은
    * 원래 상태로 남는다.
    */
   controlJob(command: JobCommand, jobId: string): Promise<EngineSnapshot>
+  /** 완료된 작업을 모두 목록에서 없앤다. `controlJob`과 같이 거부된다. */
+  clearCompletedJobs(): Promise<EngineSnapshot>
+  /** **Completed History**를 모두 지운다. `submitText`와 같이 거부된다. */
+  resetCompletedHistory(): Promise<void>
   /**
    * Resolves once listening. Snapshots published earlier are lost, so listen
    * before calling `listJobs`.
