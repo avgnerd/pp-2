@@ -11,7 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hentaipaw_engine::{
     ClearanceProvider, DownloaderEngine, EngineConfig, EngineSnapshot, ReqwestSiteTransport,
-    SiteOrigin,
+    SiteOrigin, SubmissionResult,
 };
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
@@ -179,6 +179,24 @@ fn job_control_commands_are_allowed_from_main_and_rejected_from_the_clearance_wi
             "expected an ACL rejection for {command}, got: {message}"
         );
     }
+    let mut force_request = invoke_request("force_redownload");
+    force_request.body = InvokeBody::Json(serde_json::json!({ "articleIds": [] }));
+    let response = get_ipc_response(&main_window, force_request)
+        .expect("the main window may call force_redownload");
+    let result: SubmissionResult = response
+        .deserialize()
+        .expect("force_redownload returns a SubmissionResult");
+    assert!(result.added.is_empty());
+    assert!(result.already_downloaded.is_empty());
+    let mut force_request = invoke_request("force_redownload");
+    force_request.body = InvokeBody::Json(serde_json::json!({ "articleIds": [] }));
+    let error = get_ipc_response(&clearance_window, force_request)
+        .expect_err("the clearance window must not call force_redownload");
+    let message = error.to_string();
+    assert!(
+        message.contains("not allowed") || message.contains("ACL"),
+        "expected an ACL rejection for force_redownload, got: {message}"
+    );
     assert!(
         app.get_webview_window("main").is_some(),
         "main window is registered"
@@ -245,7 +263,8 @@ fn build_mock_app(
                 commands::resume_job,
                 commands::cancel_job,
                 commands::retry_job,
-                commands::start_over_job
+                commands::start_over_job,
+                commands::force_redownload
             ]);
     let builder = match app_state {
         Some(state) => builder.manage(state),

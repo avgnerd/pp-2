@@ -7,6 +7,7 @@ fn main() {
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "submit_text",
+            "force_redownload",
             "list_jobs",
             "pause_job",
             "resume_job",

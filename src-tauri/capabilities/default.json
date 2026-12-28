@@ -7,6 +7,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-submit-text",
+    "allow-force-redownload",
     "allow-list-jobs",
     "allow-pause-job",
     "allow-resume-job",

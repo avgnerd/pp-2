@@ -27,6 +27,15 @@ pub async fn submit_text(
 }
 
 #[tauri::command]
+pub async fn force_redownload(
+    state: State<'_, AppState>,
+    article_ids: Vec<u64>,
+) -> Result<SubmissionResult, EngineError> {
+    let engine = state.engine.clone();
+    engine.force_redownload(article_ids).await
+}
+
+#[tauri::command]
 pub fn list_jobs(state: State<'_, AppState>) -> EngineSnapshot {
     state.engine.snapshot()
 }
