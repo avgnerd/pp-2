@@ -179,34 +179,19 @@ enum JobEnding {
     Failed(EngineError),
 }
 
-/// 대기열 보류의 내부 상태. 공개 [`QueueHold`]보다 많은 값을 들고 있다.
+/// 대기열 보류의 내부 상태.
 ///
 /// 대기 중인 작업은 이 값으로 보류가 풀렸는지, 네트워크 보류의 확인 차례가
-/// 되었는지 판단한다. 스냅샷에는 [`Self::queue_hold`]만 나간다.
+/// 되었는지 판단한다. 스냅샷에는 `kind`가 그대로 나간다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveHold {
     /// 보류 인스턴스 번호. 같은 종류의 새 보류와 구분한다.
     serial: u64,
-    kind: HoldKind,
+    kind: QueueHold,
     /// Network 보류: 다음 연결 확인 요청을 시작할 시각.
     next_probe_at: Instant,
     /// Network 보류: 지금 연결 확인 요청이 진행 중인지.
     probing: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HoldKind {
-    ClearanceRequired { rejected: bool },
-    NetworkBlocked,
-}
-
-impl ActiveHold {
-    fn queue_hold(&self) -> QueueHold {
-        match self.kind {
-            HoldKind::ClearanceRequired { rejected } => QueueHold::ClearanceRequired { rejected },
-            HoldKind::NetworkBlocked => QueueHold::NetworkBlocked,
-        }
-    }
 }
 
 /// 한 **Download Job**에 내릴 수 있는 제어 명령.
@@ -926,7 +911,7 @@ impl Inner {
                         snapshot: EngineSnapshot {
                             revision: state.revision,
                             jobs: state.jobs.clone(),
-                            hold: state.hold.map(|hold| hold.queue_hold()),
+                            hold: state.hold.map(|hold| hold.kind),
                         },
                         added: Vec::new(),
                         duplicates,
@@ -1545,7 +1530,7 @@ impl Inner {
         EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
-            hold: state.hold.map(|hold| hold.queue_hold()),
+            hold: state.hold.map(|hold| hold.kind),
         }
     }
 
@@ -1593,7 +1578,7 @@ impl Inner {
 
     /// 새 보류를 계획한다. 이미 보류가 있으면 `None`을 돌려주며, 부른 쪽은
     /// 그 보류에 합류해 함께 기다린다. 호출자는 상태 잠금을 쥐고 있어야 한다.
-    fn start_hold_locked(&self, state: &mut State, kind: HoldKind) -> Option<ActiveHold> {
+    fn start_hold_locked(&self, state: &mut State, kind: QueueHold) -> Option<ActiveHold> {
         if state.hold.is_some() {
             return None;
         }
@@ -1625,7 +1610,8 @@ impl Inner {
             if self.transport.session_generation() > generation {
                 return;
             }
-            let hold = self.start_hold_locked(&mut state, HoldKind::ClearanceRequired { rejected });
+            let hold =
+                self.start_hold_locked(&mut state, QueueHold::ClearanceRequired { rejected });
             if hold.is_some() {
                 self.publish_hold_locked(&mut state);
             }
@@ -1644,7 +1630,7 @@ impl Inner {
     fn report_connection_exhausted(&self) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         if self
-            .start_hold_locked(&mut state, HoldKind::NetworkBlocked)
+            .start_hold_locked(&mut state, QueueHold::NetworkBlocked)
             .is_some()
         {
             self.publish_hold_locked(&mut state);
@@ -2676,7 +2662,7 @@ async fn wait_for_hold_clear(
             match state.hold {
                 None => Turn::Cleared,
                 Some(hold) => match hold.kind {
-                    HoldKind::NetworkBlocked
+                    QueueHold::NetworkBlocked
                         if !hold.probing && Instant::now() >= hold.next_probe_at =>
                     {
                         let mut hold = hold;
@@ -2687,9 +2673,9 @@ async fn wait_for_hold_clear(
                         inner.hold_tx.send_replace(Some(hold));
                         Turn::Probe(hold.serial)
                     }
-                    HoldKind::NetworkBlocked if hold.probing => Turn::Wait(None),
-                    HoldKind::NetworkBlocked => Turn::Wait(Some(hold.next_probe_at)),
-                    HoldKind::ClearanceRequired { .. } => Turn::Wait(None),
+                    QueueHold::NetworkBlocked if hold.probing => Turn::Wait(None),
+                    QueueHold::NetworkBlocked => Turn::Wait(Some(hold.next_probe_at)),
+                    QueueHold::ClearanceRequired { .. } => Turn::Wait(None),
                 },
             }
         };

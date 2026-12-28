@@ -1,6 +1,6 @@
 //! 챌린지 URL에 따른 ClearanceProvider 호출 게이트와, 확인을 통과한
-//! **Clearance Session**을 넣은 뒤 같은 URL을 다시 추가했을 때의 다운로드 완료를
-//! 실제 loopback HTTP 서버로 검증한다.
+//! **Clearance Session**을 넣으면 보류가 풀리고 기다리던 다운로드가 사용자 조작
+//! 없이 이어지는 것을 실제 loopback HTTP 서버로 검증한다.
 
 use crate::support::{
     install_verified_session, list_dir_sorted, staging_folder, submit_one_article, wait_for_hold,
