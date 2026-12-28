@@ -53,6 +53,7 @@ export const templateInput = () =>
   screen.getByRole<HTMLInputElement>('textbox', { name: '저장 경로 이름 규칙' })
 export const sidecarsCheckbox = () =>
   screen.getByRole('checkbox', { name: '메타데이터 파일 저장' })
+export const modeRadio = (name: string) => screen.getByRole('radio', { name })
 export const button = (name: string) => screen.getByRole('button', { name })
 
 /** Starts the app and opens Settings. */

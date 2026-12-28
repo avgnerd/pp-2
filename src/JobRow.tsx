@@ -211,7 +211,7 @@ function Outcome({ job, held }: { job: DownloadJob; held: boolean }) {
     return (
       <div className="flex items-start gap-3 text-secondary">
         <div className="min-w-0 flex-1">
-          {job.outputFolder && <SavedLocation folder={job.outputFolder} />}
+          <SavedLocation job={job} />
         </div>
         <span className="shrink-0 whitespace-nowrap">
           {text['completed.slideCount'](job.progress.completed)}
@@ -226,17 +226,31 @@ function Outcome({ job, held }: { job: DownloadJob; held: boolean }) {
   return <Progress job={job} held={held} />
 }
 
-function SavedLocation({ folder, onCallout }: { folder: string; onCallout?: boolean }) {
+/** 실제로 만든 것의 위치. 둘 다 만들었으면 이름이 같으므로 폴더 뒤에 덧붙여 알린다. */
+function SavedLocation({ job, onCallout }: { job: DownloadJob; onCallout?: boolean }) {
+  const { outputFolder, outputArchive } = job
+  const path = outputFolder ?? outputArchive
+  if (!path) return null
   return (
-    <p>
+    <p className="relative">
       {text['completed.savedLabel']}{' '}
       <code
+        dir="ltr"
         className={`path box-decoration-clone rounded-sm text-primary ${
           onCallout ? 'bg-card px-[5px] py-px' : 'bg-subtle px-1.5 py-0.5'
         }`}
       >
-        {folder}
+        {path}
       </code>
+      {outputFolder && outputArchive && (
+        <>
+          {' '}
+          <span aria-hidden="true" title={outputArchive} className="whitespace-nowrap">
+            {text['completed.bothSuffix']}
+          </span>
+          <span className="sr-only">{text['completed.bothSuffixSr']}</span>
+        </>
+      )}
     </p>
   )
 }
@@ -326,7 +340,7 @@ function Progress({ job, held }: { job: DownloadJob; held: boolean }) {
 }
 
 function Failure({ job }: { job: DownloadJob }) {
-  const { error, progress, outputFolder } = job
+  const { error, progress } = job
   const known = knownProgress(job)
   const context: string[] = []
   if (error?.slideIndex) context.push(text['failed.slideContext'](error.slideIndex))
@@ -344,9 +358,7 @@ function Failure({ job }: { job: DownloadJob }) {
         {errorText(error, text['error.job.unknown'])}
       </p>
       {context.length > 0 && <p>{context.join(' · ')}</p>}
-      {progress.completed > 0 && outputFolder && (
-        <SavedLocation folder={outputFolder} onCallout />
-      )}
+      {progress.completed > 0 && <SavedLocation job={job} onCallout />}
       {error?.path && <ProblemPath path={error.path} />}
       {error && <TechnicalDetail>{`${error.code} · ${error.message}`}</TechnicalDetail>}
     </div>

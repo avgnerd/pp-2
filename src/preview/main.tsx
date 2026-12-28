@@ -14,6 +14,7 @@ import type {
   EngineError,
   ErrorCode,
   Language,
+  OutputMode,
   QueueHold,
 } from '../backend'
 import '../styles.css'
@@ -65,10 +66,19 @@ const everyState: Partial<DownloadJob>[] = [
   },
   {
     status: 'completed',
+    metadata: metadata({ title: 'Rainy Station Anthology', language: ja }),
+    progress: { completed: 24, total: 24 },
+    outputFolder: null,
+    outputArchive: 'C:\\Users\\sample\\Downloads\\HentaiPaw\\[Artist A] Rainy Station Anthology (984080).cbz',
+  },
+  {
+    status: 'completed',
     metadata: metadata({ title: longChinese, artists: names('示例作者'), language: zh }),
     progress: { completed: 1200, total: 1200 },
     outputFolder:
       'D:\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\또 하나의 긴 하위 폴더 이름\\984103',
+    outputArchive:
+      'D:\\보관함\\긴 폴더 이름을 가진 저장 위치\\한 줄에 다 들어가지 않는 경로\\또 하나의 긴 하위 폴더 이름\\984103.cbz',
   },
   { status: 'cancelled' },
   {
@@ -203,6 +213,8 @@ const scenarios: Record<string, () => MemoryBackend> = {
   },
   // Settings, one state of the dialog each.
   settings: () => inSettings(() => {}),
+  'settings-cbz': () => inSettingsWith('cbz'),
+  'settings-both': () => inSettingsWith('folderAndCbz'),
   /** The folder picker answers, and a new path can be saved. */
   'settings-long-path'() {
     const backend = inSettings(() => {})
@@ -423,6 +435,15 @@ function inSettings(then?: (input: HTMLInputElement) => void): MemoryBackend {
   whenReady(() => press('설정'))
   if (then) whenShown<HTMLInputElement>('#settings-download-root-input', then)
   return filled(everyState)
+}
+
+/** 저장 형식을 골라 둔 설정. 예시 경로와 저장 형식이 보이게 내려 둔다. */
+function inSettingsWith(outputMode: OutputMode): MemoryBackend {
+  const backend = inSettings(() =>
+    document.querySelector('#settings-output-template-preview')?.scrollIntoView(),
+  )
+  backend.settings = { ...backend.settings, outputMode }
+  return backend
 }
 
 /** Settings after a refused attempt to save `path`. */

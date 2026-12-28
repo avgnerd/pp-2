@@ -2,6 +2,7 @@ import { fireEvent, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import {
   button,
+  modeRadio,
   rootInput,
   settingsButton,
   settingsDialog,
@@ -50,19 +51,23 @@ describe('closing Settings with unsaved changes', () => {
     expect(prompt()).toBeVisible()
   })
 
-  it('메타데이터 파일 저장만 바꿔도 묻고, 되돌리면 묻기를 그만둔다', async () => {
+  it.each([
+    ['메타데이터 파일 저장', sidecarsCheckbox, sidecarsCheckbox],
+    ['저장 형식', () => modeRadio('.cbz 파일만'), () => modeRadio('폴더만')],
+  ])('%s만 바꿔도 묻고, 되돌리면 묻기를 그만둔다', async (_, change, restore) => {
     const user = await startInSettings(new MemoryBackend())
-    await user.click(sidecarsCheckbox())
+    const before = (change() as HTMLInputElement).checked
+    await user.click(change())
     await user.keyboard('{Escape}')
     expect(prompt()).toBeVisible()
 
     await user.click(button('계속 편집'))
-    expect(sidecarsCheckbox()).not.toBeChecked()
+    expect(change()).toHaveProperty('checked', !before)
 
     await user.keyboard('{Escape}')
-    await user.click(sidecarsCheckbox())
+    await user.click(restore())
     expect(prompt()).toBeNull()
-    expect(sidecarsCheckbox()).toHaveFocus()
+    expect(restore()).toHaveFocus()
     expect(button('저장')).toBeDisabled()
   })
 
@@ -153,6 +158,7 @@ describe('the keyboard in Settings', () => {
   const browse = () => button('찾아보기...')
   const reset = () => button('기본값으로 되돌리기')
   const token = () => button('{artist} 작가')
+  const mode = () => modeRadio('폴더만')
   const cancel = () => button('취소')
   const save = () => button('저장')
   const retry = () => button('다시 불러오기')
@@ -167,10 +173,10 @@ describe('the keyboard in Settings', () => {
     await goesThrough(user, [cancel, close, retry])
 
     await user.click(retry())
-    await goesThrough(user, [browse, templateInput, token, sidecarsCheckbox, cancel, close, rootInput])
+    await goesThrough(user, [browse, templateInput, token, mode, sidecarsCheckbox, cancel, close, rootInput])
 
     await user.keyboard('2')
-    const forwards = [browse, templateInput, token, sidecarsCheckbox, cancel, save, close]
+    const forwards = [browse, templateInput, token, mode, sidecarsCheckbox, cancel, save, close]
     await goesThrough(user, [...forwards, rootInput])
     await goesThrough(user, [...forwards.reverse(), rootInput], { shift: true })
 
@@ -184,6 +190,7 @@ describe('the keyboard in Settings', () => {
       reset,
       templateInput,
       token,
+      mode,
       sidecarsCheckbox,
       keepEditing,
     ])
