@@ -938,6 +938,8 @@ where
                 budget_duration,
                 retry_delay,
             } = context;
+            // turn을 기다리는 동안 예산을 붙들려고 먼저 합류하고, 차례 뒤에는 그사이 성공으로 예산이 바뀌었을 수 있어 다시 합류한다.
+            let _joined_before_turn = origin.join_budget(&budget, budget_duration);
             let _turn = origin.turn.lock().await;
             // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
             // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
@@ -1779,6 +1781,66 @@ mod tests {
             "기다리던 요청은 같은 예산 하나만 함께 쓴다: accepts={accepts}"
         );
         assert_eq!(server.max_active.load(Ordering::SeqCst), 1);
+    }
+
+    /// 차례를 기다리는 요청도 예산에 먼저 합류해, 예산을 다 쓴 요청과 함께
+    /// 실패한다(계약 12). 합류를 turn 뒤로 미루면 새 예산으로 다시 시도한다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_waiting_for_the_turn_shares_the_exhausted_budget() {
+        // TLS 핸드셰이크에 답하지 않아 각 시도가 attempt_timeout에서 끝나는 서버.
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_secs(60), Duration::ZERO).await;
+        let retry = RetryPolicy::new(
+            Duration::from_millis(2600),
+            Duration::from_millis(100),
+            Duration::from_millis(1500),
+        );
+        let transport = scripted_tls_transport(&server, retry);
+        let url = tls_url(server.port);
+        let started = Instant::now();
+        let a = async {
+            let result = transport.fetch(SiteRequest::document(url.clone())).await;
+            (result, started.elapsed())
+        };
+        let c = async {
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            while server.accepts.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "A must reach its last connection attempt: accepts={}",
+                    server.accepts.load(Ordering::SeqCst)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let result = transport.fetch(SiteRequest::document(url.clone())).await;
+            (result, started.elapsed())
+        };
+        let ((a_result, a_elapsed), (c_result, c_elapsed)) = tokio::join!(a, c);
+        assert!(
+            matches!(
+                a_result.result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "A must exhaust the connection budget: {:?}",
+            a_result.result
+        );
+        assert!(
+            matches!(
+                c_result.result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "C must fail together on A's budget, not start a new one: {:?}",
+            c_result.result
+        );
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            2,
+            "C waited for the turn and must not start a fresh budget with new connections: A={a_elapsed:?} C={c_elapsed:?}"
+        );
+        assert!(
+            c_elapsed < a_elapsed + Duration::from_millis(1300),
+            "C must end with A's budget, not another full budget later: A={a_elapsed:?} C={c_elapsed:?}"
+        );
     }
 
     /// 호스트가 다르면 서로 기다리지 않는다(계약 12).
