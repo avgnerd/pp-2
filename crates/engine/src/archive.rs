@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_stored_entries_that_an_independent_zip_reader_can_open_and_match() {
+    fn builds_stored_entries_that_a_zip_reader_can_open_and_match() {
         let temp = tempfile::tempdir().expect("temp dir");
         let part = temp.path().join("archive.cbz.part");
         let first = b"first slide bytes";

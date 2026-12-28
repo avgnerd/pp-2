@@ -2017,11 +2017,32 @@ async fn cbz_builds_are_serialized_and_downloads_continue_while_one_job_builds()
         },
     )
     .await;
+    let b_part = b_staging.join("archive.cbz.part");
+    let b_publish_path = root.join(format!("{b_id}.cbz"));
+    let archive_part_count = || usize::from(a_part.is_file()) + usize::from(b_part.is_file());
+    let observe_until = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+    while tokio::time::Instant::now() < observe_until && a_part.is_file() {
+        assert_eq!(
+            archive_part_count(),
+            1,
+            "only A may have a .cbz.part while B is ready to build"
+        );
+        assert!(
+            !b_publish_path.exists(),
+            "B must not publish while A is still building"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     assert!(
-        !b_staging.join("archive.cbz.part").exists(),
+        a_part.is_file(),
+        "A must still be building after B reached the build stage"
+    );
+    assert_eq!(
+        archive_part_count(),
+        1,
         "B must wait for the one archive turn instead of building concurrently"
     );
-    assert!(!root.join(format!("{b_id}.cbz")).exists());
+    assert!(!b_publish_path.exists());
 
     let paused = harness
         .engine
