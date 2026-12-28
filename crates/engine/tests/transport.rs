@@ -2196,11 +2196,21 @@ fn https_transport(
     interval: Duration,
     attempt: Duration,
 ) -> ReqwestSiteTransport {
+    https_transport_with_read_timeout(port, Duration::from_secs(2), budget, interval, attempt)
+}
+
+fn https_transport_with_read_timeout(
+    port: u16,
+    read_timeout: Duration,
+    budget: Duration,
+    interval: Duration,
+    attempt: Duration,
+) -> ReqwestSiteTransport {
     let url = Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid URL");
     let origin = SiteOrigin::from_url(&url).expect("valid origin");
     ReqwestSiteTransport::with_policy(
         origin,
-        Duration::from_secs(2),
+        read_timeout,
         RetryPolicy::new(budget, interval, attempt),
     )
     .expect("build transport")
@@ -2444,33 +2454,39 @@ async fn warm_connections_are_reused_between_requests() {
     );
 }
 
-/// 같은 호스트로 요청 둘이 동시에 연결을 세우면 예산을 함께 쓰고, 서버가 TLS
-/// 핸드셰이크에 응답하지 않아도 예산 안에서 함께 끝난다(계약 10·12).
+/// 같은 호스트로 요청 셋이 동시에 연결을 세우면 예산을 함께 쓰고, 서버가 TLS
+/// 핸드셰이크에 응답하지 않아도 연결에 쓴 시간이 읽기 제한에 끼지 않아 예산
+/// 안에서 함께 `ConnectionResetExhausted`로 끝난다(계약 10·11·12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_requests_share_one_connection_budget_when_tls_handshakes_stall() {
+async fn requests_share_one_connection_budget_when_tls_handshakes_stall() {
     let server = stalling_tcp_server().await;
     let budget = Duration::from_millis(600);
-    let transport = Arc::new(https_transport(
+    let read_timeout = Duration::from_millis(120);
+    let attempt_timeout = Duration::from_millis(200);
+    let transport = Arc::new(https_transport_with_read_timeout(
         server.port,
+        read_timeout,
         budget,
         Duration::from_millis(40),
-        Duration::from_millis(150),
+        attempt_timeout,
     ));
+    assert!(read_timeout < attempt_timeout && attempt_timeout < budget);
     let url = transport_url(server.port);
     let started = Instant::now();
-    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (first, second, third) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
+            transport.fetch(SiteRequest::document(url.clone())),
             transport.fetch(SiteRequest::document(url.clone())),
             transport.fetch(SiteRequest::document(url.clone())),
         )
     })
     .await
-    .expect("두 요청이 공유 예산 안에서 함께 끝나야 한다");
+    .expect("세 요청이 공유 예산 안에서 함께 끝나야 한다");
     let elapsed = started.elapsed();
-    for result in [first, second] {
+    for result in [first, second, third] {
         assert!(
             matches!(result.result, Err(TransportError::ConnectionResetExhausted)),
-            "both requests must fail together with the exhausted budget: {result:?}"
+            "all three requests must fail together with the exhausted budget: {result:?}"
         );
     }
     assert!(
@@ -2479,11 +2495,11 @@ async fn two_requests_share_one_connection_budget_when_tls_handshakes_stall() {
     );
     assert!(
         elapsed < Duration::from_secs(2),
-        "두 요청이 각자 예산을 쓰지 않고 함께 끝난다: {elapsed:?}"
+        "세 요청이 각자 예산을 쓰지 않고 함께 끝난다: {elapsed:?}"
     );
     assert!(
         server.accepts.load(Ordering::SeqCst) >= 2,
-        "두 요청이 같은 예산으로 연결을 시도한다"
+        "요청들이 같은 예산으로 연결을 시도한다"
     );
 }
 

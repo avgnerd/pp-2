@@ -1168,6 +1168,7 @@ pub fn create_directory_junction(link: &Path, target: &Path) {
 
 #[derive(Clone)]
 enum RawBodyMode {
+    StallHeaders,
     Stall,
     Truncate,
     Trickle {
@@ -1187,6 +1188,11 @@ pub struct RawBodyServer {
 }
 
 impl RawBodyServer {
+    /// 요청을 받은 뒤 응답 헤더를 보내지 않고 멈춘다.
+    pub async fn stall_headers() -> Self {
+        Self::start(RawBodyMode::StallHeaders).await
+    }
+
     pub async fn stall() -> Self {
         Self::start(RawBodyMode::Stall).await
     }
@@ -1265,6 +1271,15 @@ async fn serve_raw_connection(
     requests.fetch_add(1, Ordering::SeqCst);
 
     match mode {
+        RawBodyMode::StallHeaders => {
+            let mut discarded = [0u8; 1];
+            loop {
+                match stream.read(&mut discarded).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        }
         RawBodyMode::Stall => {
             let headers =
                 b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 100\r\n\r\n";

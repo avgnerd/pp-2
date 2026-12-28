@@ -448,7 +448,7 @@ async fn response_retry_count_survives_a_network_hold() {
     harness.engine.shutdown().await;
 }
 
-/// 본문 중간에 끊긴 응답은 다시 보내지 않고, 응답 시간 초과는 세 번 더 시도한다.
+/// 본문 중간에 끊긴 응답은 다시 보내지 않고, 응답 헤더가 늦으면 세 번 더 시도한다.
 #[tokio::test]
 async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_times() {
     let harness = EngineHarness::start_with_policy(
@@ -478,7 +478,7 @@ async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_ti
         "a body read failure must not be retried"
     );
 
-    let slow_server = RawBodyServer::stall().await;
+    let slow_server = RawBodyServer::stall_headers().await;
     let slow_id = 9_802_432u64;
     let mut slow_article = TestArticle::new(slow_id);
     slow_article.slide_urls = vec![slow_server.url(&format!("/cdn/{slow_id}/1.webp"))];
@@ -495,8 +495,8 @@ async fn body_failures_are_not_retried_but_response_timeouts_retry_three_more_ti
         slow_error.message
     );
     assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "the response retries must use the shortened response delays, not the 60-second connect budget; took {:?}",
+        started.elapsed() < Duration::from_secs(5),
+        "the response retries must use the shortened response delays, not the default delays or connect budget; took {:?}",
         started.elapsed()
     );
     assert_eq!(
