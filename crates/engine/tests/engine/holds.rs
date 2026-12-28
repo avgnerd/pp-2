@@ -304,6 +304,8 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
         hold == Some(QueueHold::ClearanceRequired { rejected: false })
     })
     .await;
+    assert!(held.revision > 0, "보류가 생기면 스냅샷 revision이 커진다");
+    let held_revision = held.revision;
     let waiting = held
         .jobs
         .iter()
@@ -350,6 +352,14 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
     );
     assert_eq!(request_count(site, &paths[1]), 3, "챌린지, 확인, 재시도");
     assert_eq!(request_count(site, &paths[2]), 1);
+    let cleared = harness.engine.snapshot();
+    assert_eq!(cleared.hold, None);
+    assert!(
+        cleared.revision > held_revision,
+        "보류가 풀려도 스냅샷 revision이 커진다: held {} cleared {}",
+        held_revision,
+        cleared.revision
+    );
     harness.engine.shutdown().await;
 }
 
