@@ -1618,12 +1618,21 @@ impl Inner {
 
     /// 사이트 출처의 챌린지로 Clearance 보류를 건다. 이미 보류가 있으면 합류한다.
     ///
+    /// `generation`은 요청을 보낼 때의 세션 세대다. 상태 잠금 안에서 지금 세대가
+    /// 더 크면 그 사이 새 세션이 설치된 것이므로 보류를 걸지 않고 돌아간다.
     /// 새 보류를 걸었으면 세션 세대가 바뀔 때 보류를 풀 감시자를 띄우고, 셸에
     /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다).
-    async fn report_challenge(self: &Arc<Self>, challenged_url: Url, rejected: bool) {
+    async fn report_challenge(
+        self: &Arc<Self>,
+        challenged_url: Url,
+        rejected: bool,
+        generation: u64,
+    ) {
         let created = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
-            let generation = self.transport.session_generation();
+            if self.transport.session_generation() > generation {
+                return;
+            }
             let hold = self.start_hold_locked(
                 &mut state,
                 HoldKind::ClearanceRequired { rejected },
@@ -1637,7 +1646,7 @@ impl Inner {
         let Some(hold) = created else {
             return;
         };
-        self.spawn_clearance_watcher(hold.serial, hold.generation);
+        self.spawn_clearance_watcher(hold.serial, generation);
         Arc::clone(&self.clearance)
             .challenge_received(challenged_url, rejected)
             .await;
@@ -2749,8 +2758,8 @@ async fn wait_for_hold_clear(
 ///
 /// 이전 세대로 보낸 요청이 늦게 챌린지를 받으면 새 인증을 시작하지 않고 지금
 /// 세션으로 다시 보낸다. 같은 세대에서 받은 챌린지로 새 보류를 걸 때, 새 세션으로
-/// 아직 성공이 없었거나 이 요청이 새 세션으로 다시 보내진 뒤 다시 챌린지를 받으면
-/// `rejected: true`로 보류한다.
+/// 아직 성공이 없었거나 이 요청이 더 이전 세대에서 챌린지를 받은 적이 있으면
+/// `rejected: true`로 보류한다. 챌린지를 받은 세대는 이 요청 하나만 기억한다.
 ///
 /// 응답 대기·보류 대기·확인 중에 일시정지·취소가 받아들여지면 그 요청을 즉시
 /// 버리고 [`JobError::Stopped`]로 끝난다.
@@ -2761,8 +2770,8 @@ async fn fetch_with_clearance(
     slide_index: Option<u32>,
     attempt: &Arc<Attempt>,
 ) -> Result<SiteResponse, JobError> {
-    // 이 요청이 챌린지를 받은 뒤 새 세션으로 다시 보내진 적이 있는지.
-    let mut retried_with_new_session = false;
+    // 이 요청이 마지막으로 챌린지를 받은 세대.
+    let mut challenged_generation: Option<u64> = None;
     loop {
         wait_for_hold_clear(inner, attempt, &request).await?;
         let generation = inner.transport.session_generation();
@@ -2786,18 +2795,19 @@ async fn fetch_with_clearance(
                 if generation < current {
                     // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 새 인증을
                     // 시작하지 않고 지금 세션으로 다시 보낸다.
-                    retried_with_new_session = true;
+                    challenged_generation = Some(generation);
                     continue;
                 }
-                // 같은 세대에서 받은 챌린지다. 새 세션으로 성공한 적이 없거나
-                // 새 세션으로 다시 보낸 요청이 또 챌린지를 받으면 rejected다.
-                let rejected =
-                    retried_with_new_session || (current > 0 && !inner.session_succeeded(current));
-                inner.report_challenge(challenged_url, rejected).await;
+                // 같은 세대에서 받은 챌린지다. 더 이전 세대에서 챌린지를 받은
+                // 적이 있거나 지금 세대로 성공한 요청이 없으면(세대 0 제외)
+                // rejected다. 같은 세대에서 다시 받은 챌린지는 rejected가 아니다.
+                let rejected = challenged_generation.is_some_and(|challenged| challenged < current)
+                    || (current > 0 && !inner.session_succeeded(current));
+                challenged_generation = Some(generation);
+                inner
+                    .report_challenge(challenged_url, rejected, generation)
+                    .await;
                 wait_for_hold_clear(inner, attempt, &request).await?;
-                if inner.transport.session_generation() > generation {
-                    retried_with_new_session = true;
-                }
                 continue;
             }
             Err(TransportError::ConnectionResetExhausted) => {
@@ -2805,9 +2815,6 @@ async fn fetch_with_clearance(
                 // 기다리고, 없으면 네트워크 보류를 건다.
                 inner.report_connection_exhausted();
                 wait_for_hold_clear(inner, attempt, &request).await?;
-                if inner.transport.session_generation() > generation {
-                    retried_with_new_session = true;
-                }
                 continue;
             }
             Err(error) => {

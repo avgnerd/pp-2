@@ -14,6 +14,7 @@ use axum::Router;
 use hentaipaw_engine::{
     ClearanceProvider, ClearanceSession, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
     EngineSnapshot, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, Url,
+    VerifiedSession,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1044,18 +1045,29 @@ pub async fn install_verified_session(
     cookie_value: &str,
 ) -> Url {
     let verify_url = Url::parse(verify_url).expect("valid verify URL");
-    let session = ClearanceSession::new(
-        [("cf_clearance", cookie_value)],
-        "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
-    );
-    let verified = transport
-        .verify_session(session, &verify_url)
-        .await
-        .expect("the test session verifies against the test server");
+    let verified = verified_test_session(transport, verify_url.as_str(), cookie_value).await;
     transport
         .install_session(verified)
         .expect("the verified session installs on its transport");
     verify_url
+}
+
+/// 시험용 **Clearance Session**을 `verify_url`로 실제 확인해 설치할 수 있는 값으로
+/// 돌려준다. 설치는 호출자가 [`ReqwestSiteTransport::install_session`]으로 한다.
+pub async fn verified_test_session(
+    transport: &ReqwestSiteTransport,
+    verify_url: &str,
+    cookie_value: &str,
+) -> VerifiedSession {
+    let verify_url = Url::parse(verify_url).expect("valid verify URL");
+    let session = ClearanceSession::new(
+        [("cf_clearance", cookie_value)],
+        "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
+    );
+    transport
+        .verify_session(session, &verify_url)
+        .await
+        .expect("the test session verifies against the test server")
 }
 
 /// 로컬 시험 서버가 그 경로에 대해 받은 요청 수.

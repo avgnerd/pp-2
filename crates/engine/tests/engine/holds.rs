@@ -12,14 +12,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hentaipaw_engine::{
     DownloaderEngine, EngineConfig, JobStatus, QueueHold, ReqwestSiteTransport, RetryPolicy,
-    SiteOrigin, SiteRequest, SiteResponse, SiteTransport, TransportError,
+    SiteOrigin, SiteRequest, SiteResponse, SiteTransport, TransportError, VerifiedSession,
 };
 use tokio::sync::watch;
 
 use crate::support::{
     article_url, fast_response_retry_policy, install_verified_session, publish_article,
-    request_count, slide_facts, submit_one_article, wait_for_hold, wait_for_terminal,
-    EngineHarness, TestClearanceProvider, TestResponse, TestSite,
+    request_count, slide_facts, submit_one_article, verified_test_session, wait_for_hold,
+    wait_for_terminal, EngineHarness, TestClearanceProvider, TestResponse, TestSite,
 };
 
 fn fast_retry_with_probe_interval(interval: Duration) -> RetryPolicy {
@@ -889,5 +889,491 @@ async fn pausing_the_probing_job_hands_the_connection_check_to_another_waiting_j
         &second_paths
     };
     assert_eq!(request_count(&harness.site, &other_paths[0]), 1);
+    harness.engine.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// rejected 판정과 세션 세대 경합
+// ---------------------------------------------------------------------------
+
+/// 시험용 전송을 끼운 엔진. 실제 SQLite와 임시 폴더를 쓴다.
+struct ScriptedEngine {
+    engine: DownloaderEngine,
+    clearance: Arc<TestClearanceProvider>,
+    _downloads: tempfile::TempDir,
+}
+
+impl ScriptedEngine {
+    async fn start(site: &TestSite, transport: Arc<dyn SiteTransport>) -> Self {
+        let downloads = tempfile::tempdir().expect("temp root");
+        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
+            .expect("engine config");
+        let clearance = TestClearanceProvider::new();
+        let engine = DownloaderEngine::open(
+            config,
+            downloads.path().join("data"),
+            transport,
+            clearance.clone(),
+        )
+        .await
+        .expect("open engine");
+        engine
+            .update_settings(hentaipaw_engine::Settings {
+                download_root: downloads.path().join("downloads"),
+                metadata_sidecars: true,
+                output_template: "{id}".to_string(),
+            })
+            .await
+            .expect("save test settings");
+        Self {
+            engine,
+            clearance,
+            _downloads: downloads,
+        }
+    }
+}
+
+fn scripted_inner_transport(
+    site: &TestSite,
+    probe_interval: Duration,
+) -> Arc<ReqwestSiteTransport> {
+    Arc::new(
+        ReqwestSiteTransport::with_policy(
+            SiteOrigin::from_url(site.base_url()).expect("site origin"),
+            Duration::from_secs(5),
+            fast_retry_with_probe_interval(probe_interval),
+        )
+        .expect("test transport"),
+    )
+}
+
+/// 챌린지를 받은 뒤 세대를 비교하는 순간 새 세션을 설치해, 챌린지 보고 직전에
+/// 세대가 바뀌는 경합을 만든다. 챌린지 뒤의 첫 `session_generation` 호출은 예전
+/// 세대 값을 돌려주면서 준비해 둔 세션을 설치한다.
+struct RaceInstallTransport {
+    inner: Arc<ReqwestSiteTransport>,
+    pending_session: Mutex<Option<VerifiedSession>>,
+    challenge_returned: AtomicBool,
+    challenged: AtomicBool,
+}
+
+#[async_trait]
+impl SiteTransport for RaceInstallTransport {
+    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+        if !self.challenged.swap(true, Ordering::SeqCst) {
+            self.challenge_returned.store(true, Ordering::SeqCst);
+            return Err(TransportError::ChallengeRequired(request.url));
+        }
+        self.inner.fetch(request).await
+    }
+
+    fn session_generation(&self) -> u64 {
+        if self.challenge_returned.swap(false, Ordering::SeqCst) {
+            let generation = self.inner.session_generation();
+            let session = self
+                .pending_session
+                .lock()
+                .expect("pending session lock")
+                .take()
+                .expect("the race session is prepared");
+            self.inner
+                .install_session(session)
+                .expect("the raced session installs");
+            return generation;
+        }
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    async fn probe(&self, request: SiteRequest) -> bool {
+        self.inner.probe(request).await
+    }
+}
+
+/// 챌린지 보고 직전에 새 세션이 설치되어도 지나간 세대를 기다리는 보류를 걸지
+/// 않고 지금 세션으로 다시 보낸다.
+#[tokio::test]
+async fn a_session_installed_before_the_challenge_report_does_not_leave_a_stale_hold() {
+    let site = TestSite::start().await;
+    let article_id = 9_822_101u64;
+    publish_article(&site, article_id, 1);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    let inner = scripted_inner_transport(&site, Duration::from_millis(30));
+    let pending_session = verified_test_session(&inner, &site.url("/verify-ok"), "raced").await;
+    let transport = Arc::new(RaceInstallTransport {
+        inner: Arc::clone(&inner),
+        pending_session: Mutex::new(Some(pending_session)),
+        challenge_returned: AtomicBool::new(false),
+        challenged: AtomicBool::new(false),
+    });
+    let harness = ScriptedEngine::start(&site, transport).await;
+    let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for_terminal(&harness.engine, &submitted.id),
+    )
+    .await
+    .expect("세션 설치가 챌린지 보고 전에 지나가도 보류에 멈추면 안 된다");
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(inner.session_generation(), 1);
+    assert_eq!(
+        harness.clearance.calls(),
+        0,
+        "이미 지나간 세대의 챌린지로 새 인증을 시작하지 않는다"
+    );
+    assert_eq!(harness.engine.snapshot().hold, None);
+    harness.engine.shutdown().await;
+}
+
+/// 연결 예산을 다 쓴 뒤 새 세대가 설치되고 다른 요청이 성공한 다음에야 이 요청이
+/// 챌린지를 받도록 시험한다. `recovered` 전에는 모든 `fetch`가 예산 소진으로 끝나고,
+/// 세대가 바뀐 뒤 `challenged_path` 요청은 `challenge_release`를 기다렸다가
+/// 챌린지로 끝난다.
+struct ExhaustedThenChallengeTransport {
+    inner: Arc<ReqwestSiteTransport>,
+    challenged_path: String,
+    recovered: AtomicBool,
+    challenge_release: tokio::sync::Notify,
+    waiting_for_challenge: AtomicBool,
+}
+
+#[async_trait]
+impl SiteTransport for ExhaustedThenChallengeTransport {
+    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+        if request.url.path() == self.challenged_path && self.inner.session_generation() > 0 {
+            self.waiting_for_challenge.store(true, Ordering::SeqCst);
+            self.challenge_release.notified().await;
+            return Err(TransportError::ChallengeRequired(request.url));
+        }
+        if !self.recovered.load(Ordering::SeqCst) {
+            return Err(TransportError::ConnectionResetExhausted);
+        }
+        self.inner.fetch(request).await
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    async fn probe(&self, _request: SiteRequest) -> bool {
+        self.recovered.load(Ordering::SeqCst)
+    }
+}
+
+/// 연결 예산을 다 쓴 뒤 세대가 바뀌고 새 세대로 성공한 요청이 있는 상태의
+/// 챌린지는 rejected가 아니라 새 보류다(계약 9).
+#[tokio::test]
+async fn a_challenge_after_network_exhaustion_and_a_new_session_success_is_a_fresh_hold() {
+    let site = TestSite::start().await;
+    let challenged_id = 9_822_201u64;
+    let successful_id = 9_822_202u64;
+    publish_article(&site, challenged_id, 1);
+    publish_article(&site, successful_id, 1);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    let inner = scripted_inner_transport(&site, Duration::from_millis(30));
+    let transport = Arc::new(ExhaustedThenChallengeTransport {
+        inner: Arc::clone(&inner),
+        challenged_path: format!("/articles/{challenged_id}"),
+        recovered: AtomicBool::new(false),
+        challenge_release: tokio::sync::Notify::new(),
+        waiting_for_challenge: AtomicBool::new(false),
+    });
+    let harness =
+        ScriptedEngine::start(&site, Arc::clone(&transport) as Arc<dyn SiteTransport>).await;
+
+    let _challenged = submit_one_article(&harness.engine, &article_url(&site, challenged_id)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::NetworkBlocked)
+    })
+    .await;
+    assert_eq!(harness.clearance.calls(), 0);
+
+    // 네트워크 보류 중에 새 세대를 설치하고, 보류가 풀린 뒤 다른 작업이 새 세대로
+    // 성공한다. 챌린지 받은 요청은 그 성공을 기다렸다가 다시 챌린지를 받는다.
+    let successful = submit_one_article(&harness.engine, &article_url(&site, successful_id)).await;
+    install_verified_session(&inner, &site.url("/verify-ok"), "renewed").await;
+    assert_eq!(inner.session_generation(), 1);
+    transport.recovered.store(true, Ordering::SeqCst);
+
+    let successful_done = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_terminal(&harness.engine, &successful.id),
+    )
+    .await
+    .expect("보류가 풀리면 기다리던 다른 작업이 새 세대로 성공한다");
+    assert_eq!(
+        successful_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        successful_done.error
+    );
+    wait_for_condition(
+        "the challenged request is retried and waits for its challenge",
+        || transport.waiting_for_challenge.load(Ordering::SeqCst),
+    )
+    .await;
+    assert_eq!(
+        harness.clearance.calls(),
+        0,
+        "새 세대로 성공한 요청이 있으면 지난 연결 예산 소진은 rejected의 근거가 아니다"
+    );
+
+    transport.challenge_release.notify_one();
+    let held = wait_for_hold(&harness.engine, |hold| {
+        matches!(hold, Some(QueueHold::ClearanceRequired { .. }))
+    })
+    .await;
+    assert_eq!(
+        held.hold,
+        Some(QueueHold::ClearanceRequired { rejected: false }),
+        "이 요청은 이전에 챌린지를 받은 적이 없고 새 세대에 성공이 있으므로 rejected가 아니다"
+    );
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
+    assert_eq!(harness.clearance.calls(), 1);
+    harness.engine.shutdown().await;
+}
+
+/// 같은 세대에서 챌린지를 두 번 받는 시험용 전송. `challenged_path`의 첫 요청은
+/// `first_release`를 기다렸다가 챌린지로 끝나고 두 번째 요청도 챌린지로 끝난다.
+/// `recovered` 전에는 `exhausted_path` 요청이 예산 소진으로 끝나 네트워크 보류를
+/// 만든다.
+struct SameGenerationChallengeTransport {
+    inner: Arc<ReqwestSiteTransport>,
+    challenged_path: String,
+    exhausted_path: String,
+    challenged_fetches: AtomicUsize,
+    first_challenge_waiting: AtomicBool,
+    first_release: tokio::sync::Notify,
+    recovered: AtomicBool,
+}
+
+#[async_trait]
+impl SiteTransport for SameGenerationChallengeTransport {
+    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+        if request.url.path() == self.challenged_path {
+            if self.challenged_fetches.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_challenge_waiting.store(true, Ordering::SeqCst);
+                self.first_release.notified().await;
+            }
+            return Err(TransportError::ChallengeRequired(request.url));
+        }
+        if request.url.path() == self.exhausted_path && !self.recovered.load(Ordering::SeqCst) {
+            return Err(TransportError::ConnectionResetExhausted);
+        }
+        self.inner.fetch(request).await
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    async fn probe(&self, _request: SiteRequest) -> bool {
+        self.recovered.load(Ordering::SeqCst)
+    }
+}
+
+/// 네트워크 보류 중에 같은 세대에서 챌린지를 두 번 받은 것은 rejected가 아니다.
+/// 이전에 챌린지를 받았더라도 그 세대가 지금 세대와 같으면 다시 인증을 거부하지
+/// 않는다.
+#[tokio::test]
+async fn two_challenges_in_the_same_generation_during_a_network_hold_are_not_rejected() {
+    let site = TestSite::start().await;
+    let proven_id = 9_822_301u64;
+    let challenged_id = 9_822_302u64;
+    let exhausted_id = 9_822_303u64;
+    publish_article(&site, proven_id, 1);
+    publish_article(&site, challenged_id, 1);
+    publish_article(&site, exhausted_id, 1);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    let inner = scripted_inner_transport(&site, Duration::from_millis(30));
+    let transport = Arc::new(SameGenerationChallengeTransport {
+        inner: Arc::clone(&inner),
+        challenged_path: format!("/articles/{challenged_id}"),
+        exhausted_path: format!("/articles/{exhausted_id}"),
+        challenged_fetches: AtomicUsize::new(0),
+        first_challenge_waiting: AtomicBool::new(false),
+        first_release: tokio::sync::Notify::new(),
+        recovered: AtomicBool::new(false),
+    });
+    let harness =
+        ScriptedEngine::start(&site, Arc::clone(&transport) as Arc<dyn SiteTransport>).await;
+
+    // 세대 1을 설치하고 그 세대로 성공한 요청을 만든다.
+    install_verified_session(&inner, &site.url("/verify-ok"), "proven").await;
+    assert_eq!(inner.session_generation(), 1);
+    let proven = submit_one_article(&harness.engine, &article_url(&site, proven_id)).await;
+    let proven_done = wait_for_terminal(&harness.engine, &proven.id).await;
+    assert_eq!(
+        proven_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        proven_done.error
+    );
+
+    // 첫 챌린지를 받을 요청을 보내 두고, 다른 요청의 연결 예산 소진으로 네트워크
+    // 보류를 건다.
+    let _challenged = submit_one_article(&harness.engine, &article_url(&site, challenged_id)).await;
+    wait_for_condition("the first challenge request is in flight", || {
+        transport.first_challenge_waiting.load(Ordering::SeqCst)
+    })
+    .await;
+    let _exhausted = submit_one_article(&harness.engine, &article_url(&site, exhausted_id)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::NetworkBlocked)
+    })
+    .await;
+
+    // 네트워크 보류가 남아 있는 동안 첫 챌린지를 처리하게 한다.
+    transport.first_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        harness.clearance.calls(),
+        0,
+        "네트워크 보류 중에 받은 첫 챌린지는 새 인증 흐름을 시작하지 않는다"
+    );
+
+    // 연결이 돌아오면 같은 세대에서 다시 시도하고 또 챌린지를 받는다.
+    transport.recovered.store(true, Ordering::SeqCst);
+    let held = wait_for_hold(&harness.engine, |hold| {
+        matches!(hold, Some(QueueHold::ClearanceRequired { .. }))
+    })
+    .await;
+    assert_eq!(
+        held.hold,
+        Some(QueueHold::ClearanceRequired { rejected: false }),
+        "같은 세대에서 받은 두 번째 챌린지는 rejected가 아니다"
+    );
+    assert_eq!(transport.challenged_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
+    assert_eq!(harness.clearance.calls(), 1);
+    harness.engine.shutdown().await;
+}
+
+/// 이전 세대에서 챌린지를 받은 요청이 새 세대에서 다시 챌린지를 받도록 시험한다.
+/// `challenged_path` 요청은 세대 0과 새 세대 모두 챌린지로 끝나고, 새 세대의
+/// 재시도는 `retry_release`를 기다렸다가 챌린지로 끝난다.
+struct PriorGenerationChallengeTransport {
+    inner: Arc<ReqwestSiteTransport>,
+    challenged_path: String,
+    retry_waiting: AtomicBool,
+    retry_release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl SiteTransport for PriorGenerationChallengeTransport {
+    async fn fetch(&self, request: SiteRequest) -> Result<SiteResponse, TransportError> {
+        if request.url.path() == self.challenged_path {
+            if self.inner.session_generation() > 0 {
+                self.retry_waiting.store(true, Ordering::SeqCst);
+                self.retry_release.notified().await;
+            }
+            return Err(TransportError::ChallengeRequired(request.url));
+        }
+        self.inner.fetch(request).await
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    async fn probe(&self, request: SiteRequest) -> bool {
+        self.inner.probe(request).await
+    }
+}
+
+/// 이전 세대에서 챌린지를 받은 요청이 새 세대에서 다시 챌린지를 받으면, 새 세대에
+/// 성공한 요청이 있어도 rejected다(계약 9).
+#[tokio::test]
+async fn a_challenge_after_a_previous_generation_challenge_is_rejected_despite_a_new_session_success(
+) {
+    let site = TestSite::start().await;
+    let challenged_id = 9_822_401u64;
+    let successful_id = 9_822_402u64;
+    publish_article(&site, challenged_id, 1);
+    publish_article(&site, successful_id, 1);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    let inner = scripted_inner_transport(&site, Duration::from_millis(30));
+    let transport = Arc::new(PriorGenerationChallengeTransport {
+        inner: Arc::clone(&inner),
+        challenged_path: format!("/articles/{challenged_id}"),
+        retry_waiting: AtomicBool::new(false),
+        retry_release: tokio::sync::Notify::new(),
+    });
+    let harness =
+        ScriptedEngine::start(&site, Arc::clone(&transport) as Arc<dyn SiteTransport>).await;
+
+    let _challenged = submit_one_article(&harness.engine, &article_url(&site, challenged_id)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
+
+    // 보류 중에 다른 작업을 넣어 두고 새 세대를 설치한다. 새 세대에서 그 작업이
+    // 먼저 성공한 뒤 챌린지 받은 요청이 다시 챌린지를 받는다.
+    let successful = submit_one_article(&harness.engine, &article_url(&site, successful_id)).await;
+    install_verified_session(&inner, &site.url("/verify-ok"), "renewed").await;
+    assert_eq!(inner.session_generation(), 1);
+    let successful_done = wait_for_terminal(&harness.engine, &successful.id).await;
+    assert_eq!(
+        successful_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        successful_done.error
+    );
+    wait_for_condition("the challenged request is retried", || {
+        transport.retry_waiting.load(Ordering::SeqCst)
+    })
+    .await;
+
+    transport.retry_release.notify_one();
+    let held = wait_for_hold(&harness.engine, |hold| {
+        matches!(hold, Some(QueueHold::ClearanceRequired { .. }))
+    })
+    .await;
+    assert_eq!(
+        held.hold,
+        Some(QueueHold::ClearanceRequired { rejected: true }),
+        "이전 세대에서 챌린지를 받아 다시 보낸 요청이 또 챌린지를 받으면 새 세대에 성공이 있어도 rejected다"
+    );
+    assert_eq!(harness.clearance.rejecteds(), vec![false, true]);
+    assert_eq!(harness.clearance.calls(), 2);
     harness.engine.shutdown().await;
 }
