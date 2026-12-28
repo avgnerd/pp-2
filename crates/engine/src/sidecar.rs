@@ -106,6 +106,27 @@ pub(crate) fn info_json(metadata: &ArticleMetadata, source_url: &Url, slide_coun
     bytes
 }
 
+/// `.cbz`와 staging 폴더가 함께 쓰는 **Metadata Sidecar** 이름·바이트 목록.
+///
+/// `ComicInfo.xml` 뒤에 `info.json` 순서다. 한 번 만든 바이트를 두 결과물에
+/// 그대로 쓰므로 두 곳의 내용이 갈라지지 않는다.
+pub(crate) fn metadata_sidecars(
+    metadata: &ArticleMetadata,
+    source_url: &Url,
+    slide_count: u32,
+) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            COMIC_INFO_XML.to_string(),
+            comic_info_xml(metadata, source_url, slide_count),
+        ),
+        (
+            INFO_JSON.to_string(),
+            info_json(metadata, source_url, slide_count),
+        ),
+    ]
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InfoDocument<'a> {

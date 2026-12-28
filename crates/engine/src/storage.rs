@@ -1573,6 +1573,19 @@ pub(crate) struct StagingCleanupPlan {
     pub(crate) slide_filenames: Vec<String>,
 }
 
+/// 정리 계획에 넣을 안전한 **Slide** 파일 이름만 읽는다.
+fn cleanup_slide_filenames(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+) -> Result<Vec<String>, EngineError> {
+    Ok(read_slide_rows(conn, db_path, job_id)?
+        .into_iter()
+        .map(|row| row.filename)
+        .filter(|filename| is_plain_slide_filename(filename))
+        .collect())
+}
+
 /// 작업이 기록해 둔 staging 경로와 Slide 파일 이름을 정리 계획으로 읽는다.
 ///
 /// 소유가 확인되지 않은 staging 경로와 안전하지 않은 파일 이름은 정리하지
@@ -1599,11 +1612,7 @@ pub(crate) fn staging_cleanup_plan(
     else {
         return Ok(None);
     };
-    let slide_filenames = read_slide_rows(conn, db_path, job_id)?
-        .into_iter()
-        .map(|row| row.filename)
-        .filter(|filename| is_plain_slide_filename(filename))
-        .collect();
+    let slide_filenames = cleanup_slide_filenames(conn, db_path, job_id)?;
     Ok(Some(StagingCleanupPlan {
         staging,
         slide_filenames,
@@ -1654,14 +1663,9 @@ pub(crate) fn completed_staging_cleanup_plans(
         }
         // 완료된 작업의 Slide 기록이 손상됐더라도 시작 자체를 막지 않도록 그
         // 작업의 staging 정리만 건너뛴다.
-        let Ok(rows) = read_slide_rows(conn, db_path, &job_id) else {
+        let Ok(slide_filenames) = cleanup_slide_filenames(conn, db_path, &job_id) else {
             continue;
         };
-        let slide_filenames = rows
-            .into_iter()
-            .map(|row| row.filename)
-            .filter(|filename| is_plain_slide_filename(filename))
-            .collect();
         plans.push(StagingCleanupPlan {
             staging,
             slide_filenames,
