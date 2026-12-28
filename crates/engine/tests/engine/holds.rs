@@ -301,14 +301,31 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
     let article_id = 9_820_401u64;
     let paths = publish_article(site, article_id, 3);
     site.challenge_path_next(&paths[1], 1);
+    let first_slide_gate = site.hold_response(&paths[1]);
 
     let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
+    wait_for_condition("the challenged Slide request reaches the server", || {
+        request_count(site, &paths[1]) == 1
+    })
+    .await;
+    let before_hold = harness.engine.snapshot();
+    assert_eq!(before_hold.hold, None);
+    first_slide_gate.release();
     let held = wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::ClearanceRequired { rejected: false })
     })
     .await;
-    assert!(held.revision > 0, "보류가 생기면 스냅샷 revision이 커진다");
-    let held_revision = held.revision;
+    assert_eq!(
+        held.revision,
+        before_hold.revision + 1,
+        "보류가 생길 때만 revision이 1 커진다: before {} held {}",
+        before_hold.revision,
+        held.revision
+    );
+    assert_eq!(
+        held.jobs, before_hold.jobs,
+        "보류를 거는 전환은 작업 상태를 바꾸지 않는다"
+    );
     let waiting = held
         .jobs
         .iter()
@@ -334,12 +351,42 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
     assert!(facts[1].byte_count.is_none());
     assert!(facts[2].byte_count.is_none());
 
-    install_verified_session(
+    // 확인 요청은 보류 중에도 전송으로 직접 보낸다. 이어지는 재시도 요청만
+    // 게이트에 붙잡아 두어, 보류가 풀린 직후의 스냅샷을 진행과 섞이지 않게 본다.
+    let mut snapshots = harness.engine.subscribe();
+    let verified = verified_test_session(
         &harness.transport,
         &site.url(&paths[1]),
         "renewed-mid-download",
     )
     .await;
+    let retry_gate = site.hold_response(&paths[1]);
+    harness
+        .transport
+        .install_session(verified)
+        .expect("the renewed session installs");
+    let cleared = loop {
+        let snapshot = snapshots.borrow_and_update().clone();
+        if snapshot.hold.is_none() && snapshot.revision > held.revision {
+            break snapshot;
+        }
+        snapshots
+            .changed()
+            .await
+            .expect("engine snapshot channel closed before the hold cleared");
+    };
+    assert_eq!(
+        cleared.revision,
+        held.revision + 1,
+        "보류가 풀릴 때만 revision이 1 커진다: held {} cleared {}",
+        held.revision,
+        cleared.revision
+    );
+    assert_eq!(
+        cleared.jobs, held.jobs,
+        "보류를 푸는 전환은 작업 상태를 바꾸지 않는다"
+    );
+    retry_gate.release();
     let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(
         completed.status,
@@ -355,14 +402,7 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
     );
     assert_eq!(request_count(site, &paths[1]), 3, "챌린지, 확인, 재시도");
     assert_eq!(request_count(site, &paths[2]), 1);
-    let cleared = harness.engine.snapshot();
-    assert_eq!(cleared.hold, None);
-    assert!(
-        cleared.revision > held_revision,
-        "보류가 풀려도 스냅샷 revision이 커진다: held {} cleared {}",
-        held_revision,
-        cleared.revision
-    );
+    assert_eq!(harness.engine.snapshot().hold, None);
     harness.engine.shutdown().await;
 }
 
