@@ -188,8 +188,6 @@ struct ActiveHold {
     /// 보류 인스턴스 번호. 같은 종류의 새 보류와 구분한다.
     serial: u64,
     kind: HoldKind,
-    /// Clearance 보류: 보류를 건 세션 세대. 세대가 이보다 커지면 풀린다.
-    generation: u64,
     /// Network 보류: 다음 연결 확인 요청을 시작할 시각.
     next_probe_at: Instant,
     /// Network 보류: 지금 연결 확인 요청이 진행 중인지.
@@ -1595,12 +1593,7 @@ impl Inner {
 
     /// 새 보류를 계획한다. 이미 보류가 있으면 `None`을 돌려주며, 부른 쪽은
     /// 그 보류에 합류해 함께 기다린다. 호출자는 상태 잠금을 쥐고 있어야 한다.
-    fn start_hold_locked(
-        &self,
-        state: &mut State,
-        kind: HoldKind,
-        generation: u64,
-    ) -> Option<ActiveHold> {
+    fn start_hold_locked(&self, state: &mut State, kind: HoldKind) -> Option<ActiveHold> {
         if state.hold.is_some() {
             return None;
         }
@@ -1608,7 +1601,6 @@ impl Inner {
         let hold = ActiveHold {
             serial: state.next_hold_serial,
             kind,
-            generation,
             next_probe_at: Instant::now() + self.transport.connection_probe_interval(),
             probing: false,
         };
@@ -1633,11 +1625,7 @@ impl Inner {
             if self.transport.session_generation() > generation {
                 return;
             }
-            let hold = self.start_hold_locked(
-                &mut state,
-                HoldKind::ClearanceRequired { rejected },
-                generation,
-            );
+            let hold = self.start_hold_locked(&mut state, HoldKind::ClearanceRequired { rejected });
             if hold.is_some() {
                 self.publish_hold_locked(&mut state);
             }
@@ -1653,11 +1641,10 @@ impl Inner {
     }
 
     /// 호스트의 연결 수립 예산이 바닥났을 때 Network 보류를 건다.
-    /// 이미 보류가 있으면 그 보류에 함께 기다린다.
     fn report_connection_exhausted(&self) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         if self
-            .start_hold_locked(&mut state, HoldKind::NetworkBlocked, 0)
+            .start_hold_locked(&mut state, HoldKind::NetworkBlocked)
             .is_some()
         {
             self.publish_hold_locked(&mut state);
@@ -1665,14 +1652,13 @@ impl Inner {
     }
 
     /// 이 번호의 보류를 푼다. 보류가 이미 다른 것으로 바뀌었으면 아무것도 하지 않는다.
-    fn finish_hold(&self, serial: u64) -> bool {
+    fn finish_hold(&self, serial: u64) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         if state.hold.as_ref().map(|hold| hold.serial) != Some(serial) {
-            return false;
+            return;
         }
         state.hold = None;
         self.publish_hold_locked(&mut state);
-        true
     }
 
     /// 이 세대로 요청이 하나라도 성공했는지.
@@ -2757,9 +2743,9 @@ async fn wait_for_hold_clear(
 /// [`ErrorCode::ChallengeRequired`]로 실패시킨다.
 ///
 /// 이전 세대로 보낸 요청이 늦게 챌린지를 받으면 새 인증을 시작하지 않고 지금
-/// 세션으로 다시 보낸다. 같은 세대에서 받은 챌린지로 새 보류를 걸 때, 새 세션으로
-/// 아직 성공이 없었거나 이 요청이 더 이전 세대에서 챌린지를 받은 적이 있으면
-/// `rejected: true`로 보류한다. 챌린지를 받은 세대는 이 요청 하나만 기억한다.
+/// 세션으로 다시 보낸다. 같은 세대의 챌린지는 이 요청이 더 이전 세대에서 챌린지를
+/// 받은 적이 있거나 지금 세대로 성공한 요청이 없으면(세대 0 제외)
+/// `rejected: true` 보류다.
 ///
 /// 응답 대기·보류 대기·확인 중에 일시정지·취소가 받아들여지면 그 요청을 즉시
 /// 버리고 [`JobError::Stopped`]로 끝난다.
@@ -2793,28 +2779,22 @@ async fn fetch_with_clearance(
                 }
                 let current = inner.transport.session_generation();
                 if generation < current {
-                    // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 새 인증을
-                    // 시작하지 않고 지금 세션으로 다시 보낸다.
+                    // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 지금 세션으로
+                    // 다시 보낸다.
                     challenged_generation = Some(generation);
                     continue;
                 }
-                // 같은 세대에서 받은 챌린지다. 더 이전 세대에서 챌린지를 받은
-                // 적이 있거나 지금 세대로 성공한 요청이 없으면(세대 0 제외)
-                // rejected다. 같은 세대에서 다시 받은 챌린지는 rejected가 아니다.
                 let rejected = challenged_generation.is_some_and(|challenged| challenged < current)
                     || (current > 0 && !inner.session_succeeded(current));
                 challenged_generation = Some(generation);
                 inner
                     .report_challenge(challenged_url, rejected, generation)
                     .await;
-                wait_for_hold_clear(inner, attempt, &request).await?;
                 continue;
             }
             Err(TransportError::ConnectionResetExhausted) => {
-                // 연결 수립 예산을 다 썼다. 이미 보류가 있으면 그 보류에서 함께
-                // 기다리고, 없으면 네트워크 보류를 건다.
+                // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
                 inner.report_connection_exhausted();
-                wait_for_hold_clear(inner, attempt, &request).await?;
                 continue;
             }
             Err(error) => {

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::io::ErrorKind;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
@@ -650,10 +650,9 @@ impl ReqwestSiteTransport {
     /// 연결 제한은 `attempt_timeout` 그대로다.
     ///
     /// 호스트의 연결 수립은 한 번에 하나만 한다. 쓸 수 있는 연결이 있으면 빌려
-    /// 바로 보내고, 없으면 연결 수립 비행의 리더가 되어 예산을 쓴다. 그동안
-    /// 같은 호스트로 온 다른 요청은 그 비행에 합류해 같은 예산을 함께 쓰고,
-    /// 예산이 다 되면 함께 [`TransportError::ConnectionResetExhausted`]로 끝난다.
-    /// 호스트가 다르면 서로 기다리지 않는다.
+    /// 바로 보내고, 없으면 연결 수립 비행의 리더가 되어 예산을 쓴다. 같은
+    /// 호스트의 다른 요청은 그 비행에 합류해 같은 예산을 함께 쓴다. 호스트가
+    /// 다르면 서로 기다리지 않는다.
     ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
     /// 연결 시도와 `sleep`이 함께 즉시 취소되며, 백그라운드에서 계속 시도하는
@@ -710,7 +709,6 @@ impl ReqwestSiteTransport {
                                 }
                             }
                             Err(error) => {
-                                role.abort();
                                 return Err(map_request_error(error));
                             }
                         }
@@ -831,9 +829,7 @@ struct OriginConnectionState {
 struct ConnectFlight {
     id: u64,
     /// 예산을 다 써 실패했다. 이 비행에 합류한 요청도 함께 실패한다.
-    exhausted: bool,
-    /// 이 비행을 기다리는 요청 수(리더 제외).
-    followers: usize,
+    exhausted: Arc<AtomicBool>,
     /// 이 시각까지 리더가 실패를 보고하지 않으면 연결은 이미 맺어진 것으로 본다.
     /// 연결하지 못했다면 connect timeout(`attempt_timeout`)이 먼저 끝났을 것이다.
     release_at: Instant,
@@ -869,15 +865,14 @@ impl OriginConnections {
 
     /// 요청 하나가 연결을 쓸 차례를 기다린다.
     ///
-    /// 유휴 연결이 있으면 빌려 준다. 없으면 연결 수립 비행의 리더가 된다.
-    /// 다른 요청이 연결을 수립하는 중이면 그 비행에 합류해 기다리고, 그 비행이
-    /// 예산을 다 써 실패하면 함께 [`TransportError::ConnectionResetExhausted`]로
-    /// 끝난다.
+    /// 유휴 연결이 있으면 빌려 준다. 없으면 연결 수립 비행의 리더가 되고, 다른
+    /// 요청이 연결을 수립하는 중이면 그 비행에 합류해 기다린다. 리더가 예산을 다
+    /// 써 비행의 소진 표시를 켜고 비행을 지우면, 기다리던 요청은 깨어나 자기
+    /// 표시를 보고 함께 [`TransportError::ConnectionResetExhausted`]로 끝난다.
     ///
     /// 리더가 한 번의 연결 제한(`grace`) 시간 동안 실패를 보고하지 않으면 연결은
-    /// 이미 맺어진 것으로 본다(연결하지 못했다면 connect timeout이 먼저 끝났을
-    /// 것이다). 그러면 기다리던 요청이 이어서 자기 연결을 만든다. 응답이 느린
-    /// 요청 하나가 같은 호스트의 다른 요청을 막지 않는다.
+    /// 이미 맺어진 것으로 보고 기다리던 요청이 이어서 자기 연결을 만든다(연결하지
+    /// 못했다면 connect timeout이 먼저 끝났을 것이다).
     async fn acquire(
         self: &Arc<Self>,
         budget: Duration,
@@ -885,84 +880,45 @@ impl OriginConnections {
     ) -> Result<Acquire, TransportError> {
         enum Step {
             Acquired(Acquire),
-            Exhausted,
             Wait(Duration),
         }
 
         let mut notifications = self.changed.subscribe();
-        let mut follower: Option<FlightFollower> = None;
+        // 합류한 비행의 소진 표시. 깨어났을 때 이 값이 켜져 있으면 함께 실패한다.
+        let mut joined: Option<Arc<AtomicBool>> = None;
         loop {
             let _ = notifications.borrow_and_update();
-            // 잠금을 쥔 채 `FlightFollower`를 드롭하면 그 Drop이 다시 같은
-            // 잠금을 잡아 교착한다. 합류한 비행이 바뀌었을 때만 잠금 밖에서
-            // 놓도록 여기서 꺼내 둔다.
-            let mut previous = follower.take();
+            if joined
+                .as_ref()
+                .is_some_and(|exhausted| exhausted.load(Ordering::SeqCst))
+            {
+                return Err(TransportError::ConnectionResetExhausted);
+            }
             let step = {
                 let mut state = self.lock_state();
-                if state.idle > 0 {
-                    // 쓸 수 있는 연결이 있으면 다른 요청의 연결 수립을 기다리지 않는다.
-                    state.idle -= 1;
-                    Step::Acquired(Acquire::Lease(ConnectionLease::new(Arc::clone(self))))
-                } else if let Some(flight) = state.flight.as_mut() {
-                    if flight.exhausted {
-                        Step::Exhausted
-                    } else {
-                        let now = Instant::now();
-                        if now >= flight.release_at {
-                            // 리더가 한 번의 연결 제한 시간 동안 실패를 보고하지
-                            // 않았다. 연결은 이미 맺어졌다고 보고 이 요청이 이어서
-                            // 새 비행을 시작한다.
-                            state.next_flight_id += 1;
-                            let flight_id = state.next_flight_id;
-                            let deadline = now + budget;
-                            state.flight = Some(ConnectFlight {
-                                id: flight_id,
-                                exhausted: false,
-                                followers: 0,
-                                release_at: now + grace,
-                            });
-                            Step::Acquired(Acquire::Lead(LeaderRole::new(
-                                Arc::clone(self),
-                                flight_id,
-                                deadline,
-                                grace,
-                            )))
-                        } else {
-                            if previous.as_ref().map(|joined| joined.flight_id) == Some(flight.id) {
-                                follower = previous.take();
-                            } else {
-                                flight.followers += 1;
-                                follower = Some(FlightFollower {
-                                    origin: Arc::clone(self),
-                                    flight_id: flight.id,
-                                });
-                            }
-                            Step::Wait(flight.release_at.saturating_duration_since(now))
+                if let Some(lease) = self.take_idle_locked(&mut state) {
+                    Step::Acquired(Acquire::Lease(lease))
+                } else {
+                    let now = Instant::now();
+                    let flight = state
+                        .flight
+                        .as_ref()
+                        .map(|flight| (Arc::clone(&flight.exhausted), flight.release_at));
+                    match flight {
+                        Some((exhausted, release_at)) if now < release_at => {
+                            joined = Some(exhausted);
+                            Step::Wait(release_at.saturating_duration_since(now))
+                        }
+                        _ => {
+                            // 비행이 없거나 넘겨받을 때다. 새 비행을 만들고 리더가 된다.
+                            joined = None;
+                            Step::Acquired(self.start_flight(&mut state, now, budget, grace))
                         }
                     }
-                } else {
-                    state.next_flight_id += 1;
-                    let flight_id = state.next_flight_id;
-                    let now = Instant::now();
-                    let deadline = now + budget;
-                    state.flight = Some(ConnectFlight {
-                        id: flight_id,
-                        exhausted: false,
-                        followers: 0,
-                        release_at: now + grace,
-                    });
-                    Step::Acquired(Acquire::Lead(LeaderRole::new(
-                        Arc::clone(self),
-                        flight_id,
-                        deadline,
-                        grace,
-                    )))
                 }
             };
-            drop(previous);
             match step {
                 Step::Acquired(acquired) => return Ok(acquired),
-                Step::Exhausted => return Err(TransportError::ConnectionResetExhausted),
                 Step::Wait(duration) => {
                     if let Ok(Err(_)) =
                         tokio::time::timeout(duration, notifications.changed()).await
@@ -974,35 +930,57 @@ impl OriginConnections {
         }
     }
 
+    /// 새 연결 수립 비행을 만들고 리더가 된다. 호출자는 상태 잠금을 쥐고 있어야 한다.
+    fn start_flight(
+        self: &Arc<Self>,
+        state: &mut OriginConnectionState,
+        now: Instant,
+        budget: Duration,
+        grace: Duration,
+    ) -> Acquire {
+        state.next_flight_id += 1;
+        let flight_id = state.next_flight_id;
+        let exhausted = Arc::new(AtomicBool::new(false));
+        state.flight = Some(ConnectFlight {
+            id: flight_id,
+            exhausted: Arc::clone(&exhausted),
+            release_at: now + grace,
+        });
+        Acquire::Lead(LeaderRole::new(
+            Arc::clone(self),
+            flight_id,
+            now + budget,
+            grace,
+        ))
+    }
+
     /// 유휴 연결이 있으면 하나 빌린다. 없으면 `None`.
     fn take_idle(self: &Arc<Self>) -> Option<ConnectionLease> {
         let mut state = self.lock_state();
+        self.take_idle_locked(&mut state)
+    }
+
+    /// 잠근 상태에서 유휴 연결을 하나 빌린다.
+    fn take_idle_locked(
+        self: &Arc<Self>,
+        state: &mut OriginConnectionState,
+    ) -> Option<ConnectionLease> {
         if state.idle == 0 {
             return None;
         }
         state.idle -= 1;
         Some(ConnectionLease::new(Arc::clone(self)))
     }
-
-    /// 예산을 다 써 실패한 비행이 남아 있으면 지운다. 연결 확인 요청은 새로
-    /// 시도해야 하므로 지난 예산 기간에 막히지 않는다.
-    fn clear_exhausted_flight(&self) {
-        let mut state = self.lock_state();
-        if state.flight.as_ref().is_some_and(|flight| flight.exhausted) {
-            state.flight = None;
-            drop(state);
-            self.notify();
-        }
-    }
 }
 
-/// 연결 수립 비행의 리더. 드롭될 때(취소 등) 비행을 정리한다.
+/// 연결 수립 비행의 리더. 드롭될 때(성공·예산 소진·취소) 비행을 정리한다.
 struct LeaderRole {
     origin: Arc<OriginConnections>,
     flight_id: u64,
     deadline: Instant,
     grace: Duration,
-    finished: bool,
+    /// 예산을 다 썼다. 드롭에서 비행의 소진 표시를 켜고 비행을 지운다.
+    budget_spent: bool,
 }
 
 impl LeaderRole {
@@ -1017,7 +995,7 @@ impl LeaderRole {
             flight_id,
             deadline,
             grace,
-            finished: false,
+            budget_spent: false,
         }
     }
 
@@ -1028,7 +1006,7 @@ impl LeaderRole {
         let Some(flight) = state.flight.as_mut() else {
             return false;
         };
-        if flight.id != self.flight_id || flight.exhausted {
+        if flight.id != self.flight_id || flight.exhausted.load(Ordering::SeqCst) {
             return false;
         }
         flight.release_at = Instant::now() + self.grace;
@@ -1037,94 +1015,34 @@ impl LeaderRole {
         true
     }
 
-    /// 연결이 맺어졌다. 비행을 끝내고 기다리던 요청을 깨운다.
-    fn succeed(mut self) -> ConnectionLease {
-        self.finished = true;
-        let mut state = self.origin.lock_state();
-        if state
-            .flight
-            .as_ref()
-            .is_some_and(|flight| flight.id == self.flight_id)
-        {
-            state.flight = None;
-        }
-        drop(state);
-        self.origin.notify();
-        ConnectionLease::new(Arc::clone(&self.origin))
+    /// 연결이 맺어졌다. 비행 정리는 드롭이 맡는다.
+    fn succeed(self) -> ConnectionLease {
+        let origin = Arc::clone(&self.origin);
+        drop(self);
+        ConnectionLease::new(origin)
     }
 
-    /// 예산을 다 썼다. 기다리던 요청이 있으면 함께 실패하도록 표시하고, 없으면
-    /// 비행을 지운다.
+    /// 예산을 다 썼다. 소진 표시와 비행 정리는 드롭이 맡는다.
     fn exhaust(mut self) -> TransportError {
-        self.finished = true;
-        let mut state = self.origin.lock_state();
-        if let Some(flight) = state.flight.as_mut() {
-            if flight.id == self.flight_id {
-                if flight.followers == 0 {
-                    state.flight = None;
-                } else {
-                    flight.exhausted = true;
-                }
-            }
-        }
-        drop(state);
-        self.origin.notify();
+        self.budget_spent = true;
+        drop(self);
         TransportError::ConnectionResetExhausted
-    }
-
-    /// 다시 시도할 수 없는 연결 실패다. 비행을 지우고 기다리던 요청이 각자
-    /// 다시 시도하게 한다.
-    fn abort(mut self) {
-        self.finished = true;
-        let mut state = self.origin.lock_state();
-        if state
-            .flight
-            .as_ref()
-            .is_some_and(|flight| flight.id == self.flight_id)
-        {
-            state.flight = None;
-        }
-        drop(state);
-        self.origin.notify();
     }
 }
 
 impl Drop for LeaderRole {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
         let mut state = self.origin.lock_state();
-        if state
+        let owned = state
             .flight
             .as_ref()
-            .is_some_and(|flight| flight.id == self.flight_id)
-        {
-            state.flight = None;
-        }
-        drop(state);
-        self.origin.notify();
-    }
-}
-
-/// 같은 비행에 합류한 요청. 드롭될 때(취소 포함) 합류 수를 줄이고, 마지막
-/// 대기자가 떠나면 실패한 비행을 지운다.
-struct FlightFollower {
-    origin: Arc<OriginConnections>,
-    flight_id: u64,
-}
-
-impl Drop for FlightFollower {
-    fn drop(&mut self) {
-        let mut state = self.origin.lock_state();
-        let Some(flight) = state.flight.as_mut() else {
-            return;
-        };
-        if flight.id != self.flight_id {
-            return;
-        }
-        flight.followers = flight.followers.saturating_sub(1);
-        if flight.exhausted && flight.followers == 0 {
+            .is_some_and(|flight| flight.id == self.flight_id);
+        if owned {
+            if self.budget_spent {
+                if let Some(flight) = state.flight.as_ref() {
+                    flight.exhausted.store(true, Ordering::SeqCst);
+                }
+            }
             state.flight = None;
         }
         drop(state);
@@ -1199,7 +1117,6 @@ impl SiteTransport for ReqwestSiteTransport {
     async fn probe(&self, request: SiteRequest) -> bool {
         let session = self.current_session();
         let origin = self.connections.origin(&request.url);
-        origin.clear_exhausted_flight();
         let lease = origin.take_idle();
         let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
             Ok(builder) => builder,
