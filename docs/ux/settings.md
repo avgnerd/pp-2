@@ -41,8 +41,8 @@ Settings opens as a centered modal dialog above the main window, leaving the sin
   - `<form id="settings-form" noValidate>` 안에 항목을 `display: flex; flex-direction: column; gap: 16px` 세로 스택으로 배치한다.
     1. **구현됨 (#4):** **`저장 폴더`** (`downloadRoot`) — 경로 입력란, `찾아보기...` 버튼, `download_root_*`·폴더 선택기 오류 자리.
     2. **구현됨 (#9):** **`저장 경로 이름 규칙`** (`outputTemplate`) — 규칙 입력란, `기본값으로 되돌리기`, 도움말, 8개 토큰 삽입 막대, 예시 작품 저장 경로 미리보기·오류 자리. `저장 폴더` 바로 아래에 두어 경로 관련 설정을 나란히 묶는다.
-    3. **설계됨 (#11, 승인 대기):** **`저장 형식`** (`outputMode`) — 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)의 네이티브 라디오 버튼 묶음. `예시 작품 저장 경로` 바로 아래에 두어 형식을 바꿀 때 미리보기 변화와 경로 길이 오류를 스크롤 없이 바로 확인하게 한다.
-    4. **구현됨 (#10, #11에서 설명 갱신·승인 대기):** **`메타데이터 파일 저장`** (`metadataSidecars`) — 체크 상자와 짧은 설명. `저장 형식` 바로 아래에 두어 선택한 형식(폴더·`.cbz` 파일)과 자연스럽게 이어지게 한다.
+    3. **확정됨 (#11):** **`저장 형식`** (`outputMode`) — 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)의 네이티브 라디오 버튼 묶음. `예시 작품 저장 경로` 바로 아래에 두어 형식을 바꿀 때 미리보기 변화와 경로 길이 오류를 스크롤 없이 바로 확인하게 한다.
+    4. **구현됨 (#10, #11에서 설명 갱신):** **`메타데이터 파일 저장`** (`metadataSidecars`) — 체크 상자와 짧은 설명. `저장 형식` 바로 아래에 두어 선택한 형식(폴더·`.cbz` 파일)과 자연스럽게 이어지게 한다.
     5. **일반 저장 오류 자리:** `storage_error`·알 수 없는 코드·IPC 실패 시 폼 맨 아래에 표시한다.
 - **향후 형제 묶음 (지금은 만들지 않음):** `완료 기록`(#12), `동시 다운로드`(#15), `네트워크`(#19) 등은 같은 스크롤 본문 안에 형제 `<section>`으로 아래에 이어 붙인다.
 - **`560 × 440` 최소 창과 `860 × 620` 기본 창에서의 배치:**
@@ -124,7 +124,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
      - **저장 형식별 표시 (Issue #11):**
        - **`folder` (`폴더만`):** 엔진이 돌려준 폴더 경로만 그대로 표시한다.
        - **`cbz` (`.cbz 파일만`):** 엔진이 돌려준 `.cbz`로 끝나는 파일 경로만 그대로 표시한다.
-       - **`folderAndCbz` (`폴더와 .cbz 둘 다`):** 엔진이 돌려준 폴더 경로를 `<code class="path">`로 표시하고, 바로 아래(`margin-top: 4px`, `text-meta`, `--text-secondary`)에 보조 문구 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`(`settings.outputTemplate.previewBothNote`, 승인 대기)를 덧붙인다. 프런트엔드가 임의로 문자열을 이어 두 번째 경로를 만들지 않고, 긴 경로가 두 번 반복되어 상자 높이가 크게 튀는 것을 막는다.
+       - **`folderAndCbz` (`폴더와 .cbz 둘 다`):** 엔진이 돌려준 폴더 경로를 `<code class="path">`로 표시하고, 바로 아래(`margin-top: 4px`, `text-meta`, `--text-secondary`)에 보조 문구 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`(`settings.outputTemplate.previewBothNote`)를 덧붙인다. 프런트엔드가 임의로 문자열을 이어 두 번째 경로를 만들지 않고, 긴 경로가 두 번 반복되어 상자 높이가 크게 튀는 것을 막는다.
    - **깜박임과 높이 튐 방지:**
      - **디바운스와 즉시 갱신:** `저장 폴더`나 `저장 경로 이름 규칙`을 키보드로 타이핑할 때는 `150ms` 디바운스 뒤에 미리보기를 요청한다. 반면 초기 `get_settings()` 완료, `pick_download_root()` 경로 반환, 토큰 삽입, `기본값으로 되돌리기`, **`저장 형식` 변경**에서는 디바운스 없이 즉시 요청한다(형식에 따라 `.cbz` 경로 전환 및 `.cbz`·`.cbz.part`를 포함한 `output_path_too_long` 검사가 즉시 반영되어야 한다).
      - **이전 결과 유지:** 새 미리보기를 계산하는 동안 직전에 표시하던 경로(또는 오류)를 빈 상자로 비우지 않고 유지한다. 아직 표시할 결과가 없는 최초 계산 중에만 본문 행에 `계산 중...`(`--text-muted`)을 둔다.
@@ -139,13 +139,13 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
      - 세 규칙·길이 오류는 `#settings-output-template-input`에 `aria-invalid="true"`를 설정한다. 미리보기 전용 알 수 없는 코드(`error.settings.previewUnknown`)나 IPC 실패(`error.ipc.unavailable`)는 입력값이 잘못된 것이 아니므로 `aria-invalid`를 설정하지 않는다.
      - **입력 중과 저장 거부의 구분:** 미리보기에서 난 오류는 `role="alert"`를 붙이지 않아(`FailureCallout`의 `alertId` 생략) 타이핑마다 화면 낭독기를 방해하지 않는다. 같은 오류가 `저장` 시 `update_settings()`에서 거부되면 바로 이 같은 자리에 `role="alert"`와 증가한 `alertId`를 붙여 한 번만 알리고 `#settings-output-template-input`으로 초점을 옮긴다.
 
-#### 항목 3: `저장 형식` (`outputMode`, Issue #11, 승인 대기)
+#### 항목 3: `저장 형식` (`outputMode`, Issue #11)
 
 `저장 경로 이름 규칙`의 미리보기 상자 바로 아래에 네이티브 라디오 버튼 묶음을 둔다.
 
 - **컨트롤 선택 이유:** 선택지가 정확히 3개이고 처음 보는 사용자도 `.cbz`의 뜻과 `폴더와 .cbz 둘 다`의 저장 공간 영향을 클릭 전에 바로 읽을 수 있어야 한다. 드롭다운(`<select>`)은 선택지와 설명을 숨기고, 가로 분할 버튼(segmented control)은 선택지별 설명을 함께 보여 주기 어렵다. `<fieldset>`·`<legend>`와 세로 네이티브 `<input type="radio">`는 Windows 설정 폼 표준이며, 바로 아래 `메타데이터 파일 저장` 체크 상자와 같은 시각 구조·고대비 동작을 공유한다.
 - **배치:** `<fieldset id="settings-output-mode-group">` (기본 테두리·여백 제거: `border: 0; margin: 0; padding: 0`):
-  - **제목:** `<legend class="mb-1.5 text-meta font-medium text-secondary">저장 형식</legend>` (`settings.outputMode.label`, 승인 대기).
+  - **제목:** `<legend class="mb-1.5 text-meta font-medium text-secondary">저장 형식</legend>` (`settings.outputMode.label`).
   - **선택지 스택 (`display: flex; flex-direction: column; gap: 8px`):** 각 선택지는 가로 플렉스(`display: flex; align-items: flex-start; gap: 10px`)로 구성한다.
     - **왼쪽 라디오 버튼:** `<input id="settings-output-mode-{folder|cbz|both}" name="output-mode" type="radio" value="{folder|cbz|folderAndCbz}" checked={draftOutputMode === value} disabled={busy} aria-describedby="settings-output-mode-{folder|cbz|both}-help" />`
       - 크기 `16 × 16px`, `flex-shrink: 0`, `margin-top: 2px`(`20px` 줄 높이의 레이블 첫 줄과 세로 중앙 정렬), `accent-color: var(--accent)`.
@@ -155,14 +155,14 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
       - **선택지 이름:** `<label htmlFor="settings-output-mode-{...}">` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지).
       - **짧은 설명 (`#settings-output-mode-{...}-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지).
 
-| 값 (`outputMode`) | DOM `id` | 선택지 이름 (승인 대기) | 짧은 설명 (승인 대기) |
+| 값 (`outputMode`) | DOM `id` | 선택지 이름 | 짧은 설명 |
 | --- | --- | --- | --- |
 | `folder` *(기본)* | `settings-output-mode-folder` | `폴더만` | `이미지를 작품 폴더에 그대로 저장합니다.` |
-| `cbz` | `settings-output-mode-cbz` | `.cbz 파일만` | `이미지를 만화 리더용 단일 파일(.cbz, 압축 없는 ZIP)로 묶어 저장합니다.` |
+| `cbz` | `settings-output-mode-cbz` | `.cbz 파일만` | `이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.` |
 | `folderAndCbz` | `settings-output-mode-both` | `폴더와 .cbz 둘 다` | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` |
 
 - **`.cbz` 설명과 디스크 공간 안내 판단:**
-  - `.cbz`는 처음 보는 사용자가 압축 파일이나 알 수 없는 확장자로 헷갈리기 쉬우므로, 이미 `메타데이터 파일 저장`에서 쓰는 표현(`만화 리더`)을 이어 **`만화 리더용 단일 파일(.cbz, 압축 없는 ZIP)`**로 풀어 쓴다.
+  - `.cbz`는 처음 보는 사용자도 용도를 바로 알 수 있도록, 이미 `메타데이터 파일 저장`에서 쓰는 표현(`만화 리더`)을 이어 **`만화 리더에서 열 수 있는 .cbz 파일 하나`**로 풀어 쓴다.
   - `.cbz`는 압축 없는(`Stored`) ZIP이므로 `폴더와 .cbz 둘 다`를 고르면 폴더와 `.cbz`가 영구적으로 거의 같은 용량을 차지한다. 별도 경고 배너로 과장하지 않고, 해당 선택지 설명에 **`저장 공간을 약 두 배 사용합니다.`**를 차분히 밝혀 사용자가 용량 차이를 알고 고르게 한다.
 
 #### 항목 4: `메타데이터 파일 저장` (`metadataSidecars`)
@@ -177,7 +177,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
   - **오른쪽 텍스트 열 (`flex: 1; min-width: 0`):**
     - **항목 이름:** `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지). 파일 이름은 넣지 않는다.
     - **짧은 설명 (`#settings-metadata-sidecars-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지하고 파일 이름 복사를 허용).
-      - 문구 *(Issue #11에서 갱신, 승인 대기)*: `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`
+      - 문구 *(Issue #11에서 갱신)*: `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`
 
 #### 일반 저장 오류 자리 (`#settings-save-error`)
 
@@ -246,7 +246,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `download_root_unavailable` → `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.`
        - `download_root_not_writable` → `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.`
        - `output_template_unknown_token` → `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.`
-       - `output_template_invalid_path` *(Issue #11에서 갱신, 승인 대기)* → `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
+       - `output_template_invalid_path` *(Issue #11에서 갱신)* → `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
        - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
@@ -413,19 +413,19 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.outputTemplate.token.language` | `언어` | `{language}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.category` | `분류` | `{category}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.previewLabel` | `예시 작품 저장 경로` | 미리보기 상자 제목(예시 작품 기준 최종 저장 경로임을 표시) |
-| `settings.outputTemplate.previewBothNote` *(Issue #11 추가, 승인 대기)* | `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.` | `저장 형식`이 `folderAndCbz`일 때 미리보기 경로 아래 보조 안내 |
+| `settings.outputTemplate.previewBothNote` *(Issue #11 추가)* | `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.` | `저장 형식`이 `folderAndCbz`일 때 미리보기 경로 아래 보조 안내 |
 | `settings.outputTemplate.previewCalculating` | `계산 중...` | 이전 결과가 없는 최초 계산 중 본문 문구 및 재계산이 `150ms` 이상 걸릴 때 상단 오른쪽 보조 표시 |
 | `settings.outputTemplate.previewNeedsRoot` | `저장 폴더를 입력하면 예시 경로를 표시합니다.` | `저장 폴더`가 비어 있어 미리보기를 만들 수 없을 때 |
 | `settings.outputTemplate.previewInvalidRoot` | `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.` | `저장 폴더` 오류(`download_root_*`)로 미리보기를 만들 수 없을 때 |
-| `settings.outputMode.label` *(Issue #11 추가, 승인 대기)* | `저장 형식` | **Output Mode** 라디오 묶음 `<legend>` |
-| `settings.outputMode.folder.label` *(Issue #11 추가, 승인 대기)* | `폴더만` | `outputMode === "folder"` 라디오 선택지 `<label>` |
-| `settings.outputMode.folder.help` *(Issue #11 추가, 승인 대기)* | `이미지를 작품 폴더에 그대로 저장합니다.` | `folder` 선택지 짧은 설명(`aria-describedby`) |
-| `settings.outputMode.cbz.label` *(Issue #11 추가, 승인 대기)* | `.cbz 파일만` | `outputMode === "cbz"` 라디오 선택지 `<label>` |
-| `settings.outputMode.cbz.help` *(Issue #11 추가, 승인 대기)* | `이미지를 만화 리더용 단일 파일(.cbz, 압축 없는 ZIP)로 묶어 저장합니다.` | `cbz` 선택지 짧은 설명(`aria-describedby`) |
-| `settings.outputMode.folderAndCbz.label` *(Issue #11 추가, 승인 대기)* | `폴더와 .cbz 둘 다` | `outputMode === "folderAndCbz"` 라디오 선택지 `<label>` |
-| `settings.outputMode.folderAndCbz.help` *(Issue #11 추가, 승인 대기)* | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` | `folderAndCbz` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.outputMode.label` *(Issue #11 추가)* | `저장 형식` | **Output Mode** 라디오 묶음 `<legend>` |
+| `settings.outputMode.folder.label` *(Issue #11 추가)* | `폴더만` | `outputMode === "folder"` 라디오 선택지 `<label>` |
+| `settings.outputMode.folder.help` *(Issue #11 추가)* | `이미지를 작품 폴더에 그대로 저장합니다.` | `folder` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.outputMode.cbz.label` *(Issue #11 추가)* | `.cbz 파일만` | `outputMode === "cbz"` 라디오 선택지 `<label>` |
+| `settings.outputMode.cbz.help` *(Issue #11 추가)* | `이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.` | `cbz` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.outputMode.folderAndCbz.label` *(Issue #11 추가)* | `폴더와 .cbz 둘 다` | `outputMode === "folderAndCbz"` 라디오 선택지 `<label>` |
+| `settings.outputMode.folderAndCbz.help` *(Issue #11 추가)* | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` | `folderAndCbz` 선택지 짧은 설명(`aria-describedby`) |
 | `settings.metadataSidecars.label` | `메타데이터 파일 저장` | **Metadata Sidecar** 체크 상자 `<label>` |
-| `settings.metadataSidecars.help` *(Issue #11 갱신, 승인 대기)* | `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
+| `settings.metadataSidecars.help` *(Issue #11 갱신)* | `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -444,7 +444,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `download_root_unavailable` | `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.` | Drive/network path missing or inaccessible |
 | `download_root_not_writable` | `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.` | Directory exists but probe file could not be written/removed |
 | `output_template_unknown_token` | `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.` | 모르는 토큰 또는 짝이 맞지 않는 `{` `}`로 미리보기·저장이 거부될 때 |
-| `output_template_invalid_path` *(Issue #11 갱신, 승인 대기)* | `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
+| `output_template_invalid_path` *(Issue #11 갱신)* | `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
 | `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
@@ -496,8 +496,8 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         | (●) 폴더만                                             |         |
 |         |     이미지를 작품 폴더에 그대로 저장합니다.            |         |
 |         | ( ) .cbz 파일만                                        |         |
-|         |     이미지를 만화 리더용 단일 파일(.cbz, 압축 없는     |         |
-|         |     ZIP)로 묶어 저장합니다.                            |         |
+|         |     이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 |         |
+|         |     묶어 저장합니다.                                   |         |
 |         | ( ) 폴더와 .cbz 둘 다                                  |         |
 |         |     작품 폴더와 .cbz 파일을 함께 저장합니다.           |         |
 |         |     저장 공간을 약 두 배 사용합니다.                   |         |
@@ -526,10 +526,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 ( ) 폴더만
     이미지를 작품 폴더에 그대로 저장합니다.             저장 형식
 (●) .cbz 파일만                                         ( ) 폴더만
-    이미지를 만화 리더용 단일 파일(.cbz, 압축 없는          이미지를 작품 폴더에 그대로 저장합니다.
-    ZIP)로 묶어 저장합니다.                             ( ) .cbz 파일만
-( ) 폴더와 .cbz 둘 다                                       이미지를 만화 리더용 단일 파일(.cbz, 압축 없는
-    작품 폴더와 .cbz 파일을 함께 저장합니다.                ZIP)로 묶어 저장합니다.
+    이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로      이미지를 작품 폴더에 그대로 저장합니다.
+    묶어 저장합니다.                                    ( ) .cbz 파일만
+( ) 폴더와 .cbz 둘 다                                       이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로
+    작품 폴더와 .cbz 파일을 함께 저장합니다.                묶어 저장합니다.
     저장 공간을 약 두 배 사용합니다.                    (●) 폴더와 .cbz 둘 다
                                                             작품 폴더와 .cbz 파일을 함께 저장합니다.
                                                             저장 공간을 약 두 배 사용합니다.
