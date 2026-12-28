@@ -83,7 +83,7 @@
   2. 구분 표시가 없으면 사용자가 같은 작품이 두 줄 보이는 상황을 중복 버그로 오해하거나, 일시정지·실패된 교체 작업을 취소할 때 기존 파일까지 지워지는지 불안해할 수 있다.
   3. Row 1의 상태 배지(7개)를 늘리지 않고 Row 2에 작은 중립 배지(`pill`, `--bg-subtle`, `1px solid var(--border-subtle)`, `--text-secondary`, `text-badge`, `title="이미 받은 작품을 다시 받는 작업입니다. 완료되면 같은 위치의 기존 파일을 새 파일로 바꿉니다."`)만 두면, 좁은 창(`560px`)에서도 제목과 상태 배지가 전혀 밀리지 않는다.
 - **배치:** `metadata`가 있으면 메타데이터 줄의 맨 오른쪽(`#{articleId}` 뒤 `·` 다음)에, `metadata`가 아직 없으면 `작품 정보 확인 대기 중`·`sourceUrl` 옆에 `flex-wrap: wrap`으로 나란히 둔다.
-- **교체 작업의 취소 확인 문구:** `progress.completed > 0`인 교체 작업에서 `취소`를 눌러 인라인 확인 막대(`.cancel-confirm`)를 열 때는 기존 문구 대신 **`취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없으며, 기존 파일은 그대로 남습니다.`**를 표시해 기존 완료 파일이 안전함을 분명히 한다(계약 7).
+- **교체 작업의 취소 확인 문구:** `progress.completed > 0`인 교체 작업에서 `취소`를 눌러 인라인 확인 막대(`.confirm-bar`)를 열 때는 기존 문구 대신 **`취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없으며, 기존 파일은 그대로 남습니다.`**를 표시해 기존 완료 파일이 안전함을 분명히 한다(계약 7).
 
 ---
 
@@ -108,8 +108,8 @@
   - `cancelled`: `[목록에서 제거]`
   - 모두 일반 보조 버튼(`rowButton`)을 써서 파괴적 파일 삭제와 시각적으로 구분한다. 툴팁: `이 항목만 목록에서 지웁니다. 저장된 파일과 완료 기록은 남습니다.`
   - **#14 확장 호환성:** 향후 #14의 `폴더 열기`·`URL 복사`는 같은 동작 슬롯의 맨 왼쪽에 들어가며, `목록에서 제거`는 항상 맨 오른쪽을 유지한다([main-window.md 3-1절](./main-window.md#3-1-작업별-제어-동작-issue-7)).
-- **실패 행(`progress.completed > 0`) 인라인 확인 막대(`.remove-confirm`):**
-  - `.cancel-confirm`과 같은 Row 4 자리와 경고 스타일(`--status-warn-bg`, `1px solid var(--status-warn-border)`).
+- **실패 행(`progress.completed > 0`) 인라인 확인 막대(`.confirm-bar`):**
+  - 취소 확인 막대와 같은 Row 4 자리와 경고 스타일(`.confirm-bar`, `--status-warn-bg`, `1px solid var(--status-warn-border)`).
   - 경고 문구(`role="alert"`): `목록에서 제거하면 받아 둔 임시 이미지를 지웁니다. 저장된 기존 파일과 완료 기록은 그대로 남습니다.`
   - 버튼: 안전 기본 버튼 **`작업 유지`**(초점 받음, `rowButton`) + 위험 확인 버튼 **`임시 파일 지우고 제거`**(`rowDangerButton`).
   - `목록에서 제거` 버튼에는 `aria-expanded={confirmingRemove}`를 설정한다(즉시 제거 대상 행에는 생략).
@@ -150,7 +150,7 @@
      `이미 받은 작품을 다시 추가할 때 중복을 알려 주는 기록입니다. 초기화해도 저장된 파일과 다운로드 작업 목록은 그대로 남습니다.`
   3. 동작 버튼: 보조 버튼 **`완료 기록 초기화`** (`id="settings-history-reset"`, `secondaryButton`, `aria-describedby="settings-history-help"`, `aria-expanded={confirmingHistoryReset}`). `picking`·`saving`·`resettingHistory` 중에는 `disabled`(단, 확인 막대 안의 확인 버튼에서 `resettingHistory` 대기 중일 때는 확인 버튼이 `aria-disabled="true"`를 유지).
 - **확인 방식 (모달 중첩 금지 — 인라인 경고 확인 막대):**
-  - `완료 기록 초기화`를 누르면 설정 모달 위에 두 번째 모달을 띄우지 않고, 버튼 바로 아래(`margin-top: 10px`)에 인라인 경고 막대(`.history-reset-confirm`, `--status-warn-bg`, `1px solid var(--status-warn-border)`, `--radius-sm`, `padding: 10px 12px`)를 연다.
+  - `완료 기록 초기화`를 누르면 설정 모달 위에 두 번째 모달을 띄우지 않고, 버튼 바로 아래(`margin-top: 10px`)에 인라인 경고 막대(`.confirm-bar`, `--status-warn-bg`, `1px solid var(--status-warn-border)`, `--radius-sm`, `padding: 10px 12px`)를 연다.
   - **경고 문구 (`<p role="alert" class="text-meta font-medium text-warn-text">`):**
     `완료 기록을 모두 지웁니다. 저장된 파일과 다운로드 작업 목록은 그대로 남지만, 앞으로는 이미 받은 작품을 다시 추가해도 묻지 않고 새로 받습니다. 되돌릴 수 없습니다.`
   - **버튼 묶음 (`margin-top: 8px`, 오른쪽 정렬 `gap: 8px`):**
@@ -169,7 +169,7 @@
 
 - **표시 조건:** `job.status === 'completed'` **이면서** `(job.outputFolder !== null || job.outputArchive !== null)`일 때만 표시한다. 저장 위치가 이미 없는 완료 행에서는 `파일 삭제` 버튼을 렌더링하지 않는다.
 - **배치와 모양:** 완료 행의 Row 2 오른쪽 동작 슬롯에서 `목록에서 제거` 바로 왼쪽에 보조 버튼 **`파일 삭제`**(`rowButton`, `title="저장된 폴더나 .cbz 파일을 Windows 휴지통으로 보냅니다."`, `aria-expanded={confirmingDelete}`)를 둔다. 평소 목록에 빨간 버튼이 반복되지 않게 보조 버튼으로 두고, 실제 확인 막대의 **`휴지통으로 보내기`** 버튼만 위험 스타일(`rowDangerButton`)로 강조한다.
-- **인라인 확인 막대 (`.delete-confirm`, Row 4 자리):**
+- **인라인 확인 막대 (`.confirm-bar`, Row 4 자리):**
   - 사용자가 바로 위 Row 3의 **`저장 위치:`** 경로를 눈으로 확인한 뒤 결정할 수 있도록 행 내부 인라인 경고 막대를 쓴다(화면 전체에서 행 인라인 확인 막대는 한 번에 최대 1개만 연다).
   - **대상별 경고 문구 (`<p role="alert" class="text-meta font-medium text-warn-text">`):**
     - `outputFolder`만 있음: `저장된 작품 폴더를 Windows 휴지통으로 보냅니다. 폴더 안의 다른 파일도 함께 옮겨집니다. 다운로드 작업 목록과 완료 기록은 그대로 남습니다.`
@@ -214,7 +214,7 @@
 
 - **표시 위치:** 행 `목록에서 제거` 거부는 해당 행 Row 4 `.callout`(`RefusedAction`, 닫기 `×`, `role="alert"`), `완료 항목 비우기` 거부는 상단 요약 줄 바로 아래 `.callout`(닫기 `×`, `role="alert"`). 실패한 작업은 목록에 그대로 남는다.
 - **문구:**
-  - 임시 파일 삭제 또는 백업 복원 실패(`io_error` 또는 전용 복원·잠금 코드): `임시 파일을 지우거나 백업을 원래 위치로 되돌리지 못해 목록에서 제거하지 못했습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.` (+ `error.path`가 있으면 `문제 경로:`)
+  - 임시 파일 삭제 또는 백업 복원 실패(`io_error` 또는 `replacement_backup_remaining`): `임시 파일을 지우거나 백업을 원래 위치로 되돌리지 못해 목록에서 제거하지 못했습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.` (`error.path`가 있을 때 `replacement_backup_remaining`이면 `백업 위치:`, 그 외에는 `문제 경로:`로 표시)
   - `storage_error` (행 제거 / 완료 비우기): `목록에서 작업을 제거하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` / `완료 항목을 비우지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
   - 알 수 없는 미래 코드 / IPC 실패: `알 수 없는 오류로 목록에서 제거하지 못했습니다.` / `알 수 없는 오류로 완료 항목을 비우지 못했습니다.` / `다운로더 서비스가 응답하지 않습니다.`
 
@@ -283,10 +283,11 @@
 ### 키보드, 고대비(`forced-colors`), 모션 감소, 좁은 창(`560 × 440`)
 
 - **한국어 IME 가드:** 모든 `Enter`·`Escape` 핸들러에 `event.isComposing || event.key === 'Process' || event.keyCode === 229` 가드를 적용한다.
+- **연타 방지:** 누르고 있는 `Enter`는 버튼을 누르지 못하고, 더블 클릭의 두 번째 클릭은 첫 클릭과 같은 버튼에서만 통한다.
 - **고대비 (`@media (forced-colors: active)`):**
   - 새 CSS 색 토큰은 추가하지 않는다. 기존 밝은·어두운 테마 토큰(`main-window.md`, `settings.md`, `clearance.md`)만 재사용한다.
-  - 중복 확인 모달은 `.settings-dialog`·`.settings-backdrop`과 같은 `2px solid CanvasText` 테두리를 쓰고, 모달 안 작품 목록 카드는 `1px solid CanvasText`를 유지한다.
-  - `.remove-confirm`, `.delete-confirm`, `.history-reset-confirm`은 `.cancel-confirm`과 같은 `border: 2px solid CanvasText; background: Canvas; color: CanvasText;`를 적용한다.
+  - 설정·중복 확인 모달은 공통 `.dialog`(`2px solid CanvasText`)와 `.dialog-backdrop` 규칙을 쓰며, 모달 안 작품 목록 카드는 `1px solid CanvasText`를 유지한다.
+  - 취소·제거·파일 삭제·완료 기록 초기화 확인 막대는 공통 `.confirm-bar`(`border: 2px solid CanvasText; background: Canvas; color: CanvasText;`)를 적용한다.
   - `다시 받기` 배지는 기존 `.pill`(`1px solid ButtonText`) 규칙을 따른다.
 - **모션 감소 (`@media (prefers-reduced-motion: reduce)`):** 모달과 확인 막대는 즉시 나타나고(`--duration-fast: 0ms`), 대기 중 버튼의 `.spinner` 회전은 멈춘다.
 - **좁은 창(`560 × 440`) 검증:**
@@ -498,7 +499,7 @@
   - 완료 항목 전체 비우기(`completed` 전체 대상) → 최신 `EngineSnapshot`과 비운 건수 반환.
 - **완료 기록 초기화 명령:** **Completed History** 전체를 삭제한다. 작업 목록과 파일은 변경하지 않는다.
 - **로컬 파일 삭제 명령:** 완료된 작업 하나의 폴더·`.cbz`를 Windows 휴지통으로 보내고, `outputFolder: null`, `outputArchive: null`이 된 최신 `EngineSnapshot`을 반환한다. 휴지통 이동 불가, 다른 **Article** 완료 기록 공유, 연결(junction·symbolic link), 교체 작업 진행 중일 때는 영구 삭제하지 않고 각각의 `EngineError`로 거부한다.
-- **오류 코드 매핑:** 프런트엔드는 엔진이 확정한 `snake_case` `ErrorCode`로만 6절의 한국어 문구를 고르며(영어 `message` 파싱 금지), 알 수 없는 미래 코드는 각 동작의 `unknown` 폴백 문구를 쓴다. 교체 실패로 백업이 남은 전용 오류 코드에서는 `error.path`(또는 백업 경로 필드)를 `백업 위치:`로 표시한다.
+- **오류 코드 매핑:** 프런트엔드는 엔진이 확정한 `snake_case` `ErrorCode`로만 6절의 한국어 문구를 고르며(영어 `message` 파싱 금지), 알 수 없는 미래 코드는 각 동작의 `unknown` 폴백 문구를 쓴다. 교체 실패나 목록 제거 실패의 오류 코드가 `replacement_backup_remaining`이면 `error.path`를 `백업 위치:`로 표시한다.
 
 ---
 

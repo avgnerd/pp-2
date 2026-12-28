@@ -112,7 +112,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
    - **표시·생략 규칙:** `title`, `artists`(없으면 `groups`), `language`만 표시하고 `parodies`, `characters`, `tags`, `category`, `coverUrl`, `groups`(`artists`가 있을 때)는 생략한다.
    - **오른쪽 행 동작 슬롯(`margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0;`):** 상태에 맞는 동작 버튼이 있을 때만 렌더링한다(3-1절 참조). 기본 창(`860px`)에서는 메타데이터 오른쪽 빈 공간에 같은 줄로 놓여 행 높이가 늘어나지 않고, 폭이 좁은 창(`560px`)에서 메타데이터나 동작 버튼이 길어지면 자연스럽게 다음 줄 오른쪽 정렬로 내려가 가로 넘침을 막는다.
 3. **Row 3 (진행률 또는 결과):** 작업 상태에 맞춘 전체 너비 줄(`margin-top: 8px`).
-4. **Row 4 (선택적 인라인 확인·오류 자리, 평소에는 렌더링하지 않음):** 받아 둔 이미지가 있는 작업의 취소 확인 막대(`.cancel-confirm`)나 작업 제어 명령 거부 오류 상자(`.callout`)가 열렸을 때만 Row 3 바로 아래(`margin-top: 8px`)에 표시한다.
+4. **Row 4 (선택적 인라인 확인·오류 자리, 평소에는 렌더링하지 않음):** 받아 둔 이미지가 있는 작업의 취소 확인 막대(`.confirm-bar`)나 작업 제어 명령 거부 오류 상자(`.callout`)가 열렸을 때만 Row 3 바로 아래(`margin-top: 8px`)에 표시한다.
 
 #### 전체 일곱 가지 Download Job 행 상태
 
@@ -152,11 +152,11 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 #### 취소 확인 (`progress.completed > 0`)
 
-- **확인 방식 선택 이유:** 받아 둔 이미지가 있는 작업을 취소하면 임시 파일이 지워지고 되돌릴 수 없지만, 별도 모달 대화상자나 OS `confirm()`을 띄우면 다른 작업의 실시간 진행이 가려지거나 이벤트 루프가 멈추고 설정 모달과 중첩 문제가 생긴다. 따라서 [settings.md](./settings.md#unsaved-changes-when-closing)의 `confirmingDiscard`와 같은 **행 내부 인라인 경고 확인 막대(`.cancel-confirm`)**를 쓴다. 창을 잠그지 않고 해당 작업의 제목·실시간 진행률 바로 아래에서 맥락을 보며 한 번 더 확인받을 수 있는 가장 가벼운 방식이다.
+- **확인 방식 선택 이유:** 받아 둔 이미지가 있는 작업을 취소하면 임시 파일이 지워지고 되돌릴 수 없지만, 별도 모달 대화상자나 OS `confirm()`을 띄우면 다른 작업의 실시간 진행이 가려지거나 이벤트 루프가 멈추고 설정 모달과 중첩 문제가 생긴다. 따라서 [settings.md](./settings.md#unsaved-changes-when-closing)의 `confirmingDiscard`와 같은 **행 내부 인라인 경고 확인 막대(`.confirm-bar`)**를 쓴다. 창을 잠그지 않고 해당 작업의 제목·실시간 진행률 바로 아래에서 맥락을 보며 한 번 더 확인받을 수 있는 가장 가벼운 방식이다.
 - **분기 조건:**
   - **`job.progress.completed === 0`:** 확인 없이 즉시 `cancel_job({ jobId })`를 호출한다.
   - **`job.progress.completed > 0`:** 즉시 취소하지 않고 해당 행의 `confirmingCancel` 상태를 연다(작업을 임의로 일시정지하지 않는다). 화면 전체에서 `confirmingCancel`은 한 번에 최대 한 행만 연다(다른 행의 `취소`를 누르면 이전 행의 확인 막대는 닫힌다).
-- **모양과 배치:** 해당 행의 Row 3 바로 아래(`margin-top: 8px`)에 인라인 경고 막대(`.cancel-confirm`, `background: var(--status-warn-bg)`, `border: 1px solid var(--status-warn-border)`, `border-radius: var(--radius-sm)`, `padding: 8px 10px`, `display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px`)를 표시한다.
+- **모양과 배치:** 해당 행의 Row 3 바로 아래(`margin-top: 8px`)에 인라인 경고 막대(`.confirm-bar`, `background: var(--status-warn-bg)`, `border: 1px solid var(--status-warn-border)`, `border-radius: var(--radius-sm)`, `padding: 8px 10px`, `display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px`)를 표시한다.
   - **왼쪽 경고 문구:** `<p role="alert" class="text-meta font-medium text-warn-text">취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.</p>`
     - 진행 중인 작업은 확인 막대가 열린 동안에도 초당 여러 번 `progress.completed`가 증가한다. 경고 문구에 실시간 수치를 넣으면 매 틱마다 `role="alert"`가 반복 낭독되므로 수치를 넣지 않는다(정확한 실시간 이미지 수는 바로 위 Row 3에서 보인다).
   - **오른쪽 버튼 묶음(`display: flex; gap: 8px; flex-shrink: 0; margin-left: auto;`):**
@@ -357,7 +357,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
           - `jobs-changed(hold: null)`가 먼저 도착하면: `sr.holdClearanceCleared`를 읽고 `suppressNextClearanceReady` 플래그를 세운다. 이어 도착하는 `clearance-changed(ready)`는 플래그를 소비하며 `sr.clearanceReady`를 생략한다. 이후 `idle`·`required`·`verifying`·`failed`로 진입하면 플래그를 지워 다음 수동 인증의 `sr.clearanceReady`는 정상 낭독되게 한다.
           - 보류 배너가 없던 상태에서 수동으로 인증을 마친 경우에만 `sr.clearanceReady`가 1회 읽힌다.
   3. **초기 기준선과 설정 모달 지연:** 앱 시작 시 초기 `list_jobs`에 이미 있던 `completed`, `failed`, `paused`, `cancelled` 작업과 초기 `hold`는 시작 시점이나 이후 상태가 변하지 않는 스냅샷에서 읽지 않는다. 설정 모달이 열린 동안에는 진행률 틱을 버리고, 완료·실패·대기 중이던 작업 제어 결과·거부 알림을 지연 큐에 모은다. 보류 상태는 설정을 열기 직전의 `visibleHold`와 닫을 때의 `visibleHold`(`after.hold`·`hasActiveJobs` 포함)를 비교해 변화가 남아 있을 때만 최신 보류 알림 1건을 생성하며(설정 안에서 보류가 걸렸다가 그대로 풀려 원상태로 돌아온 일시적 변화는 생략), [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa) 순서(`설정이 저장되었습니다.` → 지연된 보안 인증 알림 → 지연된 보류 알림 → 지연된 작업 알림)대로 `' '`로 이어 한 번에 읽는다.
-- **`role="alert"` 전용 대상(공유 `role="status"`와 중복 발화 금지):** 제출 백엔드/IPC 오류, 시작 연결 실패 카드, 설정 불러오기·저장·폴더 선택 오류와 미저장 확인 막대, **취소 확인 경고 문구(`.cancel-confirm`)**, **행 동작 거부 오류(`.callout`, 설정 닫힘 시)**, **보류 배너 안 `open_clearance_window` 거부 오류(`#queue-hold-open-error`, 설정 닫힘 시)**.
+- **`role="alert"` 전용 대상(공유 `role="status"`와 중복 발화 금지):** 제출 백엔드/IPC 오류, 시작 연결 실패 카드, 설정 불러오기·저장·폴더 선택 오류와 미저장 확인 막대, **취소 확인 경고 문구(`.confirm-bar`)**, **행 동작 거부 오류(`.callout`, 설정 닫힘 시)**, **보류 배너 안 `open_clearance_window` 거부 오류(`#queue-hold-open-error`, 설정 닫힘 시)**.
 
 #### High contrast and reduced motion
 
@@ -366,7 +366,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
   - 입력란, 버튼, 배지(`.pill`), 진행 막대 트랙(`.progress`)에 `1px solid ButtonText`를 유지하고 `:focus-visible` 외곽선과 진행 중 채움(`downloading`·`resolving`)은 `Highlight`로 그린다.
   - **`paused`·보류 중(`.progress.held`) 진행 막대:** 채움을 `ButtonText`(`forced-color-adjust: none`, 트랙 `Canvas`)로 그려 활성 `Highlight` 채움과 구분하고, 미확정 정지 막대(`.striped`)는 `ButtonText`와 `Canvas`의 정지된 `45deg` 대각선 줄무늬를 쓴다.
   - **대기열 보류 배너(`#queue-hold-banner`):** `border-bottom: 2px solid CanvasText; background: Canvas; color: CanvasText;`로 경계를 분명히 나눈다.
-  - **취소 확인 막대(`.cancel-confirm`):** `border: 2px solid CanvasText; background: Canvas; color: CanvasText;`.
+  - **취소 확인 막대(`.confirm-bar`):** `border: 2px solid CanvasText; background: Canvas; color: CanvasText;`.
   - **대기·비활성 버튼(`button:disabled`, `button[aria-disabled='true']`):** `border-color: GrayText; color: GrayText;`로 비활성 상태를 뚜렷하게 구분한다.
   - **초점 받은 작업 행(`<li tabIndex={-1}>:focus-visible`):** `outline: 2px solid Highlight; outline-offset: -2px;`.
 - **모션 감소 (`@media (prefers-reduced-motion: reduce)`):**
@@ -450,7 +450,7 @@ Every normal text pair meets `>= 4.5:1` and every UI boundary, focus ring, and p
 - `일시정지` 진행 막대 채움 (`--status-warn-border` / `--progress-track`): 밝음 `3.49:1` / 어두움 `5.24:1` (`--bg-card` 대비 `4.46:1` / `7.32:1`)
 - `취소` 배지 (`--text-muted` / `--bg-subtle` + `1px solid var(--border-subtle)`): 밝음 `5.79:1` / 어두움 `5.24:1`
 - `취소` 행 제목 (`--text-secondary` / `--bg-card`): 밝음 `7.56:1` / 어두움 `8.57:1`
-- 취소 확인 막대(`.cancel-confirm`: `--status-warn-bg`, `--status-warn-text`, `--status-warn-border`)와 `이미지 지우고 취소` 호버(`--status-failed-text` / `--danger-hover-bg`): 밝음 `4.97:1` / 어두움 `7.07:1`
+- 취소 확인 막대(`.confirm-bar`: `--status-warn-bg`, `--status-warn-text`, `--status-warn-border`)와 `이미지 지우고 취소` 호버(`--status-failed-text` / `--danger-hover-bg`): 밝음 `4.97:1` / 어두움 `7.07:1`
 
 **이슈 #8 보류 배너·보류 행 색 재사용과 검증된 WCAG 대비율 (새 색 토큰 추가 없음):**
 - 경고 톤 배너(`clearanceRequired` 초기·`networkBlocked`): 제목 `--status-warn-text` / `--status-warn-bg` (`6.24:1` / `9.74:1`), 본문 `--text-secondary` / `--status-warn-bg` (`6.93:1` / `7.66:1`), 하단 테두리 `--status-warn-border` / `--bg-window` (`4.05:1` / `8.11:1`), `compactPrimaryButton` `--accent` 및 `:focus-visible` `--focus-ring` / `--status-warn-bg` (`3.05:1` / `13.04:1` · `14.54:1`)
