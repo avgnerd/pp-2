@@ -98,6 +98,14 @@ fn archive_io_error(message: String, path: &Path) -> ArchiveError {
     )
 }
 
+fn slide_io_error(index: u32, path: &Path, message: String) -> ArchiveError {
+    ArchiveError::Io(
+        EngineError::new(ErrorCode::IoError, message)
+            .with_path(path.to_string_lossy())
+            .with_slide_index(index),
+    )
+}
+
 fn zip_read_error(error: ZipError, path: &Path, context: &str) -> ArchiveError {
     match error {
         ZipError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -174,13 +182,26 @@ fn write_archive(
                         part_path,
                     )
                 })?;
-                let mut input = File::open(path).map_err(|error| {
-                    slide_mismatch(
-                        *index,
-                        filename,
-                        format!("could not read the file: {error}"),
-                    )
-                })?;
+                let mut input = match File::open(path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(slide_mismatch(
+                            *index,
+                            filename,
+                            format!("could not read the file: {error}"),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(slide_io_error(
+                            *index,
+                            path,
+                            format!(
+                                "Could not open Slide {index} in the staging folder {}: {error}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                };
                 let mut hasher = crc32fast::Hasher::new();
                 let mut read_total = 0u64;
                 loop {
@@ -191,11 +212,21 @@ fn write_archive(
                         Ok(0) => break,
                         Ok(read) => read,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) => {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             return Err(slide_mismatch(
                                 *index,
                                 filename,
                                 format!("could not read the file: {error}"),
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(slide_io_error(
+                                *index,
+                                path,
+                                format!(
+                                    "Could not read Slide {index} in the staging folder {}: {error}",
+                                    path.display()
+                                ),
                             ));
                         }
                     };

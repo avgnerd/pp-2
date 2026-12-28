@@ -118,6 +118,9 @@ struct Attempt {
     cancelled: watch::Sender<bool>,
     finished: watch::Sender<()>,
     publishing: AtomicBool,
+    /// 이 시도가 실패로 끝날 때 기록된 최종 경로에 이 작업의 결과물이 남아
+    /// 있을 수 있는지. 준비 중에는 참이어야 기존 결과물의 기록을 지우지 않는다.
+    outputs_at_final: AtomicBool,
 }
 
 impl Attempt {
@@ -130,6 +133,7 @@ impl Attempt {
                 cancelled,
                 finished,
                 publishing: AtomicBool::new(false),
+                outputs_at_final: AtomicBool::new(true),
             }),
             worker_done,
         )
@@ -156,6 +160,14 @@ impl Attempt {
         self.publishing.load(Ordering::SeqCst)
     }
 
+    fn set_outputs_at_final(&self, value: bool) {
+        self.outputs_at_final.store(value, Ordering::SeqCst);
+    }
+
+    fn outputs_at_final(&self) -> bool {
+        self.outputs_at_final.load(Ordering::SeqCst)
+    }
+
     async fn wait_finished(&self) {
         self.finished.closed().await;
     }
@@ -179,7 +191,10 @@ impl From<EngineError> for JobError {
 /// worker가 끝난 뒤 적용할 결과. `None`은 종료 기록 없이 멈춘 시도다.
 enum JobEnding {
     Completed(CompletedOutputs),
-    Failed(EngineError),
+    Failed {
+        error: EngineError,
+        clear_final_folder: bool,
+    },
 }
 
 /// 완료된 **Download Job**이 실제로 만든 결과물 경로. 만들지 않은 쪽은 `None`이다.
@@ -552,6 +567,7 @@ impl DownloaderEngine {
             job_settings,
             settings,
             stale_staging,
+            terminal_download_roots,
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
@@ -560,15 +576,26 @@ impl DownloaderEngine {
             .await
             .map_err(|error| join_error(&database_path, error))??
         };
-        if !stale_staging.is_empty() {
+        if !stale_staging.is_empty() || !terminal_download_roots.is_empty() {
             let cleanup = tokio::task::spawn_blocking(move || {
                 for cleanup in stale_staging {
                     let stage = cleanup.staging.path().to_path_buf();
-                    if let Err(error) = cleanup.staging.remove_owned_files(&cleanup.slide_filenames)
+                    if let Err(error) = cleanup
+                        .staging
+                        .remove_owned_files_without_parent_cleanup(&cleanup.slide_filenames)
                     {
                         eprintln!(
-                            "HentaiPaw Downloader: could not remove staging left by a completed Download Job at {}: {error}",
+                            "HentaiPaw Downloader: could not remove staging left by a finished Download Job at {}: {error}",
                             stage.display()
+                        );
+                    }
+                }
+                for root in terminal_download_roots {
+                    let parent = staging::staging_parent(&root);
+                    if let Err(error) = staging::remove_staging_parent_if_empty(&root) {
+                        eprintln!(
+                            "HentaiPaw Downloader: could not remove the empty staging parent {}: {error}",
+                            parent.display()
                         );
                     }
                 }
@@ -576,7 +603,7 @@ impl DownloaderEngine {
             .await;
             if let Err(error) = cleanup {
                 eprintln!(
-                    "HentaiPaw Downloader: the staging cleanup of completed Download Jobs did not finish: {error}"
+                    "HentaiPaw Downloader: the staging cleanup of finished Download Jobs did not finish: {error}"
                 );
             }
         }
@@ -1267,7 +1294,7 @@ impl Inner {
         let allow_claims = !self.shutdown_requested.load(Ordering::SeqCst)
             && !self.shutting_down.load(Ordering::SeqCst);
 
-        let (requested, claimed) = {
+        let (requested, claimed, clear_final_folder) = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
             // `finish_job`은 시도마다 한 번만 불리므로 등록은 항상 남아 있다.
             state
@@ -1281,6 +1308,7 @@ impl Inner {
                 state.jobs[index].status,
                 JobStatus::Resolving | JobStatus::Downloading
             );
+            let mut clear_final_folder = false;
             let requested = match (ending, active) {
                 (Some(ending), true) => {
                     let mut requested = state.jobs[index].clone();
@@ -1297,7 +1325,11 @@ impl Inner {
                             requested.output_folder = outputs.output_folder;
                             requested.output_archive = outputs.output_archive;
                         }
-                        JobEnding::Failed(error) => {
+                        JobEnding::Failed {
+                            error,
+                            clear_final_folder: clear,
+                        } => {
+                            clear_final_folder = clear;
                             requested.status = JobStatus::Failed;
                             requested.error = Some(error);
                             requested.output_folder = None;
@@ -1326,7 +1358,7 @@ impl Inner {
             } else {
                 Vec::new()
             };
-            (requested, claimed)
+            (requested, claimed, clear_final_folder)
         };
         let Some(requested) = requested else {
             return self.persist_and_apply_claims(&mut connection, &claimed);
@@ -1339,6 +1371,7 @@ impl Inner {
             &requested,
             &claimed,
             completed_at,
+            clear_final_folder,
         );
         let EndingPersistence {
             ending: final_ending,
@@ -1843,6 +1876,7 @@ struct StartupState {
     job_settings: HashMap<String, Settings>,
     settings: Settings,
     stale_staging: Vec<storage::StagingCleanupPlan>,
+    terminal_download_roots: Vec<PathBuf>,
 }
 
 fn load_startup_state(
@@ -1858,7 +1892,8 @@ fn load_startup_state(
         output_mode: OutputMode::Folder,
     });
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
-    let stale_staging = storage::completed_staging_cleanup_plans(&connection, database_path)?;
+    let stale_staging = storage::terminal_staging_cleanup_plans(&connection, database_path)?;
+    let terminal_download_roots = storage::terminal_download_roots(&connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
     for LoadedJob {
@@ -1874,6 +1909,7 @@ fn load_startup_state(
         job_settings,
         settings,
         stale_staging,
+        terminal_download_roots,
     })
 }
 
@@ -1971,8 +2007,15 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
             inner.finish_job(attempt, None).await;
         }
         Err(JobError::Failed(error)) => {
+            let clear_final_folder = !attempt.outputs_at_final();
             inner
-                .finish_job(attempt, Some(JobEnding::Failed(error)))
+                .finish_job(
+                    attempt,
+                    Some(JobEnding::Failed {
+                        error,
+                        clear_final_folder,
+                    }),
+                )
                 .await;
         }
     }
@@ -2020,6 +2063,7 @@ async fn execute_job(
         )
     })?;
     let download_root = captured.download_root.clone();
+    let mode = captured.output_mode;
     let stored_source_url = current.source_url.clone();
     let stored_metadata = current.metadata.clone();
     let record = {
@@ -2084,6 +2128,7 @@ async fn execute_job(
             recorded_final,
         } => (staging_folder, slides, verified, recorded_final),
     };
+    attempt.set_outputs_at_final(recorded_final.is_some() && mode.writes_archive());
 
     let pending = slides
         .iter()
@@ -2171,7 +2216,6 @@ async fn execute_job(
             .await?;
     }
 
-    let mode = captured.output_mode;
     let slide_filenames = slides
         .iter()
         .map(|slide| slide.filename.clone())
@@ -2220,9 +2264,10 @@ async fn execute_job(
                     inner
                         .run_file_op(move || staging_for_restore.restore_archive_from(&source))
                         .await?;
+                    attempt.set_outputs_at_final(false);
                     archive_restored = true;
                 }
-                ArchiveMatch::Differs => {}
+                ArchiveMatch::Differs => attempt.set_outputs_at_final(false),
                 ArchiveMatch::Cancelled => {
                     drop(turn);
                     return Err(JobError::Stopped);
@@ -2318,6 +2363,7 @@ async fn execute_job(
             let candidate_for_claim = candidate.clone();
             if claim_final_folder_for_attempt(inner, job_id, candidate.path(), attempt).await? {
                 recorded_final = Some(candidate_for_claim);
+                attempt.set_outputs_at_final(false);
             } else {
                 continue;
             }
@@ -2340,6 +2386,7 @@ async fn execute_job(
             match outcome {
                 ArchiveMove::Moved => {
                     placed_archive = Some(naming::archive_path(candidate.path()));
+                    attempt.set_outputs_at_final(true);
                 }
                 ArchiveMove::TargetExists => continue,
                 ArchiveMove::Failed(error) => return Err(error.into()),
@@ -2371,17 +2418,17 @@ async fn execute_job(
                 // 않고 staging으로 되돌린 뒤 둘 다 새 이름으로 간다.
                 if let Some(archive) = &placed_archive {
                     restore_published_archive(inner, &staging_folder, archive).await?;
+                    attempt.set_outputs_at_final(false);
                 }
                 continue;
             }
             FolderMove::Mismatch(mismatch) => {
                 if let Some(archive) = &placed_archive {
-                    if let Err(error) =
-                        restore_published_archive(inner, &staging_folder, archive).await
-                    {
-                        eprintln!(
+                    match restore_published_archive(inner, &staging_folder, archive).await {
+                        Ok(()) => attempt.set_outputs_at_final(false),
+                        Err(error) => eprintln!(
                             "HentaiPaw Downloader: could not restore the archive after a Slide mismatch: {error}"
-                        );
+                        ),
                     }
                 }
                 return Err(report_slide_mismatch(
@@ -2396,12 +2443,11 @@ async fn execute_job(
             }
             FolderMove::Failed(error) => {
                 if let Some(archive) = &placed_archive {
-                    if let Err(restore_error) =
-                        restore_published_archive(inner, &staging_folder, archive).await
-                    {
-                        eprintln!(
+                    match restore_published_archive(inner, &staging_folder, archive).await {
+                        Ok(()) => attempt.set_outputs_at_final(false),
+                        Err(restore_error) => eprintln!(
                             "HentaiPaw Downloader: could not restore the archive after a folder publish failure: {restore_error}"
-                        );
+                        ),
                     }
                 }
                 return Err(error.into());

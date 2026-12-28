@@ -430,9 +430,31 @@ impl OwnedStagingFolder {
     /// 다시 받기, 완료 뒤 정리에서 쓴다. staging 폴더가 이미 없으면 파일별
     /// 삭제를 시도하지 않고 빈 부모만 정리한다.
     pub(crate) fn remove_owned_files(&self, slide_filenames: &[String]) -> Result<(), EngineError> {
+        self.remove_owned_files_inner(slide_filenames, true)
+    }
+
+    /// 파일과 작업별 staging 폴더만 지우고 빈 부모 정리는 호출자에게 맡긴다.
+    ///
+    /// 시작 정리처럼 저장 폴더마다 부모 정리를 한 번만 해야 할 때 쓴다.
+    pub(crate) fn remove_owned_files_without_parent_cleanup(
+        &self,
+        slide_filenames: &[String],
+    ) -> Result<(), EngineError> {
+        self.remove_owned_files_inner(slide_filenames, false)
+    }
+
+    fn remove_owned_files_inner(
+        &self,
+        slide_filenames: &[String],
+        remove_parent: bool,
+    ) -> Result<(), EngineError> {
         self.ensure_not_link()?;
         if !self.exists()? {
-            return self.remove_parent_if_empty();
+            return if remove_parent {
+                self.remove_parent_if_empty()
+            } else {
+                Ok(())
+            };
         }
         for filename in slide_filenames {
             remove_cleanup_file(&self.path.join(filename))?;
@@ -442,7 +464,7 @@ impl OwnedStagingFolder {
         remove_cleanup_file(&self.path.join(sidecar::INFO_JSON))?;
         remove_cleanup_file(&self.archive_part_path())?;
         let _ = fs::remove_dir(&self.path);
-        if !self.path.exists() {
+        if remove_parent && !self.path.exists() {
             self.remove_parent_if_empty()?;
         }
         Ok(())
@@ -1052,10 +1074,22 @@ impl OwnedStagingFolder {
     /// 부모 폴더를 지우기 직전에 연결 폴더가 아닌지 확인한다. 연결 폴더이면
     /// 링크 자체를 지우지 않고 `path`를 담은 `io_error`를 돌려준다.
     pub(crate) fn remove_parent_if_empty(&self) -> Result<(), EngineError> {
-        ensure_not_link(&self.parent, "staging parent folder")?;
-        let _ = fs::remove_dir(&self.parent);
-        Ok(())
+        remove_staging_parent_dir_if_empty(&self.parent)
     }
+}
+
+/// download root의 `.hentaipaw-staging`이 비었으면 지운다.
+///
+/// 부모 폴더를 지우기 직전에 연결 폴더가 아닌지 확인한다. 연결 폴더이면
+/// 링크 자체를 지우지 않고 `path`를 담은 `io_error`를 돌려준다.
+pub(crate) fn remove_staging_parent_if_empty(download_root: &Path) -> Result<(), EngineError> {
+    remove_staging_parent_dir_if_empty(&staging_parent(download_root))
+}
+
+fn remove_staging_parent_dir_if_empty(parent: &Path) -> Result<(), EngineError> {
+    ensure_not_link(parent, "staging parent folder")?;
+    let _ = fs::remove_dir(parent);
+    Ok(())
 }
 
 /// 최종 결과물의 부모 폴더를 만들고, 실패하면 `path`를 담은 `io_error`를 돌려준다.
