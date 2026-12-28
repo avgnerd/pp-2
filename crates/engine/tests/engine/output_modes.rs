@@ -1575,7 +1575,9 @@ async fn a_failed_cbz_job_does_not_claim_another_jobs_archive_after_retry() {
     use_settings(&harness, "shared", OutputMode::Cbz, false).await;
     let a_id = 9_970_011u64;
     let b_id = 9_970_012u64;
-    let slides: [&[u8]; 2] = [VALID_WEBP, VALID_PNG];
+    // 만드는 동안 `.cbz.part`를 잠글 수 있도록 큰 Slide를 쓴다.
+    let large = large_webp(LARGE_SLIDE_BYTES);
+    let slides: [&[u8]; 2] = [VALID_WEBP, &large];
     let paths_a = publish_slides(&harness.site, a_id, &slides);
     let a = submit_one_article(&harness.engine, &article_url(&harness.site, a_id)).await;
     let database = harness.database_path();
