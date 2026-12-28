@@ -516,16 +516,14 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
     );
     let parsed: Settings = serde_json::from_value(settings_json).expect("deserialize Settings");
     assert_eq!(parsed, settings);
-    let legacy: Settings = serde_json::from_value(json!({
-        "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
-        "metadataSidecars": true,
-        "outputTemplate": "[{artist}] {title} ({id})",
-    }))
-    .expect("a Settings payload without outputMode is accepted for older callers");
-    assert_eq!(
-        legacy.output_mode,
-        OutputMode::Folder,
-        "missing outputMode defaults to folder only"
+    assert!(
+        serde_json::from_value::<Settings>(json!({
+            "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+            "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})",
+        }))
+        .is_err(),
+        "outputMode is part of the Settings payload; a missing value must be rejected"
     );
 
     let record =

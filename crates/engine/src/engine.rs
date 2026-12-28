@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
 
-use crate::archive::{self, ArchiveEntry};
+use crate::archive::{self, ArchiveEntry, ArchiveMatch};
 use crate::article::parse_article_metadata;
 use crate::clearance::ClearanceProvider;
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
@@ -1822,8 +1822,11 @@ impl Inner {
     }
 
     fn begin_shutdown(&self) -> Vec<JoinHandle<()>> {
-        // 진행 중인 파일 작업(특히 `.cbz` 만들기·검증)이 취소 깃발을 보고
-        // 곧바로 멈추도록 모든 활성 시도를 취소한다.
+        // 종료 표시를 먼저 세워 새 제출·클레임·시작을 막고, 그다음 진행 중인
+        // 파일 작업(특히 `.cbz` 만들기·검증)이 취소 깃발을 보고 곧바로
+        // 멈추도록 모든 활성 시도를 취소한다.
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.shutting_down.store(true, Ordering::SeqCst);
         {
             let state = self.state.lock().expect("engine state mutex poisoned");
             for attempt in state.running.values() {
@@ -1831,8 +1834,6 @@ impl Inner {
             }
         }
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        self.shutting_down.store(true, Ordering::SeqCst);
         std::mem::take(&mut *tasks)
     }
 }
@@ -2205,9 +2206,22 @@ async fn execute_job(
             let final_archive = naming::archive_path(recorded.path());
             let path_for_check = final_archive.clone();
             let expected_for_check = expected.clone();
+            let attempt_for_cancel = Arc::clone(attempt);
             let matches = inner
-                .run_file_op(move || archive::matches(&path_for_check, &expected_for_check))
+                .run_file_op(move || {
+                    archive::matches(&path_for_check, &expected_for_check, &|| {
+                        attempt_for_cancel.is_cancelled()
+                    })
+                })
                 .await?;
+            let matches = match matches {
+                ArchiveMatch::Matches => true,
+                ArchiveMatch::Differs => false,
+                ArchiveMatch::Cancelled => {
+                    drop(turn);
+                    return Err(JobError::Stopped);
+                }
+            };
             if matches {
                 match mode {
                     OutputMode::Cbz => {
@@ -2326,6 +2340,7 @@ async fn execute_job(
                     &root_for_choice,
                     &template_for_choice,
                     &metadata_for_choice,
+                    mode,
                     &reserved,
                 )
             })
@@ -2380,7 +2395,7 @@ async fn execute_job(
                 let target_for_archive = candidate.clone();
                 let outcome = inner
                     .run_file_op(move || {
-                        Ok(staging_for_archive.publish_archive(&target_for_archive))
+                        Ok(staging_for_archive.publish_archive(&target_for_archive, mode))
                     })
                     .await?;
                 match outcome {
@@ -2405,7 +2420,7 @@ async fn execute_job(
                 let target_for_archive = candidate.clone();
                 let outcome = inner
                     .run_file_op(move || {
-                        Ok(staging_for_archive.publish_archive(&target_for_archive))
+                        Ok(staging_for_archive.publish_archive(&target_for_archive, mode))
                     })
                     .await?;
                 match outcome {
@@ -2978,9 +2993,17 @@ async fn archive_matches_for_attempt(
     let _turn = wait_unless_cancelled(attempt, inner.archive_turn.lock()).await?;
     let path = path.to_path_buf();
     let expected = expected.to_vec();
-    Ok(inner
-        .run_file_op(move || archive::matches(&path, &expected))
-        .await?)
+    let attempt_for_cancel = Arc::clone(attempt);
+    let outcome = inner
+        .run_file_op(move || {
+            archive::matches(&path, &expected, &|| attempt_for_cancel.is_cancelled())
+        })
+        .await?;
+    match outcome {
+        ArchiveMatch::Matches => Ok(true),
+        ArchiveMatch::Differs => Ok(false),
+        ArchiveMatch::Cancelled => Err(JobError::Stopped),
+    }
 }
 
 /// 이 시도가 취소되면 기다리던 `future`를 버리고 [`JobError::Stopped`]로 끝난다.

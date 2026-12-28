@@ -253,6 +253,7 @@ async fn settings_default_to_the_configured_download_root() {
         "downloadRoot": r"C:\chosen\folder",
         "metadataSidecars": false,
         "outputTemplate": "{title}",
+        "outputMode": "folder",
     }))
     .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));

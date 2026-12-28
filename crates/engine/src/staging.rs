@@ -21,7 +21,7 @@ use url::Url;
 
 use crate::archive::{self, ArchiveError, ArchiveSource};
 use crate::error::{EngineError, ErrorCode};
-use crate::model::ArticleMetadata;
+use crate::model::{ArticleMetadata, OutputMode};
 use crate::naming;
 use crate::sidecar;
 
@@ -454,9 +454,13 @@ impl OwnedStagingFolder {
     ///
     /// 이 작업이 기록한 파일 이름과 엔진이 만든 Sidecar 이름만 다룬다. 그 밖의
     /// 파일은 건드리지 않고, staging 폴더가 비었을 때만 지운다. 취소와 처음부터
-    /// 다시 받기에서만 쓴다.
+    /// 다시 받기, 완료 뒤 정리에서 쓴다. staging 폴더가 이미 없으면 파일별
+    /// 삭제를 시도하지 않고 빈 부모만 정리한다.
     pub(crate) fn remove_owned_files(&self, slide_filenames: &[String]) -> Result<(), EngineError> {
         self.ensure_not_link()?;
+        if !self.exists()? {
+            return self.remove_parent_if_empty();
+        }
         for filename in slide_filenames {
             remove_cleanup_file(&self.path.join(filename))?;
             remove_cleanup_file(&self.path.join(format!("{filename}.part")))?;
@@ -798,15 +802,17 @@ impl OwnedStagingFolder {
 
 /// 최종 결과물 후보 이름을 고른다.
 ///
-/// 대소문자를 무시한 `reserved`의 경로와, 디스크에 이미 있는 후보 폴더 또는
-/// 같은 이름의 `.cbz`는 건드리지 않는다. 한 **Output Mode**가 한쪽만 만들어도
-/// 기본 이름이 폴더나 `.cbz` 중 어느 쪽으로든 이미 쓰이면 겹침으로 본다.
-/// 충돌 접미사 순서와 길이 계산은 이름 모듈이 정한다. 하위 폴더는 후보를 고를
-/// 때 만들지 않고 공개 직전에 만든다.
+/// 대소문자를 무시한 `reserved`의 기본 이름 경로와, 그 작업의 **Output Mode**가
+/// 만드는 후보 결과물(`folder`는 폴더, `cbz`는 같은 이름의 `.cbz`,
+/// `folderAndCbz`는 둘 다)은 건드리지 않는다. 다른 모드가 만드는 경로는
+/// 겹침으로 보지 않는다. 아직 끝나지 않은 다른 작업이 맡아 둔 기본 이름은
+/// 모드와 관계없이 `reserved`로 거른다. 충돌 접미사 순서와 길이 계산은 이름
+/// 모듈이 정한다. 하위 폴더는 후보를 고를 때 만들지 않고 공개 직전에 만든다.
 pub(crate) fn next_free_final_folder(
     download_root: &Path,
     template: &str,
     metadata: &ArticleMetadata,
+    mode: OutputMode,
     reserved: &HashSet<String>,
 ) -> Result<OwnedFinalFolder, EngineError> {
     let mut attempt = 0u64;
@@ -815,7 +821,7 @@ pub(crate) fn next_free_final_folder(
             naming::resolve_output_folder_attempt(download_root, template, metadata, attempt)?;
         if !reserved.contains(&naming::path_key(&candidate)) {
             let mut blocked = false;
-            for path in candidate_paths(&candidate) {
+            for path in output_paths(mode, &candidate) {
                 match fs::symlink_metadata(&path) {
                     Ok(_) => blocked = true,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -841,13 +847,16 @@ pub(crate) fn next_free_final_folder(
     }
 }
 
-/// 기본 이름 하나가 디스크에서 차지할 수 있는 결과물 경로들.
-///
-/// 현재 **Output Mode**가 한쪽만 만들더라도 폴더와 `.cbz` 모두를 이름 점유로
-/// 본다. 그러면 같은 기본 이름이 서로 다른 모드의 결과물로 동시에 존재하는
-/// 경우가 생기지 않는다.
-fn candidate_paths(candidate: &Path) -> [PathBuf; 2] {
-    [candidate.to_path_buf(), naming::archive_path(candidate)]
+/// 한 **Output Mode**가 최종 기본 이름에 대해 만드는 결과물 경로들.
+fn output_paths(mode: OutputMode, base: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if mode.writes_folder() {
+        paths.push(base.to_path_buf());
+    }
+    if mode.writes_archive() {
+        paths.push(naming::archive_path(base));
+    }
+    paths
 }
 
 impl OwnedStagingFolder {
@@ -938,10 +947,14 @@ impl OwnedStagingFolder {
     /// 검증을 마친 `.cbz.part`를 최종 `.cbz`로 옮긴다.
     ///
     /// 기존 대상을 덮어쓰지 않는다. 옮기기 직전마다 staging이 연결 폴더가
-    /// 아닌지, `.cbz.part`가 파일인지, 최종 폴더 이름이나 `.cbz`가 그 사이
-    /// 생기지 않았는지 확인한다. 겹치면 [`ArchiveMove::TargetExists`]를 돌려주어
-    /// 호출자가 다음 이름을 고르게 한다.
-    pub(crate) fn publish_archive(&self, target: &OwnedFinalFolder) -> ArchiveMove {
+    /// 아닌지, `.cbz.part`가 파일인지, 그 작업의 모드가 만드는 결과물 경로가
+    /// 그 사이 생기지 않았는지 확인한다. 겹치면 [`ArchiveMove::TargetExists`]를
+    /// 돌려주어 호출자가 다음 이름을 고르게 한다.
+    pub(crate) fn publish_archive(
+        &self,
+        target: &OwnedFinalFolder,
+        mode: OutputMode,
+    ) -> ArchiveMove {
         let base_target = target.path();
         let archive_target = naming::archive_path(base_target);
         if let Some(parent) = archive_target.parent() {
@@ -976,8 +989,10 @@ impl OwnedStagingFolder {
                     ))
                     .with_path(part.to_string_lossy()));
                 }
-                if path_exists(base_target)? || path_exists(&archive_target)? {
-                    return Ok(Some(()));
+                for path in output_paths(mode, base_target) {
+                    if path_exists(&path)? {
+                        return Ok(Some(()));
+                    }
                 }
                 Ok(None)
             },
@@ -1640,7 +1655,7 @@ mod tests {
             }
             _ => panic!("junction staging folder must not be used to build an archive"),
         }
-        match staging.publish_archive(&final_folder) {
+        match staging.publish_archive(&final_folder, OutputMode::FolderAndCbz) {
             ArchiveMove::Failed(error) => {
                 assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
                 assert_eq!(
@@ -1660,7 +1675,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_archive_reports_a_collision_when_either_the_archive_or_its_base_appears() {
+    fn publish_archive_reports_a_collision_for_the_paths_the_mode_creates() {
         let root = tempfile::tempdir().expect("create temporary root");
         let staging = owned_staging(root.path(), "job-1", "job-1-unit");
         staging.create().expect("create staging folder");
@@ -1673,7 +1688,10 @@ mod tests {
 
         fs::write(&archive, b"a foreign archive").expect("write foreign archive");
         assert!(
-            matches!(staging.publish_archive(&target), ArchiveMove::TargetExists),
+            matches!(
+                staging.publish_archive(&target, OutputMode::Cbz),
+                ArchiveMove::TargetExists
+            ),
             "an existing .cbz target must make the publish choose another name"
         );
         assert_eq!(
@@ -1688,8 +1706,23 @@ mod tests {
         fs::remove_file(&archive).expect("remove foreign archive");
         fs::create_dir(target.path()).expect("create a colliding folder");
         assert!(
-            matches!(staging.publish_archive(&target), ArchiveMove::TargetExists),
-            "a folder with the base name must also make the archive publish choose another name"
+            matches!(
+                staging.publish_archive(&target, OutputMode::Cbz),
+                ArchiveMove::Moved
+            ),
+            "cbz mode must ignore a folder with the base name"
+        );
+        assert!(target.path().is_dir());
+        assert!(archive.is_file());
+        assert!(!part.is_file());
+        fs::remove_file(&archive).expect("remove published archive");
+        fs::write(&part, b"verified archive part bytes").expect("restore archive part");
+        assert!(
+            matches!(
+                staging.publish_archive(&target, OutputMode::FolderAndCbz),
+                ArchiveMove::TargetExists
+            ),
+            "folderAndCbz must treat a folder with the base name as a collision"
         );
         assert!(target.path().is_dir());
         assert!(!archive.exists());
@@ -1720,7 +1753,10 @@ mod tests {
             b"archive that this job just placed"
         );
         assert!(
-            matches!(staging.publish_archive(&target), ArchiveMove::Moved),
+            matches!(
+                staging.publish_archive(&target, OutputMode::Cbz),
+                ArchiveMove::Moved
+            ),
             "the restored archive can be published again under the chosen name"
         );
         assert_eq!(

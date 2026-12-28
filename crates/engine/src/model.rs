@@ -148,8 +148,6 @@ pub struct Settings {
     pub download_root: PathBuf,
     pub metadata_sidecars: bool,
     pub output_template: String,
-    /// `outputMode`를 보내지 않는 이전 UI 호출은 기본값 `folder`로 받는다.
-    #[serde(default)]
     pub output_mode: OutputMode,
 }
 

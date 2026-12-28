@@ -428,14 +428,23 @@ pub(crate) fn verify_file(
 /// 기존 `.cbz`가 이 작업의 기대 내용과 정확히 같은지 본다.
 ///
 /// 없는 파일, 읽을 수 없는 압축 형식, 내용·이름·개수·크기·`CRC-32` 불일치는
-/// `Ok(false)`다. 그 밖의 읽기 오류는 `io_error`로 전파한다.
-pub(crate) fn matches(path: &Path, expected: &[ArchiveEntry]) -> Result<bool, EngineError> {
+/// [`ArchiveMatch::Differs`]다. `cancel`이 참을 돌려주면 읽기를 청크 사이에서
+/// 멈추고 [`ArchiveMatch::Cancelled`]를 돌려준다. 그 밖의 읽기 오류는
+/// `io_error`로 전파한다.
+pub(crate) fn matches(
+    path: &Path,
+    expected: &[ArchiveEntry],
+    cancel: &dyn Fn() -> bool,
+) -> Result<ArchiveMatch, EngineError> {
+    if cancel() {
+        return Ok(ArchiveMatch::Cancelled);
+    }
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Ok(false);
+            return Ok(ArchiveMatch::Differs);
         }
         Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ArchiveMatch::Differs),
         Err(error) => {
             return Err(EngineError::new(
                 ErrorCode::IoError,
@@ -447,13 +456,23 @@ pub(crate) fn matches(path: &Path, expected: &[ArchiveEntry]) -> Result<bool, En
             .with_path(path.to_string_lossy()));
         }
     }
-    match verify_file(path, expected, &|| false) {
-        Ok(()) => Ok(true),
-        Err(ArchiveError::Mismatch(_))
-        | Err(ArchiveError::Cancelled)
-        | Err(ArchiveError::SlideMismatch { .. }) => Ok(false),
+    match verify_file(path, expected, cancel) {
+        Ok(()) => Ok(ArchiveMatch::Matches),
+        Err(ArchiveError::Cancelled) => Ok(ArchiveMatch::Cancelled),
+        Err(ArchiveError::Mismatch(_)) | Err(ArchiveError::SlideMismatch { .. }) => {
+            Ok(ArchiveMatch::Differs)
+        }
         Err(ArchiveError::Io(error)) => Err(error),
     }
+}
+
+/// 기존 `.cbz`와 기대 내용을 비교한 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveMatch {
+    Matches,
+    Differs,
+    /// 취소 확인이 참을 돌려줘 끝까지 읽지 않고 멈췄다.
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -462,6 +481,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    fn matches_without_cancel(path: &Path, expected: &[ArchiveEntry]) -> bool {
+        matches(path, expected, &|| false).expect("match check") == ArchiveMatch::Matches
+    }
 
     fn local_header(bytes: &[u8]) -> (u16, &[u8]) {
         assert_eq!(&bytes[..4], b"PK\x03\x04", "local file header signature");
@@ -540,20 +563,20 @@ mod tests {
             ArchiveEntry::from_bytes("001.webp", first),
             ArchiveEntry::from_bytes("002.png", second),
         ];
-        assert!(matches(&part, &expected).expect("matches"));
+        assert!(matches_without_cancel(&part, &expected));
         let mut wrong_crc = expected.clone();
         wrong_crc[1].crc32 ^= 1;
-        assert!(!matches(&part, &wrong_crc).expect("mismatch is false"));
+        assert!(!matches_without_cancel(&part, &wrong_crc));
         let mut wrong_size = expected.clone();
         wrong_size[0].byte_count += 1;
-        assert!(!matches(&part, &wrong_size).expect("mismatch is false"));
+        assert!(!matches_without_cancel(&part, &wrong_size));
         let mut wrong_name = expected.clone();
         wrong_name[0].name = "renamed.webp".to_string();
-        assert!(!matches(&part, &wrong_name).expect("mismatch is false"));
+        assert!(!matches_without_cancel(&part, &wrong_name));
         let mut extra_entry = expected.to_vec();
         extra_entry.push(ArchiveEntry::from_bytes("extra.txt", b"extra"));
-        assert!(!matches(&part, &extra_entry).expect("mismatch is false"));
-        assert!(!matches(&part, &expected[..1]).expect("mismatch is false"));
+        assert!(!matches_without_cancel(&part, &extra_entry));
+        assert!(!matches_without_cancel(&part, &expected[..1]));
     }
 
     #[test]
@@ -579,9 +602,9 @@ mod tests {
             matches!(error, ArchiveError::Mismatch(_)),
             "a flipped data byte must be a mismatch: {error:?}"
         );
-        assert!(!matches(&part, &expected).expect("match check"));
+        assert!(!matches_without_cancel(&part, &expected));
         assert!(
-            !matches(&temp.path().join("absent.cbz"), &expected).expect("missing file matches"),
+            !matches_without_cancel(&temp.path().join("absent.cbz"), &expected),
             "a missing archive must not be treated as this job's output"
         );
 
@@ -648,6 +671,38 @@ mod tests {
         assert!(
             calls.load(Ordering::SeqCst) < 10,
             "cancellation must be observed between chunks, not after the whole entry"
+        );
+    }
+
+    #[test]
+    fn matching_a_large_archive_stops_promptly_when_cancelled() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let part = temp.path().join("archive.cbz");
+        let bytes = vec![7u8; WRITE_CHUNK_SIZE * 4];
+        let sources = [ArchiveSource::Bytes {
+            name: "001.webp",
+            bytes: &bytes,
+        }];
+        build_and_verify(&part, &sources, &|| false).expect("build archive");
+        let expected = [ArchiveEntry::from_bytes("001.webp", &bytes)];
+        let calls = AtomicUsize::new(0);
+        let outcome = matches(&part, &expected, &|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            calls.load(Ordering::SeqCst) > 2
+        })
+        .expect("cancelled match is not an error");
+        assert_eq!(
+            outcome,
+            ArchiveMatch::Cancelled,
+            "cancellation must not be reported as a content difference"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) < 10,
+            "cancellation must be observed between chunks, not after the whole entry"
+        );
+        assert!(
+            matches(&part, &expected, &|| true).expect("cancelled before reading")
+                == ArchiveMatch::Cancelled
         );
     }
 

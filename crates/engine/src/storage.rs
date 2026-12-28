@@ -1612,9 +1612,10 @@ pub(crate) fn staging_cleanup_plan(
 
 /// 완료 기록이 커밋된 뒤 staging 정리를 마치지 못한 작업의 정리 계획.
 ///
-/// 완료된 작업만 대상으로 한다. 실패한 작업의 staging은 재시도를 위해 남겨야
-/// 하므로 포함하지 않는다. 소유가 확인되지 않은 경로와 안전하지 않은 파일
-/// 이름은 정리하지 않는다.
+/// 완료된 작업 중 기록된 staging 폴더가 실제로 있는 작업만 대상으로 한다.
+/// 실패한 작업의 staging은 재시도를 위해 남겨야 하므로 포함하지 않는다.
+/// 소유가 확인되지 않은 경로와 안전하지 않은 파일 이름은 정리하지 않는다.
+/// staging 폴더가 이미 없으면 Slide 행을 읽지 않고 건너뛴다.
 pub(crate) fn completed_staging_cleanup_plans(
     conn: &Connection,
     db_path: &Path,
@@ -1647,6 +1648,10 @@ pub(crate) fn completed_staging_cleanup_plans(
         else {
             continue;
         };
+        match staging.exists() {
+            Ok(true) => {}
+            Ok(false) | Err(_) => continue,
+        }
         // 완료된 작업의 Slide 기록이 손상됐더라도 시작 자체를 막지 않도록 그
         // 작업의 staging 정리만 건너뛴다.
         let Ok(rows) = read_slide_rows(conn, db_path, &job_id) else {
@@ -2682,6 +2687,81 @@ mod tests {
                 )
                 .is_err(),
             "the rebuilt job_slides must still reference jobs(id)"
+        );
+    }
+
+    #[test]
+    fn completed_staging_cleanup_plans_only_include_jobs_with_an_existing_staging_folder() {
+        let temp = tempdir().expect("tempdir");
+        let download_root = temp.path().join("downloads");
+        let staging_parent = download_root.join(".hentaipaw-staging");
+        let present = staging_parent.join("job-present-1");
+        let missing = staging_parent.join("job-missing-1");
+        let failed = staging_parent.join("job-failed-1");
+        fs::create_dir_all(&present).expect("create present staging folder");
+        fs::create_dir_all(&failed).expect("create failed staging folder");
+
+        let database = Database::open(&temp.path().join("data")).expect("open database");
+        let connection = database.lock();
+        for (job_id, status, staging) in [
+            (
+                "job-present",
+                "completed",
+                Some(present.to_string_lossy().into_owned()),
+            ),
+            (
+                "job-missing",
+                "completed",
+                Some(missing.to_string_lossy().into_owned()),
+            ),
+            (
+                "job-failed",
+                "failed",
+                Some(failed.to_string_lossy().into_owned()),
+            ),
+            ("job-no-staging", "completed", None),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO jobs
+                         (id, article_id, source_url, status, download_root, staging_folder)
+                     VALUES (?1, 1, 'https://hentaipaw.com/articles/1', ?2, ?3, ?4)",
+                    rusqlite::params![job_id, status, download_root.to_string_lossy(), staging],
+                )
+                .expect("insert job row");
+        }
+        for (job_id, filenames) in [
+            (
+                "job-present",
+                vec!["001.webp", "../escape.webp", r"dir\002.webp"],
+            ),
+            ("job-missing", vec!["001.webp"]),
+            ("job-failed", vec!["001.webp"]),
+        ] {
+            for (position, filename) in filenames.into_iter().enumerate() {
+                connection
+                    .execute(
+                        "INSERT INTO job_slides (job_id, slide_index, url, filename)
+                         VALUES (?1, ?2, 'https://cdn.example/1.webp', ?3)",
+                        rusqlite::params![job_id, position as i64 + 1, filename],
+                    )
+                    .expect("insert Slide row");
+            }
+        }
+
+        let plans = completed_staging_cleanup_plans(&connection, database.path())
+            .expect("read completed staging cleanup plans");
+
+        assert_eq!(
+            plans.len(),
+            1,
+            "only completed jobs whose staging folder exists need Slide rows and cleanup"
+        );
+        assert_eq!(plans[0].staging.path(), present.as_path());
+        assert_eq!(
+            plans[0].slide_filenames,
+            vec!["001.webp"],
+            "unsafe recorded filenames must not become cleanup targets"
         );
     }
 }

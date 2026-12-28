@@ -962,9 +962,9 @@ async fn retry_and_start_over_keep_the_output_mode_captured_when_added() {
     harness.engine.shutdown().await;
 }
 
-/// 이미 있는 폴더·`.cbz`는 어느 모드에서도 건드리지 않고, 기본 이름이 어느
-/// 쪽으로든 쓰이면 접미사 규칙으로 다음 이름을 고르며, 둘 다 만들 때는 두
-/// 결과물이 같은 새 이름을 쓴다.
+/// 이미 있는 폴더·`.cbz`는 어느 모드에서도 건드리지 않는다. 그 작업의 모드가
+/// 만드는 결과물 경로만 겹침으로 보고 접미사 규칙으로 다음 이름을 고르며,
+/// 둘 다 만들 때는 두 결과물이 같은 새 이름을 쓴다.
 #[tokio::test]
 async fn existing_folders_and_archives_are_never_overwritten_and_collisions_advance_the_name() {
     let harness = EngineHarness::start().await;
@@ -1032,7 +1032,7 @@ async fn existing_folders_and_archives_are_never_overwritten_and_collisions_adva
     assert_eq!(entries[3].0, "info.json");
     assert_archive_matches(&chosen_archive, &entries);
 
-    // 3) cbz 모드: 기존 폴더가 같은 기본 이름을 쓰고 있으면 다음 이름을 쓴다.
+    // 3) cbz 모드: 기존 폴더가 같은 기본 이름을 쓰고 있어도 `.cbz`는 기본 이름을 쓴다.
     let folder_name_id = 9_940_003u64;
     let folder_name = root.join(folder_name_id.to_string());
     std::fs::create_dir_all(&folder_name).expect("create folder with the base name");
@@ -1046,18 +1046,54 @@ async fn existing_folders_and_archives_are_never_overwritten_and_collisions_adva
             .id,
     )
     .await;
+    let chosen_archive = root.join(format!("{folder_name_id}.cbz"));
     assert_eq!(
         job.output_archive.as_deref(),
-        Some(root.join(format!("{folder_name_id} (2).cbz")).as_path()),
-        "a folder already using the base name blocks the .cbz name"
+        Some(chosen_archive.as_path()),
+        "cbz mode only treats an existing .cbz as a collision"
     );
-    expected_root.push(format!("{folder_name_id} (2).cbz"));
+    expected_root.push(format!("{folder_name_id}.cbz"));
     assert_eq!(
         std::fs::read(folder_name.join("keep.txt")).expect("read folder sentinel"),
         b"folder keeps its name"
     );
+    assert!(!root.join(format!("{folder_name_id} (2).cbz")).exists());
 
-    // 4) folderAndCbz 모드: 기존 폴더와 충돌하면 둘 다 `(2)` 이름을 쓴다.
+    // 4) folder 모드: 기존 `.cbz`가 같은 기본 이름을 쓰고 있어도 폴더는 기본 이름을 쓴다.
+    let archive_name_id = 9_940_006u64;
+    let existing_archive_name = root.join(format!("{archive_name_id}.cbz"));
+    std::fs::write(&existing_archive_name, b"archive keeps its name")
+        .expect("write archive sentinel");
+    expected_root.push(format!("{archive_name_id}.cbz"));
+    use_settings(&harness, "{id}", OutputMode::Folder, true).await;
+    publish_slides(&harness.site, archive_name_id, &[VALID_PNG]);
+    let job = wait_for_terminal(
+        &harness.engine,
+        &submit_one_article(
+            &harness.engine,
+            &article_url(&harness.site, archive_name_id),
+        )
+        .await
+        .id,
+    )
+    .await;
+    let folder_output = output_folder(&job);
+    assert_eq!(
+        folder_output,
+        root.join(archive_name_id.to_string()),
+        "folder mode only treats an existing folder as a collision"
+    );
+    assert_eq!(job.output_archive, None);
+    expected_root.push(archive_name_id.to_string());
+    assert_eq!(
+        std::fs::read(&existing_archive_name).expect("read archive sentinel"),
+        b"archive keeps its name",
+        "the existing .cbz must not be overwritten or deleted"
+    );
+    assert!(folder_output.join("001.webp").is_file());
+    assert!(!root.join(format!("{archive_name_id} (2)")).exists());
+
+    // 5) folderAndCbz 모드: 기존 폴더와 충돌하면 둘 다 `(2)` 이름을 쓴다.
     let both_folder_id = 9_940_004u64;
     let both_folder_collision = root.join(both_folder_id.to_string());
     std::fs::create_dir_all(&both_folder_collision).expect("create colliding folder");
@@ -1093,7 +1129,7 @@ async fn existing_folders_and_archives_are_never_overwritten_and_collisions_adva
     assert!(expected_folder.join("001.webp").is_file());
     assert_archive_matches(&expected_archive, &read_archive(&expected_archive));
 
-    // 5) folderAndCbz 모드: 기존 `.cbz`와 충돌하면 둘 다 `(2)` 이름을 쓴다.
+    // 6) folderAndCbz 모드: 기존 `.cbz`와 충돌하면 둘 다 `(2)` 이름을 쓴다.
     let both_archive_id = 9_940_005u64;
     let both_archive_collision = root.join(format!("{both_archive_id}.cbz"));
     std::fs::write(&both_archive_collision, b"colliding archive").expect("write sentinel");
