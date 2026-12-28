@@ -402,6 +402,7 @@ impl LocalFixtureEngine {
                 download_root: temp.path().join("downloads"),
                 metadata_sidecars: true,
                 output_template: "{id}".to_string(),
+                output_mode: Default::default(),
             })
             .await
             .expect("save fixture output template");

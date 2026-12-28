@@ -249,7 +249,20 @@ complete, ordered, append-only views. `revision` is process-lifetime monotonic.
 Events may coalesce intermediate revisions; callers should subscribe before
 `list_jobs` and ignore snapshots with a lower revision.
 
-`Settings = { downloadRoot: string }` (camelCase, exactly one field for now).
+`Settings = { downloadRoot: string, metadataSidecars: boolean, outputTemplate:
+string, outputMode: 'folder' | 'cbz' | 'folderAndCbz' }` (camelCase).
+`outputMode`의 기본값은 `folder`이며, 설정을 바꿔도 이미 추가한 **Download
+Job**에는 추가할 때 캡처한 저장 폴더·이름 규칙·**Metadata Sidecar**·Output
+Mode가 재시작·재시도·처음부터 다시 받기 뒤에도 적용된다. 스키마 5 이하의
+DB를 열면 기존 설정과 작업·완료 기록은 `folder`로 이어진다.
+
+`DownloadJob`의 `outputFolder`와 `outputArchive`는 완료된 작업이 실제로 만든
+결과물의 경로만 담고, 만들지 않았거나 아직 완료되지 않은 작업에서는
+`null`이다. `folder`는 `outputFolder`만, `cbz`는 `outputArchive`만,
+`folderAndCbz`는 둘 다 같은 기본 이름으로 채운다. `preview_output_path`는
+`folder`와 `folderAndCbz`에서 폴더 경로를, `cbz`에서 `<이름>.cbz` 경로를
+돌려준다. `.cbz`와 staging의 `.cbz.part` 경로도 UTF-16 절대 경로 240·구간
+255 예산 안에서 정한다.
 
 All UI-facing failures use `EngineError { code, message, status?, path?,
 retryAfterSeconds?, slideIndex? }` with a closed `ErrorCode` enum (snake_case
@@ -267,9 +280,10 @@ carries the rejected value in `path`. `storage_error` carries the database
 
 **Completed History** has no IPC command in this ticket. Later tickets read it
 through `DownloaderEngine::completed_history()`, ordered by Article id. Each
-record has `articleId`, `title`, `sourceUrl`, `outputFolder`, `slideCount` and
-`completedAt` (UTC, RFC 3339). There is one record per Article id; a later
-completion updates it.
+record has `articleId`, `title`, `sourceUrl`, `outputFolder`, `outputArchive`,
+`slideCount` and `completedAt` (UTC, RFC 3339). `outputFolder`와
+`outputArchive`는 그 완료가 실제로 만든 결과물만 담고 나머지는 `null`이다.
+There is one record per Article id; a later completion updates it.
 
 ## Persistence and durability
 

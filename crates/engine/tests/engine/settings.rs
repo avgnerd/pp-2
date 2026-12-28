@@ -9,7 +9,7 @@ use crate::support::{
     list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article,
     wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
-use hentaipaw_engine::{ErrorCode, JobStatus, Settings};
+use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, Settings};
 
 fn temp_root(harness: &DurableHarness) -> PathBuf {
     harness
@@ -24,6 +24,7 @@ fn settings_for(path: &Path) -> Settings {
         download_root: path.to_path_buf(),
         metadata_sidecars: true,
         output_template: "{id}".to_string(),
+        output_mode: Default::default(),
     }
 }
 
@@ -243,9 +244,10 @@ async fn settings_default_to_the_configured_download_root() {
         json!({
             "downloadRoot": harness.default_download_root.to_string_lossy(),
             "metadataSidecars": true,
+            "outputMode": "folder",
             "outputTemplate": "[{artist}] {title} ({id})",
         }),
-        "Settings must be camelCase JSON with downloadRoot, metadataSidecars and outputTemplate"
+        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate and outputMode"
     );
     let parsed: Settings = serde_json::from_value(json!({
         "downloadRoot": r"C:\chosen\folder",
@@ -256,6 +258,7 @@ async fn settings_default_to_the_configured_download_root() {
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
     assert!(!parsed.metadata_sidecars);
     assert_eq!(parsed.output_template, "{title}");
+    assert_eq!(parsed.output_mode, OutputMode::Folder);
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"

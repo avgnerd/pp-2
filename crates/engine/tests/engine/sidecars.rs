@@ -379,6 +379,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
             download_root: root.clone(),
             metadata_sidecars: false,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("turn Metadata Sidecars off");
@@ -411,6 +412,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
             download_root: root.clone(),
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
+            output_mode: Default::default(),
         })
         .await
         .expect("turn Metadata Sidecars back on");

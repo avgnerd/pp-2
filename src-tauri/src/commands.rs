@@ -258,11 +258,31 @@ mod tests {
             download_root: root.clone(),
             metadata_sidecars: true,
             output_template: "[{artist}] {title} ({id})".to_string(),
+            output_mode: Default::default(),
         };
         let preview = preview_output_path(settings).expect("the example preview resolves");
         let root_text = root.to_string_lossy();
         assert!(preview.starts_with(root_text.as_ref()), "{preview}");
         assert_ne!(preview.as_str(), root_text.as_ref());
+    }
+
+    #[test]
+    fn preview_output_path_returns_the_cbz_path_only_for_cbz_mode() {
+        let root = PathBuf::from(r"C:\HentaiPaw Preview Modes");
+        let settings = |output_mode| Settings {
+            download_root: root.clone(),
+            metadata_sidecars: true,
+            output_template: "[{artist}] {title} ({id})".to_string(),
+            output_mode,
+        };
+        let folder = preview_output_path(settings(hentaipaw_engine::OutputMode::Folder))
+            .expect("folder preview resolves");
+        let both = preview_output_path(settings(hentaipaw_engine::OutputMode::FolderAndCbz))
+            .expect("folderAndCbz preview resolves");
+        let archive = preview_output_path(settings(hentaipaw_engine::OutputMode::Cbz))
+            .expect("cbz preview resolves");
+        assert_eq!(both, folder);
+        assert_eq!(archive, format!("{folder}.cbz"));
     }
 
     #[test]
@@ -272,6 +292,7 @@ mod tests {
             download_root,
             metadata_sidecars: true,
             output_template: output_template.to_string(),
+            output_mode: Default::default(),
         };
 
         let error = preview_output_path(settings(PathBuf::new(), "{id}")).expect_err("empty root");

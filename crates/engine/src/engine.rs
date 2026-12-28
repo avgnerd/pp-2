@@ -9,19 +9,22 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::archive::{self, ArchiveEntry};
 use crate::article::parse_article_metadata;
 use crate::clearance::ClearanceProvider;
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
 use crate::intake::{extract_intake, Listing};
 use crate::model::{
-    AddedJob, CompletedHistoryRecord, DownloadJob, DuplicateArticle, DuplicateReason,
-    EngineSnapshot, JobProgress, JobStatus, QueueHold, Settings, SubmissionResult,
+    AddedJob, ArticleMetadata, CompletedHistoryRecord, DownloadJob, DuplicateArticle,
+    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, OutputMode, QueueHold, Settings,
+    SubmissionResult,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::session::SiteOrigin;
+use crate::sidecar;
 use crate::staging::{
-    self, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
-    WrittenSlide,
+    self, ArchiveBuild, ArchiveMove, FolderMove, OwnedFinalFolder, OwnedStagingFolder,
+    SlideMismatch, SlideRecord, WrittenSlide,
 };
 use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
 use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
@@ -175,8 +178,24 @@ impl From<EngineError> for JobError {
 
 /// worker가 끝난 뒤 적용할 결과. `None`은 종료 기록 없이 멈춘 시도다.
 enum JobEnding {
-    Completed(PathBuf),
+    Completed(CompletedOutputs),
     Failed(EngineError),
+}
+
+/// 완료된 **Download Job**이 실제로 만든 결과물 경로. 만들지 않은 쪽은 `None`이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedOutputs {
+    output_folder: Option<PathBuf>,
+    output_archive: Option<PathBuf>,
+}
+
+impl CompletedOutputs {
+    fn for_mode(mode: OutputMode, base: &Path) -> Self {
+        Self {
+            output_folder: mode.writes_folder().then(|| base.to_path_buf()),
+            output_archive: mode.writes_archive().then(|| naming::archive_path(base)),
+        }
+    }
 }
 
 /// 대기열 보류의 내부 상태.
@@ -391,6 +410,9 @@ struct Inner {
     /// 추적한다. worker task가 abort되어도 큐에 있거나 실행 중인 파일 작업은
     /// 계속될 수 있고, 다음 `open`이 그것과 겹치면 안 된다.
     file_ops: Arc<ActiveDbOps>,
+    /// 앱 전체에 하나뿐인 `.cbz` 만들기·검증 차례. 다른 작업의 슬라이드
+    /// 다운로드는 이 잠금을 기다리지 않는다.
+    archive_turn: tokio::sync::Mutex<()>,
     handles: AtomicUsize,
     /// Set as soon as `shutdown()` is called, before it waits for in-flight
     /// lifecycle readers, so scheduler-driven claims and spawns stop promptly.
@@ -529,6 +551,7 @@ impl DownloaderEngine {
             jobs: loaded_jobs,
             job_settings,
             settings,
+            stale_staging,
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
@@ -537,6 +560,26 @@ impl DownloaderEngine {
             .await
             .map_err(|error| join_error(&database_path, error))??
         };
+        if !stale_staging.is_empty() {
+            let cleanup = tokio::task::spawn_blocking(move || {
+                for cleanup in stale_staging {
+                    let stage = cleanup.staging.path().to_path_buf();
+                    if let Err(error) = cleanup.staging.remove_owned_files(&cleanup.slide_filenames)
+                    {
+                        eprintln!(
+                            "HentaiPaw Downloader: could not remove staging left by a completed Download Job at {}: {error}",
+                            stage.display()
+                        );
+                    }
+                }
+            })
+            .await;
+            if let Err(error) = cleanup {
+                eprintln!(
+                    "HentaiPaw Downloader: the staging cleanup of completed Download Jobs did not finish: {error}"
+                );
+            }
+        }
         let has_queued = loaded_jobs
             .iter()
             .any(|job| job.status == JobStatus::Queued);
@@ -568,6 +611,7 @@ impl DownloaderEngine {
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
             file_ops: ActiveDbOps::new(),
+            archive_turn: tokio::sync::Mutex::new(()),
             handles: AtomicUsize::new(1),
             shutdown_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -601,15 +645,25 @@ impl DownloaderEngine {
             .clone()
     }
 
-    /// 저장 폴더와 템플릿으로 예시 작품의 최종 폴더 절대 경로를 계산한다.
+    /// 저장 폴더와 템플릿으로 예시 작품의 최종 결과물 절대 경로를 계산한다.
     ///
-    /// 실제 저장과 같은 템플릿 검사, 다운로드 루트 절대 경로 검사, UTF-16
-    /// 경로 예산 검사, 이름 계산을 쓴다. 디스크를 읽거나 쓰지 않으며 거부할
-    /// 때는 설정 저장과 같은 오류 코드를 돌려준다.
+    /// `.cbz`만 만드는 모드면 `<이름>.cbz`, 나머지는 폴더 경로다. 실제 저장과
+    /// 같은 템플릿 검사, 다운로드 루트 절대 경로 검사, UTF-16 경로 예산 검사,
+    /// 이름 계산을 쓴다. 디스크를 읽거나 쓰지 않으며 거부할 때는 설정 저장과
+    /// 같은 오류 코드를 돌려준다.
     pub fn preview_output_path(settings: &Settings) -> Result<PathBuf, EngineError> {
         crate::settings::validate_output_settings(settings)?;
         let example = naming::preview_example_article();
-        naming::resolve_output_folder(&settings.download_root, &settings.output_template, &example)
+        let folder = naming::resolve_output_folder(
+            &settings.download_root,
+            &settings.output_template,
+            &example,
+        )?;
+        Ok(if settings.output_mode == OutputMode::Cbz {
+            naming::archive_path(&folder)
+        } else {
+            folder
+        })
     }
 
     /// Validate and save Settings.
@@ -1231,7 +1285,7 @@ impl Inner {
                 (Some(ending), true) => {
                     let mut requested = state.jobs[index].clone();
                     match ending {
-                        JobEnding::Completed(output_folder) => {
+                        JobEnding::Completed(outputs) => {
                             let total = requested
                                 .progress
                                 .total
@@ -1240,12 +1294,14 @@ impl Inner {
                             requested.progress.completed = total;
                             requested.progress.total = Some(total);
                             requested.error = None;
-                            requested.output_folder = Some(output_folder);
+                            requested.output_folder = outputs.output_folder;
+                            requested.output_archive = outputs.output_archive;
                         }
                         JobEnding::Failed(error) => {
                             requested.status = JobStatus::Failed;
                             requested.error = Some(error);
                             requested.output_folder = None;
+                            requested.output_archive = None;
                         }
                     }
                     Some(requested)
@@ -1332,6 +1388,7 @@ impl Inner {
                 current.metadata = final_ending.metadata;
             }
             current.output_folder = final_ending.output_folder.clone();
+            current.output_archive = final_ending.output_archive.clone();
         }
         let started = Self::apply_claims_locked(&mut state, &claimed);
         self.publish_locked(&mut state);
@@ -1395,6 +1452,7 @@ impl Inner {
             target.status = command.target_status();
             target.error = None;
             target.output_folder = None;
+            target.output_archive = None;
             if command == JobCommand::StartOver {
                 target.progress = JobProgress::default();
                 target.metadata = None;
@@ -1432,6 +1490,7 @@ impl Inner {
                 current.status = target.status;
                 current.error = target.error.clone();
                 current.output_folder = None;
+                current.output_archive = None;
                 if command == JobCommand::StartOver {
                     current.progress = JobProgress::default();
                     current.metadata = None;
@@ -1518,6 +1577,7 @@ impl Inner {
         job.status = JobStatus::Downloading;
         job.error = None;
         job.output_folder = None;
+        job.output_archive = None;
         job.progress = JobProgress {
             completed,
             total: Some(total),
@@ -1762,6 +1822,14 @@ impl Inner {
     }
 
     fn begin_shutdown(&self) -> Vec<JoinHandle<()>> {
+        // 진행 중인 파일 작업(특히 `.cbz` 만들기·검증)이 취소 깃발을 보고
+        // 곧바로 멈추도록 모든 활성 시도를 취소한다.
+        {
+            let state = self.state.lock().expect("engine state mutex poisoned");
+            for attempt in state.running.values() {
+                attempt.cancel();
+            }
+        }
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         self.shutdown_requested.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
@@ -1773,6 +1841,7 @@ struct StartupState {
     jobs: Vec<DownloadJob>,
     job_settings: HashMap<String, Settings>,
     settings: Settings,
+    stale_staging: Vec<storage::StagingCleanupPlan>,
 }
 
 fn load_startup_state(
@@ -1785,8 +1854,10 @@ fn load_startup_state(
         download_root: fallback_download_root,
         metadata_sidecars: true,
         output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+        output_mode: OutputMode::Folder,
     });
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
+    let stale_staging = storage::completed_staging_cleanup_plans(&connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
     for LoadedJob {
@@ -1801,6 +1872,7 @@ fn load_startup_state(
         jobs,
         job_settings,
         settings,
+        stale_staging,
     })
 }
 
@@ -1858,8 +1930,9 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
 /// 공개가 끝난 Download Job. 완료 기록이 성공한 뒤 빈 staging 부모를 정리할
 /// 수 있도록 소유가 확인된 staging 경로를 함께 돌려준다.
 struct CompletedDownload {
-    output_folder: PathBuf,
+    outputs: CompletedOutputs,
     staging_folder: OwnedStagingFolder,
+    slide_filenames: Vec<String>,
 }
 
 async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::Receiver<()>) {
@@ -1869,20 +1942,23 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
             inner
                 .finish_job(
                     Arc::clone(&attempt),
-                    Some(JobEnding::Completed(completed.output_folder)),
+                    Some(JobEnding::Completed(completed.outputs)),
                 )
                 .await;
-            // 완료 기록이 실제로 저장된 경우에만 빈 `.hentaipaw-staging`을 지운다.
+            // 완료 기록이 실제로 저장된 경우에만 staging 파일과 빈 부모를 지운다.
+            // `.cbz`만 만든 작업은 staging이 아직 Slide를 갖고 있고, 폴더를 옮긴
+            // 작업은 기록된 경로에 파일이 없다.
             if inner
                 .job(&job_id)
                 .is_some_and(|job| job.status == JobStatus::Completed)
             {
                 let staging = completed.staging_folder;
+                let slide_filenames = completed.slide_filenames;
                 let _ = inner
                     .run_file_op(move || {
-                        if let Err(error) = staging.remove_parent_if_empty() {
+                        if let Err(error) = staging.remove_owned_files(&slide_filenames) {
                             eprintln!(
-                                "HentaiPaw Downloader: could not remove the empty staging parent: {error}"
+                                "HentaiPaw Downloader: could not remove staging after completion: {error}"
                             );
                         }
                         Ok(())
@@ -1911,11 +1987,12 @@ enum PreparedDownload {
         verified: HashSet<u32>,
         recorded_final: Option<OwnedFinalFolder>,
     },
-    /// 최종 폴더가 이미 모든 **Slide**를 검증된 상태로 갖고 있어 네트워크
-    /// 요청 없이 완료만 기록하면 되는 경우.
+    /// 이 모드의 결과물이 이미 모두 제자리에 있고 내용도 기록과 맞아
+    /// 네트워크 요청 없이 완료만 기록하면 되는 경우.
     AlreadyPublished {
-        output_folder: OwnedFinalFolder,
+        outputs: CompletedOutputs,
         staging_folder: OwnedStagingFolder,
+        slide_filenames: Vec<String>,
     },
 }
 
@@ -1942,6 +2019,8 @@ async fn execute_job(
         )
     })?;
     let download_root = captured.download_root.clone();
+    let stored_source_url = current.source_url.clone();
+    let stored_metadata = current.metadata.clone();
     let record = {
         let job_id = job_id.to_string();
         let root = download_root.clone();
@@ -1967,20 +2046,34 @@ async fn execute_job(
                 .await?
         }
         storage::StoredRecord::Valid(sequence) => {
-            prepare_resumed_download(inner, job_id, article_id, &download_root, sequence, attempt)
-                .await?
+            prepare_resumed_download(
+                inner,
+                job_id,
+                article_id,
+                &download_root,
+                sequence,
+                attempt,
+                ResumedOutputContext {
+                    captured: &captured,
+                    metadata: stored_metadata.as_ref(),
+                    source_url: &stored_source_url,
+                },
+            )
+            .await?
         }
         storage::StoredRecord::Invalid(error) => return Err(error.into()),
     };
     let (staging_folder, mut slides, verified, mut recorded_final) = match prepared {
         PreparedDownload::AlreadyPublished {
-            output_folder,
+            outputs,
             staging_folder,
+            slide_filenames,
         } => {
             inner.begin_publishing(attempt).await?;
             return Ok(CompletedDownload {
-                output_folder: output_folder.path().to_path_buf(),
+                outputs,
                 staging_folder,
+                slide_filenames,
             });
         }
         PreparedDownload::Ready {
@@ -2044,47 +2137,173 @@ async fn execute_job(
         );
     }
 
-    // 모든 Slide 검증을 마쳤다. 최종 경로를 기록하기 전에 staging에 Metadata
-    // Sidecar를 새로 쓴다. 설정은 작업을 추가할 때 캡처한 값이다.
+    // 모든 Slide 검증을 마쳤다. Metadata Sidecar와 `.cbz`는 작업을 추가할 때
+    // 캡처한 설정대로 만들고, 기대하는 항목 목록은 검증 기록과 같은 값으로
+    // 계산한다.
+    let Some(job) = inner.job(job_id) else {
+        return Err(EngineError::new(
+            ErrorCode::InternalError,
+            format!("Download Job {job_id} disappeared before its Metadata Sidecars were written."),
+        )
+        .into());
+    };
+    let Some(metadata) = job.metadata else {
+        return Err(EngineError::new(
+            ErrorCode::InternalError,
+            format!(
+                "Download Job {job_id} has no stored Article metadata for its Metadata Sidecars."
+            ),
+        )
+        .into());
+    };
+    let source_url = job.source_url;
+    let slide_count = u32::try_from(slides.len()).unwrap_or(u32::MAX);
+    let sidecars = if captured.metadata_sidecars {
+        vec![
+            (
+                sidecar::COMIC_INFO_XML.to_string(),
+                sidecar::comic_info_xml(&metadata, &source_url, slide_count),
+            ),
+            (
+                sidecar::INFO_JSON.to_string(),
+                sidecar::info_json(&metadata, &source_url, slide_count),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
     if captured.metadata_sidecars {
-        let Some(job) = inner.job(job_id) else {
-            return Err(EngineError::new(
-                ErrorCode::InternalError,
-                format!(
-                    "Download Job {job_id} disappeared before its Metadata Sidecars were written."
-                ),
-            )
-            .into());
-        };
-        let Some(metadata) = job.metadata else {
-            return Err(EngineError::new(
-                ErrorCode::InternalError,
-                format!(
-                    "Download Job {job_id} has no stored Article metadata for its Metadata Sidecars."
-                ),
-            )
-            .into());
-        };
-        let source_url = job.source_url;
-        let slide_count = u32::try_from(slides.len()).unwrap_or(u32::MAX);
         let staging_for_sidecars = staging_folder.clone();
+        let metadata_for_sidecars = metadata.clone();
+        let source_url_for_sidecars = source_url.clone();
         inner
             .run_file_op(move || {
-                staging_for_sidecars.write_metadata_sidecars(&metadata, &source_url, slide_count)
+                staging_for_sidecars.write_metadata_sidecars(
+                    &metadata_for_sidecars,
+                    &source_url_for_sidecars,
+                    slide_count,
+                )
             })
             .await?;
     }
 
-    // 최종 경로를 기록한 뒤 staging 폴더를 옮긴다. 그 사이 대상이 생겼거나
-    // 다른 작업이 같은 이름을 먼저 기록했으면 다음 이름을 골라 다시 기록한다.
+    let mode = captured.output_mode;
+    let slide_filenames = slides
+        .iter()
+        .map(|slide| slide.filename.clone())
+        .collect::<Vec<_>>();
+    let expected_entries = mode
+        .writes_archive()
+        .then(|| archive_entries(&slides, &sidecars));
+    // `.cbz` 만들기·검증은 앱 전체에서 한 번에 하나만 한다. 차례를 기다리는
+    // 동안에도 일시정지·취소는 즉시 통한다. 다른 작업의 Slide 다운로드는 이
+    // 차례를 기다리지 않는다.
+    let mut archive_ready = false;
+    if let Some(expected) = &expected_entries {
+        let turn = wait_unless_cancelled(attempt, inner.archive_turn.lock()).await?;
+        if let Some(recorded) = &recorded_final {
+            let final_archive = naming::archive_path(recorded.path());
+            let path_for_check = final_archive.clone();
+            let expected_for_check = expected.clone();
+            let matches = inner
+                .run_file_op(move || archive::matches(&path_for_check, &expected_for_check))
+                .await?;
+            if matches {
+                match mode {
+                    OutputMode::Cbz => {
+                        let outputs = CompletedOutputs {
+                            output_folder: None,
+                            output_archive: Some(final_archive),
+                        };
+                        drop(turn);
+                        inner.begin_publishing(attempt).await?;
+                        return Ok(CompletedDownload {
+                            outputs,
+                            staging_folder,
+                            slide_filenames,
+                        });
+                    }
+                    OutputMode::FolderAndCbz => {
+                        let folder_matches = {
+                            let folder = recorded.clone();
+                            let slides_for_check = slides.clone();
+                            inner
+                                .run_file_op(move || folder.matches(&slides_for_check))
+                                .await?
+                        };
+                        if folder_matches {
+                            let outputs = CompletedOutputs::for_mode(mode, recorded.path());
+                            drop(turn);
+                            inner.begin_publishing(attempt).await?;
+                            return Ok(CompletedDownload {
+                                outputs,
+                                staging_folder,
+                                slide_filenames,
+                            });
+                        }
+                        // `.cbz`만 먼저 놓인 채 앱이 종료된 경우다. 폴더를 아직
+                        // 옮기지 않았으므로 같은 이름으로 마저 공개할 수 있게
+                        // staging으로 되돌린다.
+                        let staging_for_restore = staging_folder.clone();
+                        let source = final_archive.clone();
+                        inner
+                            .run_file_op(move || staging_for_restore.restore_archive_from(&source))
+                            .await?;
+                        archive_ready = true;
+                    }
+                    OutputMode::Folder => {}
+                }
+            }
+        }
+        if !archive_ready {
+            let staging_for_build = staging_folder.clone();
+            let slides_for_build = slides.clone();
+            let sidecars_for_build = sidecars.clone();
+            let attempt_for_cancel = Arc::clone(attempt);
+            let outcome = inner
+                .run_file_op(move || {
+                    Ok(staging_for_build.build_archive(
+                        &slides_for_build,
+                        &sidecars_for_build,
+                        &|| attempt_for_cancel.is_cancelled(),
+                    ))
+                })
+                .await?;
+            drop(turn);
+            match outcome {
+                ArchiveBuild::Ready => archive_ready = true,
+                ArchiveBuild::Stopped => return Err(JobError::Stopped),
+                ArchiveBuild::SlideMismatch {
+                    index,
+                    filename,
+                    detail,
+                } => {
+                    let mismatch = SlideMismatch {
+                        index,
+                        path: staging_folder.path().join(filename),
+                        detail,
+                    };
+                    return Err(report_slide_mismatch(
+                        inner,
+                        job_id,
+                        &staging_folder,
+                        mismatch,
+                        attempt,
+                    )
+                    .await?
+                    .into());
+                }
+                ArchiveBuild::Failed(error) => return Err(error.into()),
+            }
+        } else {
+            drop(turn);
+        }
+    }
+
+    // 최종 경로를 기록한 뒤 결과물을 공개한다. 그 사이 대상이 생겼거나 다른
+    // 작업이 같은 이름을 먼저 기록했으면 다음 이름을 골라 다시 기록한다.
     // 예약 재확인과 기록은 같은 DB 트랜잭션이며 파일 작업 동안 잠금을 잡지 않는다.
     let template = captured.output_template.clone();
-    let metadata = inner.job(job_id).and_then(|job| job.metadata).ok_or_else(|| {
-        EngineError::new(
-            ErrorCode::InternalError,
-            format!("Download Job {job_id} has no stored Article metadata for choosing its output folder."),
-        )
-    })?;
     loop {
         let reserved = {
             let job_id_owned = job_id.to_string();
@@ -2119,38 +2338,167 @@ async fn execute_job(
                 continue;
             }
         }
-        // 폴더를 옮기기 직전에 DB 연결 잠금 안에서 취소되지 않았음을 확인하고
+        // 결과물을 놓기 직전에 DB 연결 잠금 안에서 취소되지 않았음을 확인하고
         // 공개를 시작한다. 공개가 시작된 뒤의 일시정지·취소는 상태를 바꾸지 않고
         // 이 시도가 끝나기를 기다린다.
         inner.begin_publishing(attempt).await?;
-        let staging_for_move = staging_folder.clone();
-        let target_for_move = candidate.clone();
-        let slides_for_move = slides.clone();
-        let outcome = inner
-            .run_file_op(move || Ok(staging_for_move.publish(&target_for_move, &slides_for_move)))
-            .await?;
-        match outcome {
-            FolderMove::Moved => {
-                return Ok(CompletedDownload {
-                    output_folder: candidate.path().to_path_buf(),
-                    staging_folder,
-                });
+        match mode {
+            OutputMode::Folder => {
+                let staging_for_move = staging_folder.clone();
+                let target_for_move = candidate.clone();
+                let slides_for_move = slides.clone();
+                let outcome = inner
+                    .run_file_op(move || {
+                        Ok(staging_for_move.publish(&target_for_move, &slides_for_move))
+                    })
+                    .await?;
+                match outcome {
+                    FolderMove::Moved => {
+                        return Ok(CompletedDownload {
+                            outputs: CompletedOutputs::for_mode(mode, candidate.path()),
+                            staging_folder,
+                            slide_filenames,
+                        });
+                    }
+                    FolderMove::TargetExists => continue,
+                    FolderMove::Mismatch(mismatch) => {
+                        return Err(report_slide_mismatch(
+                            inner,
+                            job_id,
+                            &staging_folder,
+                            mismatch,
+                            attempt,
+                        )
+                        .await?
+                        .into());
+                    }
+                    FolderMove::Failed(error) => return Err(error.into()),
+                }
             }
-            FolderMove::TargetExists => continue,
-            FolderMove::Mismatch(mismatch) => {
-                return Err(report_slide_mismatch(
-                    inner,
-                    job_id,
-                    &staging_folder,
-                    mismatch,
-                    attempt,
-                )
-                .await?
-                .into());
+            OutputMode::Cbz => {
+                let staging_for_archive = staging_folder.clone();
+                let target_for_archive = candidate.clone();
+                let outcome = inner
+                    .run_file_op(move || {
+                        Ok(staging_for_archive.publish_archive(&target_for_archive))
+                    })
+                    .await?;
+                match outcome {
+                    ArchiveMove::Moved => {
+                        return Ok(CompletedDownload {
+                            outputs: CompletedOutputs::for_mode(mode, candidate.path()),
+                            staging_folder,
+                            slide_filenames,
+                        });
+                    }
+                    ArchiveMove::TargetExists => continue,
+                    ArchiveMove::Failed(error) => return Err(error.into()),
+                }
             }
-            FolderMove::Failed(error) => return Err(error.into()),
+            OutputMode::FolderAndCbz => {
+                debug_assert!(
+                    archive_ready,
+                    "the archive is built before publishing both outputs"
+                );
+                let archive_target = naming::archive_path(candidate.path());
+                let staging_for_archive = staging_folder.clone();
+                let target_for_archive = candidate.clone();
+                let outcome = inner
+                    .run_file_op(move || {
+                        Ok(staging_for_archive.publish_archive(&target_for_archive))
+                    })
+                    .await?;
+                match outcome {
+                    ArchiveMove::Moved => {}
+                    ArchiveMove::TargetExists => continue,
+                    ArchiveMove::Failed(error) => return Err(error.into()),
+                }
+                let staging_for_move = staging_folder.clone();
+                let target_for_move = candidate.clone();
+                let slides_for_move = slides.clone();
+                let outcome = inner
+                    .run_file_op(move || {
+                        Ok(staging_for_move.publish(&target_for_move, &slides_for_move))
+                    })
+                    .await?;
+                match outcome {
+                    FolderMove::Moved => {
+                        return Ok(CompletedDownload {
+                            outputs: CompletedOutputs::for_mode(mode, candidate.path()),
+                            staging_folder,
+                            slide_filenames,
+                        });
+                    }
+                    FolderMove::TargetExists => {
+                        // 폴더 이름이 그 사이 겹쳤다. 먼저 놓은 `.cbz`를 옛 이름에
+                        // 남기지 않고 staging으로 되돌린 뒤 둘 다 새 이름으로 간다.
+                        let staging_for_restore = staging_folder.clone();
+                        let source = archive_target.clone();
+                        inner
+                            .run_file_op(move || staging_for_restore.restore_archive_from(&source))
+                            .await?;
+                        archive_ready = true;
+                        continue;
+                    }
+                    FolderMove::Mismatch(mismatch) => {
+                        let staging_for_restore = staging_folder.clone();
+                        let source = archive_target.clone();
+                        if let Err(error) = inner
+                            .run_file_op(move || staging_for_restore.restore_archive_from(&source))
+                            .await
+                        {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not restore the archive after a Slide mismatch: {error}"
+                            );
+                        }
+                        return Err(report_slide_mismatch(
+                            inner,
+                            job_id,
+                            &staging_folder,
+                            mismatch,
+                            attempt,
+                        )
+                        .await?
+                        .into());
+                    }
+                    FolderMove::Failed(error) => {
+                        let staging_for_restore = staging_folder.clone();
+                        let source = archive_target.clone();
+                        if let Err(restore_error) = inner
+                            .run_file_op(move || staging_for_restore.restore_archive_from(&source))
+                            .await
+                        {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not restore the archive after a folder publish failure: {restore_error}"
+                            );
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
         }
     }
+}
+
+/// 검증된 **Slide**와 **Metadata Sidecar**에서 `.cbz`가 가져야 할 항목 목록을
+/// 순서대로 만든다. **Slide**는 **Slide Sequence** 순서, 그 뒤에 Sidecar 순서다.
+fn archive_entries(slides: &[SlideRecord], sidecars: &[(String, Vec<u8>)]) -> Vec<ArchiveEntry> {
+    let mut entries = Vec::with_capacity(slides.len() + sidecars.len());
+    for slide in slides {
+        entries.push(ArchiveEntry {
+            name: slide.filename.clone(),
+            byte_count: slide
+                .byte_count
+                .expect("every Slide is verified before an archive entry is expected"),
+            crc32: slide
+                .crc32
+                .expect("every Slide is verified before an archive entry is expected"),
+        });
+    }
+    for (name, bytes) in sidecars {
+        entries.push(ArchiveEntry::from_bytes(name, bytes));
+    }
+    entries
 }
 
 async fn claim_final_folder_for_attempt(
@@ -2251,7 +2599,7 @@ async fn reset_for_new_staging_and_progress(
 
 fn slide_mismatch_error(staging_folder: &Path, mismatch: &SlideMismatch) -> EngineError {
     io_error(format!(
-        "Slide {} in the staging folder {} is missing or has the wrong size: {}.",
+        "Slide {} in the staging folder {} is missing or does not match its verification record: {}.",
         mismatch.index,
         staging_folder.display(),
         mismatch.detail
@@ -2289,6 +2637,7 @@ async fn prepare_fresh_download(
     current.status = JobStatus::Resolving;
     current.error = None;
     current.output_folder = None;
+    current.output_archive = None;
 
     let article_url = inner.article_url(article_id).map_err(configuration_error)?;
     let article_response = fetch_with_clearance(
@@ -2326,6 +2675,7 @@ async fn prepare_fresh_download(
         total: Some(total),
     };
     current.output_folder = None;
+    current.output_archive = None;
     let plan = slide_urls
         .iter()
         .cloned()
@@ -2430,6 +2780,12 @@ async fn reread_saved_slide_sequence(
 /// 받을 **Slide**가 남아 있으면 기록을 바꾸기 전에 viewer를 다시 읽어
 /// **Slide Sequence**를 비교한다. 다르면 `article_changed`로 끝나며 받아 둔
 /// 파일과 기록은 그대로 남는다. 같으면 새로 읽은 URL로 남은 **Slide**를 받는다.
+struct ResumedOutputContext<'a> {
+    captured: &'a Settings,
+    metadata: Option<&'a ArticleMetadata>,
+    source_url: &'a Url,
+}
+
 async fn prepare_resumed_download(
     inner: &Arc<Inner>,
     job_id: &str,
@@ -2437,7 +2793,13 @@ async fn prepare_resumed_download(
     download_root: &Path,
     stored: storage::ValidSequence,
     attempt: &Arc<Attempt>,
+    output: ResumedOutputContext<'_>,
 ) -> Result<PreparedDownload, JobError> {
+    let ResumedOutputContext {
+        captured,
+        metadata,
+        source_url,
+    } = output;
     let total = stored.total();
     let (old_staging, recorded_final, stored_slides) = stored.into_parts();
     // download root 자체에 접근할 수 없으면 staging이 없는 것으로 보지 않는다.
@@ -2454,18 +2816,63 @@ async fn prepare_resumed_download(
             .await?
     };
     if !staging_present {
-        // [최종 경로 있음 | staging 없음] 최종 폴더가 기록된 크기와 CRC-32까지
-        // 모두 맞으면 네트워크 요청 없이 완료만 기록한다.
+        // [최종 경로 있음 | staging 없음] 이 모드가 만들 결과물이 모두 기록과
+        // 맞으면 네트워크 요청 없이 완료만 기록한다. `.cbz`는 기록된 최종 기본
+        // 경로의 `.cbz`가 이 작업의 내용과 모두 맞을 때만 이 작업이 놓은 것으로
+        // 본다.
         if let Some(final_folder) = recorded_final.clone() {
-            let folder_for_check = final_folder.clone();
-            let slides_for_check = stored_slides.clone();
-            let matches = inner
-                .run_file_op(move || folder_for_check.matches(&slides_for_check))
-                .await?;
-            if matches {
+            let mode = captured.output_mode;
+            let folder_matches = if mode.writes_folder() {
+                let folder_for_check = final_folder.clone();
+                let slides_for_check = stored_slides.clone();
+                inner
+                    .run_file_op(move || folder_for_check.matches(&slides_for_check))
+                    .await?
+            } else {
+                true
+            };
+            let complete = if folder_matches && mode.writes_archive() {
+                if stored_slides.iter().all(SlideRecord::is_verified) {
+                    let metadata = metadata.ok_or_else(|| {
+                        EngineError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "Download Job {job_id} has no stored Article metadata for its archive."
+                            ),
+                        )
+                    })?;
+                    let slide_count = u32::try_from(stored_slides.len()).unwrap_or(u32::MAX);
+                    let sidecars = if captured.metadata_sidecars {
+                        vec![
+                            (
+                                sidecar::COMIC_INFO_XML.to_string(),
+                                sidecar::comic_info_xml(metadata, source_url, slide_count),
+                            ),
+                            (
+                                sidecar::INFO_JSON.to_string(),
+                                sidecar::info_json(metadata, source_url, slide_count),
+                            ),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    let expected = archive_entries(&stored_slides, &sidecars);
+                    let archive_path = naming::archive_path(final_folder.path());
+                    archive_matches_for_attempt(inner, attempt, &archive_path, &expected).await?
+                } else {
+                    false
+                }
+            } else {
+                folder_matches
+            };
+            if complete {
                 return Ok(PreparedDownload::AlreadyPublished {
-                    output_folder: final_folder,
+                    outputs: CompletedOutputs::for_mode(mode, final_folder.path()),
                     staging_folder: old_staging,
+                    slide_filenames: stored_slides
+                        .iter()
+                        .map(|slide| slide.filename.clone())
+                        .collect(),
                 });
             }
         }
@@ -2556,6 +2963,24 @@ async fn prepare_resumed_download(
         verified,
         recorded_final,
     })
+}
+
+/// 기록된 최종 `.cbz`가 이 작업의 내용과 모두 맞는지 검사한다.
+///
+/// `.cbz` 만들기·검증과 같은 앱 전체 차례 잠금을 지키고, 차례를 기다리는
+/// 동안에도 취소를 즉시 받는다.
+async fn archive_matches_for_attempt(
+    inner: &Arc<Inner>,
+    attempt: &Arc<Attempt>,
+    path: &Path,
+    expected: &[ArchiveEntry],
+) -> Result<bool, JobError> {
+    let _turn = wait_unless_cancelled(attempt, inner.archive_turn.lock()).await?;
+    let path = path.to_path_buf();
+    let expected = expected.to_vec();
+    Ok(inner
+        .run_file_op(move || archive::matches(&path, &expected))
+        .await?)
 }
 
 /// 이 시도가 취소되면 기다리던 `future`를 버리고 [`JobError::Stopped`]로 끝난다.

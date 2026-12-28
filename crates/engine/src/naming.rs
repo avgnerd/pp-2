@@ -351,6 +351,13 @@ fn archive_part_path(folder: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// 최종 폴더와 같은 위치에서 같은 이름을 쓰는 `.cbz` 파일 경로.
+pub(crate) fn archive_path(folder: &Path) -> PathBuf {
+    let mut name = folder.as_os_str().to_os_string();
+    name.push(".cbz");
+    PathBuf::from(name)
+}
+
 /// 가장 불리한 조건의 staging `.part` 경로다. 작업 id는 SQLite rowid의 최댓값,
 /// 무작위 이름은 32자리 16진수, 파일 이름은 가장 긴 **Slide** 파일 이름이다.
 /// 이보다 긴 작업 id나 파일 이름은 존재할 수 없으므로, 이 경로조차 예산을

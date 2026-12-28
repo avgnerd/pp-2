@@ -36,6 +36,31 @@ pub struct JobProgress {
     pub total: Option<u32>,
 }
 
+/// 완료할 때 만들 결과물의 모양.
+///
+/// 설정에 저장되고 **Download Job**을 추가할 때 그 작업에 캡처된다. 기본값은
+/// 폴더만 만드는 [`Self::Folder`]다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputMode {
+    #[default]
+    Folder,
+    Cbz,
+    FolderAndCbz,
+}
+
+impl OutputMode {
+    /// 이 모드가 최종 폴더를 만드는지.
+    pub(crate) fn writes_folder(self) -> bool {
+        matches!(self, Self::Folder | Self::FolderAndCbz)
+    }
+
+    /// 이 모드가 `.cbz` 파일을 만드는지.
+    pub(crate) fn writes_archive(self) -> bool {
+        matches!(self, Self::Cbz | Self::FolderAndCbz)
+    }
+}
+
 /// A named site metadata value together with the numeric id carried by its href.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,6 +106,7 @@ pub struct DownloadJob {
     pub progress: JobProgress,
     pub metadata: Option<ArticleMetadata>,
     pub output_folder: Option<PathBuf>,
+    pub output_archive: Option<PathBuf>,
     pub error: Option<EngineError>,
 }
 
@@ -111,9 +137,10 @@ pub struct EngineSnapshot {
 
 /// Persistent user Settings.
 ///
-/// `{ "downloadRoot": "...", "metadataSidecars": true, "outputTemplate": "..." }`
-/// JSON으로 직렬화한다. `metadataSidecars`의 기본값은 `true`, `outputTemplate`의
-/// 기본값은 `[{artist}] {title} ({id})`이며, 변경한 값은 이후에 추가하는
+/// `{ "downloadRoot": "...", "metadataSidecars": true, "outputTemplate": "...",
+/// "outputMode": "folder" }` JSON으로 직렬화한다. `metadataSidecars`의 기본값은
+/// `true`, `outputTemplate`의 기본값은 `[{artist}] {title} ({id})`,
+/// `outputMode`의 기본값은 `folder`이며, 변경한 값은 이후에 추가하는
 /// **Download Job**부터 적용된다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +148,9 @@ pub struct Settings {
     pub download_root: PathBuf,
     pub metadata_sidecars: bool,
     pub output_template: String,
+    /// `outputMode`를 보내지 않는 이전 UI 호출은 기본값 `folder`로 받는다.
+    #[serde(default)]
+    pub output_mode: OutputMode,
 }
 
 /// One persistent **Completed History** record, keyed by Article id.
@@ -134,7 +164,8 @@ pub struct CompletedHistoryRecord {
     pub article_id: u64,
     pub title: String,
     pub source_url: Url,
-    pub output_folder: PathBuf,
+    pub output_folder: Option<PathBuf>,
+    pub output_archive: Option<PathBuf>,
     pub slide_count: u32,
     #[serde(with = "time::serde::rfc3339")]
     pub completed_at: OffsetDateTime,

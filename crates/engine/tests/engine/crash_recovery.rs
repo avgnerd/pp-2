@@ -96,6 +96,7 @@ async fn run_crash_child(case: &str) {
                     download_root: download_root.clone(),
                     metadata_sidecars: true,
                     output_template,
+                    output_mode: Default::default(),
                 })
                 .await
                 .expect("save child output template");
@@ -812,7 +813,10 @@ async fn force_termination_after_folder_move_before_completion_record_completes_
         .await
         .expect("read Completed History");
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].output_folder, recorded_final);
+    assert_eq!(
+        history[0].output_folder.as_deref(),
+        Some(recorded_final.as_path())
+    );
     assert_eq!(
         std::fs::read(case.download_root.join("keep.txt")).expect("read unrelated file"),
         b"unrelated file"

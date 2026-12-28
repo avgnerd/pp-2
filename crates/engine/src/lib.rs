@@ -8,6 +8,7 @@
 //! Observations leave the engine as [`EngineSnapshot`] values through
 //! [`DownloaderEngine::snapshot`] and [`DownloaderEngine::subscribe`].
 
+mod archive;
 mod article;
 mod clearance;
 mod engine;
@@ -31,8 +32,8 @@ pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportIn
 pub use intake::{Listing, ListingKind};
 pub use model::{
     AddedJob, ArticleMetadata, CompletedHistoryRecord, DownloadJob, DuplicateArticle,
-    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, QueueHold, Settings,
-    SubmissionResult, TagRef,
+    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, OutputMode, QueueHold,
+    Settings, SubmissionResult, TagRef,
 };
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{

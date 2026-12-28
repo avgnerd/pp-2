@@ -772,7 +772,7 @@ async fn a_matching_final_folder_without_staging_completes_without_network_reque
         .await
         .expect("read Completed History");
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].output_folder, folder);
+    assert_eq!(history[0].output_folder.as_deref(), Some(folder.as_path()));
     assert_eq!(history[0].slide_count, 2);
     let staging_parent = harness.default_download_root.join(".hentaipaw-staging");
     wait_for_condition("완료 기록 뒤 빈 staging 부모 정리", || {
@@ -1040,7 +1040,7 @@ async fn a_same_size_corrupted_final_slide_is_left_untouched_and_republished_und
         .await
         .expect("read Completed History");
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].output_folder, next);
+    assert_eq!(history[0].output_folder.as_deref(), Some(next.as_path()));
     harness.close().await;
 }
 

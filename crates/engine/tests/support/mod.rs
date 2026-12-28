@@ -675,6 +675,7 @@ impl EngineHarness {
                 download_root: self.download_root(),
                 metadata_sidecars: true,
                 output_template: "{id}".to_string(),
+                output_mode: Default::default(),
             })
             .await
             .expect("save the test-only {id} output template");
@@ -744,6 +745,7 @@ impl DurableHarness {
                     download_root: self.default_download_root.clone(),
                     metadata_sidecars: true,
                     output_template: template,
+                    output_mode: Default::default(),
                 })
                 .await
                 .expect("save the test-only output template on first open");
