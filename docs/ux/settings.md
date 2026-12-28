@@ -1,6 +1,6 @@
 # Settings UX specification
 
-- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`)
+- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다)
 - **상위 명세:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
@@ -41,14 +41,15 @@ Settings opens as a centered modal dialog above the main window, leaving the sin
   - `<form id="settings-form" noValidate>` 안에 항목을 `display: flex; flex-direction: column; gap: 16px` 세로 스택으로 배치한다.
     1. **구현됨 (#4):** **`저장 폴더`** (`downloadRoot`) — 경로 입력란, `찾아보기...` 버튼, `download_root_*`·폴더 선택기 오류 자리.
     2. **구현됨 (#9):** **`저장 경로 이름 규칙`** (`outputTemplate`) — 규칙 입력란, `기본값으로 되돌리기`, 도움말, 8개 토큰 삽입 막대, 예시 작품 저장 경로 미리보기·오류 자리. `저장 폴더` 바로 아래에 두어 경로 관련 설정을 나란히 묶는다.
-    3. **구현됨 (#10):** **`메타데이터 파일 저장`** (`metadataSidecars`) — 체크 상자와 짧은 설명.
-    4. **예약 자리 (#11, 지금은 만들지 않음):** `저장 형식` (**Output Mode**).
+    3. **설계됨 (#11, 승인 대기):** **`저장 형식`** (`outputMode`) — 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)의 네이티브 라디오 버튼 묶음. `예시 작품 저장 경로` 바로 아래에 두어 형식을 바꿀 때 미리보기 변화와 경로 길이 오류를 스크롤 없이 바로 확인하게 한다.
+    4. **구현됨 (#10, #11에서 설명 갱신·승인 대기):** **`메타데이터 파일 저장`** (`metadataSidecars`) — 체크 상자와 짧은 설명. `저장 형식` 바로 아래에 두어 선택한 형식(폴더·`.cbz` 파일)과 자연스럽게 이어지게 한다.
     5. **일반 저장 오류 자리:** `storage_error`·알 수 없는 코드·IPC 실패 시 폼 맨 아래에 표시한다.
 - **향후 형제 묶음 (지금은 만들지 않음):** `완료 기록`(#12), `동시 다운로드`(#15), `네트워크`(#19) 등은 같은 스크롤 본문 안에 형제 `<section>`으로 아래에 이어 붙인다.
 - **`560 × 440` 최소 창과 `860 × 620` 기본 창에서의 배치:**
   - `560 × 440` 최소 창에서 대화상자는 너비 `520px`(세로 스크롤바가 나타날 때 본문 가용 폭 약 `469px`), 최대 높이 `408px`로 열리며, 머리글(`53px`)과 기본 바닥글(`61px`)을 뺀 본문 가용 높이는 `292px`다.
-  - `저장` 묶음 세 항목(#4 + #9 + #10)의 기본 총 콘텐츠 높이는 약 `444px`(상하 패딩 `32px` 포함 `476px`)이다. 기본 창(`860 × 620`, 본문 가용 높이 `474px`)에서는 거의 한 화면에 들어오고, 최소 창(`560 × 440`)이나 오류·`confirmingDiscard` 상태에서는 본문(`overflow-y: auto`)만 세로 스크롤되고 머리글(`설정`, `×`)과 바닥글(`취소`/`저장`)은 고정된다.
-  - 모든 플렉스 자식에 `min-width: 0`을 유지하고, 토큰 막대는 `flex-wrap: wrap`, 미리보기 경로는 `.path`(`word-break: break-all; overflow-wrap: anywhere`)로 줄바꿈해 `560 × 440`에서도 가로 스크롤이나 버튼 찌그러짐이 생기지 않는다.
+  - `저장` 묶음 네 항목(#4 + #9 + #11 + #10)의 기본 총 콘텐츠 높이는 약 `615–645px`(상하 패딩 `32px` 포함 `647–677px`)이다. 기본 창(`860 × 620`, 본문 가용 높이 `474px`)과 최소 창(`560 × 440`, 본문 가용 높이 `292px`) 모두에서 본문(`overflow-y: auto`)만 세로 스크롤되고 머리글(`설정`, `×`)과 바닥글(`취소`/`저장`)은 고정된다.
+  - `저장 형식`을 `예시 작품 저장 경로` 바로 아래(`16px` 간격)에 두었으므로, 미리보기 상자(`약 60–86px`)와 `저장 형식` 라디오 묶음(`약 155–185px`)의 합계 높이는 `약 231–287px`다. 최소 창(`560 × 440`, 본문 가용 높이 `292px`)에서도 두 영역이 한 화면에 함께 들어와, 라디오를 바꿀 때 위쪽 미리보기 변화를 곧바로 볼 수 있다.
+  - 모든 플렉스 자식에 `min-width: 0`을 유지하고, 토큰 막대는 `flex-wrap: wrap`, 라디오·체크 상자 텍스트 열은 `min-width: 0; flex: 1`, 미리보기 경로는 `.path`(`word-break: break-all; overflow-wrap: anywhere`)로 줄바꿈해 `560 × 440`에서도 가로 스크롤이나 버튼 찌그러짐이 생기지 않는다.
 
 ---
 
@@ -60,16 +61,16 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 | --- | --- | --- | --- | --- |
 | **`loading`** | Modal just opened and initial `get_settings()` is pending. | Centered muted line `설정을 불러오는 중...` (`aria-busy="true"`, `padding: 24px 0`). | `취소` enabled; `저장` disabled. | Close immediately; ignore any late `get_settings()` settlement. |
 | **`load_error`** | `get_settings()` rejected (`EngineError` or IPC failure). | Inline error block with primary Korean message (`role="alert"`), optional `문제 경로:` when `error.path` is present, secondary technical detail (`lang="en"`, outside alert), and primary button `다시 불러오기` (`min-width: 112px`, changes to `불러오는 중...` and disables while retrying). | `취소` enabled; `저장` disabled. | Close immediately. |
-| **`ready` (clean)** | `get_settings()`가 성공했고 `draftDownloadRoot.trim() === saved.downloadRoot`, `draftOutputTemplate.trim() === saved.outputTemplate`, `draftMetadataSidecars === saved.metadataSidecars`일 때. | `저장` 묶음(묶음 범위 안내, `저장 폴더`, `저장 경로 이름 규칙`·토큰 막대·미리보기, `메타데이터 파일 저장`). | `취소` 활성, `저장` 비활성. | 즉시 닫기. |
-| **`ready` (dirty, savable)** | `isDirty`가 참이고(세 항목 중 하나 이상 변경) `draftDownloadRoot.trim().length > 0`이며 `draftOutputTemplate.trim().length > 0`일 때. | 위와 같음. 실시간 미리보기나 마지막 저장이 거부되었으면 해당 오류 자리(`#settings-download-root-error`, `#settings-output-template-error`, `#settings-save-error`)를 함께 표시. | `취소` 활성, `저장` 활성. | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
+| **`ready` (clean)** | `get_settings()`가 성공했고 `draftDownloadRoot.trim() === saved.downloadRoot`, `draftOutputTemplate.trim() === saved.outputTemplate`, `draftOutputMode === saved.outputMode`, `draftMetadataSidecars === saved.metadataSidecars`일 때. | `저장` 묶음(묶음 범위 안내, `저장 폴더`, `저장 경로 이름 규칙`·토큰 막대·미리보기, `저장 형식`, `메타데이터 파일 저장`). | `취소` 활성, `저장` 비활성. | 즉시 닫기. |
+| **`ready` (dirty, savable)** | `isDirty`가 참이고(네 항목 중 하나 이상 변경) `draftDownloadRoot.trim().length > 0`이며 `draftOutputTemplate.trim().length > 0`일 때. | 위와 같음. 실시간 미리보기나 마지막 저장이 거부되었으면 해당 오류 자리(`#settings-download-root-error`, `#settings-output-template-error`, `#settings-save-error`)를 함께 표시. | `취소` 활성, `저장` 활성. | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
 | **`ready` (dirty, empty required)** | `draftDownloadRoot.trim() === ""` 또는 `draftOutputTemplate.trim() === ""`일 때(다른 항목 변경 여부와 무관). | 위와 같음. `저장 폴더`가 비면 미리보기 자리에 중립 안내를, 이름 규칙이 비면 `#settings-output-template-error`를 표시한다. 묶음 범위 안내는 그대로 유지. | `취소` 활성, `저장` 비활성(`Enter` 무시). | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
-| **`picking`** | 네이티브 Windows 폴더 선택 창이 열려 `pick_download_root()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`(절대 `disabled` 금지), `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`#settings-metadata-sidecars-input`은 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `저장`, `×` 모두 비활성. | 무시(폴더 선택 창이 끝날 때까지 반응 없음). |
-| **`saving`** | `update_settings()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`, `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`#settings-metadata-sidecars-input`은 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `×` 비활성. `저장`은 `저장 중...`과 `12px` 스피너로 바꾸고 비활성. | 무시(`update_settings()`가 끝날 때까지 반응 없음). |
-| **`confirmingDiscard`** | `isDirty`가 참인 상태에서(세 항목 중 하나만 바꾼 경우 포함) 닫기를 시도했을 때. | 본문은 그대로 보이고 조작 가능. 세 항목 중 어느 것이든 편집·전환하거나 토큰 삽입·기본값 되돌리기를 실행하면 즉시 `confirmingDiscard`에서 빠져나옴. | 바닥글이 경고 막대로 바뀜: `저장하지 않은 변경 사항이 있습니다.` + `계속 편집`(초점) + `저장하지 않고 닫기`. | `Escape`나 `계속 편집`은 확인을 취소하고 `#settings-download-root-input`에 초점. `저장하지 않고 닫기`는 모든 임시 변경을 버리고 닫기. 배경 클릭은 무시. |
+| **`picking`** | 네이티브 Windows 폴더 선택 창이 열려 `pick_download_root()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`(절대 `disabled` 금지), `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`은 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `저장`, `×` 모두 비활성. | 무시(폴더 선택 창이 끝날 때까지 반응 없음). |
+| **`saving`** | `update_settings()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`, `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`은 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `×` 비활성. `저장`은 `저장 중...`과 `12px` 스피너로 바꾸고 비활성. | 무시(`update_settings()`가 끝날 때까지 반응 없음). |
+| **`confirmingDiscard`** | `isDirty`가 참인 상태에서(네 항목 중 하나만 바꾼 경우 포함) 닫기를 시도했을 때. | 본문은 그대로 보이고 조작 가능. 네 항목 중 어느 것이든 편집·전환하거나 토큰 삽입·기본값 되돌리기를 실행하면 즉시 `confirmingDiscard`에서 빠져나옴. | 바닥글이 경고 막대로 바뀜: `저장하지 않은 변경 사항이 있습니다.` + `계속 편집`(초점) + `저장하지 않고 닫기`. | `Escape`나 `계속 편집`은 확인을 취소하고 `#settings-download-root-input`에 초점. `저장하지 않고 닫기`는 모든 임시 변경을 버리고 닫기. 배경 클릭은 무시. |
 
 ---
 
-## 3. 편집, 저장 경로 이름 규칙, 메타데이터 파일 저장, 폴더 선택, 저장 실패, 미저장 확인
+## 3. 편집, 저장 경로 이름 규칙, 저장 형식, 메타데이터 파일 저장, 폴더 선택, 저장 실패, 미저장 확인
 
 ### `저장` 묶음 구조와 공통 적용 범위 안내
 
@@ -78,7 +79,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 1. **묶음 제목:** `<h3 id="settings-group-storage" class="text-row-title">저장</h3>` (`margin-bottom: 4px`).
 2. **묶음 공통 범위 안내 (`#settings-storage-scope-help`):** 묶음 제목 바로 아래에 한 번만 둔다(`margin-bottom: 16px`, `text-meta`, `--text-secondary`).
    - 문구: `변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.`
-   - **중복 금지와 영구 표시:** `저장 폴더`, `저장 경로 이름 규칙`, `메타데이터 파일 저장`(그리고 추후 들어올 #11 `저장 형식`) 모두 작업을 추가할 때 값이 고정되므로, 묶음 상단에서 한 번만 분명히 알려 주고 각 항목 아래에 되풀이하거나 오류 문구로 덮어쓰지 않는다.
+   - **중복 금지와 영구 표시:** `저장 폴더`, `저장 경로 이름 규칙`, `저장 형식`, `메타데이터 파일 저장` 모두 작업을 추가할 때 값이 고정되므로, 묶음 상단에서 한 번만 분명히 알려 주고 각 항목 아래에 되풀이하거나 오류 문구로 덮어쓰지 않는다.
 3. **폼 (`<form id="settings-form" noValidate>`):** 세로 플렉스 스택(`display: flex; flex-direction: column; gap: 16px`)으로 항목을 배치한다.
 
 #### 항목 1: `저장 폴더` (`downloadRoot`)
@@ -119,13 +120,17 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
    - 이 자리는 **예시 작품 미리보기 상자(`#settings-output-template-preview`)** 또는 **규칙·길이 오류 상자(`#settings-output-template-error`)** 가운데 **하나만** 표시한다. 입력하는 중의 오류와 `저장`을 눌러 거부된 오류를 같은 자리에 하나로 통합해, 같은 오류가 두 번 보이지 않게 한다.
    - **정상 미리보기 상자 (`.path-preview`):** `background: var(--bg-subtle)`, `border: 1px solid var(--border-subtle)`, `border-radius: var(--radius-sm)`, `padding: 8px 10px`, `min-height: 60px`.
      - 상단 행(`display: flex; align-items: center; justify-content: space-between; gap: 8px`): 왼쪽에 `예시 작품 저장 경로`(`text-meta`, weight `500`, `--text-secondary`)를 고정 표시해 실제 다운로드 경로가 아닌 예시 **Article** 기준임을 분명히 한다. 오른쪽에는 계산이 `150ms` 이상 걸릴 때만 `계산 중...`(`text-meta`, `--text-muted`)을 표시한다.
-     - 본문 행(`margin-top: 4px`): 엔진이 돌려준 최종 폴더 경로를 `<code dir="ltr" class="path block text-meta text-primary">`로 표시한다. `.path`의 `word-break: break-all; overflow-wrap: anywhere; user-select: all`로 긴 경로도 가로 스크롤 없이 여러 줄로 접히고 한 번 클릭해 복사할 수 있다. (엔진 계약상 미리보기는 디스크를 읽지 않으므로 겹치는 이름의 접미사는 표시하지 않는다.)
+     - 본문 행(`margin-top: 4px`): 엔진이 돌려준 경로를 `<code dir="ltr" class="path block text-meta text-primary">`로 표시한다. `.path`의 `word-break: break-all; overflow-wrap: anywhere; user-select: all`로 긴 경로도 가로 스크롤 없이 여러 줄로 접히고 한 번 클릭해 복사할 수 있다. (엔진 계약상 미리보기는 디스크를 읽지 않으므로 겹치는 이름의 접미사는 표시하지 않는다.)
+     - **저장 형식별 표시 (Issue #11):**
+       - **`folder` (`폴더만`):** 엔진이 돌려준 폴더 경로만 그대로 표시한다.
+       - **`cbz` (`.cbz 파일만`):** 엔진이 돌려준 `.cbz`로 끝나는 파일 경로만 그대로 표시한다.
+       - **`folderAndCbz` (`폴더와 .cbz 둘 다`):** 엔진이 돌려준 폴더 경로를 `<code class="path">`로 표시하고, 바로 아래(`margin-top: 4px`, `text-meta`, `--text-secondary`)에 보조 문구 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`(`settings.outputTemplate.previewBothNote`, 승인 대기)를 덧붙인다. 프런트엔드가 임의로 문자열을 이어 두 번째 경로를 만들지 않고, 긴 경로가 두 번 반복되어 상자 높이가 크게 튀는 것을 막는다.
    - **깜박임과 높이 튐 방지:**
-     - **디바운스와 즉시 갱신:** `저장 폴더`나 `저장 경로 이름 규칙`을 키보드로 타이핑할 때는 `150ms` 디바운스 뒤에 미리보기를 요청한다. 반면 초기 `get_settings()` 완료, `pick_download_root()` 경로 반환, 토큰 삽입, `기본값으로 되돌리기`에서는 디바운스 없이 즉시 요청한다.
+     - **디바운스와 즉시 갱신:** `저장 폴더`나 `저장 경로 이름 규칙`을 키보드로 타이핑할 때는 `150ms` 디바운스 뒤에 미리보기를 요청한다. 반면 초기 `get_settings()` 완료, `pick_download_root()` 경로 반환, 토큰 삽입, `기본값으로 되돌리기`, **`저장 형식` 변경**에서는 디바운스 없이 즉시 요청한다(형식에 따라 `.cbz` 경로 전환 및 `.cbz`·`.cbz.part`를 포함한 `output_path_too_long` 검사가 즉시 반영되어야 한다).
      - **이전 결과 유지:** 새 미리보기를 계산하는 동안 직전에 표시하던 경로(또는 오류)를 빈 상자로 비우지 않고 유지한다. 아직 표시할 결과가 없는 최초 계산 중에만 본문 행에 `계산 중...`(`--text-muted`)을 둔다.
      - **지연 상태 표시:** 보통 수 밀리초 안에 끝나는 로컬 호출에서 `계산 중...`이 깜박이지 않도록, 요청 시작 후 `150ms`가 지날 때까지 응답이 없을 때만 상단 오른쪽에 `계산 중...`을 표시한다.
-     - **최소 높이 고정:** `.path-preview`에 `min-height: 60px`를 두어 최초 대기·1줄 경로·오류 상자 사이를 오갈 때 아래 `메타데이터 파일 저장` 항목이 위아래로 튀지 않게 한다(2줄 이상 경로에서는 자연스럽게 늘어난다).
-     - **늦은 응답 차단과 중복 요청 생략:** 미리보기 요청마다 단조 증가하는 `previewRequestId`를 붙이고, 최신 `previewRequestId`와 같고 대화상자가 열려 있을 때만 결과를 반영한다. `draftDownloadRoot.trim()`과 `draftOutputTemplate.trim()`의 쌍이 직전 요청과 같으면(`메타데이터 파일 저장` 전환 등) 다시 호출하지 않는다.
+     - **최소 높이 고정:** `.path-preview`에 `min-height: 60px`를 두어 최초 대기·1줄 경로·오류 상자 사이를 오갈 때 아래 `저장 형식` 항목이 위아래로 튀지 않게 한다(2줄 이상 경로와 `folderAndCbz` 보조 문구에서는 자연스럽게 늘어난다).
+     - **늦은 응답 차단과 중복 요청 생략:** 미리보기 요청마다 단조 증가하는 `previewRequestId`를 붙이고, 최신 `previewRequestId`와 같고 대화상자가 열려 있을 때만 결과를 반영한다. `(draftDownloadRoot.trim(), draftOutputTemplate.trim(), draftOutputMode)` 조합이 직전 요청과 같으면(`메타데이터 파일 저장` 전환 등) 다시 호출하지 않는다.
    - **저장 폴더 때문에 미리보기를 만들 수 없을 때:**
      - `draftDownloadRoot.trim() === ""`이면 엔진 미리보기를 호출하지 않고, `.path-preview` 중립 상자 본문에 `저장 폴더를 입력하면 예시 경로를 표시합니다.`(`--text-muted`)를 표시한다.
      - 엔진 미리보기가 `download_root_*`(주로 디스크를 읽지 않는 `download_root_not_absolute`)로 거부되면, 규칙 입력란에 `aria-invalid`나 빨간 오류 상자를 띄우지 않고 `.path-preview` 중립 상자 본문에 `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.`(`--text-muted`)를 표시한다. 이렇게 하면 `저장`을 눌러 `#settings-download-root-error`가 떴을 때도 같은 저장 폴더 오류가 두 번 보이지 않는다.
@@ -134,9 +139,35 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
      - 세 규칙·길이 오류는 `#settings-output-template-input`에 `aria-invalid="true"`를 설정한다. 미리보기 전용 알 수 없는 코드(`error.settings.previewUnknown`)나 IPC 실패(`error.ipc.unavailable`)는 입력값이 잘못된 것이 아니므로 `aria-invalid`를 설정하지 않는다.
      - **입력 중과 저장 거부의 구분:** 미리보기에서 난 오류는 `role="alert"`를 붙이지 않아(`FailureCallout`의 `alertId` 생략) 타이핑마다 화면 낭독기를 방해하지 않는다. 같은 오류가 `저장` 시 `update_settings()`에서 거부되면 바로 이 같은 자리에 `role="alert"`와 증가한 `alertId`를 붙여 한 번만 알리고 `#settings-output-template-input`으로 초점을 옮긴다.
 
-#### 항목 3: `메타데이터 파일 저장` (`metadataSidecars`)
+#### 항목 3: `저장 형식` (`outputMode`, Issue #11, 승인 대기)
 
-`저장 경로 이름 규칙` 아래에 네이티브 체크 상자 항목을 둔다. 설정 대화상자는 `저장` 버튼을 눌러야 일괄 반영되는 지연 저장 폼이므로, 즉시 반영을 뜻하는 토글 스위치 대신 Windows 폼 표준인 네이티브 `<input type="checkbox">`를 쓴다.
+`저장 경로 이름 규칙`의 미리보기 상자 바로 아래에 네이티브 라디오 버튼 묶음을 둔다.
+
+- **컨트롤 선택 이유:** 선택지가 정확히 3개이고 처음 보는 사용자도 `.cbz`의 뜻과 `폴더와 .cbz 둘 다`의 저장 공간 영향을 클릭 전에 바로 읽을 수 있어야 한다. 드롭다운(`<select>`)은 선택지와 설명을 숨기고, 가로 분할 버튼(segmented control)은 선택지별 설명을 함께 보여 주기 어렵다. `<fieldset>`·`<legend>`와 세로 네이티브 `<input type="radio">`는 Windows 설정 폼 표준이며, 바로 아래 `메타데이터 파일 저장` 체크 상자와 같은 시각 구조·고대비 동작을 공유한다.
+- **배치:** `<fieldset id="settings-output-mode-group">` (기본 테두리·여백 제거: `border: 0; margin: 0; padding: 0`):
+  - **제목:** `<legend class="mb-1.5 text-meta font-medium text-secondary">저장 형식</legend>` (`settings.outputMode.label`, 승인 대기).
+  - **선택지 스택 (`display: flex; flex-direction: column; gap: 8px`):** 각 선택지는 가로 플렉스(`display: flex; align-items: flex-start; gap: 10px`)로 구성한다.
+    - **왼쪽 라디오 버튼:** `<input id="settings-output-mode-{folder|cbz|both}" name="output-mode" type="radio" value="{folder|cbz|folderAndCbz}" checked={draftOutputMode === value} disabled={busy} aria-describedby="settings-output-mode-{folder|cbz|both}-help" />`
+      - 크기 `16 × 16px`, `flex-shrink: 0`, `margin-top: 2px`(`20px` 줄 높이의 레이블 첫 줄과 세로 중앙 정렬), `accent-color: var(--accent)`.
+      - 기본값은 `folder`(`폴더만`, 백엔드 `get_settings()` 응답을 그대로 반영).
+      - `picking`·`saving` 중에는 HTML `disabled`를 설정한다(라디오 버튼은 `readOnly`로 전환을 막을 수 없다. `picking` 시 초점은 대화상자로, `saving` 시 초점은 `readOnly`인 `#settings-download-root-input`으로 옮기므로 초점이 유실되지 않는다).
+    - **오른쪽 텍스트 열 (`flex: 1; min-width: 0`):**
+      - **선택지 이름:** `<label htmlFor="settings-output-mode-{...}">` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지).
+      - **짧은 설명 (`#settings-output-mode-{...}-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지).
+
+| 값 (`outputMode`) | DOM `id` | 선택지 이름 (승인 대기) | 짧은 설명 (승인 대기) |
+| --- | --- | --- | --- |
+| `folder` *(기본)* | `settings-output-mode-folder` | `폴더만` | `이미지를 작품 폴더에 그대로 저장합니다.` |
+| `cbz` | `settings-output-mode-cbz` | `.cbz 파일만` | `이미지를 만화 리더용 단일 파일(.cbz, 압축 없는 ZIP)로 묶어 저장합니다.` |
+| `folderAndCbz` | `settings-output-mode-both` | `폴더와 .cbz 둘 다` | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` |
+
+- **`.cbz` 설명과 디스크 공간 안내 판단:**
+  - `.cbz`는 처음 보는 사용자가 압축 파일이나 알 수 없는 확장자로 헷갈리기 쉬우므로, 이미 `메타데이터 파일 저장`에서 쓰는 표현(`만화 리더`)을 이어 **`만화 리더용 단일 파일(.cbz, 압축 없는 ZIP)`**로 풀어 쓴다.
+  - `.cbz`는 압축 없는(`Stored`) ZIP이므로 `폴더와 .cbz 둘 다`를 고르면 폴더와 `.cbz`가 영구적으로 거의 같은 용량을 차지한다. 별도 경고 배너로 과장하지 않고, 해당 선택지 설명에 **`저장 공간을 약 두 배 사용합니다.`**를 차분히 밝혀 사용자가 용량 차이를 알고 고르게 한다.
+
+#### 항목 4: `메타데이터 파일 저장` (`metadataSidecars`)
+
+`저장 형식` 아래에 네이티브 체크 상자 항목을 둔다. 설정 대화상자는 `저장` 버튼을 눌러야 일괄 반영되는 지연 저장 폼이므로, 즉시 반영을 뜻하는 토글 스위치 대신 Windows 폼 표준인 네이티브 `<input type="checkbox">`를 쓴다.
 
 - **배치:** 가로 플렉스(`display: flex; align-items: flex-start; gap: 10px`).
   - **왼쪽 체크 상자:** `<input id="settings-metadata-sidecars-input" type="checkbox" checked={draftMetadataSidecars} disabled={busy} aria-describedby="settings-metadata-sidecars-help" />`
@@ -146,7 +177,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
   - **오른쪽 텍스트 열 (`flex: 1; min-width: 0`):**
     - **항목 이름:** `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지). 파일 이름은 넣지 않는다.
     - **짧은 설명 (`#settings-metadata-sidecars-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지하고 파일 이름 복사를 허용).
-      - 문구: `완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`
+      - 문구 *(Issue #11에서 갱신, 승인 대기)*: `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`
 
 #### 일반 저장 오류 자리 (`#settings-save-error`)
 
@@ -156,12 +187,13 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 
 - `normalizedDownloadRoot = draftDownloadRoot.trim()`
 - `normalizedOutputTemplate = draftOutputTemplate.trim()`
-- `isDirty = normalizedDownloadRoot !== saved.downloadRoot || normalizedOutputTemplate !== saved.outputTemplate || draftMetadataSidecars !== saved.metadataSidecars`
+- `isDirty = normalizedDownloadRoot !== saved.downloadRoot || normalizedOutputTemplate !== saved.outputTemplate || draftOutputMode !== saved.outputMode || draftMetadataSidecars !== saved.metadataSidecars`
 - `canSave = isDirty && normalizedDownloadRoot.length > 0 && normalizedOutputTemplate.length > 0 && !saving && !picking`
-- **`저장` 버튼과 실시간 미리보기의 관계:** `canSave`는 비동기 미리보기 응답에 묶지 않는다. 두 입력란이 모두 비어 있지 않고 변경이 있으면 `저장`이 활성 상태를 유지해, 타이핑 중 버튼이 깜박이지 않으며 `저장`을 눌렀을 때 엔진이 확정한 오류를 `role="alert"`로 바로 들을 수 있다. 세 항목 중 하나만 바꿨다가 원래 저장된 값으로 되돌리면 `isDirty === false`가 되어 `저장`이 다시 비활성화된다.
+- **`저장` 버튼과 실시간 미리보기의 관계:** `canSave`는 비동기 미리보기 응답에 묶지 않는다. 두 입력란이 모두 비어 있지 않고 변경이 있으면 `저장`이 활성 상태를 유지해, 타이핑 중 버튼이 깜박이지 않으며 `저장`을 눌렀을 때 엔진이 확정한 오류를 `role="alert"`로 바로 들을 수 있다. 네 항목 중 하나만 바꿨다가 원래 저장된 값으로 되돌리면 `isDirty === false`가 되어 `저장`이 다시 비활성화된다.
 - **편집 시 상태 정리:**
   - `#settings-download-root-input`의 `onChange`: `draftDownloadRoot`를 갱신하고, `#settings-download-root-error`·`#settings-save-error`와 저장 거부 `role="alert"` 상태 및 `confirmingDiscard`를 해제한 뒤, 디바운스 미리보기를 예약한다.
   - `#settings-output-template-input`의 `onChange`(및 토큰 삽입·`기본값으로 되돌리기`): `draftOutputTemplate`을 갱신하고, `#settings-output-template-error`의 저장 거부 `role="alert"` 상태·`#settings-save-error`·`confirmingDiscard`를 해제한 뒤 미리보기를 갱신한다. 단, `저장 폴더` 항목 오류(`#settings-download-root-error`)는 경로를 고치기 전까지 유지한다.
+  - `저장 형식` 라디오의 `onChange`: `draftOutputMode`를 갱신하고, `#settings-output-template-error`의 저장 거부 `role="alert"` 상태·`#settings-save-error`·`confirmingDiscard`를 해제한 뒤 **디바운스 없이 즉시 미리보기를 다시 요청**한다. 단, `저장 폴더` 항목 오류(`#settings-download-root-error`)는 경로를 고치기 전까지 유지한다.
   - `#settings-metadata-sidecars-input`의 `onChange`: `draftMetadataSidecars`를 갱신하고, `confirmingDiscard`와 `#settings-save-error`를 해제한다. `저장 폴더` 오류(`#settings-download-root-error`)와 미리보기·규칙 오류는 유지하며 미리보기를 다시 호출하지 않는다.
 
 ### Very long paths
@@ -176,10 +208,10 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 ### Native folder picker (`pick_download_root()`)
 
 1. Clicking `찾아보기...` enters `picking` state and invokes `pick_download_root()`. It does **not** save anything.
-2. **Resolved with a path (`string`):**
-   - `draftDownloadRoot`만 반환된 경로로 바꾸고, `draftOutputTemplate`과 `draftMetadataSidecars`는 사용자가 바꿔 둔 값을 그대로 유지한다.
-   - 표시 중인 저장·폴더 선택 오류, `aria-invalid`, `confirmingDiscard`를 지우고, 새 `downloadRoot`와 현재 `draftOutputTemplate`으로 미리보기를 즉시 다시 요청한다.
-   - Exit `picking`, focus `#settings-download-root-input`, and scroll the input caret to the end. (Moving focus to the input lets screen readers immediately read the newly selected path and lets keyboard users press `Enter` to save.)
+2. **경로가 반환된 경우 (`string`):**
+   - `draftDownloadRoot`만 반환된 경로로 바꾸고, `draftOutputTemplate`·`draftOutputMode`·`draftMetadataSidecars`는 사용자가 바꿔 둔 값을 그대로 유지한다.
+   - 표시 중인 저장·폴더 선택 오류, `aria-invalid`, `confirmingDiscard`를 지우고, 새 `downloadRoot`와 현재 `draftOutputTemplate`·`draftOutputMode`로 미리보기를 즉시 다시 요청한다.
+   - `picking` 상태를 끝내고 `#settings-download-root-input`으로 초점을 옮겨 커서를 끝으로 스크롤한다(화면 낭독기가 새로 고른 경로를 바로 읽고, 키보드 사용자가 `Enter`로 저장할 수 있게 함).
 3. **Resolved with `null` (user cancelled the OS dialog):**
    - Leave `draftDownloadRoot`, dirty state, and any existing error untouched.
    - Exit `picking` and return focus to `찾아보기...`.
@@ -189,13 +221,13 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 
 ### 저장(`update_settings`)과 실패 처리
 
-1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `update_settings({ settings: { downloadRoot: draftDownloadRoot.trim(), outputTemplate: draftOutputTemplate.trim(), metadataSidecars: draftMetadataSidecars } })`를 호출한다.
+1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `update_settings({ settings: { downloadRoot: draftDownloadRoot.trim(), outputTemplate: draftOutputTemplate.trim(), outputMode: draftOutputMode, metadataSidecars: draftMetadataSidecars } })`를 호출한다.
 2. **성공 시:**
    - 설정 모달을 즉시 닫는다.
    - 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 초점을 되돌린다.
    - 단일 공유 polite 알림 영역으로 `sr.settingsSaved`(`설정이 저장되었습니다.`)를 발화한다(4절 참조).
 3. **거부 시 (`EngineError` 또는 프런트엔드 IPC 실패):**
-   - 모달을 `ready` 상태로 열어 두고, 사용자가 입력한 `draftDownloadRoot`, `draftOutputTemplate`, `draftMetadataSidecars` 값을 모두 그대로 유지한다. `saved` 값은 바꾸지 않으므로 `isDirty`·`canSave`는 참을 유지한다.
+   - 모달을 `ready` 상태로 열어 두고, 사용자가 입력한 `draftDownloadRoot`, `draftOutputTemplate`, `draftOutputMode`, `draftMetadataSidecars` 값을 모두 그대로 유지한다. `saved` 값은 바꾸지 않으므로 `isDirty`·`canSave`는 참을 유지한다.
    - 오류 성격에 따라 세 자리 중 **정확히 한 곳**에만 표시하고 `aria-invalid`·초점을 구분한다:
      - **`download_root_*` 오류** (`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable` — 다른 항목만 바꿨더라도 기존 `저장 폴더`가 그사이 접근 불가·쓰기 불가로 바뀌었으면 백엔드가 이 코드로 거부할 수 있다):
        - `저장 폴더` 아래 `#settings-download-root-error` 자리에 `.callout`을 표시한다.
@@ -214,7 +246,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `download_root_unavailable` → `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.`
        - `download_root_not_writable` → `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.`
        - `output_template_unknown_token` → `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.`
-       - `output_template_invalid_path` → `폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
+       - `output_template_invalid_path` *(Issue #11에서 갱신, 승인 대기)* → `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
        - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
@@ -235,9 +267,9 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
     - Destructive-secondary button `저장하지 않고 닫기` (`min-width: 132px`, `--status-failed-bg` fill, `--status-failed-text` label, `1px solid var(--status-failed-border)`, hover `--danger-hover-bg`).
 - **Narrow `560px` behavior:** If the message and two buttons do not fit on one line, the message wraps onto line 1 and the two right-aligned buttons wrap cleanly onto line 2 (`flex-wrap: wrap`).
 - **확인 막대 닫기:**
-  - `계속 편집` 또는 `Escape`는 `취소` / `저장` 바닥글을 되돌리고 `#settings-download-root-input`으로 초점을 옮긴다(`draftDownloadRoot`, `draftOutputTemplate`, `draftMetadataSidecars` 모두 유지).
-  - 세 항목 중 하나를 편집·전환하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 해당 입력란·컨트롤의 초점을 뺏지 않고 `취소` / `저장` 바닥글을 되돌린다(원래 저장된 값으로 돌아가면 `isDirty`가 거짓이 되어 `저장`도 함께 비활성화된다).
-  - `저장하지 않고 닫기`는 `downloadRoot`, `outputTemplate`, `metadataSidecars`의 모든 임시 변경을 버리고(`update_settings` 호출 없음) 모달을 닫은 뒤 헤더의 `설정` 버튼으로 초점을 되돌린다.
+  - `계속 편집` 또는 `Escape`는 `취소` / `저장` 바닥글을 되돌리고 `#settings-download-root-input`으로 초점을 옮긴다(`draftDownloadRoot`, `draftOutputTemplate`, `draftOutputMode`, `draftMetadataSidecars` 모두 유지).
+  - 네 항목 중 하나를 편집·전환하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 해당 입력란·컨트롤의 초점을 뺏지 않고 `취소` / `저장` 바닥글을 되돌린다(원래 저장된 값으로 돌아가면 `isDirty`가 거짓이 되어 `저장`도 함께 비활성화된다).
+  - `저장하지 않고 닫기`는 `downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`의 모든 임시 변경을 버리고(`update_settings` 호출 없음) 모달을 닫은 뒤 헤더의 `설정` 버튼으로 초점을 되돌린다.
   - `confirmingDiscard`가 이미 열린 상태에서 배경을 클릭해도 아무 일도 일어나지 않는다(실수 더블클릭으로 변경이 버려지지 않게 함).
 
 ---
@@ -254,6 +286,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   - `#settings-output-template-input`: `<label htmlFor="settings-output-template-input">저장 경로 이름 규칙</label>`로 이름 연결. `aria-describedby`는 미리보기 상자가 보일 때 `"settings-output-template-help settings-output-template-preview"`, 규칙·길이 오류 상자가 보일 때 `"settings-output-template-error settings-output-template-help"`로 설정한다(묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다).
   - **미리보기 상자와 입력 중 오류의 화면 낭독기 침묵 규칙:** `#settings-output-template-preview`와 입력 중 미리보기 오류(`.callout`)에는 `aria-live`, `role="status"`, `role="alert"`를 절대 붙이지 않는다. 타이핑이나 디바운스마다 긴 파일 경로와 중간 문법 오류가 반복 낭독되는 것을 막고, 사용자가 `저장`을 눌러 거부되었을 때만 `role="alert"`로 한 번 알린다.
   - **토큰 삽입 막대 (`role="toolbar"`, `aria-label="이름에 넣을 항목"`):** 8개 토큰 버튼이 Tab 순서를 길게 늘이지 않도록 **roving `tabindex`**를 쓴다. 활성 토큰 버튼 1개만 `tabIndex={0}`이고 나머지 7개는 `tabIndex={-1}`이어서, 막대 전체가 Tab 순서에서 정류장 1개만 차지한다.
+  - **`저장 형식` 라디오 묶음 (`#settings-output-mode-group`):** `<fieldset>`과 `<legend>저장 형식</legend>` 안에 같은 `name="output-mode"`를 공유하는 네이티브 `<input type="radio">` 3개를 두어 화면 낭독기에 묶음 이름(`저장 형식`), 역할(`라디오 버튼`), 간결한 선택지 이름(`폴더만` / `.cbz 파일만` / `폴더와 .cbz 둘 다`), 선택 상태와 순번(`3개 중 1` 등), `busy` 중 `사용 불가` 상태를 전달한다. 각 라디오에 `aria-describedby="settings-output-mode-{folder|cbz|both}-help"`로 선택지별 짧은 설명을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다. 브라우저 기본 규칙에 따라 묶음 전체가 Tab 순서에서 정류장 1개(현재 선택된 라디오)만 차지한다.
   - `#settings-metadata-sidecars-input`: 네이티브 `<input type="checkbox">`와 `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>`을 연결해 화면 읽기 프로그램에 역할(`체크 상자`), 접근 가능한 이름(`메타데이터 파일 저장`), 상태(`선택됨` / `선택 안 됨`, `busy` 중 `사용 불가`)를 전달한다. `aria-describedby="settings-metadata-sidecars-help"`로 짧은 설명(`ComicInfo.xml`, `info.json` 안내)을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
@@ -265,10 +298,10 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
   8. 변경이 있는 상태에서 닫기 시도 (`confirmingDiscard`) → `계속 편집`.
   9. 모달 닫힘(저장, 취소, 버리기) → 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 동기 복귀.
-- **초점 가두기(Focus trap):** `Tab`은 마지막 활성 컨트롤에서 첫 컨트롤(`×`)로, `Shift+Tab`은 첫 컨트롤에서 마지막으로 순환한다. 초점 가두기 대상에서는 `tabIndex < 0`인 비활성 roving 토큰 버튼을 제외한다(`:is(button, input):enabled:not([tabindex="-1"])`).
-  - `ready` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `취소` → `저장`(비활성일 때 건너뜀).
-  - `confirmingDiscard` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `계속 편집` → `저장하지 않고 닫기`.
-  - `saving` 상태 Tab 순서: `readOnly`인 `#settings-download-root-input`과 `#settings-output-template-input`만 활성(나머지 버튼·토큰·체크 상자는 모두 `disabled`).
+- **초점 가두기(Focus trap):** `Tab`은 마지막 활성 컨트롤에서 첫 컨트롤(`×`)로, `Shift+Tab`은 첫 컨트롤에서 마지막으로 순환한다. 초점 가두기 대상에서는 `tabIndex < 0`인 비활성 roving 토큰 버튼을 제외하며(`:is(button, input):enabled:not([tabindex="-1"])`), `저장 형식` 라디오 묶음은 브라우저 기본 Tab 이동대로 선택된 라디오 1개만 정류장이 된다.
+  - `ready` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `저장 형식` 라디오 묶음(선택된 라디오 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `취소` → `저장`(비활성일 때 건너뜀).
+  - `confirmingDiscard` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `저장 형식` 라디오 묶음(선택된 라디오 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `계속 편집` → `저장하지 않고 닫기`.
+  - `saving` 상태 Tab 순서: `readOnly`인 `#settings-download-root-input`과 `#settings-output-template-input`만 활성(나머지 버튼·토큰·라디오·체크 상자는 모두 `disabled`).
   - `load_error` 상태 Tab 순서: `×` (`닫기`) → `다시 불러오기` → `취소`.
 - **열린 동안 전역 단축키 억제:** 설정이 열린 동안 메인 창의 `Ctrl+L`은 동작하지 않는다.
 
@@ -282,6 +315,8 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
 | `ArrowRight` / `ArrowDown`, `ArrowLeft` / `ArrowUp`, `Home` / `End` | 토큰 삽입 막대 안 토큰 버튼 | 다음·이전·첫·마지막 토큰 버튼으로 초점과 `tabIndex={0}`을 옮긴다(끝과 처음은 순환). |
 | `Enter` / `Space` | 토큰 삽입 막대 안 토큰 버튼 | 해당 토큰을 `#settings-output-template-input`의 마지막 커서·선택 위치에 삽입하고 입력란(토큰 바로 뒤)으로 초점을 옮긴다. |
 | `Enter` / `Space` | `기본값으로 되돌리기` | `draftOutputTemplate`을 기본값 `[{artist}] {title} ({id})`로 되돌리고 `#settings-output-template-input` 끝으로 초점을 옮긴다. |
+| `ArrowDown` / `ArrowRight`, `ArrowUp` / `ArrowLeft` | `저장 형식` 라디오 버튼 3개 | 다음·이전 선택지로 초점과 선택을 옮긴다(끝과 처음은 순환, 네이티브 라디오 동작). `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`·일반 저장 오류·이름 규칙 저장 거부 alert를 해제하며, 디바운스 없이 즉시 미리보기를 다시 요청한다. |
+| `Enter` | `저장 형식` 라디오 버튼 3개 | 아무 동작도 하지 않는다(브라우저 기본 동작인 폼 제출을 막아, 선택 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
 | `Space` | `#settings-metadata-sidecars-input` | 체크 상태를 전환한다(네이티브 체크 상자 동작). `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`나 일반 저장 오류를 해제한다. |
 | `Enter` | `#settings-metadata-sidecars-input` | 아무 동작도 하지 않는다(브라우저 기본 동작인 폼 제출을 막아, 체크 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
 | `Escape` | 대화상자 안 어디서나 | `saving`, `picking`, IME 조합 중에는 무시. `confirmingDiscard`이면 확인을 취소하고 `#settings-download-root-input`에 초점. `isDirty`가 참이면 `confirmingDiscard`로 들어가 `계속 편집`에 초점. 그 외에는 닫고 `설정`에 초점. |
@@ -308,12 +343,12 @@ Keep **exactly one** visually hidden polite live region (`<div role="status" ari
   - Backdrop uses `background: Canvas; opacity: 0.75` (or solid scrim behind dialog) and dialog surface sets `border: 2px solid CanvasText` so modal boundaries stay unmistakable.
   - 모든 버튼(`설정`, `×`, `찾아보기...`, `기본값으로 되돌리기`, 토큰 버튼 8개, `취소`, `저장`, `계속 편집`, `저장하지 않고 닫기`)은 `1px solid ButtonText`를 유지하고, `:focus-visible`은 `2px solid Highlight`를 쓴다.
   - `.path-preview` 상자는 `border: 1px solid CanvasText`를 유지해 미리보기 경계가 분명히 보이게 한다.
-  - `#settings-metadata-sidecars-input`은 네이티브 `<input type="checkbox">`이므로 Windows 고대비 시스템 색(`ButtonText` / `Highlight`)과 체크 표시를 그대로 따른다(강제 테두리로 네이티브 체크 표시를 가리지 않도록 주의한다).
+  - `저장 형식` 라디오 버튼 3개와 `#settings-metadata-sidecars-input`은 네이티브 `<input type="radio">`·`<input type="checkbox">`이므로 Windows 고대비 시스템 색(`ButtonText` / `Highlight`)과 선택 표시를 그대로 따른다(`input:not([type='checkbox'], [type='radio'])`로 강제 테두리가 네이티브 선택 표시를 가리지 않게 한다).
   - Inline discard confirmation bar uses `border-top: 2px solid CanvasText` and `background: Canvas`.
 - **모션 감소 (`@media (prefers-reduced-motion: reduce)`):**
   - Backdrop and modal appear immediately (`--duration-fast: 0ms`); no scale/fade animation.
   - `저장 중...` spinner does not rotate (label stays visible).
-  - 미리보기 계산 상태(`계산 중...`)와 체크 상자 전환에는 별도 애니메이션을 넣지 않으므로 추가 규칙이 필요 없다.
+  - 미리보기 계산 상태(`계산 중...`)와 라디오·체크 상자 전환에는 별도 애니메이션을 넣지 않으므로 추가 규칙이 필요 없다.
 
 ---
 
@@ -337,12 +372,12 @@ Reuse every base token from [main-window.md Section 6](./main-window.md#6-visual
 - Idle: `background: var(--status-failed-bg)`, `color: var(--status-failed-text)` (`5.76:1` / `8.13:1`), `border: 1px solid var(--status-failed-border)` (`4.23:1` / `5.58:1`).
 - Hover: `background: var(--danger-hover-bg)` (`4.97:1` / `7.07:1`).
 
-**체크 상자 (`메타데이터 파일 저장`, Issue #10)와 `저장 경로 이름 규칙` (Issue #9):**
+**라디오 버튼 (`저장 형식`, Issue #11), 체크 상자 (`메타데이터 파일 저장`, Issue #10), `저장 경로 이름 규칙` (Issue #9):**
 - 새 CSS 색 토큰을 추가하지 않는다. 기존 밝은·어두운 테마 토큰을 그대로 쓰며 WCAG 2.1 AA 대비 기준(일반 텍스트 `>= 4.5:1`, 비텍스트 테두리 `>= 3.0:1`)을 만족한다.
   - `기본값으로 되돌리기`: 글자 `--accent`(`--bg-card` 위 `6.31:1` / `6.19:1`), 호버 `--bg-hover`(`5.57:1` / `5.13:1`), 비활성 `--disabled-text`(`--bg-card` 위 `5.98:1` / `5.81:1`).
   - 토큰 삽입 버튼: 배경 `--bg-subtle`, 테두리 `--border-control`(`--bg-card` 대비 `3.31:1` / `3.34:1`), 토큰 `--text-primary`(`16.84:1` / `13.06:1`), 한국어 뜻 `--text-secondary`(`7.17:1` / `7.83:1`), 호버 `--bg-hover`(`--text-secondary` `6.67:1` / `7.10:1`), 비활성 `--disabled-bg` / `--disabled-text`(`4.83:1` / `4.89:1`).
-  - 미리보기 상자(`.path-preview`): 배경 `--bg-subtle`, 테두리 `--border-subtle`, 제목 `--text-secondary`(`7.17:1` / `7.83:1`), 경로 `--text-primary`(`16.84:1` / `13.06:1`), 계산 중·중립 안내 `--text-muted`(`5.79:1` / `5.24:1`).
-  - 체크 상자: `--accent`(`6.31:1` / `6.19:1`), `--text-primary`(`17.74:1` / `14.29:1`), `--text-secondary`(`7.56:1` / `8.57:1`), `--focus-ring`.
+  - 미리보기 상자(`.path-preview`): 배경 `--bg-subtle`, 테두리 `--border-subtle`, 제목·`folderAndCbz` 보조 안내 `--text-secondary`(`7.17:1` / `7.83:1`), 경로 `--text-primary`(`16.84:1` / `13.06:1`), 계산 중·중립 안내 `--text-muted`(`5.79:1` / `5.24:1`).
+  - 라디오 버튼·체크 상자: `--accent`(`6.31:1` / `6.19:1`), `--text-primary`(`17.74:1` / `14.29:1`), `--text-secondary`(`7.56:1` / `8.57:1`), `--focus-ring`.
 
 ---
 
@@ -377,12 +412,20 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.outputTemplate.token.character` | `캐릭터` | `{character}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.language` | `언어` | `{language}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.category` | `분류` | `{category}` 토큰 버튼의 한국어 뜻 |
-| `settings.outputTemplate.previewLabel` | `예시 작품 저장 경로` | 미리보기 상자 제목(예시 작품 기준 최종 폴더 경로임을 표시) |
+| `settings.outputTemplate.previewLabel` | `예시 작품 저장 경로` | 미리보기 상자 제목(예시 작품 기준 최종 저장 경로임을 표시) |
+| `settings.outputTemplate.previewBothNote` *(Issue #11 추가, 승인 대기)* | `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.` | `저장 형식`이 `folderAndCbz`일 때 미리보기 경로 아래 보조 안내 |
 | `settings.outputTemplate.previewCalculating` | `계산 중...` | 이전 결과가 없는 최초 계산 중 본문 문구 및 재계산이 `150ms` 이상 걸릴 때 상단 오른쪽 보조 표시 |
 | `settings.outputTemplate.previewNeedsRoot` | `저장 폴더를 입력하면 예시 경로를 표시합니다.` | `저장 폴더`가 비어 있어 미리보기를 만들 수 없을 때 |
 | `settings.outputTemplate.previewInvalidRoot` | `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.` | `저장 폴더` 오류(`download_root_*`)로 미리보기를 만들 수 없을 때 |
+| `settings.outputMode.label` *(Issue #11 추가, 승인 대기)* | `저장 형식` | **Output Mode** 라디오 묶음 `<legend>` |
+| `settings.outputMode.folder.label` *(Issue #11 추가, 승인 대기)* | `폴더만` | `outputMode === "folder"` 라디오 선택지 `<label>` |
+| `settings.outputMode.folder.help` *(Issue #11 추가, 승인 대기)* | `이미지를 작품 폴더에 그대로 저장합니다.` | `folder` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.outputMode.cbz.label` *(Issue #11 추가, 승인 대기)* | `.cbz 파일만` | `outputMode === "cbz"` 라디오 선택지 `<label>` |
+| `settings.outputMode.cbz.help` *(Issue #11 추가, 승인 대기)* | `이미지를 만화 리더용 단일 파일(.cbz, 압축 없는 ZIP)로 묶어 저장합니다.` | `cbz` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.outputMode.folderAndCbz.label` *(Issue #11 추가, 승인 대기)* | `폴더와 .cbz 둘 다` | `outputMode === "folderAndCbz"` 라디오 선택지 `<label>` |
+| `settings.outputMode.folderAndCbz.help` *(Issue #11 추가, 승인 대기)* | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` | `folderAndCbz` 선택지 짧은 설명(`aria-describedby`) |
 | `settings.metadataSidecars.label` | `메타데이터 파일 저장` | **Metadata Sidecar** 체크 상자 `<label>` |
-| `settings.metadataSidecars.help` | `완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
+| `settings.metadataSidecars.help` *(Issue #11 갱신, 승인 대기)* | `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -401,7 +444,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `download_root_unavailable` | `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.` | Drive/network path missing or inaccessible |
 | `download_root_not_writable` | `지정한 저장 폴더에 파일을 쓸 수 없습니다. 폴더 권한이나 디스크 공간을 확인해 주세요.` | Directory exists but probe file could not be written/removed |
 | `output_template_unknown_token` | `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.` | 모르는 토큰 또는 짝이 맞지 않는 `{` `}`로 미리보기·저장이 거부될 때 |
-| `output_template_invalid_path` | `폴더 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
+| `output_template_invalid_path` *(Issue #11 갱신, 승인 대기)* | `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
 | `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
@@ -415,7 +458,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 
 ## 7. Wireframes
 
-### 기본 `ready` / 편집 상태 (`560 × 440`에서는 본문만 세로 스크롤, `860 × 620`에서는 한 화면에 표시)
+### 기본 `ready` / 편집 상태 (`560 × 440`·`860 × 620` 모두 본문만 세로 스크롤)
 
 ```text
 +----------------------------------------------------------------------------+
@@ -449,15 +492,47 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         | | Sample Title (123456)                              | |         |
 |         | +----------------------------------------------------+ |         |
 |         |                                                        |         |
+|         | 저장 형식                                              |         |
+|         | (●) 폴더만                                             |         |
+|         |     이미지를 작품 폴더에 그대로 저장합니다.            |         |
+|         | ( ) .cbz 파일만                                        |         |
+|         |     이미지를 만화 리더용 단일 파일(.cbz, 압축 없는     |         |
+|         |     ZIP)로 묶어 저장합니다.                            |         |
+|         | ( ) 폴더와 .cbz 둘 다                                  |         |
+|         |     작품 폴더와 .cbz 파일을 함께 저장합니다.           |         |
+|         |     저장 공간을 약 두 배 사용합니다.                   |         |
+|         |                                                        |         |
 |         | [v] 메타데이터 파일 저장                               |         |
-|         |     완료된 작품 폴더마다 제목과 작가 같은 작품 정보를  |         |
-|         |     ComicInfo.xml과 info.json으로 저장합니다.          |         |
-|         |     이 파일을 지원하는 만화 리더나 미디어 서버에서     |         |
-|         |     작품 정보를 볼 수 있습니다.                        |         |
+|         |     완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가    |         |
+|         |     같은 작품 정보를 ComicInfo.xml과 info.json으로     |         |
+|         |     함께 저장합니다. 이 파일을 지원하는 만화 리더나    |         |
+|         |     미디어 서버에서 작품 정보를 볼 수 있습니다.        |         |
 |         +--------------------------------------------------------+         |
 |         |                                     [ 취소 ]  [ 저장 ] |         |
 |         +--------------------------------------------------------+         |
 +----------------------------------------------------------------------------+
+```
+
+### `저장 형식`에 따른 미리보기 변화 (`.cbz 파일만` 왼쪽 vs `폴더와 .cbz 둘 다` 오른쪽)
+
+```text
++----------------------------------------------------+  +----------------------------------------------------+
+| 예시 작품 저장 경로                                |  | 예시 작품 저장 경로                                |
+| C:\Users\choi\Downloads\HentaiPaw\[Sample Artist]  |  | C:\Users\choi\Downloads\HentaiPaw\[Sample Artist]  |
+| Sample Title (123456).cbz                          |  | Sample Title (123456)                              |
++----------------------------------------------------+  | 같은 위치에 같은 이름의 .cbz 파일도 함께           |
+                                                        | 저장됩니다.                                        |
+저장 형식                                               +----------------------------------------------------+
+( ) 폴더만
+    이미지를 작품 폴더에 그대로 저장합니다.             저장 형식
+(●) .cbz 파일만                                         ( ) 폴더만
+    이미지를 만화 리더용 단일 파일(.cbz, 압축 없는          이미지를 작품 폴더에 그대로 저장합니다.
+    ZIP)로 묶어 저장합니다.                             ( ) .cbz 파일만
+( ) 폴더와 .cbz 둘 다                                       이미지를 만화 리더용 단일 파일(.cbz, 압축 없는
+    작품 폴더와 .cbz 파일을 함께 저장합니다.                ZIP)로 묶어 저장합니다.
+    저장 공간을 약 두 배 사용합니다.                    (●) 폴더와 .cbz 둘 다
+                                                            작품 폴더와 .cbz 파일을 함께 저장합니다.
+                                                            저장 공간을 약 두 배 사용합니다.
 ```
 
 ### 이름 규칙 오류(왼쪽) vs `저장 폴더` 오류로 미리보기 불가(오른쪽)
@@ -500,14 +575,14 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | +==============================+ +-------------+ |  | +------------------------------+ +-------------+ |
 | | Z:\Archive\HentaiPaw         | | 찾아보기... | |  | | C:\Downloads\HentaiPaw       | | 찾아보기... | |
 | +==============================+ +-------------+ |  | +------------------------------+ +-------------+ |
-| |! 지정한 저장 폴더에 파일을 쓸 수 없습니다.     |  | (저장 경로 이름 규칙 및 미리보기)                |
+| |! 지정한 저장 폴더에 파일을 쓸 수 없습니다.     |  | (저장 경로 이름 규칙 · 미리보기 · 저장 형식)     |
 | |  폴더 권한이나 디스크 공간을 확인해 주세요.    |  |                                                  |
 | |  문제 경로: [Z:\Archive\HentaiPaw]             |  | [ ] 메타데이터 파일 저장                         |
-| |  download_root_not_writable · read-only        |  |     완료된 작품 폴더마다 제목과 작가 같은      |
-|                                                  |  |     작품 정보를 ComicInfo.xml과 info.json...   |
-| (저장 경로 이름 규칙 및 미리보기)                |  |                                                  |
+| |  download_root_not_writable · read-only        |  |     완료된 작품의 폴더나 .cbz 파일 안에 제목과   |
+|                                                  |  |     작가 같은 작품 정보를 ComicInfo.xml과 ...    |
+| (저장 경로 이름 규칙 · 미리보기 · 저장 형식)     |  |                                                  |
 | [v] 메타데이터 파일 저장                         |  | |! 설정을 읽거나 저장하지 못했습니다. 앱 데이터  |
-|     완료된 작품 폴더마다 제목과 작가 같은 ...  |  | |  폴더의 권한이나 디스크 공간을 확인해 주세요.  |
+|     완료된 작품의 폴더나 .cbz 파일 안에 ...      |  | |  폴더의 권한이나 디스크 공간을 확인해 주세요.  |
 |                                                  |  | |  문제 경로: [C:\Users\...\state.sqlite]        |
 |                                                  |  | |  storage_error · database is locked            |
 +--------------------------------------------------+  +--------------------------------------------------+
@@ -536,11 +611,16 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | +----------------------------------------------------+ |
 | (도움말 · 토큰 막대 · 예시 작품 저장 경로 미리보기)    |
 |                                                        |
+| 저장 형식                                              |
+| ( ) 폴더만                                             |
+| (●) .cbz 파일만                                        |
+| ( ) 폴더와 .cbz 둘 다                                  |
+|                                                        |
 | [ ] 메타데이터 파일 저장                               |
-|     완료된 작품 폴더마다 제목과 작가 같은 작품 정보를  |
-|     ComicInfo.xml과 info.json으로 저장합니다.          |
-|     이 파일을 지원하는 만화 리더나 미디어 서버에서     |
-|     작품 정보를 볼 수 있습니다.                        |
+|     완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가    |
+|     같은 작품 정보를 ComicInfo.xml과 info.json으로     |
+|     함께 저장합니다. 이 파일을 지원하는 만화 리더나    |
+|     미디어 서버에서 작품 정보를 볼 수 있습니다.        |
 +--------------------------------------------------------+
 | 저장하지 않은 변경 사항이 있습니다.                    |
 |                     [ 계속 편집 ]  [ 저장하지 않고 닫기 ] |
@@ -569,12 +649,12 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 
 ## 8. Backend contract usage
 
-`Settings`는 `{ downloadRoot: string; outputTemplate: string; metadataSidecars: boolean }`이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
+`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `Settings`는 `{ downloadRoot: string; outputTemplate: string; outputMode: OutputMode; metadataSidecars: boolean }`이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
 
-- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `metadataSidecars: true`다.
-- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 세 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
+- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`다.
+- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 네 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
 - `pickDownloadRoot(): Promise<string | null>` → `pick_download_root()`를 호출한다. 선택한 경로 또는 취소 시 `null`을 돌려주며, 아무것도 저장하지 않는다.
-- **경로 미리보기 명령:** `downloadRoot`와 `outputTemplate`을 받아 예시 **Article**의 최종 폴더 경로(`string`)를 돌려준다. 엔진의 실제 저장과 같은 이름 계산 함수를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다.
+- **경로 미리보기 명령:** `settings`의 `downloadRoot`, `outputTemplate`, `outputMode`를 받아 예시 **Article**의 저장 경로(`string`)를 돌려준다(`cbz`이면 `.cbz`로 끝나는 경로, `folder`와 `folderAndCbz`이면 폴더 경로). 엔진의 실제 저장과 같은 이름 계산·경로 길이 검사(`.cbz`와 임시 파일 이름 포함)를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다.
 - **늦은 응답 보호:** 설정을 여는 세션을 구분해 `loading` 중에 닫고 다시 열었을 때 이전 `get_settings()` 응답이 새 세션 상태를 덮어쓰지 않게 한다. 미리보기도 요청 순번(`previewRequestId`)으로 늦게 온 이전 응답(성공·거부 모두)이 새 결과나 저장 거부 오류를 덮어쓰지 않게 한다.
 - **`pick_download_root()` 인자:** 백엔드 명령은 인자를 받지 않으므로 UI는 저장하지 않은 임시 경로를 폴더 선택 창에 넘기지 않는다.
 
@@ -587,30 +667,32 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 ### Entry point, loading, and load failure
 - [ ] The header renders a `설정` button that stays disabled during `booting` and `startup_error`, and becomes enabled once `listJobs` succeeds.
 - [ ] Opening `설정` renders a modal dialog (`role="dialog"`, `aria-modal="true"`, named `설정`), marks the main window `inert`, shows `설정을 불러오는 중...` with `저장` disabled while `getSettings` is pending, and ignores a late `getSettings` settlement if the user closes the modal while loading.
-- [ ] `getSettings`가 성공하면 `#settings-download-root-input`에 `downloadRoot`, `#settings-output-template-input`에 `outputTemplate`, `#settings-metadata-sidecars-input` 체크 상자(`메타데이터 파일 저장`)에 `metadataSidecars` 값을 채우고, `저장` 묶음 상단에 공통 범위 안내(`변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.`)를 한 번만 표시하며 예시 작품 저장 경로 미리보기를 즉시 요청한다. 초점은 `#settings-download-root-input`으로 옮기고, 변경 전까지 `저장`은 비활성 상태로 둔다.
+- [ ] `getSettings`가 성공하면 `#settings-download-root-input`에 `downloadRoot`, `#settings-output-template-input`에 `outputTemplate`, `저장 형식` 라디오 묶음에 `outputMode`, `#settings-metadata-sidecars-input` 체크 상자(`메타데이터 파일 저장`)에 `metadataSidecars` 값을 채우고, `저장` 묶음 상단에 공통 범위 안내(`변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.`)를 한 번만 표시하며 예시 작품 저장 경로 미리보기를 즉시 요청한다. 초점은 `#settings-download-root-input`으로 옮기고, 변경 전까지 `저장`은 비활성 상태로 둔다.
 - [ ] When `getSettings` rejects with `storage_error` (including optional `path`) or an IPC error, displays the Korean error inside `role="alert"`, renders `문제 경로:` and `{code} · {message}` (`lang="en"`) outside the alert, focuses `다시 불러오기`, and retries `getSettings` (showing `불러오는 중...`) when clicked.
 
 ### 편집, 폴더 선택, 저장
 - [ ] `#settings-download-root-input`이나 `#settings-output-template-input`을 비어 있지 않은 다른 값으로 바꾸면 `저장`이 활성화되고, 모든 항목을 저장된 값으로 되돌리거나 두 입력란 중 하나를 공백으로 비우면 `저장`이 비활성화된다.
 - [ ] `저장 경로 이름 규칙`은 8개 토큰(`{artist}` `작가`, `{title}` `제목`, `{id}` `작품 번호`, `{group}` `그룹`, `{parody}` `원작`, `{character}` `캐릭터`, `{language}` `언어`, `{category}` `분류`)을 `role="toolbar"`(`이름에 넣을 항목`)에 roving `tabindex`로 표시한다. 토큰을 클릭하거나 화살표·`Enter`/`Space`로 실행하면 `#settings-output-template-input`의 마지막 커서·선택 위치(입력란을 건드리지 않았으면 끝)에 토큰을 삽입하고 입력란으로 초점을 옮기며 즉시 미리보기를 갱신한다.
 - [ ] `기본값으로 되돌리기`는 입력값이 `[{artist}] {title} ({id})`일 때 비활성이고, 다른 값일 때 누르면 저장하지 않고 임시 값만 기본값으로 되돌린 뒤 즉시 미리보기를 갱신하고 `#settings-output-template-input` 끝으로 초점을 옮긴다.
-- [ ] `저장 폴더`나 `저장 경로 이름 규칙`을 입력하면 `150ms` 디바운스 뒤에 미리보기 명령을 호출해 `예시 작품 저장 경로` 상자에 결과를 표시한다. 계산 중 이전 결과를 비우지 않으며, `150ms` 이상 지연될 때만 `계산 중...`을 표시하고, 늦게 온 이전 응답은 새 결과를 덮지 않는다. `메타데이터 파일 저장`만 전환할 때는 미리보기를 다시 호출하지 않는다.
+- [ ] `저장 폴더`나 `저장 경로 이름 규칙`을 입력하면 `150ms` 디바운스 뒤에 미리보기 명령을 호출해 `예시 작품 저장 경로` 상자에 결과를 표시한다. 계산 중 이전 결과를 비우지 않으며, `150ms` 이상 지연될 때만 `계산 중...`을 표시하고, 늦게 온 이전 응답은 새 결과를 덮지 않는다. `저장 형식`을 바꾸면 디바운스 없이 즉시 미리보기를 다시 호출하고, `메타데이터 파일 저장`만 전환할 때는 미리보기를 다시 호출하지 않는다.
+- [ ] `저장 형식` 라디오 묶음(`<fieldset>`, `<legend>저장 형식</legend>`)은 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)와 각 `aria-describedby` 설명을 노출한다. `.cbz 파일만`을 고르면 미리보기 상자에 엔진이 돌려준 `.cbz` 경로를 그대로 표시하고, `폴더와 .cbz 둘 다`를 고르면 폴더 경로와 함께 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`를 표시한다.
+- [ ] `저장 형식`만 바꿨을 때(클릭 또는 화살표 키): `저장`이 활성화되고, 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 `저장 형식`을 바꿔도 `저장`은 비활성이다. 라디오 버튼에 초점이 있을 때 `Enter`를 눌러도 폼이 저장되지 않는다.
 - [ ] `저장 폴더`가 비어 있으면 미리보기 명령을 부르지 않고 `저장 폴더를 입력하면 예시 경로를 표시합니다.`를, 미리보기가 `download_root_*`로 거부되면 `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.`를 중립 상자에 표시하며 `#settings-output-template-input`에 `aria-invalid`를 설정하지 않는다.
-- [ ] 미리보기가 `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`으로 거부되면 `#settings-output-template-error` 한 자리에 각 한국어 문구와 영문 기술 상세를 표시하고 `#settings-output-template-input`에 `aria-invalid="true"`를 붙이되, `role="alert"`는 붙이지 않는다. 이 상태에서 `저장`을 눌러 같은 코드로 거부되면 바로 그 한 자리에 `role="alert"`를 붙여 중복 없이 한 번만 알리고 `#settings-output-template-input`으로 초점을 옮긴다.
-- [ ] `메타데이터 파일 저장` 체크 상자는 접근 가능한 이름 `메타데이터 파일 저장`과 `aria-describedby` 설명(`완료된 작품 폴더마다 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`)을 노출한다.
+- [ ] 미리보기가 `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`으로 거부되면(`저장 형식`을 `.cbz 파일만`이나 `폴더와 .cbz 둘 다`로 바꿔 `output_path_too_long`이 된 경우 포함) `#settings-output-template-error` 한 자리에 각 한국어 문구와 영문 기술 상세를 표시하고 `#settings-output-template-input`에 `aria-invalid="true"`를 붙이되, `role="alert"`는 붙이지 않는다. 이 상태에서 `저장`을 눌러 같은 코드로 거부되면 바로 그 한 자리에 `role="alert"`를 붙여 중복 없이 한 번만 알리고 `#settings-output-template-input`으로 초점을 옮긴다.
+- [ ] `메타데이터 파일 저장` 체크 상자는 접근 가능한 이름 `메타데이터 파일 저장`과 `aria-describedby` 설명(`완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`)을 노출한다.
 - [ ] `메타데이터 파일 저장`만 바꿨을 때(`Space` 또는 클릭): `저장`이 활성화되고, 다시 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 체크 상자를 바꿔도 `저장`은 비활성이다.
-- [ ] `메타데이터 파일 저장` 체크 상자에 초점이 있을 때 `Enter`를 눌러도 체크 상태가 바뀌거나 저장되지 않는다. 반대로 어느 항목이든 바꾼 뒤 `#settings-download-root-input`이나 `#settings-output-template-input`에서 `Enter`를 누르면(IME 비조합, `canSave` 참) 세 필드를 함께 저장한다.
-- [ ] `찾아보기...`를 누르면 `pickDownloadRoot`를 호출하고, 대기 중 `#settings-download-root-input`과 `#settings-output-template-input`을 `readOnly`로 두며 버튼·토큰 칩·`#settings-metadata-sidecars-input`을 비활성화한다. `updateSettings`는 자동으로 호출하지 않는다.
-- [ ] `pickDownloadRoot`가 경로를 돌려주면 `#settings-download-root-input`을 갱신하면서 사용자가 바꿔 둔 `outputTemplate`과 `metadataSidecars` 임시 값은 그대로 유지하고, 이전 오류를 지우며 즉시 미리보기를 갱신하고 `#settings-download-root-input`으로 초점을 옮기고 `저장`을 활성화한다. `null`을 돌려주면 입력값·체크 상태·오류를 그대로 두고 `찾아보기...`로 초점을 되돌린다. 거부되면 `role="alert"` 안에 `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`를 표시하고 `#settings-download-root-input`으로 초점을 옮긴다.
-- [ ] `저장` 클릭 또는 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`(IME 비조합)로 저장하면 `downloadRoot`와 `outputTemplate`을 `trim()`하고 세 필드를 함께 `updateSettings`로 보내며, 대기 중 두 입력란은 `readOnly`, 버튼·토큰·체크 상자는 `disabled`, 폼은 `aria-busy="true"`, 닫기 입력은 무시한다. 성공 시 모달을 닫고 `설정`으로 초점을 되돌리며 단일 `role="status"`로 `설정이 저장되었습니다.`를 알린다. 다시 열면 저장된 `outputTemplate`과 `metadataSidecars`가 반영되어 있다.
-- [ ] `download_root_*` 4종 거부 시 모달을 열고 세 필드의 임시 값을 모두 유지하며, `#settings-download-root-input`에 `aria-invalid="true"`와 초점을 두고 `role="alert"`에 한국어 문구, 바깥에 `문제 경로:`(있을 때)와 `{code} · {message}`(`lang="en"`)를 표시한다. 묶음 공통 범위 안내는 그대로 유지된다. `저장 경로 이름 규칙`을 편집하거나 `메타데이터 파일 저장`을 전환해도 이 경로 오류는 유지되고, `#settings-download-root-input`을 편집하면 지워진다.
-- [ ] 일반 저장 오류(`storage_error`, 알 수 없는 미래 코드, 프런트엔드 IPC 실패)로 거부 시 모달을 열고 세 필드의 임시 값을 모두 유지하며, 어떤 입력란에도 `aria-invalid`를 붙이지 않고 폼 하단 `.callout`(`role="alert"`)에 한국어 문구와 바깥의 `문제 경로:`·영문 상세를 표시한다. `저장` 버튼은 활성 상태를 유지하며 초점을 받아 바로 재시도할 수 있고, 같은 오류가 반복되면 `role="alert"` 요소가 새로 마운트되어 다시 읽히며, 어느 항목이든 편집하면 오류를 지운다.
+- [ ] `메타데이터 파일 저장` 체크 상자에 초점이 있을 때 `Enter`를 눌러도 체크 상태가 바뀌거나 저장되지 않는다. 반대로 어느 항목이든 바꾼 뒤 `#settings-download-root-input`이나 `#settings-output-template-input`에서 `Enter`를 누르면(IME 비조합, `canSave` 참) 네 필드를 함께 저장한다.
+- [ ] `찾아보기...`를 누르면 `pickDownloadRoot`를 호출하고, 대기 중 `#settings-download-root-input`과 `#settings-output-template-input`을 `readOnly`로 두며 버튼·토큰 칩·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`을 비활성화한다. `updateSettings`는 자동으로 호출하지 않는다.
+- [ ] `pickDownloadRoot`가 경로를 돌려주면 `#settings-download-root-input`을 갱신하면서 사용자가 바꿔 둔 `outputTemplate`·`outputMode`·`metadataSidecars` 임시 값은 그대로 유지하고, 이전 오류를 지우며 현재 `outputMode`로 즉시 미리보기를 갱신하고 `#settings-download-root-input`으로 초점을 옮기고 `저장`을 활성화한다. `null`을 돌려주면 입력값·라디오·체크 상태·오류를 그대로 두고 `찾아보기...`로 초점을 되돌린다. 거부되면 `role="alert"` 안에 `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`를 표시하고 `#settings-download-root-input`으로 초점을 옮긴다.
+- [ ] `저장` 클릭 또는 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`(IME 비조합)로 저장하면 `downloadRoot`와 `outputTemplate`을 `trim()`하고 네 필드를 함께 `updateSettings`로 보내며, 대기 중 두 입력란은 `readOnly`, 버튼·토큰·라디오·체크 상자는 `disabled`, 폼은 `aria-busy="true"`, 닫기 입력은 무시한다. 성공 시 모달을 닫고 `설정`으로 초점을 되돌리며 단일 `role="status"`로 `설정이 저장되었습니다.`를 알린다. 다시 열면 저장된 `outputTemplate`·`outputMode`·`metadataSidecars`가 반영되어 있다.
+- [ ] `download_root_*` 4종 거부 시 모달을 열고 네 필드의 임시 값을 모두 유지하며, `#settings-download-root-input`에 `aria-invalid="true"`와 초점을 두고 `role="alert"`에 한국어 문구, 바깥에 `문제 경로:`(있을 때)와 `{code} · {message}`(`lang="en"`)를 표시한다. 묶음 공통 범위 안내는 그대로 유지된다. `저장 경로 이름 규칙`을 편집하거나 `저장 형식`·`메타데이터 파일 저장`을 바꿔도 이 경로 오류는 유지되고, `#settings-download-root-input`을 편집하면 지워진다.
+- [ ] 일반 저장 오류(`storage_error`, 알 수 없는 미래 코드, 프런트엔드 IPC 실패)로 거부 시 모달을 열고 네 필드의 임시 값을 모두 유지하며, 어떤 입력란에도 `aria-invalid`를 붙이지 않고 폼 하단 `.callout`(`role="alert"`)에 한국어 문구와 바깥의 `문제 경로:`·영문 상세를 표시한다. `저장` 버튼은 활성 상태를 유지하며 초점을 받아 바로 재시도할 수 있고, 같은 오류가 반복되면 `role="alert"` 요소가 새로 마운트되어 다시 읽히며, 어느 항목이든 편집하면 오류를 지운다.
 - [ ] `error.code === "storage_error"`로 실패한 **Download Job**은 대기열 행에 `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`를 표시한다.
 
 ### 미저장 확인, 초점 가두기, 키보드, 공유 알림 영역
 - [ ] Attempting to close (`취소`, `×`, `Escape`, or backdrop click) when clean closes immediately and returns focus to `설정`.
-- [ ] `저장 경로 이름 규칙`이나 `메타데이터 파일 저장`만 바꾼 경우를 포함해 `isDirty`가 참일 때 닫기를 시도(`취소`, `×`, `Escape`, 배경 클릭)하면 바닥글을 `저장하지 않은 변경 사항이 있습니다.`로 바꾸고 `계속 편집`에 초점을 두며 모달을 유지한다. `계속 편집`·`Escape`는 임시 값을 유지한 채 `#settings-download-root-input`으로 초점을 돌리고, 어느 항목이든 편집·전환하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 초점을 뺏지 않고 확인 막대를 닫는다. `저장하지 않고 닫기`는 `updateSettings`를 부르지 않고 모든 임시 변경을 버린 뒤 닫고 `설정`으로 초점을 되돌린다. 확인 막대가 열린 상태에서 배경 클릭은 무시한다.
-- [ ] `Tab`과 `Shift+Tab`은 대화상자 안 Tab 가능 활성 컨트롤(`×` → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기` → `#settings-output-template-input` → 토큰 삽입 막대 1개 → `#settings-metadata-sidecars-input` → `취소` → `저장` / `계속 편집` → `저장하지 않고 닫기`) 안에서만 순환하며, `saving` 중에는 `readOnly` 입력란에만 머문다. 설정이 열린 동안 `Ctrl+L`은 `#article-url-input`으로 초점을 옮기지 않는다.
+- [ ] `저장 경로 이름 규칙`, `저장 형식`, `메타데이터 파일 저장` 중 하나만 바꾼 경우를 포함해 `isDirty`가 참일 때 닫기를 시도(`취소`, `×`, `Escape`, 배경 클릭)하면 바닥글을 `저장하지 않은 변경 사항이 있습니다.`로 바꾸고 `계속 편집`에 초점을 두며 모달을 유지한다. `계속 편집`·`Escape`는 임시 값을 유지한 채 `#settings-download-root-input`으로 초점을 돌리고, 어느 항목이든 편집·전환하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 초점을 뺏지 않고 확인 막대를 닫는다. `저장하지 않고 닫기`는 `updateSettings`를 부르지 않고 모든 임시 변경을 버린 뒤 닫고 `설정`으로 초점을 되돌린다. 확인 막대가 열린 상태에서 배경 클릭은 무시한다.
+- [ ] `Tab`과 `Shift+Tab`은 대화상자 안 Tab 가능 활성 컨트롤(`×` → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기` → `#settings-output-template-input` → 토큰 삽입 막대 1개 → `저장 형식` 라디오 묶음 1개 → `#settings-metadata-sidecars-input` → `취소` → `저장` / `계속 편집` → `저장하지 않고 닫기`) 안에서만 순환하며, `saving` 중에는 `readOnly` 입력란에만 머문다. 설정이 열린 동안 `Ctrl+L`은 `#article-url-input`으로 초점을 옮기지 않는다.
 - [ ] Pressing `Enter` or `Escape` during Korean IME composition (`isComposing: true`) neither saves nor closes.
 - [ ] Background job progress ticks arriving while Settings is open are suppressed, and any terminal job completion/failure occurring while Settings is open is deferred until Settings closes (joined after `설정이 저장되었습니다.` on save) via the single `role="status"` node; routine job progress ticks are suppressed for `3` seconds after `설정이 저장되었습니다.`.
 - [ ] If an in-flight `submitText` call rejects while Settings is open (including with an IPC failure), the single `role="status"` live region announces `URL 추가 실패: {message}` (for example, `URL 추가 실패: 다운로더 서비스가 응답하지 않습니다.`) rather than the bare error sentence, and closing Settings does not re-announce it.

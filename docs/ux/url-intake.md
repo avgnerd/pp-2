@@ -202,7 +202,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 | Key | Korean text | English gloss |
 | --- | --- | --- |
 | `input.helper` *(updated)* | `작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)` | Helper caption below `<textarea>` when idle |
-| `empty.body` *(updated)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 폴더에 저장됩니다.` | Empty state card body |
+| `empty.body` *(Issue #11에서 갱신, 승인 대기)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지를 저장합니다.` | Empty state card body |
 | `intake.dismissAria` | `결과 닫기` | Accessible label and tooltip for summary `×` button |
 | `intake.summary.none` | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | `A = 0, D = 0, L = 0` |
 | `intake.summary.added` | `작품 {added}건을 추가했습니다.` | `A > 0, D = 0, L = 0` |
