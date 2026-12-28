@@ -124,10 +124,10 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
      - **저장 형식별 표시 (Issue #11):**
        - **`folder` (`폴더만`):** 엔진이 돌려준 폴더 경로만 그대로 표시한다.
        - **`cbz` (`.cbz 파일만`):** 엔진이 돌려준 `.cbz`로 끝나는 파일 경로만 그대로 표시한다.
-       - **`folderAndCbz` (`폴더와 .cbz 둘 다`):** 엔진이 돌려준 폴더 경로를 `<code class="path">`로 표시하고, 바로 아래(`margin-top: 4px`, `text-meta`, `--text-secondary`)에 보조 문구 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`(`settings.outputTemplate.previewBothNote`)를 덧붙인다. 프런트엔드가 임의로 문자열을 이어 두 번째 경로를 만들지 않고, 긴 경로가 두 번 반복되어 상자 높이가 크게 튀는 것을 막는다.
+       - **`folderAndCbz` (`폴더와 .cbz 둘 다`):** 엔진이 돌려준 폴더 경로를 `<code class="path">`로 표시하고, 바로 아래(`margin-top: 4px`, `text-meta`, `--text-secondary`)에 보조 문구 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`(`settings.outputTemplate.previewBothNote`)를 덧붙인다. 프런트엔드가 임의로 문자열을 이어 두 번째 경로를 만들지 않고, 긴 경로가 두 번 반복되어 상자 높이가 크게 튀는 것을 막는다. 이 안내는 방금 고른 라디오가 아니라 지금 화면에 보이는 예시 경로의 응답과 함께 바뀐다.
    - **깜박임과 높이 튐 방지:**
      - **디바운스와 즉시 갱신:** `저장 폴더`나 `저장 경로 이름 규칙`을 키보드로 타이핑할 때는 `150ms` 디바운스 뒤에 미리보기를 요청한다. 반면 초기 `get_settings()` 완료, `pick_download_root()` 경로 반환, 토큰 삽입, `기본값으로 되돌리기`, **`저장 형식` 변경**에서는 디바운스 없이 즉시 요청한다(형식에 따라 `.cbz` 경로 전환 및 `.cbz`·`.cbz.part`를 포함한 `output_path_too_long` 검사가 즉시 반영되어야 한다).
-     - **이전 결과 유지:** 새 미리보기를 계산하는 동안 직전에 표시하던 경로(또는 오류)를 빈 상자로 비우지 않고 유지한다. 아직 표시할 결과가 없는 최초 계산 중에만 본문 행에 `계산 중...`(`--text-muted`)을 둔다.
+     - **이전 결과 유지:** 새 미리보기를 계산하는 동안 직전에 표시하던 경로와 안내(또는 오류)를 빈 상자로 비우거나 먼저 바꾸지 않고 그대로 유지한다. 아직 표시할 결과가 없는 최초 계산 중에만 본문 행에 `계산 중...`(`--text-muted`)을 둔다.
      - **지연 상태 표시:** 보통 수 밀리초 안에 끝나는 로컬 호출에서 `계산 중...`이 깜박이지 않도록, 요청 시작 후 `150ms`가 지날 때까지 응답이 없을 때만 상단 오른쪽에 `계산 중...`을 표시한다.
      - **최소 높이 고정:** `.path-preview`에 `min-height: 60px`를 두어 최초 대기·1줄 경로·오류 상자 사이를 오갈 때 아래 `저장 형식` 항목이 위아래로 튀지 않게 한다(2줄 이상 경로와 `folderAndCbz` 보조 문구에서는 자연스럽게 늘어난다).
      - **늦은 응답 차단과 중복 요청 생략:** 미리보기 요청마다 단조 증가하는 `previewRequestId`를 붙이고, 최신 `previewRequestId`와 같고 대화상자가 열려 있을 때만 결과를 반영한다. `(draftDownloadRoot.trim(), draftOutputTemplate.trim(), draftOutputMode)` 조합이 직전 요청과 같으면(`메타데이터 파일 저장` 전환 등) 다시 호출하지 않는다.
@@ -144,22 +144,22 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 `저장 경로 이름 규칙`의 미리보기 상자 바로 아래에 네이티브 라디오 버튼 묶음을 둔다.
 
 - **컨트롤 선택 이유:** 선택지가 정확히 3개이고 처음 보는 사용자도 `.cbz`의 뜻과 `폴더와 .cbz 둘 다`의 저장 공간 영향을 클릭 전에 바로 읽을 수 있어야 한다. 드롭다운(`<select>`)은 선택지와 설명을 숨기고, 가로 분할 버튼(segmented control)은 선택지별 설명을 함께 보여 주기 어렵다. `<fieldset>`·`<legend>`와 세로 네이티브 `<input type="radio">`는 Windows 설정 폼 표준이며, 바로 아래 `메타데이터 파일 저장` 체크 상자와 같은 시각 구조·고대비 동작을 공유한다.
-- **배치:** `<fieldset id="settings-output-mode-group">` (기본 테두리·여백 제거: `border: 0; margin: 0; padding: 0`):
+- **배치:** `<fieldset>` (기본 테두리·여백 제거: `border: 0; margin: 0; padding: 0`):
   - **제목:** `<legend class="mb-1.5 text-meta font-medium text-secondary">저장 형식</legend>` (`settings.outputMode.label`).
   - **선택지 스택 (`display: flex; flex-direction: column; gap: 8px`):** 각 선택지는 가로 플렉스(`display: flex; align-items: flex-start; gap: 10px`)로 구성한다.
-    - **왼쪽 라디오 버튼:** `<input id="settings-output-mode-{folder|cbz|both}" name="output-mode" type="radio" value="{folder|cbz|folderAndCbz}" checked={draftOutputMode === value} disabled={busy} aria-describedby="settings-output-mode-{folder|cbz|both}-help" />`
+    - **왼쪽 라디오 버튼:** `<input id="settings-output-mode-{folder|cbz|folderAndCbz}-input" name="output-mode" type="radio" value="{folder|cbz|folderAndCbz}" checked={draftOutputMode === value} disabled={busy} aria-describedby="settings-output-mode-{folder|cbz|folderAndCbz}-help" />`
       - 크기 `16 × 16px`, `flex-shrink: 0`, `margin-top: 2px`(`20px` 줄 높이의 레이블 첫 줄과 세로 중앙 정렬), `accent-color: var(--accent)`.
       - 기본값은 `folder`(`폴더만`, 백엔드 `get_settings()` 응답을 그대로 반영).
       - `picking`·`saving` 중에는 HTML `disabled`를 설정한다(라디오 버튼은 `readOnly`로 전환을 막을 수 없다. `picking` 시 초점은 대화상자로, `saving` 시 초점은 `readOnly`인 `#settings-download-root-input`으로 옮기므로 초점이 유실되지 않는다).
     - **오른쪽 텍스트 열 (`flex: 1; min-width: 0`):**
-      - **선택지 이름:** `<label htmlFor="settings-output-mode-{...}">` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지).
-      - **짧은 설명 (`#settings-output-mode-{...}-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지).
+      - **선택지 이름:** `<label htmlFor="settings-output-mode-{folder|cbz|folderAndCbz}-input">` (`display: block; width: fit-content; cursor: pointer`, `text-body` `13px`, weight `500`, `--text-primary`; `busy` 중에는 `cursor: default`, `--text-secondary`로 낮추되 대비 `>= 4.5:1` 유지).
+      - **짧은 설명 (`#settings-output-mode-{folder|cbz|folderAndCbz}-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지).
 
 | 값 (`outputMode`) | DOM `id` | 선택지 이름 | 짧은 설명 |
 | --- | --- | --- | --- |
-| `folder` *(기본)* | `settings-output-mode-folder` | `폴더만` | `이미지를 작품 폴더에 그대로 저장합니다.` |
-| `cbz` | `settings-output-mode-cbz` | `.cbz 파일만` | `이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.` |
-| `folderAndCbz` | `settings-output-mode-both` | `폴더와 .cbz 둘 다` | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` |
+| `folder` *(기본)* | `settings-output-mode-folder-input` | `폴더만` | `이미지를 작품 폴더에 그대로 저장합니다.` |
+| `cbz` | `settings-output-mode-cbz-input` | `.cbz 파일만` | `이미지를 만화 리더에서 열 수 있는 .cbz 파일 하나로 묶어 저장합니다.` |
+| `folderAndCbz` | `settings-output-mode-folderAndCbz-input` | `폴더와 .cbz 둘 다` | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` |
 
 - **`.cbz` 설명과 디스크 공간 안내 판단:**
   - `.cbz`는 처음 보는 사용자도 용도를 바로 알 수 있도록, 이미 `메타데이터 파일 저장`에서 쓰는 표현(`만화 리더`)을 이어 **`만화 리더에서 열 수 있는 .cbz 파일 하나`**로 풀어 쓴다.
@@ -286,7 +286,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   - `#settings-output-template-input`: `<label htmlFor="settings-output-template-input">저장 경로 이름 규칙</label>`로 이름 연결. `aria-describedby`는 미리보기 상자가 보일 때 `"settings-output-template-help settings-output-template-preview"`, 규칙·길이 오류 상자가 보일 때 `"settings-output-template-error settings-output-template-help"`로 설정한다(묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다).
   - **미리보기 상자와 입력 중 오류의 화면 낭독기 침묵 규칙:** `#settings-output-template-preview`와 입력 중 미리보기 오류(`.callout`)에는 `aria-live`, `role="status"`, `role="alert"`를 절대 붙이지 않는다. 타이핑이나 디바운스마다 긴 파일 경로와 중간 문법 오류가 반복 낭독되는 것을 막고, 사용자가 `저장`을 눌러 거부되었을 때만 `role="alert"`로 한 번 알린다.
   - **토큰 삽입 막대 (`role="toolbar"`, `aria-label="이름에 넣을 항목"`):** 8개 토큰 버튼이 Tab 순서를 길게 늘이지 않도록 **roving `tabindex`**를 쓴다. 활성 토큰 버튼 1개만 `tabIndex={0}`이고 나머지 7개는 `tabIndex={-1}`이어서, 막대 전체가 Tab 순서에서 정류장 1개만 차지한다.
-  - **`저장 형식` 라디오 묶음 (`#settings-output-mode-group`):** `<fieldset>`과 `<legend>저장 형식</legend>` 안에 같은 `name="output-mode"`를 공유하는 네이티브 `<input type="radio">` 3개를 두어 화면 낭독기에 묶음 이름(`저장 형식`), 역할(`라디오 버튼`), 간결한 선택지 이름(`폴더만` / `.cbz 파일만` / `폴더와 .cbz 둘 다`), 선택 상태와 순번(`3개 중 1` 등), `busy` 중 `사용 불가` 상태를 전달한다. 각 라디오에 `aria-describedby="settings-output-mode-{folder|cbz|both}-help"`로 선택지별 짧은 설명을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다. 브라우저 기본 규칙에 따라 묶음 전체가 Tab 순서에서 정류장 1개(현재 선택된 라디오)만 차지한다.
+  - **`저장 형식` 라디오 묶음 (`<fieldset>`):** `<fieldset>`과 `<legend>저장 형식</legend>` 안에 같은 `name="output-mode"`를 공유하는 네이티브 `<input type="radio">` 3개를 두어 화면 낭독기에 묶음 이름(`저장 형식`), 역할(`라디오 버튼`), 간결한 선택지 이름(`폴더만` / `.cbz 파일만` / `폴더와 .cbz 둘 다`), 선택 상태와 순번(`3개 중 1` 등), `busy` 중 `사용 불가` 상태를 전달한다. 각 라디오에 `aria-describedby="settings-output-mode-{folder|cbz|folderAndCbz}-help"`로 선택지별 짧은 설명을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다. 브라우저 기본 규칙에 따라 묶음 전체가 Tab 순서에서 정류장 1개(현재 선택된 라디오)만 차지한다.
   - `#settings-metadata-sidecars-input`: 네이티브 `<input type="checkbox">`와 `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>`을 연결해 화면 읽기 프로그램에 역할(`체크 상자`), 접근 가능한 이름(`메타데이터 파일 저장`), 상태(`선택됨` / `선택 안 됨`, `busy` 중 `사용 불가`)를 전달한다. `aria-describedby="settings-metadata-sidecars-help"`로 짧은 설명(`ComicInfo.xml`, `info.json` 안내)을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
@@ -413,7 +413,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.outputTemplate.token.language` | `언어` | `{language}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.token.category` | `분류` | `{category}` 토큰 버튼의 한국어 뜻 |
 | `settings.outputTemplate.previewLabel` | `예시 작품 저장 경로` | 미리보기 상자 제목(예시 작품 기준 최종 저장 경로임을 표시) |
-| `settings.outputTemplate.previewBothNote` *(Issue #11 추가)* | `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.` | `저장 형식`이 `folderAndCbz`일 때 미리보기 경로 아래 보조 안내 |
+| `settings.outputTemplate.previewBothNote` *(Issue #11 추가)* | `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.` | 지금 화면에 보이는 예시 경로가 `folderAndCbz` 응답일 때 경로 아래 보조 안내(새 응답 전까지는 이전 경로·이전 안내 유지) |
 | `settings.outputTemplate.previewCalculating` | `계산 중...` | 이전 결과가 없는 최초 계산 중 본문 문구 및 재계산이 `150ms` 이상 걸릴 때 상단 오른쪽 보조 표시 |
 | `settings.outputTemplate.previewNeedsRoot` | `저장 폴더를 입력하면 예시 경로를 표시합니다.` | `저장 폴더`가 비어 있어 미리보기를 만들 수 없을 때 |
 | `settings.outputTemplate.previewInvalidRoot` | `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.` | `저장 폴더` 오류(`download_root_*`)로 미리보기를 만들 수 없을 때 |
@@ -675,7 +675,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] `저장 경로 이름 규칙`은 8개 토큰(`{artist}` `작가`, `{title}` `제목`, `{id}` `작품 번호`, `{group}` `그룹`, `{parody}` `원작`, `{character}` `캐릭터`, `{language}` `언어`, `{category}` `분류`)을 `role="toolbar"`(`이름에 넣을 항목`)에 roving `tabindex`로 표시한다. 토큰을 클릭하거나 화살표·`Enter`/`Space`로 실행하면 `#settings-output-template-input`의 마지막 커서·선택 위치(입력란을 건드리지 않았으면 끝)에 토큰을 삽입하고 입력란으로 초점을 옮기며 즉시 미리보기를 갱신한다.
 - [ ] `기본값으로 되돌리기`는 입력값이 `[{artist}] {title} ({id})`일 때 비활성이고, 다른 값일 때 누르면 저장하지 않고 임시 값만 기본값으로 되돌린 뒤 즉시 미리보기를 갱신하고 `#settings-output-template-input` 끝으로 초점을 옮긴다.
 - [ ] `저장 폴더`나 `저장 경로 이름 규칙`을 입력하면 `150ms` 디바운스 뒤에 미리보기 명령을 호출해 `예시 작품 저장 경로` 상자에 결과를 표시한다. 계산 중 이전 결과를 비우지 않으며, `150ms` 이상 지연될 때만 `계산 중...`을 표시하고, 늦게 온 이전 응답은 새 결과를 덮지 않는다. `저장 형식`을 바꾸면 디바운스 없이 즉시 미리보기를 다시 호출하고, `메타데이터 파일 저장`만 전환할 때는 미리보기를 다시 호출하지 않는다.
-- [ ] `저장 형식` 라디오 묶음(`<fieldset>`, `<legend>저장 형식</legend>`)은 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)와 각 `aria-describedby` 설명을 노출한다. `.cbz 파일만`을 고르면 미리보기 상자에 엔진이 돌려준 `.cbz` 경로를 그대로 표시하고, `폴더와 .cbz 둘 다`를 고르면 폴더 경로와 함께 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`를 표시한다.
+- [ ] `저장 형식` 라디오 묶음(`<fieldset>`, `<legend>저장 형식</legend>`)은 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)와 각 `aria-describedby` 설명을 노출한다. `.cbz 파일만`을 고르면 미리보기 상자에 엔진이 돌려준 `.cbz` 경로를 그대로 표시하고, `폴더와 .cbz 둘 다`를 고르면 해당 응답의 폴더 경로와 함께 `같은 위치에 같은 이름의 .cbz 파일도 함께 저장됩니다.`를 표시한다(새 미리보기 응답이 오기 전에는 이전 경로와 이전 안내를 그대로 유지한다).
 - [ ] `저장 형식`만 바꿨을 때(클릭 또는 화살표 키): `저장`이 활성화되고, 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 `저장 형식`을 바꿔도 `저장`은 비활성이다. 라디오 버튼에 초점이 있을 때 `Enter`를 눌러도 폼이 저장되지 않는다.
 - [ ] `저장 폴더`가 비어 있으면 미리보기 명령을 부르지 않고 `저장 폴더를 입력하면 예시 경로를 표시합니다.`를, 미리보기가 `download_root_*`로 거부되면 `저장 폴더가 올바르지 않아 예시 경로를 표시할 수 없습니다.`를 중립 상자에 표시하며 `#settings-output-template-input`에 `aria-invalid`를 설정하지 않는다.
 - [ ] 미리보기가 `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`으로 거부되면(`저장 형식`을 `.cbz 파일만`이나 `폴더와 .cbz 둘 다`로 바꿔 `output_path_too_long`이 된 경우 포함) `#settings-output-template-error` 한 자리에 각 한국어 문구와 영문 기술 상세를 표시하고 `#settings-output-template-input`에 `aria-invalid="true"`를 붙이되, `role="alert"`는 붙이지 않는다. 이 상태에서 `저장`을 눌러 같은 코드로 거부되면 바로 그 한 자리에 `role="alert"`를 붙여 중복 없이 한 번만 알리고 `#settings-output-template-input`으로 초점을 옮긴다.
