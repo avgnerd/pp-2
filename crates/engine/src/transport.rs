@@ -698,37 +698,21 @@ impl ReqwestSiteTransport {
         let origin = self.connections.origin(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
-        let budget: Arc<StdMutex<Option<Arc<Budget>>>> = Arc::new(StdMutex::new(None));
+        let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
         let mut retry_delay = Duration::ZERO;
         loop {
             let request = self.build_request(url, kind, session)?;
-            let context = ConnectionContext {
-                origin: Arc::clone(&origin),
-                budget: Arc::clone(&budget),
-                attempt_timeout: self.retry.attempt_timeout,
-                budget_duration: self.retry.budget,
-                retry_delay,
-            };
-            let result = CONNECTION_CONTEXT.scope(context, request.send()).await;
+            let result = self
+                .send_in_connection_context(&origin, &budget, retry_delay, request.send())
+                .await;
             match result {
                 Ok(response) => return Ok(response),
-                Err(error) if is_connection_budget_exhausted(&error) => {
-                    return Err(TransportError::ConnectionResetExhausted);
-                }
                 Err(error) if is_retryable_connect_failure(&error) => {
-                    let current = {
-                        let mut slot = budget
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match slot.as_ref() {
-                            Some(current) => Arc::clone(current),
-                            None => {
-                                let joined = origin.join_budget(self.retry.budget);
-                                *slot = Some(Arc::clone(&joined));
-                                joined
-                            }
-                        }
-                    };
+                    let current = budget
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                        .expect("a retryable connect failure must come from the connector layer");
                     if Instant::now() >= current.deadline {
                         return Err(TransportError::ConnectionResetExhausted);
                     }
@@ -737,6 +721,24 @@ impl ReqwestSiteTransport {
                 Err(error) => return Err(map_request_error(error)),
             }
         }
+    }
+
+    /// 한 번의 `request.send()`를 이 요청의 호스트·예산 문맥 안에서 보낸다.
+    async fn send_in_connection_context(
+        &self,
+        origin: &Arc<OriginConnections>,
+        budget: &Arc<BudgetSlot>,
+        retry_delay: Duration,
+        send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let context = ConnectionContext {
+            origin: Arc::clone(origin),
+            budget: Arc::clone(budget),
+            attempt_timeout: self.retry.attempt_timeout,
+            budget_duration: self.retry.budget,
+            retry_delay,
+        };
+        CONNECTION_CONTEXT.scope(context, send).await
     }
 
     /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
@@ -783,6 +785,9 @@ struct Budget {
     deadline: Instant,
 }
 
+/// 한 요청이 재시도 사이에도 들고 있는 예산 칸. 커넥터 층이 합류한 예산으로 채운다.
+type BudgetSlot = StdMutex<Option<Arc<Budget>>>;
+
 /// 호스트마다 하나씩 두는 연결 차례와 현재 예산. 호스트가 다르면 서로 기다리지 않는다.
 #[derive(Default)]
 struct ConnectionCoordinator {
@@ -827,19 +832,25 @@ impl OriginConnections {
         })
     }
 
-    /// 살아 있는 예산에 합류한다. 없으면 지금부터 `duration`만큼의 예산을 만든다.
-    fn join_budget(&self, duration: Duration) -> Arc<Budget> {
-        let mut current = self
-            .budget
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(budget) = current.upgrade() {
-            return budget;
-        }
-        let budget = Arc::new(Budget {
-            deadline: Instant::now() + duration,
-        });
-        *current = Arc::downgrade(&budget);
+    /// 살아 있는 예산에 합류해 이 요청의 예산 칸(`slot`)에 적고 돌려준다.
+    /// 없으면 지금부터 `duration`만큼의 예산을 만든다.
+    fn join_budget(&self, slot: &BudgetSlot, duration: Duration) -> Arc<Budget> {
+        let budget = {
+            let mut current = self
+                .budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(budget) = current.upgrade() {
+                budget
+            } else {
+                let budget = Arc::new(Budget {
+                    deadline: Instant::now() + duration,
+                });
+                *current = Arc::downgrade(&budget);
+                budget
+            }
+        };
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&budget));
         budget
     }
 
@@ -863,7 +874,7 @@ impl OriginConnections {
 struct ConnectionContext {
     origin: Arc<OriginConnections>,
     /// 이 요청이 지금 쓰는 예산. 커넥터 층이 합류한 예산으로 바꿔 둔다.
-    budget: Arc<StdMutex<Option<Arc<Budget>>>>,
+    budget: Arc<BudgetSlot>,
     attempt_timeout: Duration,
     budget_duration: Duration,
     /// 이번 시도 전에 기다릴 간격. 첫 시도는 0이고, 재시도는 정책의 `interval`이다.
@@ -927,36 +938,18 @@ where
                 budget_duration,
                 retry_delay,
             } = context;
-            let joined = origin.join_budget(budget_duration);
-            *budget
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&joined));
-
             let _turn = origin.turn.lock().await;
-            // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
-            // 예산에 다시 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
-            let current = origin.join_budget(budget_duration);
-            *budget
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&current));
-            if Instant::now() >= current.deadline {
-                return Err(budget_exhausted_error().into());
-            }
             // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
             // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
-            let current = if retry_delay.is_zero() {
-                current
-            } else {
+            if !retry_delay.is_zero() {
                 tokio::time::sleep(retry_delay).await;
-                let current = origin.join_budget(budget_duration);
-                *budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&current));
-                if Instant::now() >= current.deadline {
-                    return Err(budget_exhausted_error().into());
-                }
-                current
-            };
+            }
+            // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
+            // 예산에 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
+            let current = origin.join_budget(&budget, budget_duration);
+            if Instant::now() >= current.deadline {
+                return Err(connection_timed_out().into());
+            }
 
             match tokio::time::timeout(attempt_timeout, inner.call(request)).await {
                 Ok(Ok(response)) => {
@@ -964,42 +957,15 @@ where
                     Ok(response)
                 }
                 Ok(Err(error)) => Err(error),
-                Err(_elapsed) => Err(io::Error::new(
-                    ErrorKind::TimedOut,
-                    "the connection attempt timed out",
-                )
-                .into()),
+                Err(_elapsed) => Err(connection_timed_out().into()),
             }
         })
     }
 }
 
-/// 마감이 지나 연결하지 않을 때의 표시. reqwest 오류 사슬에서 찾으면
-/// [`TransportError::ConnectionResetExhausted`]로 바꾼다.
-#[derive(Debug)]
-struct ConnectionBudgetExhausted;
-
-impl fmt::Display for ConnectionBudgetExhausted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the connection establishment budget is exhausted")
-    }
-}
-
-impl std::error::Error for ConnectionBudgetExhausted {}
-
-fn budget_exhausted_error() -> io::Error {
-    io::Error::new(ErrorKind::TimedOut, ConnectionBudgetExhausted)
-}
-
-fn is_connection_budget_exhausted(error: &reqwest::Error) -> bool {
-    let mut source = std::error::Error::source(error);
-    while let Some(current) = source {
-        if current.is::<ConnectionBudgetExhausted>() {
-            return true;
-        }
-        source = current.source();
-    }
-    false
+/// 연결을 시작하지 않았거나 시도 제한을 넘긴 경우의 연결 시간 초과.
+fn connection_timed_out() -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, "the connection attempt timed out")
 }
 
 #[async_trait]
@@ -1037,19 +1003,15 @@ impl SiteTransport for ReqwestSiteTransport {
         }
         let (session, _) = self.session_snapshot();
         let origin = self.connections.origin(&request.url);
-        let budget: Arc<StdMutex<Option<Arc<Budget>>>> = Arc::new(StdMutex::new(None));
+        let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
         let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
             Ok(builder) => builder,
             Err(_) => return false,
         };
-        let context = ConnectionContext {
-            origin,
-            budget,
-            attempt_timeout: self.retry.attempt_timeout,
-            budget_duration: self.retry.budget,
-            retry_delay: Duration::ZERO,
-        };
-        match CONNECTION_CONTEXT.scope(context, builder.send()).await {
+        match self
+            .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send())
+            .await
+        {
             Ok(response) => {
                 // 연결은 맺어졌다. 내용은 필요 없으므로 본문을 읽지 않고 버린다.
                 drop(response);
