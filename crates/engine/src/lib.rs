@@ -17,6 +17,7 @@ mod intake;
 mod language;
 mod model;
 mod naming;
+mod replacement;
 mod session;
 mod settings;
 mod sidecar;
@@ -31,9 +32,9 @@ pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
 pub use intake::{Listing, ListingKind};
 pub use model::{
-    AddedJob, ArticleMetadata, CompletedHistoryRecord, DownloadJob, DuplicateArticle,
-    DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language, OutputMode, QueueHold,
-    Settings, SubmissionResult, TagRef,
+    AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
+    DuplicateArticle, DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language,
+    OutputMode, QueueHold, Settings, SubmissionResult, TagRef,
 };
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{

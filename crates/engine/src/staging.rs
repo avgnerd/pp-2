@@ -144,7 +144,7 @@ fn sidecar_io_error(path: &Path, action: &str, error: &io::Error) -> EngineError
 /// `symlink_metadata`의 `file_type().is_symlink()`만 본다. reparse point
 /// 속성만 보고 거부하면 OneDrive 같은 일반 폴더까지 막는다. 없는 경로는
 /// 연결 폴더가 아니므로 통과한다.
-fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineError> {
+pub(crate) fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(link_error(path, label)),
         Ok(_) => Ok(()),
@@ -545,7 +545,10 @@ impl OwnedStagingFolder {
 /// 하나라도 검증 기록이 없거나 파일이 없거나 다르면 `Ok(false)`다. 그 밖의
 /// 읽기 오류는 `path`와 `slideIndex`를 담은 `io_error`로 전파한다. 이 확인은
 /// 최종 폴더를 수정하지 않는다.
-fn final_folder_matches(folder: &Path, slides: &[SlideRecord]) -> Result<bool, EngineError> {
+pub(crate) fn final_folder_matches(
+    folder: &Path,
+    slides: &[SlideRecord],
+) -> Result<bool, EngineError> {
     for slide in slides {
         if !slide.is_verified() {
             return Ok(false);
@@ -1108,6 +1111,42 @@ enum RenameOutcome<T> {
     CheckFailed(EngineError),
     SharingExhausted(io::Error),
     Failed(io::Error),
+}
+
+/// 같은 볼륨 안에서 기존 대상을 덮어쓰지 않고 이름을 바꾼다. 공유 위반은
+/// [`SHARING_RETRY_BUDGET`]까지 다시 시도한다. 교체의 백업 이동과 되돌리기가
+/// 쓰며, 대상이 그 사이 생겼으면 [`MoveNoReplace::TargetExists`]다.
+pub(crate) enum MoveNoReplace {
+    Moved,
+    TargetExists,
+}
+
+pub(crate) fn move_no_replace(source: &Path, target: &Path) -> Result<MoveNoReplace, EngineError> {
+    match rename_with_retry::<std::convert::Infallible>(
+        source,
+        target,
+        false,
+        || Ok(None),
+        rename_once,
+    ) {
+        RenameOutcome::Moved => Ok(MoveNoReplace::Moved),
+        RenameOutcome::TargetExists => Ok(MoveNoReplace::TargetExists),
+        RenameOutcome::Rejected(never) => match never {},
+        RenameOutcome::CheckFailed(error) => Err(error),
+        RenameOutcome::SharingExhausted(error) => Err(io_error(format!(
+            "Could not move {} to {} after retrying Windows sharing violations for {} seconds: {error}",
+            source.display(),
+            target.display(),
+            SHARING_RETRY_BUDGET.as_secs()
+        ))
+        .with_path(target.to_string_lossy())),
+        RenameOutcome::Failed(error) => Err(io_error(format!(
+            "Could not move {} to {}: {error}",
+            source.display(),
+            target.display()
+        ))
+        .with_path(target.to_string_lossy())),
+    }
 }
 
 /// 이름 바꾸기를 시도하고 공유 위반이면 짧은 간격으로 다시 시도한다.

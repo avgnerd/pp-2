@@ -121,6 +121,12 @@ pub enum ErrorCode {
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.
     InternalError,
+    /// 교체 중 실패해 이전 결과물을 되돌리지 못했고, 기록된 백업이 남아 있다.
+    /// `path`는 남아 있는 백업 위치다.
+    ReplacementBackupRemaining,
+    /// 교체 중 이전 결과물을 옮기거나 새 결과물을 놓지 못했지만, 이전 결과물은
+    /// 원래 자리에 있다. `path`는 실패한 경로다.
+    ReplacementFailed,
 }
 
 /// Structured error stored on a failed Download Job, or returned when an engine

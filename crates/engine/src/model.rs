@@ -108,6 +108,8 @@ pub struct DownloadJob {
     pub output_folder: Option<PathBuf>,
     pub output_archive: Option<PathBuf>,
     pub error: Option<EngineError>,
+    /// `Force Re-download`로 추가한 교체 작업인지.
+    pub is_replacement: bool,
 }
 
 /// 앱 전체에 한 번에 하나만 있는 대기열 보류.
@@ -169,6 +171,21 @@ pub struct CompletedHistoryRecord {
     pub completed_at: OffsetDateTime,
 }
 
+/// 이미 **Completed History**에 있어 작업을 만들지 않은 **Article**.
+///
+/// 화면은 이 값으로 `이미 받은 작품` 확인을 띄운다. 파일이 마지막 저장
+/// 위치에 남아 있는지는 보지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlreadyDownloadedArticle {
+    pub article_id: u64,
+    pub title: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub completed_at: OffsetDateTime,
+    pub output_folder: Option<PathBuf>,
+    pub output_archive: Option<PathBuf>,
+}
+
 /// A newly created **Download Job** reported by `submit_text`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,4 +221,7 @@ pub struct SubmissionResult {
     pub added: Vec<AddedJob>,
     pub duplicates: Vec<DuplicateArticle>,
     pub listings: Vec<Listing>,
+    /// 제출한 **Article** 중 완료 기록에 있고 진행 중인 작업이 없어 작업을
+    /// 만들지 않은 항목.
+    pub already_downloaded: Vec<AlreadyDownloadedArticle>,
 }
