@@ -154,6 +154,7 @@ export function useJobControl(
       try {
         await copyUrl(job)
       } catch (reason) {
+        setCopied(false)
         const message = text['error.copyUrl.failed']
         const path = { label: text['copyUrl.sourceLabel'], value: job.sourceUrl }
         const failure = { message, technicalDetail: describe(reason), path }

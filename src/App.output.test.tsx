@@ -170,6 +170,30 @@ describe('URL 복사', () => {
     expect(within(row).queryByRole('alert')).toBeNull()
   })
 
+  it('복사됨이 보이는 동안 다시 복사하다 실패하면 실패만 보여 준다', async () => {
+    const { backend, row } = await startWith()
+    await press('URL 복사')
+    await pass(1_000)
+    backend.failNext('copyText', 'denied')
+    await press('복사됨')
+    expect(within(row).getByRole('alert')).toBeVisible()
+    expect(maybe('복사됨')).toBeNull()
+    expect(action('URL 복사')).toBeEnabled()
+  })
+
+  it.each([
+    ['목록에서 제거', 'failed', '임시 파일 지우고 제거'],
+    ['취소', 'paused', '이미지 지우고 취소'],
+  ] as const)('%s를 묻고 있었으면 닫고, 초점은 누른 버튼에 둔다', async (label, status, confirm) => {
+    await startWith({ status, progress: { completed: 2, total: 5 } })
+    await press(label)
+    expect(maybe(confirm)).toBeVisible()
+    action('URL 복사').focus()
+    await press('URL 복사')
+    expect(maybe(confirm)).toBeNull()
+    expect(action('복사됨')).toHaveFocus()
+  })
+
   it('닫으면 URL 복사로 초점을 되돌린다', async () => {
     const { backend, row } = await startWith()
     backend.failNext('copyText', 'denied')

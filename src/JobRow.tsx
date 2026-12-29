@@ -123,6 +123,10 @@ export const JobRow = memo(function JobRow({
               onConfirming(job.id, null)
               control.openOutput()
             }}
+            onCopy={() => {
+              onConfirming(job.id, null)
+              control.copyUrl()
+            }}
           />
         </div>
         <div className="mt-2 text-meta">
