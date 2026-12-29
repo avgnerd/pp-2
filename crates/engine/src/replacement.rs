@@ -1,8 +1,12 @@
 //! #12: 완료된 결과물을 새 사본으로 안전하게 교체하기 위한 계획·파일 이동·되돌리기.
 //!
 //! 이 모듈은 DB를 모른다. 어떤 경로를 백업할지와, 이미 기록된 백업을 어떻게
-//! 이동·복원·삭제하는지만 다룬다. DB 기록과 한 트랜잭션의 경계는
+//! 이동·복원·정리하는지만 다룬다. DB 기록과 한 트랜잭션의 경계는
 //! `storage.rs`, 호출 순서와 시작 복구는 `engine.rs`가 맡는다.
+//!
+//! 백업은 그 작업의 download root 아래 `.hentaipaw-staging` 안에 작업 id로
+//! 정해진 이름으로 둔다. 이름 규칙은 이 이름을 만들 수 없고, staging 경로
+//! 예산보다 짧다. 되돌리기는 이름 바꾸기만 한다.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,7 +18,7 @@ use crate::error::{EngineError, ErrorCode};
 use crate::model::{ArticleMetadata, CompletedHistoryRecord, OutputMode};
 use crate::naming;
 use crate::sidecar;
-use crate::staging::{self, SlideRecord};
+use crate::staging::{self, OwnedStagingFolder, SlideRecord};
 
 /// 교체 전에 옮겨 둔 이전 결과물의 백업 위치. 없는 쪽은 `None`이다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,9 +38,11 @@ impl ReplacementBackups {
 pub(crate) struct ReplacementPlan {
     pub(crate) target: PathBuf,
     pub(crate) backups: ReplacementBackups,
+    /// 계획 때 확인한 이전 폴더의 Slide 수. 옮긴 뒤 같은 기준으로 다시 본다.
+    pub(crate) old_folder_slide_count: Option<u32>,
 }
 
-/// 되돌리기나 백업 정리가 끝나지 않은 이유와 남아 있는 기록된 백업 경로.
+/// 되돌리거나 정리가 끝나지 않은 이유와 남아 있는 기록된 백업 경로.
 #[derive(Debug)]
 pub(crate) struct BackupOperationFailure {
     pub(crate) leftovers: Vec<PathBuf>,
@@ -54,9 +60,11 @@ impl BackupOperationFailure {
 
 /// 교체 뒤 되돌릴 때 새 결과물이 정말 이 작업의 것인지 확인하는 데 쓰는 기대값.
 pub(crate) struct RollbackContext<'a> {
+    pub(crate) download_root: &'a Path,
     pub(crate) job_id: &'a str,
     pub(crate) target: &'a Path,
     pub(crate) mode: OutputMode,
+    pub(crate) staging: Option<&'a OwnedStagingFolder>,
     pub(crate) slides: &'a [SlideRecord],
     pub(crate) sidecars: &'a [(String, Vec<u8>)],
     pub(crate) archive_entries: &'a [ArchiveEntry],
@@ -128,10 +136,10 @@ impl OutputPart {
         self.pick(target.to_path_buf(), naming::archive_path(target))
     }
 
-    fn backup_path(self, target: &Path, job_id: &str) -> PathBuf {
+    fn backup_path(self, download_root: &Path, job_id: &str) -> PathBuf {
         self.pick(
-            naming::backup_folder_path(target, job_id),
-            naming::backup_archive_path(target, job_id),
+            naming::backup_folder_path(download_root, job_id),
+            naming::backup_archive_path(download_root, job_id),
         )
     }
 
@@ -167,17 +175,52 @@ impl OutputPart {
         io_error_at(message, backup)
     }
 }
-/// 기록된 백업 경로가 이 작업과 최종 이름에 대한 이 앱의 백업 이름인지 확인한다.
+
+/// 기록된 백업 경로가 이 작업과 download root에 대한 이 앱의 백업 이름인지 확인한다.
 pub(crate) fn backups_match_target(
-    target: &Path,
+    download_root: &Path,
     job_id: &str,
     backups: &ReplacementBackups,
 ) -> bool {
     ALL_PARTS.into_iter().all(|part| {
         part.backup_for(backups).is_none_or(|backup| {
-            naming::path_key(backup) == naming::path_key(&part.backup_path(target, job_id))
+            naming::path_key(backup) == naming::path_key(&part.backup_path(download_root, job_id))
         })
     })
+}
+
+/// 계획 때 확인할 이전 결과물의 기본 이름. 없으면 `None`이다.
+pub(crate) fn replacement_target(
+    download_root: &Path,
+    template: &str,
+    metadata: &ArticleMetadata,
+    mode: OutputMode,
+    history: &[CompletedHistoryRecord],
+) -> Result<Option<PathBuf>, EngineError> {
+    let Some(old_record) = history
+        .iter()
+        .find(|record| record.article_id == metadata.article_id)
+    else {
+        return Ok(None);
+    };
+    let mut target = None;
+    for part in OutputPart::for_mode(mode) {
+        let Some(recorded) = part.recorded_path(old_record) else {
+            continue;
+        };
+        let base = match part {
+            OutputPart::Folder => recorded.to_path_buf(),
+            OutputPart::Archive => match archive_base(recorded) {
+                Some(base) => base,
+                None => continue,
+            },
+        };
+        if naming::recorded_final_folder_is_owned(download_root, template, metadata, &base)? {
+            target = Some(base);
+            break;
+        }
+    }
+    Ok(target)
 }
 
 /// 새 작업의 설정으로 정한 기본 이름이 이 Article의 이전 결과물과 겹칠 때만
@@ -203,24 +246,7 @@ pub(crate) fn plan_replacement(
     else {
         return Ok(None);
     };
-    let mut target = None;
-    for part in OutputPart::for_mode(mode) {
-        let Some(recorded) = part.recorded_path(old_record) else {
-            continue;
-        };
-        let base = match part {
-            OutputPart::Folder => recorded.to_path_buf(),
-            OutputPart::Archive => match archive_base(recorded) {
-                Some(base) => base,
-                None => continue,
-            },
-        };
-        if naming::recorded_final_folder_is_owned(download_root, template, metadata, &base)? {
-            target = Some(base);
-            break;
-        }
-    }
-    let Some(target) = target else {
+    let Some(target) = replacement_target(download_root, template, metadata, mode, history)? else {
         return Ok(None);
     };
     let targets = OutputPart::for_mode(mode)
@@ -247,7 +273,7 @@ pub(crate) fn plan_replacement(
     }
 
     let mut backups = ReplacementBackups::default();
-    let backup_budget_fits = naming::replacement_backup_paths_fit(&target, job_id);
+    let mut old_folder_slide_count = None;
     for part in OutputPart::for_mode(mode) {
         let output = part.output_path(&target);
         let Some(metadata) = inspect(&output, &format!("old output {}", part.label()))? else {
@@ -262,16 +288,27 @@ pub(crate) fn plan_replacement(
                 OutputPart::Folder => old_folder_replaceable(&output, old_record.slide_count)?,
                 OutputPart::Archive => true,
             };
-        if !replaceable || !backup_budget_fits {
+        if !replaceable {
             return Ok(None);
         }
-        let backup = part.backup_path(&target, job_id);
+        let backup = part.backup_path(download_root, job_id);
         if inspect(&backup, &format!("replacement {} backup", part.label()))?.is_some() {
             return Ok(None);
         }
         part.set_backup(&mut backups, backup);
+        if part == OutputPart::Folder {
+            old_folder_slide_count = Some(old_record.slide_count);
+        }
     }
-    Ok(Some(ReplacementPlan { target, backups }))
+    if backups.is_empty() {
+        // 만들 경로에 실제 이전 결과물이 없으면 교체가 아니라 평소 이름 규칙으로 저장한다.
+        return Ok(None);
+    }
+    Ok(Some(ReplacementPlan {
+        target,
+        backups,
+        old_folder_slide_count,
+    }))
 }
 
 /// 기록된 `.cbz` 경로에서 같은 이름의 폴더 기준 경로를 구한다.
@@ -354,16 +391,19 @@ fn slide_index_from_name(name: &str, width: usize, slide_count: u32) -> Option<u
     (1..=slide_count).contains(&index).then_some(index)
 }
 
-/// 이전 결과물 중 존재하는 쪽을 모두 먼저 백업 이름으로 옮긴다.
+/// 이전 결과물 중 존재하는 쪽을 모두 먼저 staging 안의 백업 이름으로 옮긴다.
 ///
-/// 백업이 이미 있으면 그 작업이 앞서 옮긴 것으로 보고 건너뛴다. 그래서 어느
-/// 이동 뒤에 멈춰도 다시 부르면 나머지만 이어서 할 수 있다.
+/// 옮긴 뒤에는 새 결과물을 놓기 전에 계획 때와 같은 기준으로 백업 폴더를 다시
+/// 본다. 옮기는 동안 폴더 안에 다른 결과물이 들어왔으면 여기서 실패하고,
+/// 호출자가 되돌린다.
 pub(crate) fn take_old_outputs(
+    download_root: &Path,
     target: &Path,
     job_id: &str,
     backups: &ReplacementBackups,
+    old_folder_slide_count: Option<u32>,
 ) -> Result<(), EngineError> {
-    if !backups_match_target(target, job_id, backups) {
+    if !backups_match_target(download_root, job_id, backups) {
         return Err(io_error_at(
             format!(
                 "The recorded replacement backups for {} do not belong to this target.",
@@ -372,11 +412,68 @@ pub(crate) fn take_old_outputs(
             target,
         ));
     }
+    let staging_parent = staging::staging_parent(download_root);
+    staging::ensure_not_link(&staging_parent, "staging parent folder")?;
+    fs::create_dir_all(&staging_parent).map_err(|error| {
+        io_error_at(
+            format!(
+                "Could not create the staging parent folder {}: {error}",
+                staging_parent.display()
+            ),
+            &staging_parent,
+        )
+    })?;
     for part in ALL_PARTS {
         let Some(backup) = part.backup_for(backups) else {
             continue;
         };
         ensure_backed_up(part, &part.output_path(target), backup)?;
+    }
+    if let Some(backup) = backups.folder.as_deref() {
+        let metadata = inspect(backup, "replacement folder backup")?.ok_or_else(|| {
+            io_error_at(
+                format!(
+                    "The previous output folder {} disappeared instead of being backed up.",
+                    target.display()
+                ),
+                backup,
+            )
+        })?;
+        if !OutputPart::Folder.accepts_type(&metadata) {
+            return Err(OutputPart::Folder.backup_type_error(backup));
+        }
+        let slide_count = old_folder_slide_count.ok_or_else(|| {
+            io_error_at(
+                format!(
+                    "The replacement folder backup {} has no recorded Slide count to recheck.",
+                    backup.display()
+                ),
+                backup,
+            )
+        })?;
+        if !old_folder_replaceable(backup, slide_count)? {
+            return Err(io_error_at(
+                format!(
+                    "The previous output folder {} no longer contains only this app's Slides and Metadata Sidecars; refusing to place the replacement.",
+                    backup.display()
+                ),
+                backup,
+            ));
+        }
+    }
+    if let Some(backup) = backups.archive.as_deref() {
+        let metadata = inspect(backup, "replacement archive backup")?.ok_or_else(|| {
+            io_error_at(
+                format!(
+                    "The previous output archive {} disappeared instead of being backed up.",
+                    naming::archive_path(target).display()
+                ),
+                backup,
+            )
+        })?;
+        if !OutputPart::Archive.accepts_type(&metadata) {
+            return Err(OutputPart::Archive.backup_type_error(backup));
+        }
     }
     Ok(())
 }
@@ -506,44 +603,16 @@ fn new_folder_matches(
     Ok(count == expected_names.len())
 }
 
-fn remove_new_folder(
-    folder: &Path,
-    slides: &[SlideRecord],
-    sidecars: &[(String, Vec<u8>)],
-) -> Result<(), EngineError> {
-    let (names, _) = expected_folder_entries(slides, sidecars);
-    for name in names {
-        let path = folder.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(io_error_at(
-                    format!(
-                        "Could not remove the new output file {}: {error}",
-                        path.display()
-                    ),
-                    &path,
-                ));
-            }
-        }
-    }
-    fs::remove_dir(folder).map_err(|error| {
-        io_error_at(
-            format!(
-                "Could not remove the new output folder {}: {error}",
-                folder.display()
-            ),
-            folder,
-        )
-    })
-}
-
 /// 실패한 교체를 원래 상태로 되돌린다.
 ///
-/// 백업이 실제로 만들어진 쪽만 복원한다. 백업이 없는 쪽은 이전 결과물이 아직
-/// 제자리에 있거나 원래 없었던 쪽이므로, 새 결과물과 정확히 일치할 때만
-/// 새 결과물을 지운다. 백업을 되돌리지 못한 경로는 결과의 `leftovers`에 남는다.
+/// 되돌리기는 이름 바꾸기만 한다. 새 폴더는 원래 staging 자리로, 새 `.cbz`는
+/// staging의 `.cbz.part`로 돌려놓고, 백업은 원래 이름으로 옮긴다. 어느 이동
+/// 뒤에 멈춰도 다시 부르면 나머지만 이어서 한다.
+///
+/// 백업이 계획된 쪽은 백업이 디스크에 있을 때만 최종 이름의 결과물을 새것으로
+/// 본다. 백업이 없으면 그 자리에 있는 것은 이전 결과물이므로 그대로 둔다.
+/// 백업 계획이 없던 쪽은 지금처럼 최종 이름의 내용이 이 새 결과물과 맞을 때만
+/// staging으로 돌려놓는다.
 pub(crate) fn rollback_replacement(
     context: &RollbackContext<'_>,
     backups: &ReplacementBackups,
@@ -552,7 +621,7 @@ pub(crate) fn rollback_replacement(
         return Ok(());
     }
     let mut errors = Vec::new();
-    if !backups_match_target(context.target, context.job_id, backups) {
+    if !backups_match_target(context.download_root, context.job_id, backups) {
         return Err(not_owned_backup_failure(context.target, backups));
     }
 
@@ -584,18 +653,19 @@ impl RollbackContext<'_> {
         }
     }
 
-    fn remove_new_output(&self, part: OutputPart, path: &Path) -> Result<(), EngineError> {
+    fn restore_new_output(&self, part: OutputPart, path: &Path) -> Result<(), EngineError> {
+        let Some(staging) = self.staging else {
+            return Err(io_error_at(
+                format!(
+                    "The new output {} cannot be returned to staging because the staging folder is not recorded.",
+                    path.display()
+                ),
+                path,
+            ));
+        };
         match part {
-            OutputPart::Folder => remove_new_folder(path, self.slides, self.sidecars),
-            OutputPart::Archive => fs::remove_file(path).map_err(|error| {
-                io_error_at(
-                    format!(
-                        "Could not remove the new output archive {}: {error}",
-                        path.display()
-                    ),
-                    path,
-                )
-            }),
+            OutputPart::Folder => staging.restore_folder_from(path),
+            OutputPart::Archive => staging.restore_archive_from(path),
         }
     }
 }
@@ -607,59 +677,59 @@ fn rollback_part(
     errors: &mut Vec<String>,
 ) {
     let target = part.output_path(context.target);
-    let Some(target_metadata) =
-        inspect_or_error(&target, &format!("new output {}", part.label()), errors)
-    else {
-        return;
-    };
+    let target_metadata =
+        inspect_or_error(&target, &format!("new output {}", part.label()), errors);
     let Some(backup) = backup else {
-        // 원래 이 자리에 이전 결과물이 없었다. 방금 놓은 새 결과물만 지운다.
-        if let Some(metadata) = &target_metadata {
-            match context.new_output_matches(part, &target, metadata) {
-                Ok(true) => {
-                    if let Err(error) = context.remove_new_output(part, &target) {
-                        errors.push(error.message);
-                    }
+        // 원래 이 자리에 이전 결과물이 없었다. 내용이 이 새 결과물과 맞을 때만
+        // 이름을 staging으로 되돌린다.
+        let Some(Some(metadata)) = target_metadata else {
+            return;
+        };
+        match context.new_output_matches(part, &target, &metadata) {
+            Ok(true) => {
+                if let Err(error) = context.restore_new_output(part, &target) {
+                    errors.push(error.message);
                 }
-                Ok(false) => {}
-                Err(error) => errors.push(error.message),
             }
+            Ok(false) => {}
+            Err(error) => errors.push(error.message),
         }
         return;
     };
-    let Some(Some(backup_metadata)) = inspect_or_error(
+    let Some(backup_metadata) = inspect_or_error(
         backup,
         &format!("replacement {} backup", part.label()),
         errors,
     ) else {
         return;
     };
+    let Some(backup_metadata) = backup_metadata else {
+        // 백업이 아직 만들어지지 않았거나 이미 복원됐다. 최종 이름의 것은
+        // 이전 결과물이므로 건드리지 않는다.
+        return;
+    };
     if !part.accepts_type(&backup_metadata) {
         errors.push(part.backup_type_error(backup).message);
         return;
     }
-    if let Some(metadata) = &target_metadata {
-        match context.new_output_matches(part, &target, metadata) {
-            Ok(true) => {
-                if let Err(error) = context.remove_new_output(part, &target) {
-                    errors.push(error.message);
-                    return;
-                }
-            }
-            Ok(false) => {
-                errors.push(format!(
-                    "The new output {} {} no longer matches this Download Job; the old {} stays at {}.",
-                    part.label(),
-                    target.display(),
-                    part.label(),
-                    backup.display()
-                ));
-                return;
-            }
-            Err(error) => {
-                errors.push(error.message);
-                return;
-            }
+    if let Some(Some(metadata)) = target_metadata {
+        if !part.accepts_type(&metadata) {
+            errors.push(
+                io_error_at(
+                    format!(
+                        "The output at {} is not the expected non-link {}; refusing to move it back to staging.",
+                        target.display(),
+                        part.label()
+                    ),
+                    &target,
+                )
+                .message,
+            );
+            return;
+        }
+        if let Err(error) = context.restore_new_output(part, &target) {
+            errors.push(error.message);
+            return;
         }
     }
     let Some(restored) = inspect_or_error(
@@ -687,6 +757,7 @@ fn rollback_part(
         Err(error) => errors.push(error.message),
     }
 }
+
 fn existing_backups(backups: &ReplacementBackups) -> Vec<PathBuf> {
     ALL_PARTS
         .into_iter()
@@ -706,56 +777,85 @@ fn not_owned_backup_failure(target: &Path, backups: &ReplacementBackups) -> Back
     )
 }
 
-/// 완료 기록이 커밋된 뒤 기록된 백업만 지운다. 지우지 못한 백업은 다음
-/// 시작에서 다시 지울 수 있도록 그대로 둔다.
-pub(crate) fn cleanup_completed_backups(
-    target: &Path,
-    job_id: &str,
+/// 복원 대상이 없거나 기록이 잘못된 작업을 `replacement_backup_remaining`으로
+/// 만들 때 쓰는 실패 값. 남아 있는 백업 경로를 그대로 채운다.
+pub(crate) fn backup_remaining_failure(
     backups: &ReplacementBackups,
-) -> Result<(), BackupOperationFailure> {
-    if !backups_match_target(target, job_id, backups) {
-        return Err(not_owned_backup_failure(target, backups));
-    }
-    let mut errors = Vec::new();
-    for part in ALL_PARTS {
-        if let Some(backup) = part.backup_for(backups) {
-            cleanup_backup(part, backup, &mut errors);
-        }
-    }
-    let leftovers = existing_backups(backups);
-    if errors.is_empty() && leftovers.is_empty() {
-        Ok(())
-    } else {
-        Err(BackupOperationFailure::new(errors, leftovers))
-    }
+    detail: impl Into<String>,
+) -> BackupOperationFailure {
+    BackupOperationFailure::new(vec![detail.into()], existing_backups(backups))
 }
 
-fn cleanup_backup(part: OutputPart, backup: &Path, errors: &mut Vec<String>) {
-    let Some(Some(metadata)) = inspect_or_error(
-        backup,
-        &format!("replacement {} backup", part.label()),
-        errors,
-    ) else {
-        return;
+/// 완료 기록이 커밋된 뒤 `pending_cleanup`에 옮겨진 백업 하나를 지운다.
+///
+/// 기록된 백업 경로가 이 작업의 download root와 job id로 정해진 이름인지 다시
+/// 확인하고, 폴더는 앱이 만드는 이름의 파일만 지워 빈 폴더만 없앤다.
+pub(crate) fn cleanup_recorded_backup(
+    download_root: &Path,
+    job_id: &str,
+    path: &Path,
+    folder: bool,
+) -> Result<(), EngineError> {
+    let expected = if folder {
+        naming::backup_folder_path(download_root, job_id)
+    } else {
+        naming::backup_archive_path(download_root, job_id)
     };
-    if !part.accepts_type(&metadata) {
-        errors.push(format!(
-            "The recorded replacement {} backup {} is not a non-link {}; refusing to delete it.",
-            part.label(),
-            backup.display(),
-            part.label()
-        ));
-        return;
-    }
-    let result = match part {
-        OutputPart::Folder => fs::remove_dir_all(backup),
-        OutputPart::Archive => fs::remove_file(backup),
-    };
-    if let Err(error) = result {
-        errors.push(format!(
-            "Could not remove the replacement {} backup {}: {error}",
-            part.label(),
-            backup.display()
+    if naming::path_key(path) != naming::path_key(&expected) {
+        return Err(io_error_at(
+            format!(
+                "The recorded replacement backup {} is not an owned backup name for Download Job {job_id}.",
+                path.display()
+            ),
+            path,
         ));
     }
+    let parent = staging::staging_parent(download_root);
+    staging::ensure_not_link(&parent, "staging parent folder")?;
+    if folder {
+        staging::remove_app_created_folder(path, false, "replacement folder backup")?;
+    } else {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io_error_at(
+                    format!(
+                        "The recorded replacement archive backup {} is a link; refusing to delete it.",
+                        path.display()
+                    ),
+                    path,
+                ));
+            }
+            Ok(metadata) if metadata.is_file() => {
+                fs::remove_file(path).map_err(|error| {
+                    io_error_at(
+                        format!(
+                            "Could not remove the replacement archive backup {}: {error}",
+                            path.display()
+                        ),
+                        path,
+                    )
+                })?;
+            }
+            Ok(_) => {
+                return Err(io_error_at(
+                    format!(
+                        "The recorded replacement archive backup {} is not a file; refusing to delete it.",
+                        path.display()
+                    ),
+                    path,
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io_error_at(
+                    format!(
+                        "Could not inspect the replacement archive backup {}: {error}",
+                        path.display()
+                    ),
+                    path,
+                ));
+            }
+        }
+    }
+    staging::remove_staging_parent_if_empty(download_root)
 }

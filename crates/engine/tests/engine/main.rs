@@ -24,6 +24,7 @@ mod proxy;
 mod recovery;
 mod recycle_bin;
 mod redownload;
+mod redownload_review;
 mod request_retries;
 mod responsiveness;
 mod runtime_handoff;

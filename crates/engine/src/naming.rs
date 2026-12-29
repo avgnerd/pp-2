@@ -360,22 +360,23 @@ pub(crate) fn archive_path(folder: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// 교체 전 이전 결과물 폴더를 잠시 옮겨 둘 백업 경로. 최종 이름과 무관하게
-/// 같은 상위 폴더에서 작업 id로 정해지는 짧은 이름이다.
-pub(crate) fn backup_folder_path(target: &Path, job_id: &str) -> PathBuf {
-    target.with_file_name(format!("{job_id}{BACKUP_SUFFIX}"))
+/// 교체 전 이전 결과물 폴더를 잠시 옮겨 둘 백업 경로.
+///
+/// 최종 이름과 무관하게 그 작업의 download root 아래 `.hentaipaw-staging`
+/// 안에서 작업 id로 정해진다. 이름 규칙은 `.hentaipaw-staging`을 출력 구간으로
+/// 쓸 수 없으므로 다른 작업의 결과물과 겹치지 않는다. 이 이름은 staging 경로
+/// 예산보다 짧아서 별도의 경로 길이 검사가 필요 없다.
+pub(crate) fn backup_folder_path(download_root: &Path, job_id: &str) -> PathBuf {
+    download_root
+        .join(STAGING_PARENT_NAME)
+        .join(format!("{job_id}{BACKUP_SUFFIX}"))
 }
 
-/// 교체 전 이전 `.cbz`를 잠시 옮겨 둘 같은 위치의 백업 경로.
-pub(crate) fn backup_archive_path(target: &Path, job_id: &str) -> PathBuf {
-    target.with_file_name(format!("{job_id}{BACKUP_ARCHIVE_SUFFIX}"))
-}
-
-/// 교체 백업 이름과 그 폴더 안의 가장 긴 파일 이름이 경로 예산에 들어가는지.
-pub(crate) fn replacement_backup_paths_fit(target: &Path, job_id: &str) -> bool {
-    path_units(&backup_folder_path(target, job_id).join(LONGEST_FINAL_FILE_NAME))
-        <= MAX_ABSOLUTE_PATH_UTF16
-        && path_units(&backup_archive_path(target, job_id)) <= MAX_ABSOLUTE_PATH_UTF16
+/// 교체 전 이전 `.cbz`를 잠시 옮겨 둘 같은 staging 부모 안의 백업 경로.
+pub(crate) fn backup_archive_path(download_root: &Path, job_id: &str) -> PathBuf {
+    download_root
+        .join(STAGING_PARENT_NAME)
+        .join(format!("{job_id}{BACKUP_ARCHIVE_SUFFIX}"))
 }
 
 /// 가장 불리한 조건의 staging `.part` 경로다. 작업 id는 SQLite rowid의 최댓값,
@@ -1156,33 +1157,32 @@ mod tests {
     }
 
     #[test]
-    fn replacement_backup_names_are_per_job_in_the_target_parent_folder() {
+    fn replacement_backup_names_are_per_job_inside_the_staging_parent() {
         let root = absolute_root(60);
-        let long_target = root.join("가".repeat(100));
-        let short_target = root.join("가");
-        let expected_folder = root.join("job-42.hentaipaw-backup");
-        let expected_archive = root.join("job-42.hentaipaw-backup.cbz");
-        assert_eq!(backup_folder_path(&long_target, "job-42"), expected_folder);
-        assert_eq!(backup_folder_path(&short_target, "job-42"), expected_folder);
-        assert_eq!(
-            backup_archive_path(&long_target, "job-42"),
-            expected_archive
-        );
-        assert_eq!(
-            backup_archive_path(&short_target, "job-42"),
-            expected_archive
-        );
+        let expected_folder = root
+            .join(".hentaipaw-staging")
+            .join("job-42.hentaipaw-backup");
+        let expected_archive = root
+            .join(".hentaipaw-staging")
+            .join("job-42.hentaipaw-backup.cbz");
+        assert_eq!(backup_folder_path(&root, "job-42"), expected_folder);
+        assert_eq!(backup_archive_path(&root, "job-42"), expected_archive);
         assert_ne!(
-            backup_folder_path(&long_target, "job-42"),
-            backup_folder_path(&long_target, "job-43")
+            backup_folder_path(&root, "job-42"),
+            backup_folder_path(&root, "job-43")
         );
-        assert!(replacement_backup_paths_fit(&long_target, "job-42"));
-
-        // 최종 경로는 fb6e975 예산 안이어도 그 옆의 작업별 백업 이름까지
-        // 들어가지 않으면 교체하지 않고 새 이름으로 물러난다.
-        let tight_root = absolute_root(200);
-        let tight_target = tight_root.join("가".repeat(17));
-        assert!(path_fits(&tight_root, &["가".repeat(17)]));
-        assert!(!replacement_backup_paths_fit(&tight_target, "job-42"));
+        // 가장 불리한 staging 경로보다 백업 경로가 짧아야 별도 예산 검사가 필요 없다.
+        assert!(
+            path_units(&expected_folder.join(LONGEST_FINAL_FILE_NAME))
+                < path_units(&staging_budget_path(&root))
+        );
+        assert!(path_units(&expected_archive) < path_units(&staging_budget_path(&root)));
+        let tight_root = absolute_root(100);
+        assert!(staging_path_fits(&tight_root));
+        assert!(
+            path_units(&backup_folder_path(&tight_root, "job-42").join(LONGEST_FINAL_FILE_NAME))
+                <= MAX_ABSOLUTE_PATH_UTF16
+        );
+        assert!(path_units(&backup_archive_path(&tight_root, "job-42")) <= MAX_ABSOLUTE_PATH_UTF16);
     }
 }

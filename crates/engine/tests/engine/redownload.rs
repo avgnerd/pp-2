@@ -1,5 +1,6 @@
 //! 이슈 #12 구현 계약 1~10, 16: 중복 확인과 안전한 다시 받기.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use hentaipaw_engine::{
@@ -47,17 +48,27 @@ async fn use_settings(harness: &EngineHarness, template: &str, mode: OutputMode,
 }
 
 pub(crate) fn backup_folder(root: &Path, job_id: &str) -> PathBuf {
-    root.join(format!("{job_id}.hentaipaw-backup"))
+    root.join(".hentaipaw-staging")
+        .join(format!("{job_id}.hentaipaw-backup"))
 }
 
 fn backup_archive(root: &Path, job_id: &str) -> PathBuf {
-    root.join(format!("{job_id}.hentaipaw-backup.cbz"))
+    root.join(".hentaipaw-staging")
+        .join(format!("{job_id}.hentaipaw-backup.cbz"))
 }
 
 pub(crate) fn has_replacement_backup(root: &Path) -> bool {
-    list_dir_sorted(root)
-        .iter()
-        .any(|name| name.ends_with(".hentaipaw-backup") || name.ends_with(".hentaipaw-backup.cbz"))
+    let mut parents = vec![root.to_path_buf(), root.join(".hentaipaw-staging")];
+    parents.dedup();
+    parents.into_iter().any(|parent| {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.ends_with(".hentaipaw-backup") || name.ends_with(".hentaipaw-backup.cbz")
+        })
+    })
 }
 
 fn writes_folder(mode: OutputMode) -> bool {
@@ -1054,7 +1065,6 @@ async fn cancelling_a_replacement_before_publishing_keeps_old_outputs_and_cleans
     let article_id = 9_602_101u64;
     let old_folder = root.join(article_id.to_string());
     let old = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
-    let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
     let job_id = force_redownload_job(&harness.engine, article_id).await;
@@ -1081,7 +1091,7 @@ async fn cancelling_a_replacement_before_publishing_keeps_old_outputs_and_cleans
         !staging.exists() && !root.join(".hentaipaw-staging").exists()
     })
     .await;
-    assert_eq!(list_dir_sorted(&old_folder), old_listing);
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     assert!(!has_replacement_backup(&root));
     let history = harness.engine.completed_history().await.expect("history");
     assert_eq!(history.len(), 1);
@@ -1096,7 +1106,7 @@ async fn cancelling_a_replacement_before_publishing_keeps_old_outputs_and_cleans
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pause_and_cancel_after_replacement_starts_finish_instead_of_stopping() {
+async fn pause_and_cancel_after_replacement_starts_roll_back_instead_of_finishing() {
     for (command, offset) in [("pause", 0u64), ("cancel", 1u64)] {
         let harness = EngineHarness::start().await;
         let root = harness.download_root();
@@ -1144,13 +1154,46 @@ async fn pause_and_cancel_after_replacement_starts_finish_instead_of_stopping() 
             .expect("replacement job in control snapshot");
         assert_eq!(
             job.status,
-            JobStatus::Completed,
-            "{command}: a replacement that has started must complete, not stop"
+            if command == "pause" {
+                JobStatus::Paused
+            } else {
+                JobStatus::Cancelled
+            },
+            "{command}: a replacement with backup records rolls back before pausing or cancelling"
         );
         assert!(job.is_replacement);
-        wait_for_replacement_cleanup(&harness).await;
-        assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
-        assert_eq!(harness.engine.snapshot().jobs.len(), 1);
+        assert_eq!(job.error, None);
+        assert_folder_contents(&old_folder, &[VALID_WEBP]);
+        assert!(!backup.exists(), "{command}: the backup is restored");
+        assert!(!has_replacement_backup(&root));
+        assert_eq!(
+            snapshot.jobs.len(),
+            2,
+            "{command}: the old completed job and the stopped replacement remain"
+        );
+        if command == "pause" {
+            assert_folder_contents(&staging, &[VALID_PNG, VALID_JPEG]);
+            assert!(
+                root.join(".hentaipaw-staging").exists(),
+                "a paused replacement keeps its verified staging for resume"
+            );
+        } else {
+            wait_for_condition("cancelled replacement staging cleanup", || {
+                !staging.exists() && !root.join(".hentaipaw-staging").exists()
+            })
+            .await;
+        }
+        let history = harness
+            .engine
+            .completed_history()
+            .await
+            .expect("read Completed History");
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].output_folder.as_deref(),
+            Some(old_folder.as_path()),
+            "{command}: Completed History still points at the restored old output"
+        );
         harness.engine.shutdown().await;
     }
 }
@@ -1164,7 +1207,6 @@ async fn replacement_flag_survives_retry_restart_and_start_over() {
     let article_id = 9_602_201u64;
     let old_folder = root.join(article_id.to_string());
     complete_article(&harness, article_id, &[VALID_WEBP]).await;
-    let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     harness
         .site
@@ -1173,7 +1215,7 @@ async fn replacement_flag_survives_retry_restart_and_start_over() {
     let failed = wait_for_terminal(harness.engine(), &job_id).await;
     assert_eq!(failed.status, JobStatus::Failed);
     assert!(failed.is_replacement);
-    assert_eq!(list_dir_sorted(&old_folder), old_listing);
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     assert!(!has_replacement_backup(&root));
     harness.close().await;
     harness.open().await;
@@ -1186,7 +1228,7 @@ async fn replacement_flag_survives_retry_restart_and_start_over() {
         .expect("failed replacement after restart");
     assert_eq!(restored.status, JobStatus::Failed);
     assert!(restored.is_replacement);
-    assert_eq!(list_dir_sorted(&old_folder), old_listing);
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     harness.site.serve(
         &new_paths[1],
         crate::support::TestResponse::bytes(VALID_JPEG.to_vec()),
@@ -1258,7 +1300,6 @@ async fn a_failed_old_output_move_keeps_the_old_folder_and_reports_replacement_f
     let article_id = 9_602_301u64;
     let old_folder = root.join(article_id.to_string());
     complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
-    let old_listing = list_dir_sorted(&old_folder);
     publish_slides(&harness.site, article_id, &[VALID_PNG]);
     let handle = open_handle_blocking_rename(&old_folder.join("001.webp"));
     let job_id = force_redownload_job(&harness.engine, article_id).await;
@@ -1267,7 +1308,7 @@ async fn a_failed_old_output_move_keeps_the_old_folder_and_reports_replacement_f
     let error = failed.error.expect("replacement failure detail");
     assert_eq!(error.code, ErrorCode::ReplacementFailed, "{error:?}");
     assert!(error.path.is_some(), "{error:?}");
-    assert_eq!(list_dir_sorted(&old_folder), old_listing);
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     assert!(!has_replacement_backup(&root));
     assert_eq!(harness.engine.snapshot().jobs.len(), 2);
     assert_eq!(
@@ -1309,7 +1350,6 @@ async fn a_failed_new_folder_publish_restores_old_outputs_and_retry_reuses_stagi
     let article_id = 9_602_401u64;
     let old_folder = root.join(article_id.to_string());
     complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
-    let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
     let job_id = force_redownload_job(&harness.engine, article_id).await;
@@ -1324,11 +1364,7 @@ async fn a_failed_new_folder_publish_restores_old_outputs_and_retry_reuses_stagi
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("replacement failure detail");
     assert_eq!(error.code, ErrorCode::ReplacementFailed, "{error:?}");
-    assert_eq!(
-        list_dir_sorted(&old_folder),
-        old_listing,
-        "the old folder is restored after the new folder could not be placed"
-    );
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     assert!(!has_replacement_backup(&root));
     assert!(staging.join("001.webp").is_file());
     assert!(staging.join("002.webp").is_file());
@@ -1367,7 +1403,6 @@ async fn a_locked_backup_reports_its_location_and_is_restored_on_next_start() {
     let article_id = 9_602_501u64;
     let old_folder = root.join(article_id.to_string());
     complete_article(&harness, article_id, &[VALID_WEBP]).await;
-    let old_listing = list_dir_sorted(&old_folder);
     let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
     let gate = harness.site.hold_response(&new_paths[1]);
     let job_id = force_redownload_job(harness.engine(), article_id).await;
@@ -1404,12 +1439,24 @@ async fn a_locked_backup_reports_its_location_and_is_restored_on_next_start() {
         "the backup is intact"
     );
     assert!(staging.join("001.webp").is_file());
+    let before_control_row = replacement_job_row(&harness.database_path(), &job_id);
     let retry_error = harness
         .engine()
         .retry_job(&job_id)
         .await
         .expect_err("retry cannot start while the backup is locked");
     assert_eq!(retry_error.code, ErrorCode::ReplacementBackupRemaining);
+    let start_over_error = harness
+        .engine()
+        .start_over_job(&job_id)
+        .await
+        .expect_err("start over cannot restore the old folder while the backup is locked");
+    assert_eq!(start_over_error.code, ErrorCode::ReplacementBackupRemaining);
+    assert_eq!(
+        replacement_job_row(&harness.database_path(), &job_id),
+        before_control_row,
+        "failed rollback must leave the failed job state unchanged"
+    );
     drop(staging_handle);
     drop(backup_handle);
     harness.close().await;
@@ -1418,7 +1465,7 @@ async fn a_locked_backup_reports_its_location_and_is_restored_on_next_start() {
         !backup.exists(),
         "next start restores the old folder from the backup"
     );
-    assert_eq!(list_dir_sorted(&old_folder), old_listing);
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     let restored = harness
         .engine()
         .snapshot()
@@ -1467,7 +1514,6 @@ async fn a_history_commit_failure_rolls_back_the_replacement_before_reporting_fa
     let article_id = 9_602_601u64;
     let old_folder = root.join(article_id.to_string());
     let old = complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
-    let old_listing = list_dir_sorted(&old_folder);
     {
         let connection = rusqlite::Connection::open(harness.database_path())
             .expect("open database for failing history trigger");
@@ -1484,13 +1530,10 @@ async fn a_history_commit_failure_rolls_back_the_replacement_before_reporting_fa
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("replacement failure detail");
     assert_eq!(error.code, ErrorCode::ReplacementFailed, "{error:?}");
-    assert_eq!(
-        list_dir_sorted(&old_folder),
-        old_listing,
-        "the failed completion record must not leave the new output in place"
-    );
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
     assert!(!has_replacement_backup(&root));
-    assert!(!root.join(".hentaipaw-staging").exists());
+    let staging = staging_folder(&harness.database_path(), &job_id);
+    assert_folder_contents(&staging, &[VALID_PNG]);
     let history = harness
         .engine
         .completed_history()
@@ -1909,24 +1952,36 @@ async fn startup_recovery_only_deletes_backup_paths_recorded_for_the_job() {
     settings_for(&harness, "{id}", OutputMode::Folder, true).await;
     let root = harness.default_download_root.clone();
     let article_id = 9_602_701u64;
-    complete_article(&harness, article_id, &[VALID_WEBP]).await;
+    let completed = complete_article(&harness, article_id, &[VALID_WEBP]).await;
     wait_for_cleanup_at(&root).await;
+    let staging = staging_folder(&harness.database_path(), &completed.id);
+    fs::create_dir_all(&staging).expect("create leftover staging for the completed job");
+    fs::write(staging.join("001.webp"), VALID_WEBP).expect("write leftover staging Slide");
     let lookalike_folder = backup_folder(&root, "unrecorded-job");
     let lookalike_archive = backup_archive(&root, "unrecorded-job");
-    std::fs::create_dir_all(&lookalike_folder).expect("create unrecorded backup-like folder");
-    std::fs::write(lookalike_folder.join("keep.txt"), b"not an app backup")
+    fs::create_dir_all(&lookalike_folder).expect("create unrecorded backup-like folder");
+    fs::write(lookalike_folder.join("keep.txt"), b"not an app backup")
         .expect("write unrecorded folder file");
-    std::fs::write(&lookalike_archive, b"not an app backup archive")
+    fs::write(&lookalike_archive, b"not an app backup archive")
         .expect("write unrecorded archive file");
     harness.close().await;
     harness.open().await;
+    wait_for_condition(
+        "startup staging cleanup removes the completed job's staging",
+        || !staging.exists(),
+    )
+    .await;
     assert_eq!(
-        std::fs::read(lookalike_folder.join("keep.txt")).expect("read unrecorded folder file"),
+        fs::read(lookalike_folder.join("keep.txt")).expect("read unrecorded folder file"),
         b"not an app backup"
     );
     assert_eq!(
-        std::fs::read(&lookalike_archive).expect("read unrecorded archive file"),
+        fs::read(&lookalike_archive).expect("read unrecorded archive file"),
         b"not an app backup archive"
+    );
+    assert!(
+        root.join(".hentaipaw-staging").exists(),
+        "the staging parent stays because unrecorded backup-shaped paths remain"
     );
     assert_eq!(harness.engine().snapshot().jobs.len(), 1);
     harness.close().await;

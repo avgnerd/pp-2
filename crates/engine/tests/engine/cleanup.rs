@@ -10,8 +10,8 @@ use hentaipaw_engine::{
 };
 
 use crate::redownload::{
-    backup_folder, complete_article, force_redownload_job, has_replacement_backup,
-    replacement_job_row, settings_for, wait_for_cleanup_at,
+    backup_folder, complete_article, force_redownload_job, replacement_job_row, settings_for,
+    wait_for_cleanup_at,
 };
 use crate::support::{
     article_url, assert_archive_contents, assert_folder_contents, create_directory_junction,
@@ -153,14 +153,30 @@ async fn failed_replacement_with_locked_backup(
     (failed, old_folder, backup, staging_handle, backup_handle)
 }
 
-async fn completed_replacement_with_leftover_backup(
+async fn completed_replacement_with_locked_pending_backup(
     harness: &DurableHarness,
     article_id: u64,
-) -> (DownloadJob, PathBuf, PathBuf) {
+) -> (DownloadJob, PathBuf, PathBuf, fs::File) {
     let root = harness.default_download_root.clone();
+    let old_folder = root.join(article_id.to_string());
     complete_article(harness, article_id, &[VALID_WEBP]).await;
-    publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
+    let paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
+    let gate = harness.site.hold_response(&paths[1]);
     let job_id = force_redownload_job(harness.engine(), article_id).await;
+    wait_for_job(harness.engine(), &job_id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &job_id);
+    let staging_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    let backup = backup_folder(&root, &job_id);
+    wait_for_condition("old folder moved to its backup name", || {
+        backup.join("001.webp").is_file() && !old_folder.exists()
+    })
+    .await;
+    let backup_handle = open_handle_blocking_rename(&backup.join("001.webp"));
+    drop(staging_handle);
     let completed = wait_for_terminal(harness.engine(), &job_id).await;
     assert_eq!(
         completed.status,
@@ -168,20 +184,13 @@ async fn completed_replacement_with_leftover_backup(
         "{:?}",
         completed.error
     );
-    wait_for_cleanup_at(&root).await;
     let output = completed.output_folder.clone().expect("completed folder");
-    let backup = backup_folder(&root, &job_id);
-    fs::create_dir_all(&backup).expect("create leftover backup folder");
-    fs::write(backup.join("001.webp"), VALID_WEBP).expect("write leftover backup file");
-    let connection = rusqlite::Connection::open(harness.database_path())
-        .expect("open database to record leftover backup");
-    connection
-        .execute(
-            "UPDATE jobs SET replacement_backup_folder = ?1 WHERE id = ?2",
-            rusqlite::params![backup.to_string_lossy(), job_id],
-        )
-        .expect("record leftover replacement backup");
-    (completed, backup, output)
+    wait_for_condition(
+        "new output placed while pending backup cleanup waits",
+        || output.join("001.webp").is_file() && output.join("002.webp").is_file(),
+    )
+    .await;
+    (completed, backup, output, backup_handle)
 }
 
 async fn wait_for_staging_gone(harness: &DurableHarness, job_id: &str) {
@@ -630,88 +639,6 @@ async fn removing_a_failed_replacement_restores_its_backup_and_removes_staging()
 }
 
 #[tokio::test]
-async fn removing_a_completed_job_cleans_a_leftover_replacement_backup_first() {
-    let mut harness = DurableHarness::start().await;
-    harness.open().await;
-    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
-    let root = harness.default_download_root.clone();
-    let (completed, backup, output) =
-        completed_replacement_with_leftover_backup(&harness, 9_604_501u64).await;
-    let before_history = harness
-        .engine()
-        .completed_history()
-        .await
-        .expect("read history");
-    let handle = open_handle_blocking_rename(&backup.join("001.webp"));
-
-    let error = harness
-        .engine()
-        .remove_job(&completed.id)
-        .await
-        .expect_err("a locked leftover backup keeps the completed job in the list");
-    assert_eq!(
-        error.code,
-        ErrorCode::ReplacementBackupRemaining,
-        "{error:?}"
-    );
-    assert_eq!(
-        error.path.as_deref(),
-        Some(backup.to_string_lossy().as_ref())
-    );
-    assert!(harness
-        .engine()
-        .snapshot()
-        .jobs
-        .iter()
-        .any(|job| job.id == completed.id));
-    assert!(backup.join("001.webp").is_file());
-    assert_folder_contents(&output, &[VALID_PNG, VALID_JPEG]);
-    assert_eq!(
-        replacement_backup_row(&harness.database_path(), &completed.id),
-        Some(Some(backup.to_string_lossy().into_owned()))
-    );
-
-    drop(handle);
-    let snapshot = harness
-        .engine()
-        .remove_job(&completed.id)
-        .await
-        .expect("removing cleans the backup and then removes the row");
-    assert!(snapshot.jobs.is_empty());
-    assert!(!backup.exists(), "the leftover backup is removed");
-    assert_folder_contents(&output, &[VALID_PNG, VALID_JPEG]);
-    assert!(!has_replacement_backup(&root));
-    assert_eq!(
-        harness
-            .engine()
-            .completed_history()
-            .await
-            .expect("read history after removal"),
-        before_history,
-        "Completed History keeps the completed replacement record"
-    );
-    assert!(job_row(&harness.database_path(), &completed.id).is_none());
-
-    harness.close().await;
-    harness.open().await;
-    assert!(harness.engine().snapshot().jobs.is_empty());
-    assert_eq!(
-        harness
-            .engine()
-            .completed_history()
-            .await
-            .expect("read history after restart"),
-        before_history
-    );
-    assert_folder_contents(&output, &[VALID_PNG, VALID_JPEG]);
-    harness.close().await;
-}
-
-fn replacement_backup_row(database_path: &Path, job_id: &str) -> Option<Option<String>> {
-    job_row(database_path, job_id).map(|row| row[3].clone())
-}
-
-#[tokio::test]
 async fn removing_a_completed_job_cleans_its_leftover_staging_before_deleting_the_row() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
@@ -916,102 +843,101 @@ async fn clear_completed_jobs_waits_for_a_just_finished_jobs_worker_cleanup() {
     harness.close().await;
 }
 
-#[tokio::test]
-async fn clear_completed_jobs_keeps_only_jobs_with_uncleaned_backups_and_publishes_the_rest() {
-    let mut harness = DurableHarness::start().await;
-    harness.open().await;
-    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
-    let root = harness.default_download_root.clone();
-
-    let normal = complete_article(&harness, 9_604_651u64, &[VALID_WEBP]).await;
-    let normal_folder = normal.output_folder.clone().expect("normal folder");
-    wait_for_staging_gone(&harness, &normal.id).await;
-    let (replacement, backup, replacement_output) =
-        completed_replacement_with_leftover_backup(&harness, 9_604_652u64).await;
-    let before_history = harness
-        .engine()
-        .completed_history()
-        .await
-        .expect("read history");
-    let handle = open_handle_blocking_rename(&backup.join("001.webp"));
-    let mut snapshots = harness.engine().subscribe();
-    let before = snapshots.borrow_and_update().clone();
-
-    let error = harness
-        .engine()
-        .clear_completed_jobs()
-        .await
-        .expect_err("a completed job with a locked backup must be left in the list");
-    assert_eq!(
-        error.code,
-        ErrorCode::ReplacementBackupRemaining,
-        "{error:?}"
-    );
-    assert_eq!(
-        error.path.as_deref(),
-        Some(backup.to_string_lossy().as_ref())
-    );
-
-    let observed = snapshots.borrow_and_update().clone();
-    assert!(
-        observed.revision > before.revision,
-        "the changed list must be published even though the command rejects"
-    );
-    assert_eq!(
-        job_ids(&observed),
-        vec![replacement.id.clone()],
-        "only the job with the uncleaned backup remains"
-    );
-    assert_eq!(
-        job_ids(&harness.engine().snapshot()),
-        vec![replacement.id.clone()]
-    );
-    assert!(job_row(&harness.database_path(), &normal.id).is_none());
-    assert_folder_contents(&normal_folder, &[VALID_WEBP]);
-    assert!(backup.join("001.webp").is_file());
-    assert_folder_contents(&replacement_output, &[VALID_PNG, VALID_JPEG]);
-    assert_eq!(
-        harness
+/// 완료 항목 비우기와 완료 작업 하나 제거는 남은 백업 정리를 기다리지 않는다.
+/// 완료 작업 행에는 백업 기록이 없고, `pending_cleanup`이 목록과 무관하게 남아
+/// 잠금이 풀린 뒤 다음 시작에서 백업을 지운다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_job_removal_and_clear_do_not_wait_for_pending_backup_cleanup() {
+    for (index, command) in ["remove", "clear"].into_iter().enumerate() {
+        let mut harness = DurableHarness::start().await;
+        harness.open().await;
+        settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+        let root = harness.default_download_root.clone();
+        let normal_article = 9_604_651u64 + index as u64 * 10;
+        let replacement_article = 9_604_652u64 + index as u64 * 10;
+        let normal = complete_article(&harness, normal_article, &[VALID_WEBP]).await;
+        let normal_folder = normal.output_folder.clone().expect("normal folder");
+        wait_for_staging_gone(&harness, &normal.id).await;
+        let (replacement, backup, replacement_output, backup_handle) =
+            completed_replacement_with_locked_pending_backup(&harness, replacement_article).await;
+        let before_history = harness
             .engine()
             .completed_history()
             .await
-            .expect("read history after rejected clear"),
-        before_history,
-        "clearing jobs keeps Completed History"
-    );
+            .expect("read history");
+        assert!(backup.join("001.webp").is_file());
+        let replacement_row =
+            job_row(&harness.database_path(), &replacement.id).expect("replacement row");
+        assert!(
+            replacement_row[3].is_none() && replacement_row[4].is_none(),
+            "a completed row has no backup records: {replacement_row:?}"
+        );
 
-    drop(handle);
-    let snapshot = harness
-        .engine()
-        .clear_completed_jobs()
-        .await
-        .expect("clearing succeeds after the backup can be removed");
-    assert!(snapshot.jobs.is_empty());
-    assert!(!backup.exists());
-    assert_folder_contents(&normal_folder, &[VALID_WEBP]);
-    assert_folder_contents(&replacement_output, &[VALID_PNG, VALID_JPEG]);
-    assert_eq!(
-        harness
-            .engine()
-            .completed_history()
-            .await
-            .expect("read history after clear"),
-        before_history
-    );
-    assert!(!root.join(".hentaipaw-staging").exists());
+        let snapshot = match command {
+            "remove" => harness
+                .engine()
+                .remove_job(&replacement.id)
+                .await
+                .expect("remove a completed job while its pending backup is locked"),
+            "clear" => harness
+                .engine()
+                .clear_completed_jobs()
+                .await
+                .expect("clear completed jobs while a pending backup is locked"),
+            _ => unreachable!(),
+        };
+        match command {
+            "remove" => {
+                assert_eq!(job_ids(&snapshot), vec![normal.id.clone()]);
+                assert!(job_row(&harness.database_path(), &replacement.id).is_none());
+            }
+            "clear" => {
+                assert!(snapshot.jobs.is_empty());
+                assert!(job_row(&harness.database_path(), &normal.id).is_none());
+                assert!(job_row(&harness.database_path(), &replacement.id).is_none());
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            backup.join("001.webp").is_file(),
+            "the locked pending backup stays until cleanup can remove it"
+        );
+        assert_folder_contents(&normal_folder, &[VALID_WEBP]);
+        assert_folder_contents(&replacement_output, &[VALID_PNG, VALID_JPEG]);
+        assert_eq!(
+            harness
+                .engine()
+                .completed_history()
+                .await
+                .expect("read history after the list command"),
+            before_history,
+            "list cleanup keeps Completed History"
+        );
 
-    harness.close().await;
-    harness.open().await;
-    assert!(harness.engine().snapshot().jobs.is_empty());
-    assert_eq!(
-        harness
-            .engine()
-            .completed_history()
-            .await
-            .expect("read history after restart"),
-        before_history
-    );
-    harness.close().await;
+        drop(backup_handle);
+        harness.close().await;
+        harness.open().await;
+        assert!(
+            !backup.exists(),
+            "the pending backup is cleaned on the next start"
+        );
+        assert!(!root.join(".hentaipaw-staging").exists());
+        assert_eq!(
+            harness.engine().snapshot().jobs.len(),
+            if command == "remove" { 1 } else { 0 }
+        );
+        assert_folder_contents(&normal_folder, &[VALID_WEBP]);
+        assert_folder_contents(&replacement_output, &[VALID_PNG, VALID_JPEG]);
+        assert_eq!(
+            harness
+                .engine()
+                .completed_history()
+                .await
+                .expect("read history after restart"),
+            before_history
+        );
+        harness.close().await;
+    }
 }
 
 type FakeTrashAction = Box<dyn FnMut(&Path) -> Result<(), EngineError> + Send>;

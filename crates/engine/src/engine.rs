@@ -507,10 +507,6 @@ struct State {
     /// 새 세션으로 아직 한 번도 성공하지 못한 상태에서 챌린지를 받았는지
     /// 판단하는 데 쓴다.
     succeeded_generation: u64,
-    /// 이전 시작에서 교체를 시작해 백업 기록이 남아 있는 작업. 새 시도를
-    /// 등록할 때 공개 중으로 표시해, 복구 중 일시정지·취소가 이전 결과물을
-    /// 방치하지 않게 한다.
-    started_replacements: HashSet<String>,
     /// 지금 파일 삭제가 확인~휴지통 이동을 진행 중인 최종 이름(기준 경로) 키.
     /// 이 이름으로 새 작업이 결과물을 차지하지 않게 예약 집합에 더한다.
     deleting_outputs: HashSet<String>,
@@ -641,7 +637,6 @@ impl DownloaderEngine {
             jobs: loaded_jobs,
             job_settings,
             settings,
-            started_replacements,
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
@@ -649,6 +644,11 @@ impl DownloaderEngine {
                 // 기록이 있을 때만 그 경로 하나를 본다. 원격·연결 불가 경로는
                 // 건드리지 않고 기록을 남겨 다음 시작으로 미룬다.
                 crate::trash_journal::recover_trash_journal(&startup_data_root);
+                if let Err(error) = cleanup_pending_at_startup(&database, &load_path) {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not clean pending replacement or staging leftovers: {error}"
+                    );
+                }
                 Ok::<StartupState, EngineError>(startup)
             })
             .await
@@ -681,7 +681,6 @@ impl DownloaderEngine {
                 hold: None,
                 next_hold_serial: 0,
                 succeeded_generation: 0,
-                started_replacements,
                 deleting_outputs: HashSet::new(),
                 post_processing: HashMap::new(),
             }),
@@ -1143,18 +1142,36 @@ impl DownloaderEngine {
         }
         let inner = Arc::clone(&self.inner);
         let job_id_owned = job_id.to_string();
-        if matches!(command, JobCommand::Retry | JobCommand::StartOver) {
-            // 실패한 교체 작업에 백업이 남아 있으면, 재시도·처음부터 다시 받기를
-            // 시작하기 전에 이전 결과물을 원래 자리로 되돌린다. 되돌리지 못하면
-            // 작업을 실패 상태로 남기고 그 오류를 돌려준다.
-            let rollback_needed = inner
-                .job(job_id)
-                .is_some_and(|job| job.is_replacement && command.applies_to(job.status));
-            if rollback_needed {
-                if let RollbackOutcome::Failed(error) =
-                    roll_back_replacement(&inner, job_id, false).await?
-                {
-                    return Err(error);
+        // 백업 기록이 남은 교체 작업에 대한 제어 명령은 공개 중이어도 먼저
+        // worker를 멈춘다. 이후 control_job_blocking이 남은 백업을 되돌리고,
+        // 되돌리지 못하면 상태를 바꾸지 않고 오류를 돌려준다.
+        if inner
+            .job(job_id)
+            .is_some_and(|job| job.is_replacement && command.applies_to(job.status))
+        {
+            let job_id_for_backups = job_id_owned.clone();
+            let has_backups = inner
+                .run_db_op(move |inner| {
+                    let connection = inner.db.lock();
+                    Ok(storage::load_job_for_recovery(
+                        &connection,
+                        inner.db.path(),
+                        &job_id_for_backups,
+                    )?
+                    .is_some_and(|loaded| !loaded.backups.is_empty()))
+                })
+                .await?;
+            if has_backups {
+                let running = inner
+                    .state
+                    .lock()
+                    .expect("engine state mutex poisoned")
+                    .running
+                    .get(job_id)
+                    .cloned();
+                if let Some(attempt) = running {
+                    attempt.cancel();
+                    attempt.wait_finished().await;
                 }
             }
         }
@@ -1356,8 +1373,6 @@ impl Inner {
                     .find(|record| record.article_id == article_id);
                 if is_replacement {
                     if record.is_none() {
-                        // 완료 기록에 없는 id는 강제로 다시 받을 이전 결과물이
-                        // 없으므로 조용히 건너뛴다.
                         continue;
                     }
                 } else if let Some(record) = record {
@@ -1801,7 +1816,6 @@ impl Inner {
             fallback_error,
             superseded: superseded_jobs,
         } = persistence;
-        let mut rollback_restored = false;
         if requested.status == JobStatus::Completed
             && requested.is_replacement
             && final_ending.status != JobStatus::Completed
@@ -1819,7 +1833,6 @@ impl Inner {
                 &connection,
                 self.db.path(),
                 &final_ending.id,
-                true,
             ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -1830,9 +1843,7 @@ impl Inner {
                     RollbackOutcome::NotNeeded
                 }
             };
-            rollback_restored = matches!(&rollback, RollbackOutcome::Restored { .. });
-            let error =
-                ended_replacement_error(&final_ending.id, original_error, Ok(rollback), true);
+            let error = ended_replacement_error(&final_ending.id, original_error, Ok(rollback));
             let _ = storage::replace_failed_job_error(
                 &connection,
                 self.db.path(),
@@ -1889,13 +1900,6 @@ impl Inner {
         for job_id in superseded_jobs {
             state.jobs.retain(|job| job.id != job_id);
             state.job_settings.remove(&job_id);
-            state.started_replacements.remove(&job_id);
-        }
-        if rollback_restored {
-            state.started_replacements.remove(&final_ending.id);
-        }
-        if final_ending.status == JobStatus::Completed && final_ending.is_replacement {
-            state.started_replacements.remove(&final_ending.id);
         }
         let started = Self::apply_claims_locked(&mut state, &claimed);
         self.publish_locked(&mut state);
@@ -1947,6 +1951,18 @@ impl Inner {
             }
             None => None,
         };
+        // 공개 중인 작업은 위에서 시도가 끝나기를 기다리기로 정했으므로 여기서는
+        // 진행 중이 아닌 작업에 남은 백업을 먼저 되돌린다. 되돌리지 못하면
+        // 상태를 바꾸지 않고 오류를 돌려준다.
+        if let Some(loaded) = storage::load_job_for_recovery(&connection, self.db.path(), job_id)? {
+            if !loaded.backups.is_empty() {
+                match rollback_replacement_for_job(&connection, self.db.path(), job_id)? {
+                    RollbackOutcome::Failed(error) => return Err(error),
+                    RollbackOutcome::Restored { .. } => {}
+                    RollbackOutcome::NotNeeded => {}
+                }
+            }
+        }
 
         let (target, claimed_jobs, old_running) = {
             let state = self.state.lock().expect("engine state mutex poisoned");
@@ -2068,7 +2084,7 @@ impl Inner {
                 Self::remove_completed_job_with_connection(conn, db_path, &loaded)?;
             }
             JobStatus::Failed | JobStatus::Cancelled => {
-                match rollback_replacement_for_job(conn, db_path, job_id, false)? {
+                match rollback_replacement_for_job(conn, db_path, job_id)? {
                     RollbackOutcome::Failed(error) => {
                         return Err(match error.code {
                             ErrorCode::ReplacementBackupRemaining | ErrorCode::IoError => error,
@@ -2080,13 +2096,7 @@ impl Inner {
                             }
                         });
                     }
-                    RollbackOutcome::Restored { .. } => {
-                        self.state
-                            .lock()
-                            .expect("engine state mutex poisoned")
-                            .started_replacements
-                            .remove(job_id);
-                    }
+                    RollbackOutcome::Restored { .. } => {}
                     RollbackOutcome::NotNeeded => {}
                 }
                 cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?;
@@ -2098,17 +2108,13 @@ impl Inner {
     }
 
     /// 호출자가 DB 연결 잠금을 쥔 채 완료 작업 하나를 목록에서 없앤다.
-    /// 남은 교체 백업을 먼저 지우고, staging을 정리한 뒤 행을 삭제한다.
+    /// 완료 작업의 백업은 `pending_cleanup`이 따로 맡으므로 staging만 정리한 뒤
+    /// 행을 삭제한다.
     fn remove_completed_job_with_connection(
         conn: &Connection,
         db_path: &Path,
         loaded: &LoadedJob,
     ) -> Result<(), EngineError> {
-        if let Some(error) =
-            cleanup_completed_replacement_backups_for_loaded(conn, db_path, loaded)?
-        {
-            return Err(error);
-        }
         cleanup_staging_for_job(
             conn,
             db_path,
@@ -2187,7 +2193,6 @@ impl Inner {
             .retain(|job| !removed.iter().any(|id| id == &job.id));
         for job_id in removed {
             state.job_settings.remove(job_id);
-            state.started_replacements.remove(job_id);
             state.running.remove(job_id);
             state.post_processing.remove(job_id);
         }
@@ -2442,8 +2447,7 @@ impl Inner {
     /// 상태 잠금을 쥔 채 새 시도와 완료 신호 수신자를 등록한다. 반환된 값은
     /// worker로 넘긴다.
     fn register_attempt_locked(state: &mut State, job_id: &str) -> StartedAttempt {
-        let publishing = state.started_replacements.contains(job_id);
-        let (attempt, worker_done) = Attempt::new(job_id, publishing);
+        let (attempt, worker_done) = Attempt::new(job_id, false);
         state
             .running
             .insert(job_id.to_string(), Arc::clone(&attempt));
@@ -2539,7 +2543,6 @@ struct StartupState {
     jobs: Vec<DownloadJob>,
     job_settings: HashMap<String, Settings>,
     settings: Settings,
-    started_replacements: HashSet<String>,
 }
 
 fn load_startup_state(
@@ -2554,23 +2557,17 @@ fn load_startup_state(
         output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
         output_mode: OutputMode::Folder,
     });
-    recover_replacements_at_startup(&connection, database_path)?;
+    recover_unfinished_replacements_at_startup(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
-    let mut started_replacements = HashSet::new();
     for LoadedJob {
         job,
         settings: captured,
-        backups,
-        final_folder,
+        backups: _,
+        final_folder: _,
     } in loaded
     {
-        if !job.status.is_terminal()
-            && (!backups.is_empty() || (job.is_replacement && final_folder.is_some()))
-        {
-            started_replacements.insert(job.id.clone());
-        }
         job_settings.insert(job.id.clone(), captured);
         jobs.push(job);
     }
@@ -2578,7 +2575,6 @@ fn load_startup_state(
         jobs,
         job_settings,
         settings,
-        started_replacements,
     })
 }
 
@@ -2594,6 +2590,7 @@ struct RollbackInput {
     target: PathBuf,
     backups: ReplacementBackups,
     mode: OutputMode,
+    staging: Option<OwnedStagingFolder>,
     slides: Vec<SlideRecord>,
     sidecars: Vec<(String, Vec<u8>)>,
     archive_entries: Vec<ArchiveEntry>,
@@ -2606,24 +2603,27 @@ fn prepare_rollback_input(
     conn: &Connection,
     db_path: &Path,
     loaded: &LoadedJob,
-) -> Result<Option<RollbackInput>, EngineError> {
-    let Some(target) = loaded.final_folder.clone() else {
-        return Ok(None);
-    };
-    let (slides, slide_count) = match storage::load_stored_record(
+    target: PathBuf,
+) -> Result<RollbackInput, EngineError> {
+    let download_root = &loaded.settings.download_root;
+    let (sequence_staging, slides, slide_count) = match storage::load_stored_record(
         conn,
         db_path,
         &loaded.job.id,
-        &loaded.settings.download_root,
+        download_root,
         &loaded.settings.output_template,
         loaded.job.metadata.as_ref(),
     )? {
         storage::StoredRecord::Valid(sequence) => {
             let total = sequence.total();
-            let (_, _, slides) = sequence.into_parts();
-            (slides, total)
+            let (staging, _, slides) = sequence.into_parts();
+            (Some(staging), slides, total)
         }
-        storage::StoredRecord::Absent | storage::StoredRecord::Invalid(_) => (Vec::new(), 0),
+        storage::StoredRecord::Absent | storage::StoredRecord::Invalid(_) => (None, Vec::new(), 0),
+    };
+    let staging = match sequence_staging {
+        Some(staging) => Some(staging),
+        None => storage::load_owned_staging_folder(conn, db_path, &loaded.job.id, download_root)?,
     };
     let sidecars = loaded
         .settings
@@ -2640,14 +2640,15 @@ fn prepare_rollback_input(
     } else {
         Vec::new()
     };
-    Ok(Some(RollbackInput {
+    Ok(RollbackInput {
         target,
         backups: loaded.backups.clone(),
         mode: loaded.settings.output_mode,
+        staging,
         slides,
         sidecars,
         archive_entries,
-    }))
+    })
 }
 
 fn replacement_backup_remaining_error(
@@ -2702,20 +2703,9 @@ fn replacement_restored_error() -> EngineError {
     )
 }
 
-/// 되돌리기를 시작해도 되는 작업 상태인지. `attempt_ending`은 이 작업의 시도가
-/// 막 실패·중지로 끝난 경우다. 시작 복구와 제어 명령에서는 진행 중 작업을
-/// 되돌리지 않는다.
-fn rollback_allowed(status: JobStatus, attempt_ending: bool) -> bool {
-    match status {
-        JobStatus::Failed | JobStatus::Cancelled | JobStatus::Paused => true,
-        JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading => attempt_ending,
-        JobStatus::Completed => false,
-    }
-}
-
 /// 작업 하나의 교체 되돌리기 결과.
 enum RollbackOutcome {
-    /// 백업 기록이 없거나 되돌려서는 안 되는 상태다.
+    /// 백업 기록이 없다.
     NotNeeded,
     /// 이전 결과물을 원래 자리로 되돌리고 기록을 비웠다.
     Restored { target: PathBuf },
@@ -2729,7 +2719,6 @@ fn ended_replacement_error(
     job_id: &str,
     original: EngineError,
     rollback: Result<RollbackOutcome, EngineError>,
-    was_publishing: bool,
 ) -> EngineError {
     match rollback {
         Ok(RollbackOutcome::Restored { target }) => {
@@ -2747,9 +2736,6 @@ fn ended_replacement_error(
             );
             replacement_failed_error(original, None)
         }
-        Ok(RollbackOutcome::NotNeeded) if was_publishing => {
-            replacement_failed_error(original, None)
-        }
         Ok(RollbackOutcome::NotNeeded) => original,
         Err(error) => {
             eprintln!(
@@ -2760,33 +2746,73 @@ fn ended_replacement_error(
     }
 }
 
-/// 작업 하나의 백업 기록을 읽고, 되돌릴 수 있는 상태면 이전 결과물을 되돌린 뒤
-/// 기록을 비우고, 실패했으면 사용자에게 보여 줄 오류를 정한다.
+/// 작업 하나의 백업 기록을 읽고, 이전 결과물을 되돌린 뒤 기록을 비우고,
+/// 실패했으면 사용자에게 보여 줄 오류를 정한다.
 ///
 /// 백업 기록이 없는 작업은 교체를 시작하지 않은 작업이므로 결과물을 지우지
-/// 않는다. 호출자는 DB 연결 잠금을 쥐고 있어야 한다.
+/// 않는다. 백업 기록은 있는데 복원 대상이 없으면 `NotNeeded`가 아니라
+/// `replacement_backup_remaining`으로 실패한다. 호출자는 DB 연결 잠금을 쥐고
+/// 있어야 한다.
 fn rollback_replacement_for_job(
     conn: &Connection,
     db_path: &Path,
     job_id: &str,
-    attempt_ending: bool,
 ) -> Result<RollbackOutcome, EngineError> {
     let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
         return Ok(RollbackOutcome::NotNeeded);
     };
-    if loaded.backups.is_empty() || !rollback_allowed(loaded.job.status, attempt_ending) {
+    if loaded.backups.is_empty() {
         return Ok(RollbackOutcome::NotNeeded);
     }
-    let Some(input) = prepare_rollback_input(conn, db_path, &loaded)? else {
-        eprintln!(
-            "HentaiPaw Downloader: Download Job {job_id} has replacement backups but no restorable target."
+    let download_root = loaded.settings.download_root.clone();
+    let Some(raw_target) = loaded.final_folder.clone() else {
+        let failure = replacement::backup_remaining_failure(
+            &loaded.backups,
+            format!(
+                "Download Job {job_id} has recorded replacement backups but no recorded target."
+            ),
         );
-        return Ok(RollbackOutcome::NotNeeded);
+        return Ok(RollbackOutcome::Failed(replacement_backup_remaining_error(
+            &failure,
+        )));
     };
+    let Some(metadata) = loaded.job.metadata.as_ref() else {
+        let failure = replacement::backup_remaining_failure(
+            &loaded.backups,
+            format!(
+                "Download Job {job_id} has recorded replacement backups but no Article metadata for its target."
+            ),
+        );
+        return Ok(RollbackOutcome::Failed(replacement_backup_remaining_error(
+            &failure,
+        )));
+    };
+    let target_by_name = match staging::recover_final_folder(
+        &download_root,
+        &loaded.settings.output_template,
+        metadata,
+        &raw_target,
+    ) {
+        Ok(target) => target.path().to_path_buf(),
+        Err(detail) => {
+            let failure = replacement::backup_remaining_failure(
+                &loaded.backups,
+                format!(
+                    "Download Job {job_id} has recorded replacement backups but its recorded target is not an owned output name: {detail}"
+                ),
+            );
+            return Ok(RollbackOutcome::Failed(replacement_backup_remaining_error(
+                &failure,
+            )));
+        }
+    };
+    let input = prepare_rollback_input(conn, db_path, &loaded, target_by_name)?;
     let context = replacement::RollbackContext {
+        download_root: &download_root,
         job_id,
         target: &input.target,
         mode: input.mode,
+        staging: input.staging.as_ref(),
         slides: &input.slides,
         sidecars: &input.sidecars,
         archive_entries: &input.archive_entries,
@@ -2807,89 +2833,45 @@ fn rollback_replacement_for_job(
         )),
         Err(failure) => RollbackOutcome::Failed(replacement_backup_remaining_error(&failure)),
     };
-    let _ = staging::remove_staging_parent_if_empty(&loaded.settings.download_root);
+    let _ = staging::remove_staging_parent_if_empty(&download_root);
     Ok(outcome)
 }
 
-/// [`rollback_replacement_for_job`]을 blocking thread에서 실행하고, 되돌렸으면
-/// 공개 중 표시를 지운다. 되돌리기와 기록 비우기는 DB 연결 잠금 아래에서
-/// 한 번에 끝나 제어 명령이나 다른 종료 기록과 겹치지 않는다.
+/// [`rollback_replacement_for_job`]을 blocking thread에서 실행한다. 되돌리기와
+/// 기록 비우기는 DB 연결 잠금 아래에서 한 번에 끝난다.
 async fn roll_back_replacement(
     inner: &Arc<Inner>,
     job_id: &str,
-    attempt_ending: bool,
 ) -> Result<RollbackOutcome, EngineError> {
     let job_id_owned = job_id.to_string();
     inner
         .run_db_op(move |inner| {
             let conn = inner.db.lock();
-            let outcome = rollback_replacement_for_job(
-                &conn,
-                inner.db.path(),
-                &job_id_owned,
-                attempt_ending,
-            )?;
-            if let RollbackOutcome::Restored { .. } = &outcome {
-                inner
-                    .state
-                    .lock()
-                    .expect("engine state mutex poisoned")
-                    .started_replacements
-                    .remove(&job_id_owned);
-            }
-            Ok(outcome)
+            rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)
         })
         .await
 }
 
-/// 교체의 시작 복구표.
-///
-/// | DB/디스크 순간 | 다음 시작이 하는 일 |
-/// | --- | --- |
-/// | `begin_replacement_publishing` 뒤, 백업 이동 전 | 진행 중 작업은 이어서 백업·공개·완료 |
-/// | 이전 결과물 일부/전부를 백업으로 옮긴 뒤 | 남은 백업만 옮기고 새 결과물을 놓아 완료 |
-/// | 새 결과물 일부를 놓은 뒤(폴더 이동 전) | 이미 놓인 내용을 검증해 재사용하고 나머지를 놓아 완료 |
-/// | 새 결과물을 모두 놓고 완료 기록 전 | 기록만 커밋하고 백업을 지워 완료 |
-/// | 완료 기록 커밋 뒤, 백업 삭제 전/중 | 새 결과물은 두고 기록된 백업만 지운다 |
-/// | 실패로 작업이 끝났고 기록된 백업이 남음 | 백업을 원래 자리로 되돌리고 실패 상태를 유지 |
-///
-/// 진행 중 작업의 앞 세 줄은 worker가 staging과 기록을 이어받아 처리하므로
-/// 여기서는 건드리지 않는다. 이 함수는 완료된 작업의 백업 정리와, 실패·취소·
-/// 일시정지 상태에서 남은 백업의 되돌리기를 맡는다.
-fn recover_replacements_at_startup(conn: &Connection, db_path: &Path) -> Result<(), EngineError> {
+/// 시작 때 완료되지 않은 교체 작업의 백업을 상태·최신 여부와 관계없이 먼저
+/// 되돌린다. 되돌리지 못한 작업은 `replacement_backup_remaining`으로 실패하고
+/// 백업 기록과 최종 이름 예약을 남긴다. 대기열의 작업은 staging에서 이어서
+/// 완료한다.
+fn recover_unfinished_replacements_at_startup(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<(), EngineError> {
     for loaded_job in storage::load_jobs(conn, db_path)? {
         if loaded_job.backups.is_empty() {
             continue;
         }
+        let job_id = &loaded_job.job.id;
         if loaded_job.job.status == JobStatus::Completed {
-            let Some(target) = loaded_job.final_folder.as_deref() else {
-                eprintln!(
-                    "HentaiPaw Downloader: replacement backup records for Download Job {} have no recorded target.",
-                    loaded_job.job.id
-                );
-                continue;
-            };
-            match replacement::cleanup_completed_backups(
-                target,
-                &loaded_job.job.id,
-                &loaded_job.backups,
-            ) {
-                Ok(()) => {
-                    storage::clear_replacement_backups(conn, db_path, &loaded_job.job.id)?;
-                }
-                Err(failure) => {
-                    eprintln!(
-                        "HentaiPaw Downloader: could not remove a completed replacement backup for {} (will retry next start): {}",
-                        loaded_job.job.id, failure.detail
-                    );
-                }
-            }
+            // 완료 행에는 백업 기록이 남지 않는 것이 계약이다. 이전 형식이 남긴
+            // 기록은 되돌리지 말고 정리 대상으로 옮긴다.
+            storage::move_completed_backups_to_pending_cleanup(conn, db_path, job_id)?;
             continue;
         }
-        let job_id = &loaded_job.job.id;
-        // queued/resolving/downloading은 worker가 staging과 기록을 이어서 공개
-        // 완료하므로 rollback_replacement_for_job이 건드리지 않는다.
-        match rollback_replacement_for_job(conn, db_path, job_id, false)? {
+        match rollback_replacement_for_job(conn, db_path, job_id)? {
             RollbackOutcome::Restored { .. } => {
                 let was_backup_error = matches!(
                     loaded_job.job.error.as_ref(),
@@ -2909,14 +2891,106 @@ fn recover_replacements_at_startup(conn: &Connection, db_path: &Path) -> Result<
                     "HentaiPaw Downloader: could not restore the previous files of Download Job {} on startup: {}",
                     job_id, error.message
                 );
-                if loaded_job.job.status == JobStatus::Failed {
-                    let _ = storage::replace_failed_job_error(conn, db_path, job_id, &error);
-                }
+                let mut failed = loaded_job.job.clone();
+                failed.status = JobStatus::Failed;
+                failed.error = Some(error);
+                failed.output_folder = None;
+                failed.output_archive = None;
+                storage::update_job_row(conn, db_path, &failed)?;
             }
             RollbackOutcome::NotNeeded => {}
         }
     }
     Ok(())
+}
+
+/// `pending_cleanup`에 기록된 경로 하나를 실제로 지운다.
+fn cleanup_pending_row(row: &storage::PendingCleanup) -> Result<(), EngineError> {
+    match row.kind {
+        storage::PendingCleanupKind::BackupFolder => {
+            replacement::cleanup_recorded_backup(&row.download_root, &row.job_id, &row.path, true)
+        }
+        storage::PendingCleanupKind::BackupArchive => {
+            replacement::cleanup_recorded_backup(&row.download_root, &row.job_id, &row.path, false)
+        }
+        storage::PendingCleanupKind::StagingFolder => {
+            let staging =
+                staging::recover_staging_folder(&row.download_root, &row.job_id, &row.path)
+                    .map_err(|detail| io_error(detail).with_path(row.path.to_string_lossy()))?;
+            staging.remove_app_created_files()
+        }
+    }
+}
+
+/// 시작 때 `pending_cleanup`을 지운다. 읽기·기록은 DB 잠금 안에서, 파일 삭제는
+/// DB 연결 잠금 밖에서 하나씩 한다. 지우지 못한 경로는 표에 남겨 다음 시작에
+/// 다시 시도한다.
+fn cleanup_pending_at_startup(database: &Database, db_path: &Path) -> Result<(), EngineError> {
+    let pending = {
+        let conn = database.lock();
+        storage::read_pending_cleanup(&conn, db_path)?
+    };
+    for row in pending {
+        match cleanup_pending_row(&row) {
+            Ok(()) => {
+                let conn = database.lock();
+                storage::remove_pending_cleanup_path(&conn, db_path, &row.path)?;
+            }
+            Err(error) => {
+                eprintln!(
+                    "HentaiPaw Downloader: could not clean pending path {} (will retry next start): {}",
+                    row.path.display(),
+                    error.message
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 완료 worker가 DB 연결 잠금 밖에서 `pending_cleanup`을 지운다.
+async fn cleanup_pending_leftovers(inner: &Arc<Inner>) {
+    let pending = match inner
+        .run_db_op(|inner| {
+            let conn = inner.db.lock();
+            storage::read_pending_cleanup(&conn, inner.db.path())
+        })
+        .await
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("HentaiPaw Downloader: could not read pending cleanup paths: {error}");
+            return;
+        }
+    };
+    for row in pending {
+        let path = row.path.clone();
+        let result = inner.run_file_op(move || cleanup_pending_row(&row)).await;
+        match result {
+            Ok(()) => {
+                let path_for_db = path.clone();
+                let removed = inner
+                    .run_db_op(move |inner| {
+                        let conn = inner.db.lock();
+                        storage::remove_pending_cleanup_path(&conn, inner.db.path(), &path_for_db)
+                    })
+                    .await;
+                if let Err(error) = removed {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not remove cleaned path {} from pending cleanup: {error}",
+                        path.display()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "HentaiPaw Downloader: could not clean pending path {} (will retry next start): {}",
+                    path.display(),
+                    error.message
+                );
+            }
+        }
+    }
 }
 
 /// 결과물 경로 중 어느 쪽을 옮길지 정하는 파일 삭제 계획.
@@ -3164,86 +3238,6 @@ fn plan_job_file_deletion(
     })
 }
 
-/// 완료된 교체 작업에 남은 백업 기록을 정리한다. 호출자는 DB 연결 잠금을 쥐고
-/// 있어야 한다. 백업을 지우지 못하면 작업을 남길 수 있도록 오류를 돌려준다.
-fn cleanup_completed_replacement_backups_for_job(
-    conn: &Connection,
-    db_path: &Path,
-    job_id: &str,
-) -> Result<Option<EngineError>, EngineError> {
-    let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
-        return Ok(None);
-    };
-    cleanup_completed_replacement_backups_for_loaded(conn, db_path, &loaded)
-}
-
-fn cleanup_completed_replacement_backups_for_loaded(
-    conn: &Connection,
-    db_path: &Path,
-    loaded: &LoadedJob,
-) -> Result<Option<EngineError>, EngineError> {
-    let job_id = loaded.job.id.as_str();
-    if loaded.backups.is_empty() {
-        return Ok(None);
-    }
-    let Some(target) = loaded.final_folder.as_deref() else {
-        let leftovers = [
-            loaded.backups.folder.as_deref(),
-            loaded.backups.archive.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|path| fs::symlink_metadata(path).is_ok())
-        .map(Path::to_path_buf)
-        .collect::<Vec<_>>();
-        let failure = replacement::BackupOperationFailure {
-            leftovers,
-            detail: format!(
-                "Download Job {job_id} has recorded replacement backups but no recorded target."
-            ),
-        };
-        return Ok(Some(replacement_backup_remaining_error(&failure)));
-    };
-    match replacement::cleanup_completed_backups(target, job_id, &loaded.backups) {
-        Ok(()) => {
-            storage::clear_replacement_backups(conn, db_path, job_id)?;
-            Ok(None)
-        }
-        Err(failure) => Ok(Some(replacement_backup_remaining_error(&failure))),
-    }
-}
-
-async fn cleanup_completed_replacement_backups(inner: &Arc<Inner>, job_id: &str) {
-    let job_id_owned = job_id.to_string();
-    let result = inner
-        .run_db_op(move |inner| {
-            let conn = inner.db.lock();
-            if let Some(error) = cleanup_completed_replacement_backups_for_job(
-                &conn,
-                inner.db.path(),
-                &job_id_owned,
-            )? {
-                eprintln!(
-                    "HentaiPaw Downloader: could not remove replacement backups of Download Job {job_id_owned} (will retry next start): {}",
-                    error.message
-                );
-            }
-            Ok(())
-        })
-        .await;
-    if let Err(error) = result {
-        eprintln!(
-            "HentaiPaw Downloader: could not clean replacement backups of Download Job {job_id}: {error}"
-        );
-    }
-    inner
-        .state
-        .lock()
-        .expect("engine state mutex poisoned")
-        .started_replacements
-        .remove(job_id);
-}
-
 /// 소유가 확인된 staging 계획 하나를 파일로 정리한다.
 fn remove_staging_files(plan: &storage::StagingCleanupPlan) -> Result<(), EngineError> {
     plan.staging
@@ -3366,8 +3360,32 @@ struct CompletedDownload {
 
 async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::Receiver<()>) {
     let job_id = attempt.job_id.clone();
+    if let Err(error) = roll_back_replacement_before_attempt(&inner, &job_id).await {
+        eprintln!(
+            "HentaiPaw Downloader: could not roll back the unfinished replacement Download Job {job_id} before starting it: {}",
+            error.message
+        );
+        inner
+            .finish_job(attempt, Some(JobEnding::Failed(error)))
+            .await;
+        return;
+    }
     match execute_job(&inner, &attempt).await {
         Ok(completed) => {
+            if attempt.is_cancelled() && inner.job(&job_id).is_some_and(|job| job.is_replacement) {
+                match roll_back_replacement(&inner, &job_id).await {
+                    Ok(RollbackOutcome::Failed(error)) => eprintln!(
+                        "HentaiPaw Downloader: could not roll back a cancelled replacement Download Job {job_id}: {}",
+                        error.message
+                    ),
+                    Err(error) => eprintln!(
+                        "HentaiPaw Downloader: could not roll back a cancelled replacement Download Job {job_id}: {error}"
+                    ),
+                    _ => {}
+                }
+                inner.finish_job(attempt, None).await;
+                return;
+            }
             // 종료 기록이 보이기 전에 표시를 세워, 방금 끝난 작업을 정리하려는
             // 명령이 worker의 백업·staging 정리와 겹치지 않게 한다.
             let _post_processing = inner.begin_post_processing(&job_id);
@@ -3384,9 +3402,7 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
                 return;
             };
             if final_job.status == JobStatus::Completed {
-                if final_job.is_replacement {
-                    cleanup_completed_replacement_backups(&inner, &job_id).await;
-                }
+                cleanup_pending_leftovers(&inner).await;
                 let staging = completed.staging_folder;
                 let slide_filenames = completed.slide_filenames;
                 let _ = inner
@@ -3406,7 +3422,7 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
         }
         Err(JobError::Stopped) => {
             if inner.job(&job_id).is_some_and(|job| job.is_replacement) {
-                match roll_back_replacement(&inner, &job_id, true).await {
+                match roll_back_replacement(&inner, &job_id).await {
                     Ok(RollbackOutcome::Failed(error)) => eprintln!(
                         "HentaiPaw Downloader: could not roll back a stopped replacement Download Job {job_id}: {}",
                         error.message
@@ -3421,10 +3437,9 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
         }
         Err(JobError::Failed(error)) => {
             let job_is_replacement = inner.job(&job_id).is_some_and(|job| job.is_replacement);
-            let publishing = attempt.is_publishing();
             let error = if job_is_replacement {
-                let rollback = roll_back_replacement(&inner, &job_id, true).await;
-                ended_replacement_error(&job_id, error, rollback, publishing)
+                let rollback = roll_back_replacement(&inner, &job_id).await;
+                ended_replacement_error(&job_id, error, rollback)
             } else {
                 error
             };
@@ -3433,6 +3448,26 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
                 .await;
         }
     }
+}
+
+/// 시도가 시작되기 전에 남아 있는 교체 백업을 먼저 되돌린다. 되돌리지 못하면
+/// 그 작업을 시작하지 않고 오류로 실패시킨다.
+async fn roll_back_replacement_before_attempt(
+    inner: &Arc<Inner>,
+    job_id: &str,
+) -> Result<(), EngineError> {
+    let job_id_owned = job_id.to_string();
+    inner
+        .run_db_op(move |inner| {
+            let conn = inner.db.lock();
+            let outcome = rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)?;
+            match outcome {
+                RollbackOutcome::Restored { .. } => Ok(()),
+                RollbackOutcome::Failed(error) => Err(error),
+                RollbackOutcome::NotNeeded => Ok(()),
+            }
+        })
+        .await
 }
 
 /// [처음부터 하기]와 [저장된 **Slide Sequence**로 복구하기]가 공통으로
@@ -3499,21 +3534,6 @@ async fn execute_job(
                 )
             })
             .await?
-    };
-    let mut stored_backups = if is_replacement {
-        let job_id = job_id.to_string();
-        inner
-            .run_db_op(move |inner| {
-                let connection = inner.db.lock();
-                Ok(
-                    storage::load_job_for_recovery(&connection, inner.db.path(), &job_id)?
-                        .map(|loaded| loaded.backups)
-                        .unwrap_or_default(),
-                )
-            })
-            .await?
-    } else {
-        ReplacementBackups::default()
     };
     let prepared = match record {
         storage::StoredRecord::Absent => {
@@ -3774,6 +3794,26 @@ async fn execute_job(
                 storage::read_completed_history(&connection, inner.db.path())
             })
             .await?;
+        let target_for_competitors = {
+            let root_for_target = download_root.clone();
+            let template_for_target = template.clone();
+            let metadata_for_target = metadata.clone();
+            let history_for_target = history.clone();
+            inner
+                .run_file_op(move || {
+                    replacement::replacement_target(
+                        &root_for_target,
+                        &template_for_target,
+                        &metadata_for_target,
+                        mode,
+                        &history_for_target,
+                    )
+                })
+                .await?
+        };
+        if let Some(target) = target_for_competitors.as_deref() {
+            roll_back_competing_replacements(inner, article_id, job_id, target).await?;
+        }
         let root_for_plan = download_root.clone();
         let template_for_plan = template.clone();
         let metadata_for_plan = metadata.clone();
@@ -3819,34 +3859,23 @@ async fn execute_job(
                     &plan.target,
                 )
                 .map_err(|detail| io_error(detail).with_path(plan.target.to_string_lossy()))?;
-                recorded_final = Some(target);
-                stored_backups = plan.backups;
+                return publish_replacement_target(
+                    inner,
+                    attempt,
+                    job_id,
+                    ReplacementPublish {
+                        download_root: &download_root,
+                        staging: &staging_folder,
+                        target,
+                        backups: &plan.backups,
+                        old_folder_slide_count: plan.old_folder_slide_count,
+                        slides: &slides,
+                        mode,
+                    },
+                )
+                .await;
             }
         }
-    }
-    if is_replacement && !stored_backups.is_empty() {
-        let Some(target) = recorded_final.clone() else {
-            return Err(EngineError::new(
-                ErrorCode::InternalError,
-                format!(
-                    "Replacement Download Job {job_id} has backup records but no recorded target."
-                ),
-            )
-            .into());
-        };
-        return publish_replacement_target(
-            inner,
-            attempt,
-            job_id,
-            ReplacementPublish {
-                staging: &staging_folder,
-                target,
-                backups: &stored_backups,
-                slides: &slides,
-                mode,
-            },
-        )
-        .await;
     }
     // 최종 경로를 기록한 뒤 결과물을 공개한다. 그 사이 대상이 생겼거나 다른
     // 작업이 같은 이름을 먼저 기록했으면 다음 이름을 골라 다시 기록한다.
@@ -4011,9 +4040,11 @@ async fn restore_published_archive(
 /// 여기서 실패하면 호출자가 공개를 되돌리고 `replacement_failed` 또는
 /// `replacement_backup_remaining`으로 끝낸다.
 struct ReplacementPublish<'a> {
+    download_root: &'a Path,
     staging: &'a OwnedStagingFolder,
     target: OwnedFinalFolder,
     backups: &'a ReplacementBackups,
+    old_folder_slide_count: Option<u32>,
     slides: &'a [SlideRecord],
     mode: OutputMode,
 }
@@ -4025,24 +4056,35 @@ async fn publish_replacement_target(
     publication: ReplacementPublish<'_>,
 ) -> Result<CompletedDownload, JobError> {
     let ReplacementPublish {
+        download_root,
         staging,
         target,
         backups,
+        old_folder_slide_count,
         slides,
         mode,
     } = publication;
+    if attempt.is_cancelled() {
+        return Err(JobError::Stopped);
+    }
     let target_for_backup = target.clone();
     let backups_for_move = backups.clone();
     let job_id_for_backup = job_id.to_string();
+    let download_root_for_backup = download_root.to_path_buf();
     inner
         .run_file_op(move || {
             replacement::take_old_outputs(
+                &download_root_for_backup,
                 target_for_backup.path(),
                 &job_id_for_backup,
                 &backups_for_move,
+                old_folder_slide_count,
             )
         })
         .await?;
+    if attempt.is_cancelled() {
+        return Err(JobError::Stopped);
+    }
     if mode.writes_archive() {
         let staging_for_archive = staging.clone();
         let target_for_archive = target.clone();
@@ -4060,6 +4102,9 @@ async fn publish_replacement_target(
                 .into());
             }
             ArchiveMove::Failed(error) => return Err(error.into()),
+        }
+        if attempt.is_cancelled() {
+            return Err(JobError::Stopped);
         }
     }
     if mode.writes_folder() {
@@ -4088,12 +4133,61 @@ async fn publish_replacement_target(
             }
             FolderMove::Failed(error) => return Err(error.into()),
         }
+        if attempt.is_cancelled() {
+            return Err(JobError::Stopped);
+        }
     }
     Ok(CompletedDownload {
         outputs: CompletedOutputs::for_mode(mode, target.path()),
         staging_folder: staging.clone(),
         slide_filenames: slides.iter().map(|slide| slide.filename.clone()).collect(),
     })
+}
+
+/// 같은 Article의 다른 교체 작업이 같은 최종 이름을 예약한 채 백업을 남기고
+/// 있으면, 이 작업이 이름을 정하기 전에 그 백업을 먼저 되돌린다. 되돌리지
+/// 못한 작업은 건드리지 않으며, 그 최종 이름은 예약으로 남아 다음 이름을 쓴다.
+async fn roll_back_competing_replacements(
+    inner: &Arc<Inner>,
+    article_id: u64,
+    current_job_id: &str,
+    target: &Path,
+) -> Result<(), EngineError> {
+    let target_key = naming::path_key(target);
+    let current_job_id = current_job_id.to_string();
+    let candidates = inner
+        .run_db_op(move |inner| {
+            let connection = inner.db.lock();
+            let loaded = storage::load_jobs(&connection, inner.db.path())?;
+            Ok(loaded
+                .into_iter()
+                .filter(|other| {
+                    other.job.id != current_job_id
+                        && other.job.article_id == article_id
+                        && other.job.status != JobStatus::Completed
+                        && !other.backups.is_empty()
+                        && other
+                            .final_folder
+                            .as_ref()
+                            .is_some_and(|path| naming::path_key(path) == target_key)
+                })
+                .map(|other| other.job.id)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    for competing_id in candidates {
+        inner
+            .run_db_op(move |inner| {
+                let connection = inner.db.lock();
+                match rollback_replacement_for_job(&connection, inner.db.path(), &competing_id)? {
+                    RollbackOutcome::Restored { .. } => {}
+                    RollbackOutcome::Failed(_) | RollbackOutcome::NotNeeded => {}
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 /// 검증된 **Slide**와 **Metadata Sidecar**에서 `.cbz`가 가져야 할 항목 목록을

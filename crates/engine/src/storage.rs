@@ -616,7 +616,49 @@ ALTER TABLE jobs ADD COLUMN is_replacement INTEGER NOT NULL DEFAULT 0
     CHECK (is_replacement IN (0, 1));
 ALTER TABLE jobs ADD COLUMN replacement_backup_folder TEXT;
 ALTER TABLE jobs ADD COLUMN replacement_backup_archive TEXT;
+CREATE TABLE pending_cleanup (
+    path TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    download_root TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('backup_folder', 'backup_archive', 'staging_folder'))
+);
 "#;
+
+/// 완료 트랜잭션이 끝난 뒤 정리해야 할 경로의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingCleanupKind {
+    BackupFolder,
+    BackupArchive,
+    StagingFolder,
+}
+
+impl PendingCleanupKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BackupFolder => "backup_folder",
+            Self::BackupArchive => "backup_archive",
+            Self::StagingFolder => "staging_folder",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "backup_folder" => Some(Self::BackupFolder),
+            "backup_archive" => Some(Self::BackupArchive),
+            "staging_folder" => Some(Self::StagingFolder),
+            _ => None,
+        }
+    }
+}
+
+/// 완료 기록 커밋 뒤 DB 연결 잠금 밖에서 지워야 하는 경로 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingCleanup {
+    pub(crate) path: PathBuf,
+    pub(crate) job_id: String,
+    pub(crate) download_root: PathBuf,
+    pub(crate) kind: PendingCleanupKind,
+}
 
 /// 저장된 Download Job 하나와 만들 때 캡처한 Settings.
 pub(crate) struct LoadedJob {
@@ -1617,22 +1659,6 @@ pub(crate) fn clear_replacement_after_rollback(
     Ok(())
 }
 
-/// 완료 기록이 커밋된 뒤 백업을 지웠으면 그 기록만 비운다.
-pub(crate) fn clear_replacement_backups(
-    conn: &Connection,
-    db_path: &Path,
-    job_id: &str,
-) -> Result<(), EngineError> {
-    conn.execute(
-        "UPDATE jobs
-         SET replacement_backup_folder = NULL, replacement_backup_archive = NULL
-         WHERE id = ?1",
-        [job_id],
-    )
-    .map_err(|error| path_error(db_path, "clear replacement backup records of", error))?;
-    Ok(())
-}
-
 /// 실패한 교체 작업의 오류만 바꿔 저장한다. 상태와 다른 필드는 건드리지 않는다.
 pub(crate) fn replace_failed_job_error(
     conn: &Connection,
@@ -1697,6 +1723,8 @@ fn clear_failed_final_folder_claims(
         .prepare(
             "SELECT id, final_folder FROM jobs
              WHERE id <> ?1 AND status = 'failed' AND final_folder IS NOT NULL
+               AND replacement_backup_folder IS NULL
+               AND replacement_backup_archive IS NULL
                AND ((?2 AND output_mode = 'folder')
                  OR (?3 AND output_mode IN ('cbz', 'folderAndCbz')))",
         )
@@ -1727,6 +1755,8 @@ fn clear_failed_final_folder_claims(
 
 /// 끝나지 않은 다른 작업이 최종 경로로 기록해 둔 폴더 목록.
 ///
+/// 완료·실패·취소한 작업도 기록된 교체 백업이 남아 있으면 그 최종 이름을
+/// 계속 예약으로 보호한다.
 /// 경로 비교는 호출자가 [`crate::naming::path_key`]로 한다.
 pub(crate) fn reserved_final_folders(
     conn: &Connection,
@@ -1737,7 +1767,9 @@ pub(crate) fn reserved_final_folders(
         .prepare(
             "SELECT final_folder FROM jobs
              WHERE id <> ?1 AND final_folder IS NOT NULL
-               AND status NOT IN ('completed', 'failed', 'cancelled')",
+               AND (status NOT IN ('completed', 'failed', 'cancelled')
+                    OR replacement_backup_folder IS NOT NULL
+                    OR replacement_backup_archive IS NOT NULL)",
         )
         .map_err(|error| path_error(db_path, "read reserved final folders from", error))?;
     let rows = statement
@@ -1852,6 +1884,30 @@ pub(crate) fn staging_cleanup_plan(
         staging,
         slide_filenames,
     }))
+}
+
+/// 작업에 기록된 staging 폴더를 소유 확인까지 한 뒤 돌려준다.
+///
+/// 기록이 없거나 소유 이름이 아니면 `None`이다. 되돌리기가 새 결과물을
+/// 원래 staging 자리로 옮길 때 쓴다.
+pub(crate) fn load_owned_staging_folder(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    download_root: &Path,
+) -> Result<Option<OwnedStagingFolder>, EngineError> {
+    let staging_raw = conn
+        .query_row(
+            "SELECT staging_folder FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| path_error(db_path, "read the staging folder of", error))?;
+    let Some(Some(staging_raw)) = staging_raw else {
+        return Ok(None);
+    };
+    Ok(staging::recover_staging_folder(download_root, job_id, Path::new(&staging_raw)).ok())
 }
 
 /// 저장 폴더 하나에서 시작 정리할 완료·취소 작업들의 staging 계획.
@@ -2180,6 +2236,7 @@ fn write_completed_job_and_history(
         })?;
 
     update_job_row_typed(conn, db_path, job)?;
+    move_replacement_backups_to_pending_cleanup(conn, db_path, &job.id)?;
     let superseded = delete_superseded_completed_jobs(conn, db_path, job)?;
     conn.execute(
         "INSERT INTO completed_history
@@ -2229,7 +2286,9 @@ fn delete_superseded_completed_jobs(
     })?;
     let mut statement = conn
         .prepare(
-            "SELECT id, output_folder, output_archive FROM jobs
+            "SELECT id, output_folder, output_archive, staging_folder, download_root,
+                    replacement_backup_folder, replacement_backup_archive
+             FROM jobs
              WHERE article_id = ?1 AND status = 'completed' AND id <> ?2",
         )
         .map_err(|error| {
@@ -2241,16 +2300,22 @@ fn delete_superseded_completed_jobs(
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(|error| {
             StorageWriteError::sqlite(db_path, "read earlier completed jobs from", error)
         })?;
     let mut superseded = Vec::new();
+    let mut pending = Vec::new();
     for row in rows {
-        let (id, folder, archive) = row.map_err(|error| {
-            StorageWriteError::sqlite(db_path, "read an earlier completed job from", error)
-        })?;
+        let (id, folder, archive, staging, download_root, backup_folder, backup_archive) = row
+            .map_err(|error| {
+                StorageWriteError::sqlite(db_path, "read an earlier completed job from", error)
+            })?;
         let folder_matches = match (&new_folder, folder.as_deref()) {
             (Some(new), Some(old)) => naming::path_key(Path::new(&old)) == *new,
             _ => false,
@@ -2260,10 +2325,37 @@ fn delete_superseded_completed_jobs(
             _ => false,
         };
         if folder_matches || archive_matches {
+            if let Some(staging) = staging {
+                pending.push((
+                    staging,
+                    id.clone(),
+                    download_root.clone(),
+                    PendingCleanupKind::StagingFolder,
+                ));
+            }
+            if let Some(backup) = backup_folder {
+                pending.push((
+                    backup,
+                    id.clone(),
+                    download_root.clone(),
+                    PendingCleanupKind::BackupFolder,
+                ));
+            }
+            if let Some(backup) = backup_archive {
+                pending.push((
+                    backup,
+                    id.clone(),
+                    download_root,
+                    PendingCleanupKind::BackupArchive,
+                ));
+            }
             superseded.push(id);
         }
     }
     drop(statement);
+    for (path, old_id, download_root, kind) in pending {
+        insert_pending_cleanup(conn, db_path, Some(&path), &old_id, &download_root, kind)?;
+    }
     for id in &superseded {
         conn.execute("DELETE FROM jobs WHERE id = ?1", [id])
             .map_err(|error| {
@@ -2271,6 +2363,151 @@ fn delete_superseded_completed_jobs(
             })?;
     }
     Ok(superseded)
+}
+
+/// 완료 트랜잭션 안에서 작업 행의 백업 기록을 `pending_cleanup`으로 옮기고
+/// 작업 행에서는 지운다. 커밋 뒤에만 파일을 지우게 하려는 것이다.
+fn move_replacement_backups_to_pending_cleanup(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+) -> Result<(), StorageWriteError> {
+    let (download_root, folder, archive) = conn
+        .query_row(
+            "SELECT download_root, replacement_backup_folder, replacement_backup_archive
+             FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .map_err(|error| {
+            StorageWriteError::sqlite(db_path, "read replacement backups of", error)
+        })?;
+    if folder.is_none() && archive.is_none() {
+        return Ok(());
+    }
+    insert_pending_cleanup(
+        conn,
+        db_path,
+        folder.as_deref(),
+        job_id,
+        &download_root,
+        PendingCleanupKind::BackupFolder,
+    )?;
+    insert_pending_cleanup(
+        conn,
+        db_path,
+        archive.as_deref(),
+        job_id,
+        &download_root,
+        PendingCleanupKind::BackupArchive,
+    )?;
+    conn.execute(
+        "UPDATE jobs
+         SET replacement_backup_folder = NULL, replacement_backup_archive = NULL
+         WHERE id = ?1",
+        [job_id],
+    )
+    .map_err(|error| {
+        StorageWriteError::sqlite(db_path, "clear completed replacement backups of", error)
+    })?;
+    Ok(())
+}
+
+/// 완료된 작업 행에 남아 있는 이전 형식의 백업 기록을 정리 대상으로 옮긴다.
+pub(crate) fn move_completed_backups_to_pending_cleanup(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+) -> Result<(), EngineError> {
+    move_replacement_backups_to_pending_cleanup(conn, db_path, job_id)
+        .map_err(StorageWriteError::into_engine_error)
+}
+
+fn insert_pending_cleanup(
+    conn: &Connection,
+    db_path: &Path,
+    path: Option<&str>,
+    job_id: &str,
+    download_root: &str,
+    kind: PendingCleanupKind,
+) -> Result<(), StorageWriteError> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO pending_cleanup (path, job_id, download_root, kind)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![path, job_id, download_root, kind.as_str()],
+    )
+    .map_err(|error| StorageWriteError::sqlite(db_path, "record pending cleanup in", error))?;
+    Ok(())
+}
+
+/// 완료 기록 커밋 뒤 지워야 할 경로를 모두 읽는다.
+pub(crate) fn read_pending_cleanup(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Vec<PendingCleanup>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT path, job_id, download_root, kind
+             FROM pending_cleanup ORDER BY path",
+        )
+        .map_err(|error| path_error(db_path, "read pending cleanup from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|error| path_error(db_path, "read pending cleanup from", error))?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let (path, job_id, download_root, kind) =
+            row.map_err(|error| path_error(db_path, "read a pending cleanup entry from", error))?;
+        let Some(download_root) = parse_persisted_download_root(&download_root) else {
+            continue;
+        };
+        let Some(kind) = PendingCleanupKind::parse(&kind) else {
+            continue;
+        };
+        pending.push(PendingCleanup {
+            path: PathBuf::from(path),
+            job_id,
+            download_root,
+            kind,
+        });
+    }
+    Ok(pending)
+}
+
+/// 지운 경로 하나만 `pending_cleanup`에서 뺀다.
+pub(crate) fn remove_pending_cleanup_path(
+    conn: &Connection,
+    db_path: &Path,
+    path: &Path,
+) -> Result<(), EngineError> {
+    conn.execute(
+        "DELETE FROM pending_cleanup WHERE path = ?1",
+        [path.to_string_lossy().as_ref()],
+    )
+    .map_err(|error| {
+        path_error(
+            db_path,
+            "remove a cleaned path from pending cleanup in",
+            error,
+        )
+    })?;
+    Ok(())
 }
 
 /// Persist a Download Job ending and every waiting job that claimed the freed
@@ -2720,6 +2957,7 @@ mod tests {
                 "completed_history",
                 "job_slides",
                 "jobs",
+                "pending_cleanup",
                 "settings",
                 "sqlite_sequence"
             ]
@@ -2759,6 +2997,7 @@ mod tests {
                 "completed_history",
                 "job_slides",
                 "jobs",
+                "pending_cleanup",
                 "settings",
                 "sqlite_sequence"
             ]

@@ -81,6 +81,10 @@ async fn run_crash_child(case: &str) {
     let transport = ReqwestSiteTransport::new(origin).expect("build child transport");
     let config =
         EngineConfig::new(site_base.clone(), &download_root).expect("valid child engine config");
+    if case == "recover" {
+        println!("CHILD_STARTED");
+        let _ = std::io::stdout().flush();
+    }
     let engine = DownloaderEngine::open(
         config,
         &data_root,
@@ -181,6 +185,9 @@ async fn run_crash_child(case: &str) {
             println!("CHILD_COMPLETED");
             let _ = std::io::stdout().flush();
             // 부모가 완료 기록 직후·백업 삭제 중 상태를 관찰해 강제 종료한다.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        "recover" => {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
         other => panic!("unknown crash child case: {other}"),
@@ -1707,11 +1714,15 @@ fn redownload_old_archive(case: &CrashCase, article_id: u64) -> PathBuf {
 }
 
 fn redownload_backup_folder(case: &CrashCase) -> PathBuf {
-    case.download_root.join("job-2.hentaipaw-backup")
+    case.download_root
+        .join(".hentaipaw-staging")
+        .join("job-2.hentaipaw-backup")
 }
 
 fn redownload_backup_archive(case: &CrashCase) -> PathBuf {
-    case.download_root.join("job-2.hentaipaw-backup.cbz")
+    case.download_root
+        .join(".hentaipaw-staging")
+        .join("job-2.hentaipaw-backup.cbz")
 }
 
 async fn seed_old_redownload_output(
@@ -2329,4 +2340,107 @@ async fn force_termination_after_completion_while_deleting_backups_cleans_on_nex
         drop(child);
         drop(case);
     }
+}
+
+/// 되돌리는 중(새 폴더를 staging으로 돌려놓은 뒤, 백업을 복원하기 전)에
+/// 강제 종료해도 다음 시작이 백업 복원부터 이어서 교체를 완료한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_termination_during_rollback_after_new_folder_returns_to_staging_recovers() {
+    let case = CrashCase::new();
+    let site = TestSite::start().await;
+    let article_id = 9_720_401u64;
+    let database = case.database_path();
+    let mode = OutputMode::Folder;
+    let new_slides: [&[u8]; 2] = [VALID_PNG, VALID_JPEG];
+    seed_old_redownload_output(&case, &site, article_id, mode, &[VALID_WEBP]).await;
+    let new_paths = publish_slides(&site, article_id, &new_slides);
+    let old_folder = redownload_old_folder(&case, article_id);
+    let backup_folder = redownload_backup_folder(&case);
+
+    let gate = site.hold_response(&new_paths[1]);
+    let mut child = spawn_redownload_child(&case, &site, article_id, mode).await;
+    wait_for_condition("new job's first Slide is verified", || {
+        try_staging_folder(&database, "job-2")
+            .is_some_and(|staging| staging.join("001.webp").is_file())
+            && request_count(&site, &new_paths[1]) == 1
+    })
+    .await;
+    let staging = try_staging_folder(&database, "job-2").expect("new job staging folder");
+    let staging_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    wait_for_condition(
+        "old folder backed up while new folder publish waits",
+        || backup_folder.join("001.webp").is_file() && !old_folder.exists(),
+    )
+    .await;
+    let blocker = Connection::open(&database).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold SQLite writer lock");
+    drop(staging_handle);
+    wait_for_condition("new folder placed while completion is blocked", || {
+        std::fs::read(old_folder.join("001.webp")).is_ok_and(|bytes| bytes == VALID_PNG)
+            && std::fs::read(old_folder.join("002.webp")).is_ok_and(|bytes| bytes == VALID_JPEG)
+    })
+    .await;
+    let requests_before_recovery = site.request_paths().len();
+    assert!(child.kill_and_wait().await);
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release SQLite writer lock");
+    drop(blocker);
+    assert_eq!(
+        job_status(&database, "job-2").as_deref(),
+        Some("downloading")
+    );
+    assert_folder_contents(&old_folder, &new_slides);
+    assert_folder_contents(&backup_folder, &[VALID_WEBP]);
+    assert!(!staging.exists(), "the new folder was moved out of staging");
+
+    // 백업 폴더를 잠가 되돌리기가 새 폴더를 staging으로 돌려놓은 뒤 백업을
+    // 복원하기 전에 멈추게 한다.
+    let backup_handle = open_handle_blocking_rename(&backup_folder.join("001.webp"));
+    let mut recovery = ChildProcess::spawn(
+        &site,
+        &case.data_root,
+        &case.download_root,
+        ChildLaunch {
+            case: "recover",
+            article_id,
+            ready_file: None,
+            output_template: None,
+            output_mode: Some(mode),
+            extra_article_id: None,
+        },
+    );
+    recovery.wait_for_stdout("CHILD_STARTED").await;
+    wait_for_condition(
+        "new folder returns to staging before the backup is restored",
+        || {
+            std::fs::read(staging.join("001.webp")).is_ok_and(|bytes| bytes == VALID_PNG)
+                && staging.join("002.webp").is_file()
+                && !old_folder.exists()
+                && backup_folder.join("001.webp").is_file()
+        },
+    )
+    .await;
+    assert!(
+        !recovery.stdout_text().contains("CHILD_OPENED"),
+        "the child must stop while startup rollback is still restoring the backup"
+    );
+    assert!(recovery.kill_and_wait().await);
+    drop(backup_handle);
+
+    assert_redownload_recovered(
+        &case,
+        &site,
+        article_id,
+        mode,
+        &new_slides,
+        requests_before_recovery,
+    )
+    .await;
+    drop(recovery);
+    drop(child);
+    drop(case);
 }
