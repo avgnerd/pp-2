@@ -86,6 +86,38 @@ pub async fn start_over_job(
 }
 
 #[tauri::command]
+pub async fn remove_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.remove_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn clear_completed_jobs(
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.clear_completed_jobs().await
+}
+
+#[tauri::command]
+pub async fn reset_completed_history(state: State<'_, AppState>) -> Result<(), EngineError> {
+    let engine = state.engine.clone();
+    engine.reset_completed_history().await
+}
+
+#[tauri::command]
+pub async fn delete_job_files(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.delete_job_files(&job_id).await
+}
+
+#[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()
 }

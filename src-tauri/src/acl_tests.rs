@@ -157,6 +157,8 @@ fn job_control_commands_are_allowed_from_main_and_rejected_from_the_clearance_wi
         "cancel_job",
         "retry_job",
         "start_over_job",
+        "remove_job",
+        "delete_job_files",
     ] {
         let request = || {
             let mut request = invoke_request(command);
@@ -197,6 +199,26 @@ fn job_control_commands_are_allowed_from_main_and_rejected_from_the_clearance_wi
         message.contains("not allowed") || message.contains("ACL"),
         "expected an ACL rejection for force_redownload, got: {message}"
     );
+    for command in ["clear_completed_jobs", "reset_completed_history"] {
+        let response = get_ipc_response(&main_window, invoke_request(command))
+            .unwrap_or_else(|error| panic!("the main window must allow {command}: {error}"));
+        if command == "clear_completed_jobs" {
+            let snapshot: EngineSnapshot = response
+                .deserialize()
+                .expect("clear_completed_jobs returns a snapshot");
+            assert_eq!(snapshot.revision, 0);
+            assert!(snapshot.jobs.is_empty());
+        }
+    }
+    for command in ["clear_completed_jobs", "reset_completed_history"] {
+        let error = get_ipc_response(&clearance_window, invoke_request(command))
+            .expect_err("the clearance window must not call cleanup commands");
+        let message = error.to_string();
+        assert!(
+            message.contains("not allowed") || message.contains("ACL"),
+            "expected an ACL rejection for {command}, got: {message}"
+        );
+    }
     assert!(
         app.get_webview_window("main").is_some(),
         "main window is registered"
@@ -264,7 +286,11 @@ fn build_mock_app(
                 commands::cancel_job,
                 commands::retry_job,
                 commands::start_over_job,
-                commands::force_redownload
+                commands::force_redownload,
+                commands::remove_job,
+                commands::clear_completed_jobs,
+                commands::reset_completed_history,
+                commands::delete_job_files
             ]);
     let builder = match app_state {
         Some(state) => builder.manage(state),
