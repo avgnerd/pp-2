@@ -138,6 +138,9 @@ pub enum ErrorCode {
     /// 진행 중인 교체 작업이 다루는 경로여서 지금은 지울 수 없다. `path`는
     /// 대상 경로다.
     OutputInUseByReplacement,
+    /// 기록된 결과물이 그 자리에 없거나 종류가 다르거나 저장 위치에 닿을 수
+    /// 없다. `path`는 기록된 경로이며, 없는 작업이나 기록 자체가 없으면 생략한다.
+    OutputMissing,
 }
 
 /// Structured error stored on a failed Download Job, or returned when an engine

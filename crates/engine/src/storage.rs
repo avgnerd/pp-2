@@ -813,6 +813,7 @@ pub(crate) fn load_and_recover_jobs(
                 loaded_job.job.progress = JobProgress {
                     completed: sequence.verified_count(),
                     total: Some(sequence.total()),
+                    bytes_per_second: None,
                 };
                 mark_recovered_job(&mut loaded_job.job, newest, paused, db_path);
             }
@@ -973,6 +974,7 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             progress: JobProgress {
                 completed: progress_completed,
                 total: progress_total,
+                bytes_per_second: None,
             },
             metadata,
             output_folder: raw.output_folder.map(PathBuf::from),

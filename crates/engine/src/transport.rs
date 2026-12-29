@@ -190,6 +190,21 @@ pub trait SiteTransport: Send + Sync {
     /// 세션의 세대를 돌려준다.
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome;
 
+    /// [`Self::fetch`]와 같지만 응답 본문을 읽는 동안 받은 바이트 수를
+    /// `on_body_bytes`로 알린다. 각 호출은 그 요청에서 마지막으로 이어서 받은
+    /// 바이트 수다.
+    ///
+    /// 기본 구현은 진행률을 알리지 않는다. 문서 요청에는 쓰지 않고 **Slide**
+    /// 본문에만 쓴다.
+    async fn fetch_with_progress(
+        &self,
+        request: SiteRequest,
+        on_body_bytes: &(dyn Fn(u64) + Send + Sync),
+    ) -> FetchOutcome {
+        let _ = on_body_bytes;
+        self.fetch(request).await
+    }
+
     /// 응답 실패 뒤 다음 시도까지 기다릴 시간. `retry_index`는 0부터 시작하는
     /// 재시도 순번이고, 정책상 더 시도하지 않으면 `None`이다.
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration>;
@@ -458,8 +473,13 @@ impl ReqwestSiteTransport {
         }
         let request = SiteRequest::document(verify_url.clone());
         let verification = async {
-            self.fetch_with_session(&request, Some(&session), RedirectScope::SiteOriginOnly)
-                .await?;
+            self.fetch_with_session(
+                &request,
+                Some(&session),
+                RedirectScope::SiteOriginOnly,
+                None,
+            )
+            .await?;
             Ok(VerifiedSession {
                 session,
                 origin: self.site_origin.clone(),
@@ -581,6 +601,7 @@ impl ReqwestSiteTransport {
         request: &SiteRequest,
         session: Option<&ClearanceSession>,
         redirects: RedirectScope,
+        on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
 
@@ -659,22 +680,29 @@ impl ReqwestSiteTransport {
                 )));
             }
             let final_url = response.url().clone();
-            let bytes = self.read_response_body(response).await?;
+            let bytes = self.read_response_body(response, on_body_bytes).await?;
             return Ok(SiteResponse { bytes, final_url });
         }
     }
 
     /// 응답 본문을 읽는다. 각 읽기가 `read_timeout` 동안 멈추면
     /// [`TransportError::ResponseTimeout`]으로 끝나고, 본문 전체 시간에는
-    /// 제한을 걸지 않는다.
+    /// 제한을 걸지 않는다. 청크를 받을 때마다 `on_body_bytes`에 그 청크의
+    /// 바이트 수를 알린다.
     async fn read_response_body(
         &self,
         mut response: reqwest::Response,
+        on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
     ) -> Result<Vec<u8>, TransportError> {
         let mut bytes = Vec::new();
         loop {
             match tokio::time::timeout(self.read_timeout, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+                Ok(Ok(Some(chunk))) => {
+                    bytes.extend_from_slice(&chunk);
+                    if let Some(on_body_bytes) = on_body_bytes {
+                        on_body_bytes(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                    }
+                }
                 Ok(Ok(None)) => return Ok(bytes),
                 Ok(Err(error)) => {
                     let timed_out = error.is_timeout();
@@ -1142,11 +1170,15 @@ fn connection_timed_out() -> io::Error {
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
-        let (session, generation) = self.session_snapshot();
-        let result = self
-            .fetch_with_session(&request, session.as_ref(), RedirectScope::Any)
-            .await;
-        FetchOutcome { generation, result }
+        self.fetch_impl(request, None).await
+    }
+
+    async fn fetch_with_progress(
+        &self,
+        request: SiteRequest,
+        on_body_bytes: &(dyn Fn(u64) + Send + Sync),
+    ) -> FetchOutcome {
+        self.fetch_impl(request, Some(on_body_bytes)).await
     }
 
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
@@ -1198,6 +1230,25 @@ impl SiteTransport for ReqwestSiteTransport {
                 !error.is_connect()
             }
         }
+    }
+}
+
+impl ReqwestSiteTransport {
+    async fn fetch_impl(
+        &self,
+        request: SiteRequest,
+        on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+    ) -> FetchOutcome {
+        let (session, generation) = self.session_snapshot();
+        let result = self
+            .fetch_with_session(
+                &request,
+                session.as_ref(),
+                RedirectScope::Any,
+                on_body_bytes,
+            )
+            .await;
+        FetchOutcome { generation, result }
     }
 }
 
