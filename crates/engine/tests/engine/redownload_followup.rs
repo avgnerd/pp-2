@@ -375,6 +375,303 @@ async fn b2_replacement_uses_a_new_name_when_an_unfinished_job_reserves_a_nested
     harness.close().await;
 }
 
+/// B2 반대 방향: `.cbz`만 만드는 교체는 최종 폴더를 옮기거나 만들지 않으므로
+/// 끝나지 않은 다른 작업이 하위 폴더를 예약해도 제자리에서 `.cbz`를 바꾼다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b2_cbz_replacement_ignores_an_unfinished_nested_folder() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
+    let article_a = 350u64;
+    let old_archive = naming_archive_path(&root.join(article_a.to_string()));
+    let old = complete_article(&harness, article_a, &[VALID_WEBP]).await;
+    assert_eq!(old.output_archive.as_deref(), Some(old_archive.as_path()));
+
+    settings_for(&harness, "350/{id}", OutputMode::Folder, true).await;
+    let article_b = 351u64;
+    let b_paths = publish_slides(&harness.site, article_b, &[VALID_PNG, VALID_JPEG]);
+    let gate = harness.site.hold_response(&b_paths[1]);
+    let b_job = submit_one_article(harness.engine(), &article_url(&harness.site, article_b)).await;
+    wait_for_job(harness.engine(), &b_job.id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let b_staging = staging_folder(&harness.database_path(), &b_job.id);
+    let b_staging_handle = open_handle_blocking_rename(&b_staging.join("001.webp"));
+    gate.release();
+    let b_final = root.join("350").join("351");
+    wait_for_condition("B reserves its nested final folder", || {
+        stored_paths(&harness.database_path(), &b_job.id).1 == Some(b_final.clone())
+    })
+    .await;
+
+    settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
+    publish_slides(&harness.site, article_a, &[VALID_PNG]);
+    let a_job = force_redownload_job(harness.engine(), article_a).await;
+    let a_done = wait_for_terminal(harness.engine(), &a_job).await;
+    assert_eq!(a_done.status, JobStatus::Completed, "{:?}", a_done.error);
+    assert_eq!(
+        a_done.output_archive.as_deref(),
+        Some(old_archive.as_path()),
+        "a .cbz-only replacement must replace its recorded archive in place"
+    );
+    assert_eq!(a_done.output_folder, None);
+    assert_archive_contents(&old_archive, &[VALID_PNG]);
+    assert!(!root.join("350 (2).cbz").exists());
+
+    drop(b_staging_handle);
+    let b_done = wait_for_terminal(harness.engine(), &b_job.id).await;
+    assert_eq!(b_done.status, JobStatus::Completed, "{:?}", b_done.error);
+    assert_eq!(b_done.output_folder.as_deref(), Some(b_final.as_path()));
+    assert_folder_contents(&b_final, &[VALID_PNG, VALID_JPEG]);
+    assert_archive_contents(&old_archive, &[VALID_PNG]);
+    harness.close().await;
+}
+
+/// B2 이름 선택: 재시도 작업이 처음 기록한 이름 R이 막혀 C를 기록한 뒤 공개가
+/// `TargetExists`로 돌아오고 R이 다시 비면, R을 공개할 때 DB에도 R을 기록해야 한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b2_retry_records_the_rechosen_final_path_again_after_target_exists() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+    let article_id = 9_730_601u64;
+    let first = root.join(article_id.to_string());
+    let paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
+    let gate = harness.site.hold_response(&paths[1]);
+    let job_id = submit_one_article(harness.engine(), &article_url(&harness.site, article_id))
+        .await
+        .id;
+    wait_for_job(harness.engine(), &job_id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &job_id);
+    let first_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    wait_for_condition("first final path recorded", || {
+        stored_paths(&harness.database_path(), &job_id).1 == Some(first.clone())
+    })
+    .await;
+    let failed = wait_for_terminal(harness.engine(), &job_id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(
+        stored_paths(&harness.database_path(), &job_id).1,
+        Some(first.clone())
+    );
+    assert!(!first.exists());
+    drop(first_handle);
+
+    // 재시도 때 R을 막아 C를 기록하게 하고, C 공개가 TargetExists로 돌아오기
+    // 전에 R을 비운다.
+    fs::create_dir(&first).expect("block the first recorded name");
+    let retry_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    harness
+        .engine()
+        .retry_job(&job_id)
+        .await
+        .expect("retry the failed job");
+    let second = root.join(format!("{article_id} (2)"));
+    wait_for_condition("next final path recorded", || {
+        stored_paths(&harness.database_path(), &job_id).1 == Some(second.clone())
+    })
+    .await;
+    fs::remove_dir(&first).expect("free the first recorded name");
+    fs::create_dir(&second).expect("competing target appears at the recorded name");
+    fs::write(second.join("keep.txt"), b"other owner").expect("write competing sentinel");
+    drop(retry_handle);
+
+    let completed = wait_for_terminal(harness.engine(), &job_id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.output_folder.as_deref(), Some(first.as_path()));
+    assert_eq!(
+        stored_paths(&harness.database_path(), &job_id).1.as_deref(),
+        Some(first.as_path()),
+        "the last recorded final path must match the folder that was published"
+    );
+    assert_folder_contents(&first, &[VALID_PNG, VALID_JPEG]);
+    assert_eq!(
+        fs::read(second.join("keep.txt")).expect("read competing sentinel"),
+        b"other owner"
+    );
+    harness.close().await;
+}
+
+/// B2 실행 중 대기: A가 백업을 만든 뒤 공개를 재시도하는 동안 B가 A의 폴더
+/// 아래 이름을 차지하려다 기다린다. 그때 B의 일시정지·취소는 A를 기다리지
+/// 않고 바로 통하며, A의 최종 폴더 아래에 아무것도 만들지 않는다. 잠금을 풀어
+/// A가 끝난 뒤 B를 다시 시작하면 완료된다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b2_running_replacement_waits_while_a_nested_job_can_pause_or_cancel() {
+    for (command, article_a, article_b) in [("pause", 400u64, 401u64), ("cancel", 410u64, 411u64)] {
+        let mut harness = DurableHarness::start().await;
+        harness.open().await;
+        let root = harness.default_download_root.clone();
+        settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+        let a_old_folder = root.join(article_a.to_string());
+        complete_article(&harness, article_a, &[VALID_WEBP]).await;
+
+        // B는 A의 최종 폴더 아래 이름을 쓰도록 미리 제출하고 Slide 응답을 잡아 둔다.
+        settings_for(
+            &harness,
+            &format!("{article_a}/{{id}}"),
+            OutputMode::Folder,
+            true,
+        )
+        .await;
+        let b_paths = publish_slides(&harness.site, article_b, &[VALID_PNG]);
+        let b_gate = harness.site.hold_response(&b_paths[0]);
+        let b_job =
+            submit_one_article(harness.engine(), &article_url(&harness.site, article_b)).await;
+        wait_for_job(harness.engine(), &b_job.id, |job| {
+            job.status == JobStatus::Downloading
+        })
+        .await;
+        let b_staging = staging_folder(&harness.database_path(), &b_job.id);
+
+        // A의 교체는 이제 "{id}"로 시작한다. staging 이름 바꾸기를 막아 두면
+        // A는 이전 폴더를 백업으로 옮긴 뒤 새 폴더 공개를 다시 시도하며 실행 중으로 남는다.
+        settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+        let a_paths = publish_slides(&harness.site, article_a, &[VALID_PNG, VALID_JPEG]);
+        let a_gate = harness.site.hold_response(&a_paths[1]);
+        let a_job = force_redownload_job(harness.engine(), article_a).await;
+        wait_for_job(harness.engine(), &a_job, |job| {
+            job.status == JobStatus::Downloading && job.progress.completed == 1
+        })
+        .await;
+        let a_staging = staging_folder(&harness.database_path(), &a_job);
+        let a_staging_handle = open_handle_blocking_rename(&a_staging.join("001.webp"));
+        let a_backup = backup_folder(&root, &a_job);
+        a_gate.release();
+        wait_for_condition(
+            "A backs up its old folder while its publish is blocked",
+            || {
+                stored_paths(&harness.database_path(), &a_job).1 == Some(a_old_folder.clone())
+                    && backups_recorded(&harness.database_path(), &a_job)
+                    && a_backup.join("001.webp").is_file()
+                    && !a_old_folder.exists()
+            },
+        )
+        .await;
+
+        // B가 Slide와 Sidecar를 준비하고 A의 백업 아래 이름을 차지하려는 동안
+        // A는 아직 실행 중이어야 한다.
+        b_gate.release();
+        wait_for_condition("B waits under the running replacement", || {
+            b_staging.join("001.webp").is_file()
+                && b_staging.join("ComicInfo.xml").is_file()
+                && b_staging.join("info.json").is_file()
+                && backups_recorded(&harness.database_path(), &a_job)
+                && job_status(&harness.database_path(), &a_job).as_deref() == Some("downloading")
+        })
+        .await;
+
+        let snapshot = if command == "pause" {
+            harness
+                .engine()
+                .pause_job(&b_job.id)
+                .await
+                .expect("pause B")
+        } else {
+            harness
+                .engine()
+                .cancel_job(&b_job.id)
+                .await
+                .expect("cancel B")
+        };
+        let expected = if command == "pause" {
+            JobStatus::Paused
+        } else {
+            JobStatus::Cancelled
+        };
+        let b_after = snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == b_job.id)
+            .expect("B remains in the list");
+        assert_eq!(b_after.status, expected, "{command}");
+        assert_eq!(b_after.output_folder, None, "{command}");
+        assert_eq!(
+            job_status(&harness.database_path(), &a_job).as_deref(),
+            Some("downloading"),
+            "{command}: B must stop without waiting for A to finish"
+        );
+        assert!(
+            backups_recorded(&harness.database_path(), &a_job),
+            "{command}: A must still be publishing"
+        );
+        let b_final = a_old_folder.join(article_b.to_string());
+        assert!(
+            !b_final.exists(),
+            "{command}: B must not create anything under A's folder"
+        );
+        assert!(!a_old_folder.exists(), "{command}");
+
+        // A의 잠금을 풀어 완료하게 하고, B를 다시 시작해 완료한다.
+        drop(a_staging_handle);
+        let a_done = wait_for_terminal(harness.engine(), &a_job).await;
+        assert_eq!(
+            a_done.status,
+            JobStatus::Completed,
+            "{command}: {:?}",
+            a_done.error
+        );
+        assert_eq!(
+            a_done.output_folder.as_deref(),
+            Some(a_old_folder.as_path())
+        );
+        assert_folder_contents(&a_old_folder, &[VALID_PNG, VALID_JPEG]);
+        assert!(
+            !b_final.exists(),
+            "{command}: B did not publish before resuming"
+        );
+
+        let b_done = if command == "pause" {
+            harness
+                .engine()
+                .resume_job(&b_job.id)
+                .await
+                .expect("resume B");
+            wait_for_terminal(harness.engine(), &b_job.id).await
+        } else {
+            settings_for(
+                &harness,
+                &format!("{article_a}/{{id}}"),
+                OutputMode::Folder,
+                true,
+            )
+            .await;
+            let retry_b =
+                submit_one_article(harness.engine(), &article_url(&harness.site, article_b)).await;
+            wait_for_terminal(harness.engine(), &retry_b.id).await
+        };
+        assert_eq!(
+            b_done.status,
+            JobStatus::Completed,
+            "{command}: {:?}",
+            b_done.error
+        );
+        assert_eq!(b_done.output_folder.as_deref(), Some(b_final.as_path()));
+        assert_folder_contents(&b_final, &[VALID_PNG]);
+        assert_eq!(
+            fs::read(a_old_folder.join("001.webp")).expect("read A slide"),
+            VALID_PNG
+        );
+        assert_eq!(
+            fs::read(a_old_folder.join("002.webp")).expect("read A slide"),
+            VALID_JPEG
+        );
+        harness.close().await;
+    }
+}
+
 /// B3 (가): 이전 결과물을 백업으로 옮긴 뒤 worker가 멈춘 상태에서 download
 /// root가 없으면 백업 기록을 유지해야 하며, 다시 연결한 뒤 시작하면 되돌리기가
 /// 끝나야 한다. 강제 종료 대신 엔진 종료로 worker 중단 상태를 만든다.
