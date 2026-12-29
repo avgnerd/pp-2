@@ -128,7 +128,7 @@ const everyState: JobFields[] = [
     status: 'downloading',
     isReplacement: true,
     metadata: metadata({ title: longKorean, artists: [], language: ko }),
-    progress: { completed: 18, total: 45 },
+    progress: { completed: 18, total: 45, bytesPerSecond: 12.4 * 1024 * 1024 },
   },
   {
     status: 'downloading',
@@ -178,6 +178,36 @@ const scenarios: Record<string, () => MemoryBackend> = {
       Array.from({ length: 50 }, (_, index) => everyState[index % everyState.length]!),
     )
     setInterval(() => advance(backend), 200)
+    return backend
+  },
+  /** 작업 500개 가운데 두 개가 초당 10번 갱신된다. 응답 시간을 잴 때 쓴다. */
+  'queue-500': () => crowded(),
+  /** 같은 목록이 보류되었다. 짧은 창에서는 도구 모음이 함께 스크롤된다. */
+  'queue-500-held'() {
+    const backend = crowded()
+    backend.setQueueHold(needsClearance)
+    backend.setClearance('verifying')
+    return backend
+  },
+  // 결과물 열기와 URL 복사.
+  'open-pending'() {
+    const backend = pressing(`파일 열기: ${rainy}`)
+    backend.hold('openJobOutput')
+    return backend
+  },
+  'open-error'() {
+    const backend = pressing(`파일 열기: ${rainy}`)
+    backend.failNext('openJobOutput', {
+      code: 'output_missing',
+      message: 'output file does not exist',
+      path: 'C:\\Users\\sample\\Downloads\\HentaiPaw\\[Artist A] Rainy Station Anthology (984080).cbz',
+    })
+    return backend
+  },
+  'copy-done': () => pressing(`URL 복사: ${rainy}`),
+  'copy-error'() {
+    const backend = pressing(`URL 복사: ${rainy}`)
+    backend.failNext('copyText', new Error('Failed to write to the clipboard.'))
     return backend
   },
   // 작업별 제어. 명령마다 결과는 `live`와 `rows`에서 직접 눌러 볼 수 있다.
@@ -233,7 +263,7 @@ const scenarios: Record<string, () => MemoryBackend> = {
   'clear-error'() {
     const backend = filled(everyState)
     backend.failNext('clearCompletedJobs', { code: 'storage_error', message: 'database is locked' })
-    whenReady(() => press('완료 항목 비우기'))
+    whenReady(() => document.querySelector<HTMLElement>('.queue-toolbar button:last-child')?.click())
     return backend
   },
   // 중복 확인. 이미 받은 작품을 창에 놓은 것처럼 연다.
@@ -491,6 +521,42 @@ function pressing(...names: string[]): MemoryBackend {
     }
   })
   return filled(everyState)
+}
+
+/** 대부분 끝난 작업 500개. 위에서 두 개만 받는 중이다. */
+function crowded(): MemoryBackend {
+  const titles = ['Quiet Harbor Sketches', '봄날의 스케치북', '静かな港の画集', '雨天车站速写集', longKorean]
+  const languages = [en, ko, ja, zh, ko]
+  const backend = filled(
+    Array.from({ length: 500 }, (_, index) => {
+      const kind = index % titles.length
+      const about = metadata({
+        title: `${titles[kind]} ${index + 1}`,
+        artists: names(`Artist ${index % 40}`),
+        language: languages[kind],
+      })
+      if (index < 350) return { ...everyState[2], outputArchive: null, metadata: about }
+      if (index < 380) return { ...everyState[0], metadata: about }
+      if (index < 390) return { status: 'cancelled', metadata: about }
+      if (index < 498) return { status: 'paused', metadata: about }
+      return { status: 'downloading', metadata: about, progress: { completed: 0, total: 5000 } }
+    }),
+  )
+  const running = backend.snapshot().jobs.slice(-2)
+  let count = 0
+  setInterval(() => {
+    count += 1
+    running.forEach(({ id }, index) =>
+      backend.updateJob(id, {
+        progress: {
+          completed: count % 5000,
+          total: 5000,
+          bytesPerSecond: (12 + index * 90 + Math.sin(count / 5) * 11) * 1024 * 1024,
+        },
+      }),
+    )
+  }, 100)
+  return backend
 }
 
 /** 이미 받은 작품 `count`건을, 다른 `lines`와 함께 제출한다. */
