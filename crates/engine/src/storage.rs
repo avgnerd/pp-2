@@ -1688,35 +1688,6 @@ pub(crate) fn replace_failed_job_error(
     Ok(())
 }
 
-/// 작업 상태와 관계없이 오류만 바꿔 저장한다.
-pub(crate) fn replace_job_error(
-    conn: &Connection,
-    db_path: &Path,
-    job_id: &str,
-    error: &EngineError,
-) -> Result<(), EngineError> {
-    let error_json = serde_json::to_string(error).map_err(|serialize| {
-        storage_error(format!(
-            "Could not serialize the error for Download Job {job_id}: {serialize}"
-        ))
-        .with_path(db_path.to_string_lossy())
-    })?;
-    let changed = conn
-        .execute(
-            "UPDATE jobs SET error_json = ?1 WHERE id = ?2",
-            rusqlite::params![error_json, job_id],
-        )
-        .map_err(|error| path_error(db_path, "save the error of", error))?;
-    if changed != 1 {
-        return Err(storage_error(format!(
-            "Download Job {job_id} was not found in the database at {}.",
-            db_path.display()
-        ))
-        .with_path(db_path.to_string_lossy()));
-    }
-    Ok(())
-}
-
 /// 복구 중인 작업 하나의 저장된 메타데이터와 캡처 설정, 백업 기록을 읽는다.
 pub(crate) fn load_job_for_recovery(
     conn: &Connection,
@@ -2315,8 +2286,7 @@ fn delete_superseded_completed_jobs(
     })?;
     let mut statement = conn
         .prepare(
-            "SELECT id, output_folder, output_archive, staging_folder, download_root,
-                    replacement_backup_folder, replacement_backup_archive
+            "SELECT id, output_folder, output_archive, staging_folder, download_root
              FROM jobs
              WHERE article_id = ?1 AND status = 'completed' AND id <> ?2",
         )
@@ -2331,8 +2301,6 @@ fn delete_superseded_completed_jobs(
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(|error| {
@@ -2341,10 +2309,9 @@ fn delete_superseded_completed_jobs(
     let mut superseded = Vec::new();
     let mut pending = Vec::new();
     for row in rows {
-        let (id, folder, archive, staging, download_root, backup_folder, backup_archive) = row
-            .map_err(|error| {
-                StorageWriteError::sqlite(db_path, "read an earlier completed job from", error)
-            })?;
+        let (id, folder, archive, staging, download_root) = row.map_err(|error| {
+            StorageWriteError::sqlite(db_path, "read an earlier completed job from", error)
+        })?;
         let folder_matches = match (&new_folder, folder.as_deref()) {
             (Some(new), Some(old)) => naming::path_key(Path::new(&old)) == *new,
             _ => false,
@@ -2358,24 +2325,8 @@ fn delete_superseded_completed_jobs(
                 pending.push((
                     staging,
                     id.clone(),
-                    download_root.clone(),
-                    PendingCleanupKind::StagingFolder,
-                ));
-            }
-            if let Some(backup) = backup_folder {
-                pending.push((
-                    backup,
-                    id.clone(),
-                    download_root.clone(),
-                    PendingCleanupKind::BackupFolder,
-                ));
-            }
-            if let Some(backup) = backup_archive {
-                pending.push((
-                    backup,
-                    id.clone(),
                     download_root,
-                    PendingCleanupKind::BackupArchive,
+                    PendingCleanupKind::StagingFolder,
                 ));
             }
             superseded.push(id);
@@ -2446,16 +2397,6 @@ fn move_replacement_backups_to_pending_cleanup(
         StorageWriteError::sqlite(db_path, "clear completed replacement backups of", error)
     })?;
     Ok(())
-}
-
-/// 완료된 작업 행에 남아 있는 이전 형식의 백업 기록을 정리 대상으로 옮긴다.
-pub(crate) fn move_completed_backups_to_pending_cleanup(
-    conn: &Connection,
-    db_path: &Path,
-    job_id: &str,
-) -> Result<(), EngineError> {
-    move_replacement_backups_to_pending_cleanup(conn, db_path, job_id)
-        .map_err(StorageWriteError::into_engine_error)
 }
 
 fn insert_pending_cleanup(

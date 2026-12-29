@@ -2841,7 +2841,7 @@ fn refresh_failed_error_after_rollback(
         return Ok(None);
     }
     let restored = replacement_restored_error();
-    storage::replace_job_error(conn, db_path, job_id, &restored)?;
+    storage::replace_failed_job_error(conn, db_path, job_id, &restored)?;
     Ok(Some(restored))
 }
 
@@ -2905,9 +2905,7 @@ fn recover_unfinished_replacements_at_startup(
         }
         let job_id = &loaded_job.job.id;
         if loaded_job.job.status == JobStatus::Completed {
-            // 완료 행에는 백업 기록이 남지 않는 것이 계약이다. 이전 형식이 남긴
-            // 기록은 되돌리지 말고 정리 대상으로 옮긴다.
-            storage::move_completed_backups_to_pending_cleanup(conn, db_path, job_id)?;
+            // 완료된 작업 행에는 백업 기록이 남지 않는다.
             continue;
         }
         match rollback_replacement_for_job(conn, db_path, job_id)? {
