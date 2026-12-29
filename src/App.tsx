@@ -14,7 +14,7 @@ import { bar, column } from './layout'
 import { useRepeatGuard } from './repeats'
 import { SettingsDialog } from './SettingsDialog'
 import { SubmitForm } from './SubmitForm'
-import { storageErrorText, text } from './text'
+import { clearCompletedErrorText, text } from './text'
 import { useClearance } from './useClearance'
 import { type Downloader, useDownloader } from './useDownloader'
 import { useIntake } from './useIntake'
@@ -241,7 +241,7 @@ function Queue({
     try {
       await downloader.clearCompleted()
     } catch (reason) {
-      const failure = explain(reason, (error) => storageErrorText('clearCompleted', error))
+      const failure = explain(reason, clearCompletedErrorText)
       refuse(failure, text['sr.clearCompletedFailed'](failure.message))
     } finally {
       setClearing(false)

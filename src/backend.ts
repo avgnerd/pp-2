@@ -214,7 +214,10 @@ export interface BackendAdapter {
    * 원래 상태로 남는다.
    */
   controlJob(command: JobCommand, jobId: string): Promise<EngineSnapshot>
-  /** 완료된 작업을 모두 목록에서 없앤다. `controlJob`과 같이 거부된다. */
+  /**
+   * 완료된 작업을 모두 목록에서 없앤다. `controlJob`과 같이 거부되지만, 남은 임시
+   * 파일이나 백업 때문이면 나머지 작업은 이미 없애고 `onJobsChanged`로 알린 뒤다.
+   */
   clearCompletedJobs(): Promise<EngineSnapshot>
   /** **Completed History**를 모두 지운다. `submitText`와 같이 거부된다. */
   resetCompletedHistory(): Promise<void>

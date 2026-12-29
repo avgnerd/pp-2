@@ -351,6 +351,8 @@ export const text = {
   'error.remove.storage':
     '목록에서 작업을 제거하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.remove.unknown': '알 수 없는 오류로 목록에서 제거하지 못했습니다.',
+  'error.clearCompleted.io':
+    '임시 파일이나 백업을 지우지 못한 완료 항목은 목록에 남겼습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.',
   'error.clearCompleted.storage':
     '완료 항목을 비우지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.clearCompleted.unknown': '알 수 없는 오류로 완료 항목을 비우지 못했습니다.',
@@ -358,7 +360,7 @@ export const text = {
     '완료 기록을 초기화하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.historyReset.unknown': '알 수 없는 오류로 완료 기록을 초기화하지 못했습니다.',
   'error.deleteFiles.trashUnavailable':
-    '파일을 Windows 휴지통으로 보낼 수 없어 삭제하지 않았습니다. 네트워크 폴더나 휴지통을 지원하지 않는 드라이브에서는 직접 삭제해 주세요.',
+    '파일을 Windows 휴지통으로 보낼 수 없어 삭제하지 않았습니다. 휴지통을 지원하지 않는 위치이거나 파일이 휴지통 한도보다 클 수 있습니다. 필요하면 직접 삭제해 주세요.',
   'error.deleteFiles.sharedPath':
     '다른 작품의 완료 기록도 같은 경로를 가리키고 있어 파일을 삭제하지 않았습니다.',
   'error.deleteFiles.symlink': '다른 위치로 연결된 폴더나 파일은 삭제하지 않습니다.',
@@ -537,6 +539,17 @@ const removeErrors: ErrorTexts = {
   storage_error: text['error.remove.storage'],
 }
 
+const clearCompletedErrors: ErrorTexts = {
+  io_error: text['error.clearCompleted.io'],
+  replacement_backup_remaining: text['error.clearCompleted.io'],
+  storage_error: text['error.clearCompleted.storage'],
+}
+
+/** 완료된 작업을 모두 비우지 못한 이유. 일부는 이미 비웠을 수 있다. */
+export function clearCompletedErrorText(error: EngineError): string {
+  return lookUp(clearCompletedErrors, error, text['error.clearCompleted.unknown'])
+}
+
 const deleteFilesErrors: ErrorTexts = {
   trash_unavailable: text['error.deleteFiles.trashUnavailable'],
   shared_output_path: text['error.deleteFiles.sharedPath'],
@@ -557,7 +570,7 @@ export function jobActionErrorText(command: JobCommand, error: EngineError): str
 
 /** 앱 데이터에 쓰지 못한 것 말고는 이유를 따로 설명하지 않는 명령이 거부된 이유. */
 export function storageErrorText(
-  about: 'jobAction' | 'duplicate' | 'clearCompleted' | 'historyReset',
+  about: 'jobAction' | 'duplicate' | 'historyReset',
   error: EngineError,
 ): string {
   return text[`error.${about}.${error.code === 'storage_error' ? 'storage' : 'unknown'}`]

@@ -272,6 +272,42 @@ describe('완료 항목 비우기', () => {
     expect(screen.queryByRole('alert')).toBeNull()
     expect(clear()).toHaveFocus()
   })
+
+  it.each([
+    ['io_error', '문제 경로:'],
+    ['replacement_backup_remaining', '백업 위치:'],
+  ])('일부만 비우고 %s로 거부되면, 남은 항목과 이유를 함께 보여 준다', async (code, label) => {
+    const { backend, id, user, heard, job } = await startWith({ status: 'completed' })
+    const stuck = backend.addJob({ status: 'completed', articleId: 8 })
+    await settle(() => {})
+    heard.length = 0
+    const path = 'C:\\Out\\8.bak'
+    backend.failNext('clearCompletedJobs', { code, message: 'raw', path })
+    const release = backend.hold('clearCompletedJobs')
+    await click(user, clear())
+    // 엔진은 지울 수 있는 것을 먼저 없애 알린 뒤에 거부한다.
+    await settle(() => void backend.controlJob('remove_job', id))
+    expect(button('비우는 중...')).toHaveFocus()
+    await settle(release)
+
+    expect(job()).toBeUndefined()
+    expect(backend.snapshot().jobs.map((left) => left.id)).toContain(stuck)
+    expect(rows()).toHaveLength(3)
+    expect(screen.getByText('일시정지 2건, 완료 1건')).toBeVisible()
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent(
+      '임시 파일이나 백업을 지우지 못한 완료 항목은 목록에 남겼습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.',
+    )
+    expect(screen.getByText(path).parentElement).toHaveTextContent(`${label} ${path}`)
+    expect(heard).toEqual([])
+    expect(clear()).toBeEnabled()
+    expect(clear()).toHaveFocus()
+
+    await click(user, clear())
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(rows()).toHaveLength(2)
+    expect(heard).toEqual(['완료된 작업 1건을 목록에서 비웠습니다.'])
+  })
 })
 
 describe('파일 삭제', () => {
@@ -364,7 +400,7 @@ describe('파일 삭제', () => {
   it.each([
     [
       'trash_unavailable',
-      '파일을 Windows 휴지통으로 보낼 수 없어 삭제하지 않았습니다. 네트워크 폴더나 휴지통을 지원하지 않는 드라이브에서는 직접 삭제해 주세요.',
+      '파일을 Windows 휴지통으로 보낼 수 없어 삭제하지 않았습니다. 휴지통을 지원하지 않는 위치이거나 파일이 휴지통 한도보다 클 수 있습니다. 필요하면 직접 삭제해 주세요.',
     ],
     [
       'shared_output_path',
