@@ -5610,6 +5610,42 @@ mod tests {
     }
 
     #[test]
+    fn speed_tracker_drops_bytes_older_than_the_window_and_reports_zero_when_quiet() {
+        let start = StdInstant::now();
+        let mut tracker = SpeedTracker::default();
+        assert_eq!(
+            tracker.bytes_per_second(start),
+            None,
+            "아직 바이트를 받지 않았으면 속도가 없다"
+        );
+
+        tracker.record(start, 6000);
+        assert_eq!(
+            tracker.bytes_per_second(start),
+            Some(2000),
+            "3초 창의 평균은 6000바이트 / 3초다"
+        );
+
+        tracker.record(start + Duration::from_secs(2), 3000);
+        assert_eq!(
+            tracker.bytes_per_second(start + Duration::from_secs(2)),
+            Some(3000),
+            "창 안의 모든 바이트를 합쳐 평균낸다"
+        );
+
+        assert_eq!(
+            tracker.bytes_per_second(start + Duration::from_secs(4)),
+            Some(1000),
+            "3초보다 오래된 첫 표본은 평균에서 빠진다"
+        );
+        assert_eq!(
+            tracker.bytes_per_second(start + Duration::from_secs(6)),
+            Some(0),
+            "새 수신이 없으면 창이 비어 속도가 0으로 내려간다"
+        );
+    }
+
+    #[test]
     fn transport_engine_error_delegates_to_the_shared_mapping_and_adds_slide_index() {
         let slide_url = "https://cdn.example/2.webp";
         let error = transport_engine_error(
