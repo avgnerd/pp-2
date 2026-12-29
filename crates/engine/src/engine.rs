@@ -1803,6 +1803,7 @@ impl Inner {
             let rollback = match rollback_replacement_for_job(
                 &connection,
                 self.db.path(),
+                Some(self),
                 &final_ending.id,
             ) {
                 Ok(outcome) => outcome,
@@ -1927,17 +1928,10 @@ impl Inner {
         // 상태를 바꾸지 않고 오류를 돌려준다.
         if let Some(loaded) = storage::load_job_for_recovery(&connection, self.db.path(), job_id)? {
             if !loaded.backups.is_empty() {
-                match rollback_replacement_for_job(&connection, self.db.path(), job_id)? {
+                match rollback_replacement_for_job(&connection, self.db.path(), Some(self), job_id)?
+                {
                     RollbackOutcome::Failed(error) => return Err(error),
-                    RollbackOutcome::Restored { .. } => {
-                        let refreshed = refresh_failed_error_after_rollback(
-                            &connection,
-                            self.db.path(),
-                            job_id,
-                        )?;
-                        update_state_error_after_rollback(self, job_id, refreshed);
-                    }
-                    RollbackOutcome::NotNeeded => {}
+                    RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
                 }
             }
         }
@@ -2066,7 +2060,7 @@ impl Inner {
                 Self::remove_completed_job_with_connection(conn, db_path, &loaded)?;
             }
             JobStatus::Failed | JobStatus::Cancelled => {
-                match rollback_replacement_for_job(conn, db_path, job_id)? {
+                match rollback_replacement_for_job(conn, db_path, Some(self), job_id)? {
                     RollbackOutcome::Failed(error) => {
                         return Err(match error.code {
                             ErrorCode::ReplacementBackupRemaining | ErrorCode::IoError => error,
@@ -2078,11 +2072,7 @@ impl Inner {
                             }
                         });
                     }
-                    RollbackOutcome::Restored { .. } => {
-                        let refreshed = refresh_failed_error_after_rollback(conn, db_path, job_id)?;
-                        update_state_error_after_rollback(self, job_id, refreshed);
-                    }
-                    RollbackOutcome::NotNeeded => {}
+                    RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
                 }
                 cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?;
                 storage::delete_job_row(conn, db_path, job_id)?;
@@ -2732,15 +2722,16 @@ fn ended_replacement_error(
 }
 
 /// 작업 하나의 백업 기록을 읽고, 이전 결과물을 되돌린 뒤 기록을 비우고,
-/// 실패했으면 사용자에게 보여 줄 오류를 정한다.
+/// 실패한 작업의 오류를 실제 상태에 맞춰 DB·메모리·스냅샷에 반영한다.
 ///
 /// 백업 기록이 없는 작업은 교체를 시작하지 않은 작업이므로 결과물을 지우지
 /// 않는다. 백업 기록은 있는데 복원 대상이 없으면 `NotNeeded`가 아니라
 /// `replacement_backup_remaining`으로 실패한다. 호출자는 DB 연결 잠금을 쥐고
-/// 있어야 한다.
+/// 있어야 하며, `inner`가 있으면 오류 갱신을 메모리와 스냅샷에도 반영한다.
 fn rollback_replacement_for_job(
     conn: &Connection,
     db_path: &Path,
+    inner: Option<&Inner>,
     job_id: &str,
 ) -> Result<RollbackOutcome, EngineError> {
     let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
@@ -2750,6 +2741,83 @@ fn rollback_replacement_for_job(
         return Ok(RollbackOutcome::NotNeeded);
     }
     let download_root = loaded.settings.download_root.clone();
+    staging::ensure_download_root_accessible(&download_root)?;
+    let outcome = rollback_loaded_replacement(conn, db_path, job_id, &loaded, &download_root)?;
+
+    // 저장된 오류가 남은 백업을 가리키는 실패 작업이면 되돌리기 결과에 맞춰
+    // DB와 메모리·스냅샷의 오류를 한 번에 바꾼다.
+    let refreshed = match &outcome {
+        RollbackOutcome::Restored { .. } => {
+            let Some(current) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
+                return Ok(outcome);
+            };
+            if current.job.status == JobStatus::Failed
+                && current
+                    .job
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.code == ErrorCode::ReplacementBackupRemaining)
+            {
+                let restored = replacement_restored_error();
+                storage::replace_failed_job_error(conn, db_path, job_id, &restored)?;
+                Some(restored)
+            } else {
+                None
+            }
+        }
+        RollbackOutcome::Failed(error) if error.code == ErrorCode::ReplacementBackupRemaining => {
+            let Some(current) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
+                return Ok(outcome);
+            };
+            if current.job.status == JobStatus::Failed
+                && current
+                    .job
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.code == ErrorCode::ReplacementBackupRemaining)
+            {
+                storage::replace_failed_job_error(conn, db_path, job_id, error)?;
+                Some(error.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(inner) = inner {
+        let mut state = inner.state.lock().expect("engine state mutex poisoned");
+        let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
+            return Ok(outcome);
+        };
+        let mut changed = false;
+        if let Some(error) = refreshed {
+            job.error = Some(error);
+            changed = true;
+        } else if matches!(&outcome, RollbackOutcome::Restored { .. })
+            && job.status == JobStatus::Failed
+            && job
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == ErrorCode::ReplacementBackupRemaining)
+        {
+            job.error = Some(replacement_restored_error());
+            changed = true;
+        }
+        if changed {
+            inner.publish_locked(&mut state);
+        }
+    }
+    Ok(outcome)
+}
+
+/// 다운로드 루트 접근성 확인을 마친 작업의 백업을 실제로 되돌린다.
+fn rollback_loaded_replacement(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    loaded: &LoadedJob,
+    download_root: &Path,
+) -> Result<RollbackOutcome, EngineError> {
     let Some(raw_target) = loaded.final_folder.clone() else {
         let failure = replacement::backup_remaining_failure(
             &loaded.backups,
@@ -2773,7 +2841,7 @@ fn rollback_replacement_for_job(
         )));
     };
     let target_by_name = match staging::recover_final_folder(
-        &download_root,
+        download_root,
         &loaded.settings.output_template,
         metadata,
         &raw_target,
@@ -2791,9 +2859,9 @@ fn rollback_replacement_for_job(
             )));
         }
     };
-    let input = prepare_rollback_input(conn, db_path, &loaded, target_by_name)?;
+    let input = prepare_rollback_input(conn, db_path, loaded, target_by_name)?;
     let context = replacement::RollbackContext {
-        download_root: &download_root,
+        download_root,
         job_id,
         target: &input.target,
         mode: input.mode,
@@ -2818,60 +2886,12 @@ fn rollback_replacement_for_job(
         )),
         Err(failure) => RollbackOutcome::Failed(replacement_backup_remaining_error(&failure)),
     };
-    let _ = staging::remove_staging_parent_if_empty(&download_root);
+    let _ = staging::remove_staging_parent_if_empty(download_root);
     Ok(outcome)
 }
 
-/// 되돌리기에 성공한 실패 작업의 오류를 실제 상태에 맞춰 DB에 저장한다.
-fn refresh_failed_error_after_rollback(
-    conn: &Connection,
-    db_path: &Path,
-    job_id: &str,
-) -> Result<Option<EngineError>, EngineError> {
-    let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
-        return Ok(None);
-    };
-    if loaded.job.status != JobStatus::Failed {
-        return Ok(None);
-    }
-    let Some(error) = loaded.job.error.as_ref() else {
-        return Ok(None);
-    };
-    if error.code != ErrorCode::ReplacementBackupRemaining {
-        return Ok(None);
-    }
-    let restored = replacement_restored_error();
-    storage::replace_failed_job_error(conn, db_path, job_id, &restored)?;
-    Ok(Some(restored))
-}
-
-/// 되돌리기 성공을 메모리 상태에 반영하고, 오류가 바뀌었으면 새 스냅샷을 발행한다.
-fn update_state_error_after_rollback(inner: &Inner, job_id: &str, refreshed: Option<EngineError>) {
-    let mut state = inner.state.lock().expect("engine state mutex poisoned");
-    let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
-        return;
-    };
-    let mut changed = false;
-    if let Some(error) = refreshed {
-        job.error = Some(error);
-        changed = true;
-    } else if job.status == JobStatus::Failed
-        && matches!(
-            job.error.as_ref().map(|error| error.code),
-            Some(ErrorCode::ReplacementBackupRemaining)
-        )
-    {
-        job.error = Some(replacement_restored_error());
-        changed = true;
-    }
-    if changed {
-        inner.publish_locked(&mut state);
-    }
-}
-
-/// [`rollback_replacement_for_job`]을 blocking thread에서 실행하고, 되돌렸으면
-/// 오류를 실제 상태에 맞춰 DB·메모리·스냅샷에 반영한다. 되돌리기와 기록
-/// 비우기는 DB 연결 잠금 아래에서 한 번에 끝난다.
+/// [`rollback_replacement_for_job`]을 blocking thread에서 실행한다. 되돌리기와
+/// 오류 갱신, 기록 비우기는 DB 연결 잠금 아래에서 한 번에 끝난다.
 async fn roll_back_replacement(
     inner: &Arc<Inner>,
     job_id: &str,
@@ -2880,13 +2900,7 @@ async fn roll_back_replacement(
     inner
         .run_db_op(move |inner| {
             let conn = inner.db.lock();
-            let outcome = rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)?;
-            if let RollbackOutcome::Restored { .. } = &outcome {
-                let refreshed =
-                    refresh_failed_error_after_rollback(&conn, inner.db.path(), &job_id_owned)?;
-                update_state_error_after_rollback(inner, &job_id_owned, refreshed);
-            }
-            Ok(outcome)
+            rollback_replacement_for_job(&conn, inner.db.path(), Some(inner), &job_id_owned)
         })
         .await
 }
@@ -2908,10 +2922,23 @@ fn recover_unfinished_replacements_at_startup(
             // 완료된 작업 행에는 백업 기록이 남지 않는다.
             continue;
         }
-        match rollback_replacement_for_job(conn, db_path, job_id)? {
-            RollbackOutcome::Restored { .. } => {
-                let _ = refresh_failed_error_after_rollback(conn, db_path, job_id)?;
+        let outcome = match rollback_replacement_for_job(conn, db_path, None, job_id) {
+            Ok(outcome) => outcome,
+            Err(error) if error.code == ErrorCode::IoError => {
+                eprintln!(
+                    "HentaiPaw Downloader: could not restore the previous files of Download Job {} on startup: {}",
+                    job_id, error.message
+                );
+                if loaded_job.job.status == JobStatus::Failed {
+                    // 이미 실패한 작업에 저장된 오류는 이 io_error로 덮어쓰지 않는다.
+                    continue;
+                }
+                RollbackOutcome::Failed(error)
             }
+            Err(error) => return Err(error),
+        };
+        match outcome {
+            RollbackOutcome::Restored { .. } => {}
             RollbackOutcome::Failed(error) => {
                 eprintln!(
                     "HentaiPaw Downloader: could not restore the previous files of Download Job {} on startup: {}",
@@ -2932,6 +2959,7 @@ fn recover_unfinished_replacements_at_startup(
 
 /// `pending_cleanup`에 기록된 경로 하나를 실제로 지운다.
 fn cleanup_pending_row(row: &storage::PendingCleanup) -> Result<(), EngineError> {
+    staging::ensure_download_root_accessible(&row.download_root)?;
     match row.kind {
         storage::PendingCleanupKind::BackupFolder => {
             replacement::cleanup_recorded_backup(&row.download_root, &row.job_id, &row.path, true)
@@ -3474,14 +3502,10 @@ async fn roll_back_replacement_before_attempt(
     inner
         .run_db_op(move |inner| {
             let conn = inner.db.lock();
-            let outcome = rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)?;
+            let outcome =
+                rollback_replacement_for_job(&conn, inner.db.path(), Some(inner), &job_id_owned)?;
             match outcome {
-                RollbackOutcome::Restored { .. } => {
-                    let refreshed =
-                        refresh_failed_error_after_rollback(&conn, inner.db.path(), &job_id_owned)?;
-                    update_state_error_after_rollback(inner, &job_id_owned, refreshed);
-                    Ok(())
-                }
+                RollbackOutcome::Restored { .. } => Ok(()),
                 RollbackOutcome::Failed(error) => Err(error),
                 RollbackOutcome::NotNeeded => Ok(()),
             }
@@ -3577,7 +3601,7 @@ async fn execute_job(
         }
         storage::StoredRecord::Invalid(error) => return Err(error.into()),
     };
-    let (staging_folder, mut slides, verified, mut recorded_final) = match prepared {
+    let (staging_folder, mut slides, verified, recorded_final) = match prepared {
         PreparedDownload::AlreadyPublished {
             outputs,
             staging_folder,
@@ -3854,22 +3878,37 @@ async fn execute_job(
             let backups_for_claim = plan.backups.clone();
             let job_id_owned = job_id.to_string();
             let attempt_for_publish = Arc::clone(attempt);
-            let claimed = inner
-                .run_db_for_attempt(attempt, move |inner, connection| {
-                    let claimed = storage::begin_replacement_publishing(
-                        connection,
-                        inner.db.path(),
-                        &job_id_owned,
-                        &target_for_claim,
-                        mode,
-                        &backups_for_claim,
-                    )?;
-                    if claimed {
-                        attempt_for_publish.publishing.store(true, Ordering::SeqCst);
+            let claimed = loop {
+                let outcome = inner
+                    .run_db_for_attempt(attempt, {
+                        let target_for_claim = target_for_claim.clone();
+                        let backups_for_claim = backups_for_claim.clone();
+                        let job_id_owned = job_id_owned.clone();
+                        let attempt_for_publish = Arc::clone(&attempt_for_publish);
+                        move |inner, connection| {
+                            let claim = storage::begin_replacement_publishing(
+                                connection,
+                                inner.db.path(),
+                                &job_id_owned,
+                                &target_for_claim,
+                                mode,
+                                &backups_for_claim,
+                            )?;
+                            if matches!(&claim, storage::FinalFolderClaim::Claimed) {
+                                attempt_for_publish.publishing.store(true, Ordering::SeqCst);
+                            }
+                            Ok(claim)
+                        }
+                    })
+                    .await?;
+                match outcome {
+                    storage::FinalFolderClaim::Claimed => break true,
+                    storage::FinalFolderClaim::Taken => break false,
+                    storage::FinalFolderClaim::Blocked(blockers) => {
+                        settle_backup_ancestors(inner, attempt, &blockers).await?;
                     }
-                    Ok(claimed)
-                })
-                .await?;
+                }
+            };
             if claimed {
                 let target = staging::recover_final_folder(
                     &download_root,
@@ -3927,29 +3966,59 @@ async fn execute_job(
                 )
             })
             .await?;
-        if recorded_final.as_ref().map(OwnedFinalFolder::path) != Some(candidate.path()) {
-            let candidate_for_claim = candidate.clone();
-            let candidate_path = candidate.path().to_path_buf();
-            let job_id_owned = job_id.to_string();
-            let claimed = inner
-                .run_db_for_attempt(attempt, move |inner, connection| {
-                    if inner.is_output_path_deleting(&candidate_path) {
-                        return Ok(false);
+        let candidate_path = candidate.path().to_path_buf();
+        let claimed =
+            if recorded_final.as_ref().map(OwnedFinalFolder::path) == Some(candidate.path()) {
+                // 이미 기록된 최종 경로는 다시 쓰지 않는다. 같은 상위 백업 확인만
+                // 거치며, 확인 뒤 다른 작업이 이 경로 위로 교체를 시작하는 것은
+                // 이미 기록된 최종 경로 예약이 막는다.
+                loop {
+                    let candidate_for_check = candidate_path.clone();
+                    let job_id_owned = job_id.to_string();
+                    let blockers = inner
+                        .run_db_for_attempt(attempt, move |inner, connection| {
+                            storage::backup_folder_ancestors(
+                                connection,
+                                inner.db.path(),
+                                &job_id_owned,
+                                &candidate_for_check,
+                            )
+                        })
+                        .await?;
+                    if blockers.is_empty() {
+                        break true;
                     }
-                    storage::claim_final_folder(
-                        connection,
-                        inner.db.path(),
-                        &job_id_owned,
-                        &candidate_path,
-                        mode,
-                    )
-                })
-                .await?;
-            if claimed {
-                recorded_final = Some(candidate_for_claim);
+                    settle_backup_ancestors(inner, attempt, &blockers).await?;
+                }
             } else {
-                continue;
-            }
+                loop {
+                    let candidate_for_claim_path = candidate_path.clone();
+                    let job_id_owned = job_id.to_string();
+                    let outcome = inner
+                        .run_db_for_attempt(attempt, move |inner, connection| {
+                            if inner.is_output_path_deleting(&candidate_for_claim_path) {
+                                return Ok(storage::FinalFolderClaim::Taken);
+                            }
+                            storage::claim_final_folder(
+                                connection,
+                                inner.db.path(),
+                                &job_id_owned,
+                                &candidate_for_claim_path,
+                                mode,
+                            )
+                        })
+                        .await?;
+                    match outcome {
+                        storage::FinalFolderClaim::Claimed => break true,
+                        storage::FinalFolderClaim::Taken => break false,
+                        storage::FinalFolderClaim::Blocked(blockers) => {
+                            settle_backup_ancestors(inner, attempt, &blockers).await?;
+                        }
+                    }
+                }
+            };
+        if !claimed {
+            continue;
         }
         // 결과물을 놓기 직전에 DB 연결 잠금 안에서 취소되지 않았음을 확인하고
         // 공개를 시작한다. 공개가 시작된 뒤의 일시정지·취소는 상태를 바꾸지 않고
@@ -4186,22 +4255,65 @@ async fn roll_back_competing_replacements(
         inner
             .run_db_op(move |inner| {
                 let connection = inner.db.lock();
-                match rollback_replacement_for_job(&connection, inner.db.path(), &competing_id)? {
-                    RollbackOutcome::Restored { .. } => {
-                        let refreshed = refresh_failed_error_after_rollback(
-                            &connection,
-                            inner.db.path(),
-                            &competing_id,
-                        )?;
-                        update_state_error_after_rollback(inner, &competing_id, refreshed);
-                    }
-                    RollbackOutcome::Failed(_) | RollbackOutcome::NotNeeded => {}
-                }
+                rollback_replacement_for_job(
+                    &connection,
+                    inner.db.path(),
+                    Some(inner),
+                    &competing_id,
+                )?;
                 Ok(())
             })
             .await?;
     }
     Ok(())
+}
+
+/// 최종 폴더 후보 위에 폴더 백업이 남은 작업을 정리한다.
+///
+/// 그 작업이 교체를 공개하는 중이면 끝날 때까지 기다리고, 실행 중이 아니면
+/// 먼저 되돌려 본다. 되돌리지 못하면 후보를 기록하지 않고 `io_error`(`path`는
+/// 그 작업의 최종 폴더)로 실패시킨다. 성공하면 호출자가 같은 후보로 확인과
+/// 기록을 다시 시도한다.
+async fn settle_backup_ancestors(
+    inner: &Arc<Inner>,
+    attempt: &Arc<Attempt>,
+    blockers: &[storage::BackupAncestor],
+) -> Result<(), JobError> {
+    let Some(blocker) = blockers.first() else {
+        return Ok(());
+    };
+    if attempt.is_cancelled() {
+        return Err(JobError::Stopped);
+    }
+    let running = {
+        let state = inner.state.lock().expect("engine state mutex poisoned");
+        state.running.get(&blocker.job_id).cloned()
+    };
+    if let Some(running) = running {
+        // 기다리는 동안에도 이 작업의 일시정지·취소는 바로 받는다.
+        wait_unless_cancelled(attempt, running.wait_finished()).await?;
+        return Ok(());
+    }
+    match roll_back_replacement(inner, &blocker.job_id).await {
+        Ok(RollbackOutcome::Restored { .. }) | Ok(RollbackOutcome::NotNeeded) => Ok(()),
+        Ok(RollbackOutcome::Failed(error)) => {
+            Err(ancestor_rollback_error(&blocker.final_folder, &error).into())
+        }
+        Err(error) => Err(ancestor_rollback_error(&blocker.final_folder, &error).into()),
+    }
+}
+
+/// 상위 폴더 백업 작업을 되돌리지 못해 다른 작업을 실패시킬 때 쓰는 `io_error`.
+fn ancestor_rollback_error(final_folder: &Path, error: &EngineError) -> EngineError {
+    EngineError::new(
+        ErrorCode::IoError,
+        format!(
+            "Could not save the output under {} because the previous replacement could not be restored: {}",
+            final_folder.display(),
+            error.message
+        ),
+    )
+    .with_path(final_folder.to_string_lossy())
 }
 
 /// 검증된 **Slide**와 **Metadata Sidecar**에서 `.cbz`가 가져야 할 항목 목록을

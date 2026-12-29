@@ -535,6 +535,15 @@ pub(crate) fn path_key(path: &Path) -> String {
     text.to_uppercase()
 }
 
+/// `path`가 `ancestor`의 하위 경로인지 [`path_key`] 규칙으로 구성 요소 단위로
+/// 본다. 같은 경로는 하위로 보지 않으며, `100`과 `1000`처럼 이름 앞부분만
+/// 같은 형제 경로도 하위가 아니다.
+pub(crate) fn is_strict_descendant(path: &Path, ancestor: &Path) -> bool {
+    let candidate_key = path_key(path);
+    let ancestor_key = path_key(ancestor);
+    candidate_key != ancestor_key && Path::new(&candidate_key).starts_with(Path::new(&ancestor_key))
+}
+
 /// 기록된 최종 경로가 이 작업의 템플릿과 작품 정보로 나올 수 있는 이름인지 본다.
 ///
 /// 마지막 구간에 붙을 수 있는 충돌 접미사를 같은 [`suffix_for_attempt`] 규칙으로
