@@ -1114,7 +1114,7 @@ async fn cancelling_a_replacement_before_publishing_keeps_old_outputs_and_cleans
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pause_and_cancel_after_replacement_starts_roll_back_instead_of_finishing() {
+async fn pause_and_cancel_after_replacement_starts_finish_instead_of_stopping() {
     for (command, offset) in [("pause", 0u64), ("cancel", 1u64)] {
         let harness = EngineHarness::start().await;
         let root = harness.download_root();
@@ -1162,48 +1162,101 @@ async fn pause_and_cancel_after_replacement_starts_roll_back_instead_of_finishin
             .expect("replacement job in control snapshot");
         assert_eq!(
             job.status,
-            if command == "pause" {
-                JobStatus::Paused
-            } else {
-                JobStatus::Cancelled
-            },
-            "{command}: a replacement with backup records rolls back before pausing or cancelling"
+            JobStatus::Completed,
+            "{command}: a replacement that has started must complete, not stop"
         );
         assert!(job.is_replacement);
-        assert_eq!(job.error, None);
-        assert_folder_contents(&old_folder, &[VALID_WEBP]);
-        assert!(!backup.exists(), "{command}: the backup is restored");
-        assert!(!has_replacement_backup(&root));
-        assert_eq!(
-            snapshot.jobs.len(),
-            2,
-            "{command}: the old completed job and the stopped replacement remain"
-        );
-        if command == "pause" {
-            assert_folder_contents(&staging, &[VALID_PNG, VALID_JPEG]);
-            assert!(
-                root.join(".hentaipaw-staging").exists(),
-                "a paused replacement keeps its verified staging for resume"
-            );
-        } else {
-            wait_for_condition("cancelled replacement staging cleanup", || {
-                !staging.exists() && !root.join(".hentaipaw-staging").exists()
-            })
-            .await;
-        }
-        let history = harness
-            .engine
-            .completed_history()
-            .await
-            .expect("read Completed History");
-        assert_eq!(history.len(), 1);
-        assert_eq!(
-            history[0].output_folder.as_deref(),
-            Some(old_folder.as_path()),
-            "{command}: Completed History still points at the restored old output"
-        );
+        wait_for_replacement_cleanup(&harness).await;
+        assert_folder_contents(&old_folder, &[VALID_PNG, VALID_JPEG]);
+        assert_eq!(harness.engine.snapshot().jobs.len(), 1);
         harness.engine.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_during_a_failed_replacement_publish_restores_old_outputs_and_ends_failed() {
+    let harness = EngineHarness::start().await;
+    let root = harness.download_root();
+    use_settings(&harness, "{id}", OutputMode::Folder, true).await;
+    let article_id = 9_602_181u64;
+    let old_folder = root.join(article_id.to_string());
+    complete_article_in(&harness, article_id, &[VALID_WEBP]).await;
+    let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
+    let gate = harness.site.hold_response(&new_paths[1]);
+    let job_id = force_redownload_job(&harness.engine, article_id).await;
+    wait_for_job(&harness.engine, &job_id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &job_id);
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    let backup = backup_folder(&root, &job_id);
+    wait_for_condition("replacement started and old folder backed up", || {
+        backup.join("001.webp").is_file() && !old_folder.exists()
+    })
+    .await;
+
+    // 핸들을 쥔 채 두어 새 폴더 이동이 공유 위반으로 실패하게 한다.
+    let engine = harness.engine.clone();
+    let control_job_id = job_id.clone();
+    let mut pause = tokio::spawn(async move { engine.pause_job(&control_job_id).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut pause)
+            .await
+            .is_err(),
+        "pause must wait for the blocked publishing attempt to finish"
+    );
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), pause)
+        .await
+        .expect("pause returns after the publishing attempt fails")
+        .expect("pause task joins")
+        .expect("pause command succeeds");
+    let job = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .expect("replacement job in control snapshot");
+    assert_eq!(
+        job.status,
+        JobStatus::Failed,
+        "a failed publish must not leave the job paused or in progress: {:?}",
+        job.error
+    );
+    let error = job.error.as_ref().expect("replacement failure detail");
+    assert_eq!(error.code, ErrorCode::ReplacementFailed, "{error:?}");
+    assert!(job.is_replacement);
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
+    assert!(
+        !backup.exists(),
+        "the backup is restored to its original name"
+    );
+    assert!(!has_replacement_backup(&root));
+    assert!(
+        snapshot.jobs.iter().all(|job| !matches!(
+            job.status,
+            JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
+        )),
+        "no job may remain in progress after the pause command returns"
+    );
+    assert_eq!(
+        replacement_job_row(&harness.database_path(), &job_id)[0].as_deref(),
+        Some("failed"),
+        "the stored job must be failed, not left in progress"
+    );
+    assert_eq!(
+        harness
+            .engine
+            .snapshot()
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.status),
+        Some(JobStatus::Failed),
+        "the latest snapshot must keep the failed state after the command returns"
+    );
+    drop(handle);
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]

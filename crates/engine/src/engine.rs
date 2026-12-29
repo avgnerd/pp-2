@@ -1148,39 +1148,6 @@ impl DownloaderEngine {
         }
         let inner = Arc::clone(&self.inner);
         let job_id_owned = job_id.to_string();
-        // 백업 기록이 남은 교체 작업에 대한 제어 명령은 공개 중이어도 먼저
-        // worker를 멈춘다. 이후 control_job_blocking이 남은 백업을 되돌리고,
-        // 되돌리지 못하면 상태를 바꾸지 않고 오류를 돌려준다.
-        if inner
-            .job(job_id)
-            .is_some_and(|job| job.is_replacement && command.applies_to(job.status))
-        {
-            let job_id_for_backups = job_id_owned.clone();
-            let has_backups = inner
-                .run_db_op(move |inner| {
-                    let connection = inner.db.lock();
-                    Ok(storage::load_job_for_recovery(
-                        &connection,
-                        inner.db.path(),
-                        &job_id_for_backups,
-                    )?
-                    .is_some_and(|loaded| !loaded.backups.is_empty()))
-                })
-                .await?;
-            if has_backups {
-                let running = inner
-                    .state
-                    .lock()
-                    .expect("engine state mutex poisoned")
-                    .running
-                    .get(job_id)
-                    .cloned();
-                if let Some(attempt) = running {
-                    attempt.cancel();
-                    attempt.wait_finished().await;
-                }
-            }
-        }
         let plan = inner
             .run_db_op(move |inner| inner.control_job_blocking(&job_id_owned, command))
             .await?;
@@ -3435,20 +3402,6 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
     }
     match execute_job(&inner, &attempt).await {
         Ok(completed) => {
-            if attempt.is_cancelled() && inner.job(&job_id).is_some_and(|job| job.is_replacement) {
-                match roll_back_replacement(&inner, &job_id).await {
-                    Ok(RollbackOutcome::Failed(error)) => eprintln!(
-                        "HentaiPaw Downloader: could not roll back a cancelled replacement Download Job {job_id}: {}",
-                        error.message
-                    ),
-                    Err(error) => eprintln!(
-                        "HentaiPaw Downloader: could not roll back a cancelled replacement Download Job {job_id}: {error}"
-                    ),
-                    _ => {}
-                }
-                inner.finish_job(attempt, None).await;
-                return;
-            }
             // 종료 기록이 보이기 전에 표시를 세워, 방금 끝난 작업을 정리하려는
             // 명령이 worker의 백업·staging 정리와 겹치지 않게 한다.
             let _post_processing = inner.begin_post_processing(&job_id);
@@ -4132,9 +4085,6 @@ async fn publish_replacement_target(
         slides,
         mode,
     } = publication;
-    if attempt.is_cancelled() {
-        return Err(JobError::Stopped);
-    }
     let target_for_backup = target.clone();
     let backups_for_move = backups.clone();
     let job_id_for_backup = job_id.to_string();
@@ -4150,9 +4100,6 @@ async fn publish_replacement_target(
             )
         })
         .await?;
-    if attempt.is_cancelled() {
-        return Err(JobError::Stopped);
-    }
     if mode.writes_archive() {
         let staging_for_archive = staging.clone();
         let target_for_archive = target.clone();
@@ -4170,9 +4117,6 @@ async fn publish_replacement_target(
                 .into());
             }
             ArchiveMove::Failed(error) => return Err(error.into()),
-        }
-        if attempt.is_cancelled() {
-            return Err(JobError::Stopped);
         }
     }
     if mode.writes_folder() {
@@ -4200,9 +4144,6 @@ async fn publish_replacement_target(
                 );
             }
             FolderMove::Failed(error) => return Err(error.into()),
-        }
-        if attempt.is_cancelled() {
-            return Err(JobError::Stopped);
         }
     }
     Ok(CompletedDownload {
