@@ -1033,3 +1033,107 @@ async fn b4_partial_restore_refreshes_the_stored_failed_error_to_the_remaining_b
     assert!(!root.join(".hentaipaw-staging").exists());
     harness.close().await;
 }
+
+/// N2: 루트에 접근할 수 없어 `io_error`로 실패한 교체 작업을 다시 연결한 뒤
+/// 일부만 복원하면, 명령 오류뿐 아니라 DB·스냅샷 오류도 남은 `.cbz` 백업을
+/// 가리켜야 한다. 잠금을 풀면 제거가 성공한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b4_reconnected_partial_restore_refreshes_a_stored_io_error() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    settings_for(&harness, "{id}", OutputMode::FolderAndCbz, true).await;
+    let article_id = 9_730_701u64;
+    let old_folder = root.join(article_id.to_string());
+    let old_archive = naming_archive_path(&old_folder);
+    complete_article(&harness, article_id, &[VALID_WEBP]).await;
+
+    let new_paths = publish_slides(&harness.site, article_id, &[VALID_PNG, VALID_JPEG]);
+    let gate = harness.site.hold_response(&new_paths[1]);
+    let job_id = force_redownload_job(harness.engine(), article_id).await;
+    wait_for_job(harness.engine(), &job_id, |job| {
+        job.status == JobStatus::Downloading && job.progress.completed == 1
+    })
+    .await;
+    let staging = staging_folder(&harness.database_path(), &job_id);
+    let staging_handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    gate.release();
+    let backup = backup_folder(&root, &job_id);
+    let backup_archive = backup_archive(&root, &job_id);
+    wait_for_condition("both old outputs backed up before interruption", || {
+        backup.join("001.webp").is_file() && backup_archive.is_file() && !old_folder.exists()
+    })
+    .await;
+    harness.close().await;
+    drop(staging_handle);
+    assert_eq!(
+        job_status(&harness.database_path(), &job_id).as_deref(),
+        Some("downloading")
+    );
+    assert!(backups_recorded(&harness.database_path(), &job_id));
+
+    let detached = root.with_file_name("downloads-detached-n2");
+    fs::rename(&root, &detached).expect("detach download root");
+    harness.open().await;
+    let failed = wait_for_terminal(harness.engine(), &job_id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    let root_error = failed.error.expect("missing root failure detail");
+    assert_eq!(root_error.code, ErrorCode::IoError, "{root_error:?}");
+    assert_eq!(
+        root_error.path.as_deref(),
+        Some(root.to_string_lossy().as_ref())
+    );
+
+    // 엔진을 켠 채 download root를 되돌리고 `.cbz` 백업만 잠근다.
+    fs::rename(&detached, &root).expect("reattach download root");
+    let archive_handle = open_handle_blocking_rename(&backup_archive);
+    let error = harness
+        .engine()
+        .remove_job(&job_id)
+        .await
+        .expect_err("remaining .cbz backup keeps the job in the list");
+    assert_eq!(
+        error.code,
+        ErrorCode::ReplacementBackupRemaining,
+        "{error:?}"
+    );
+    assert_eq!(
+        error.path.as_deref(),
+        Some(backup_archive.to_string_lossy().as_ref()),
+        "the command error must point at the remaining .cbz backup"
+    );
+    let snapshot = harness.engine().snapshot();
+    let job = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .expect("the failed job must remain in the list");
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(
+        job.error.as_ref(),
+        Some(&error),
+        "the snapshot error must replace the earlier root io_error"
+    );
+    assert_eq!(
+        stored_job_error(&harness.database_path(), &job_id),
+        Some(error.clone()),
+        "the stored error must replace the earlier root io_error"
+    );
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
+    assert!(!backup.exists());
+    assert!(backup_archive.is_file());
+
+    drop(archive_handle);
+    let snapshot = harness
+        .engine()
+        .remove_job(&job_id)
+        .await
+        .expect("remove after the .cbz backup is unlocked");
+    assert!(snapshot.jobs.iter().all(|job| job.id != job_id));
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
+    assert_archive_contents(&old_archive, &[VALID_WEBP]);
+    assert!(!backup.exists());
+    assert!(!backup_archive.exists());
+    assert!(!root.join(".hentaipaw-staging").exists());
+    harness.close().await;
+}
