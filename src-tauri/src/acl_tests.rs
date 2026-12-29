@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    ClearanceProvider, DownloaderEngine, EngineConfig, EngineSnapshot, ReqwestSiteTransport,
-    SiteOrigin, SubmissionResult,
+    ClearanceProvider, DownloaderEngine, EngineConfig, EngineError, EngineSnapshot, ErrorCode,
+    ReqwestSiteTransport, SiteOrigin, SubmissionResult,
 };
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
@@ -127,29 +127,7 @@ impl ClearanceProvider for NoClearance {
 /// ACL에 막히는지 실제 엔진 상태로 확인한다.
 #[test]
 fn job_control_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let data_root = temp.path().join("data");
-    std::fs::create_dir_all(&data_root).expect("create data root");
-    let site_home: tauri::Url = "http://127.0.0.1:48777/".parse().expect("loopback URL");
-    let site_origin = SiteOrigin::from_url(&site_home).expect("loopback origin");
-    let transport =
-        Arc::new(ReqwestSiteTransport::loopback_only(site_origin).expect("loopback transport"));
-    let config = EngineConfig::new(site_home, temp.path().join("downloads"))
-        .expect("valid test engine config");
-    let lock = InstanceLock::acquire(&data_root).expect("acquire test instance lock");
-    let engine = tauri::async_runtime::block_on(DownloaderEngine::open(
-        config,
-        data_root,
-        transport,
-        Arc::new(NoClearance),
-    ))
-    .expect("open test engine");
-    let engine_for_shutdown = engine.clone();
-    let app_state = commands::AppState {
-        engine,
-        _instance_lock: lock,
-    };
-    let (app, main_window, clearance_window) = build_mock_app(Some(app_state));
+    let (app, main_window, clearance_window, engine, temp) = build_engine_mock_app();
 
     for command in [
         "pause_job",
@@ -223,10 +201,49 @@ fn job_control_commands_are_allowed_from_main_and_rejected_from_the_clearance_wi
         app.get_webview_window("main").is_some(),
         "main window is registered"
     );
-    drop(app);
-    tauri::async_runtime::block_on(engine_for_shutdown.shutdown());
-    drop(engine_for_shutdown);
-    drop(temp);
+    shutdown_engine_mock_app(app, engine, temp);
+}
+
+/// 결과물 열기 명령이 메인 창에서는 핸들러까지 닿아 없는 작업을 구조화 오류
+/// (`output_missing`)로 거절하고, 인증 창에서는 ACL에 막히는지 확인한다.
+///
+/// 없는 작업이므로 `WindowsOutputOpener`는 실행되지 않아 탐색기나 다른 프로그램을
+/// 띄우지 않는다.
+#[test]
+fn open_job_output_is_allowed_from_main_and_rejected_from_the_clearance_window() {
+    let (app, main_window, clearance_window, engine, temp) = build_engine_mock_app();
+    let request = || {
+        let mut request = invoke_request("open_job_output");
+        request.body = InvokeBody::Json(serde_json::json!({ "jobId": "missing-job" }));
+        request
+    };
+
+    let error = get_ipc_response(&main_window, request())
+        .expect_err("a missing job has no recorded output to open");
+    assert_eq!(
+        error.get("code").and_then(serde_json::Value::as_str),
+        Some("output_missing"),
+        "{error}"
+    );
+    let engine_error: EngineError = serde_json::from_value(error.clone())
+        .expect("open_job_output rejects with the serialized EngineError");
+    assert_eq!(engine_error.code, ErrorCode::OutputMissing, "{error}");
+    assert_eq!(engine_error.path, None, "{error}");
+    let message = error.to_string();
+    assert!(
+        !message.contains("not allowed") && !message.contains("ACL"),
+        "the main window must reach the open_job_output handler, not an ACL rejection: {message}"
+    );
+
+    let error = get_ipc_response(&clearance_window, request())
+        .expect_err("the clearance window must not call open_job_output");
+    let message = error.to_string();
+    assert!(
+        message.contains("not allowed") || message.contains("ACL"),
+        "expected an ACL rejection for open_job_output, got: {message}"
+    );
+
+    shutdown_engine_mock_app(app, engine, temp);
 }
 
 #[test]
@@ -267,6 +284,58 @@ fn build_test_app() -> (
     build_mock_app(None)
 }
 
+/// 실제 엔진을 가진 mock 앱을 만든다. 돌려준 엔진 handle은 앱을 내린 뒤
+/// [`shutdown_engine_mock_app`]에서 종료하는 데 쓴다.
+fn build_engine_mock_app() -> (
+    App<MockRuntime>,
+    WebviewWindow<MockRuntime>,
+    WebviewWindow<MockRuntime>,
+    DownloaderEngine,
+    tempfile::TempDir,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_root = temp.path().join("data");
+    std::fs::create_dir_all(&data_root).expect("create data root");
+    let site_home: tauri::Url = "http://127.0.0.1:48777/".parse().expect("loopback URL");
+    let site_origin = SiteOrigin::from_url(&site_home).expect("loopback origin");
+    let transport =
+        Arc::new(ReqwestSiteTransport::loopback_only(site_origin).expect("loopback transport"));
+    let config = EngineConfig::new(site_home, temp.path().join("downloads"))
+        .expect("valid test engine config");
+    let lock = InstanceLock::acquire(&data_root).expect("acquire test instance lock");
+    let engine = tauri::async_runtime::block_on(DownloaderEngine::open(
+        config,
+        data_root,
+        transport,
+        Arc::new(NoClearance),
+    ))
+    .expect("open test engine");
+    let engine_for_shutdown = engine.clone();
+    let app_state = commands::AppState {
+        engine,
+        _instance_lock: lock,
+    };
+    let (app, main_window, clearance_window) = build_mock_app(Some(app_state));
+    (
+        app,
+        main_window,
+        clearance_window,
+        engine_for_shutdown,
+        temp,
+    )
+}
+
+fn shutdown_engine_mock_app(
+    app: App<MockRuntime>,
+    engine: DownloaderEngine,
+    temp: tempfile::TempDir,
+) {
+    drop(app);
+    tauri::async_runtime::block_on(engine.shutdown());
+    drop(engine);
+    drop(temp);
+}
+
 fn build_mock_app(
     app_state: Option<commands::AppState>,
 ) -> (
@@ -290,7 +359,8 @@ fn build_mock_app(
                 commands::remove_job,
                 commands::clear_completed_jobs,
                 commands::reset_completed_history,
-                commands::delete_job_files
+                commands::delete_job_files,
+                commands::open_job_output
             ]);
     let builder = match app_state {
         Some(state) => builder.manage(state),

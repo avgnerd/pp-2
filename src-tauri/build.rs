@@ -18,6 +18,7 @@ fn main() {
             "clear_completed_jobs",
             "reset_completed_history",
             "delete_job_files",
+            "open_job_output",
             "get_settings",
             "update_settings",
             "preview_output_path",
