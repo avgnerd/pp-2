@@ -27,6 +27,15 @@ pub async fn submit_text(
 }
 
 #[tauri::command]
+pub async fn force_redownload(
+    state: State<'_, AppState>,
+    article_ids: Vec<u64>,
+) -> Result<SubmissionResult, EngineError> {
+    let engine = state.engine.clone();
+    engine.force_redownload(article_ids).await
+}
+
+#[tauri::command]
 pub fn list_jobs(state: State<'_, AppState>) -> EngineSnapshot {
     state.engine.snapshot()
 }
@@ -74,6 +83,38 @@ pub async fn start_over_job(
 ) -> Result<EngineSnapshot, EngineError> {
     let engine = state.engine.clone();
     engine.start_over_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn remove_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.remove_job(&job_id).await
+}
+
+#[tauri::command]
+pub async fn clear_completed_jobs(
+    state: State<'_, AppState>,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.clear_completed_jobs().await
+}
+
+#[tauri::command]
+pub async fn reset_completed_history(state: State<'_, AppState>) -> Result<(), EngineError> {
+    let engine = state.engine.clone();
+    engine.reset_completed_history().await
+}
+
+#[tauri::command]
+pub async fn delete_job_files(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<EngineSnapshot, EngineError> {
+    let engine = state.engine.clone();
+    engine.delete_job_files(&job_id).await
 }
 
 #[tauri::command]

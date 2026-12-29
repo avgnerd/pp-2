@@ -431,7 +431,8 @@ async fn restart_claims_only_two_jobs_and_waits_for_slots_in_order() {
 }
 
 #[tokio::test]
-async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
+async fn recovered_unfinished_jobs_and_completed_history_block_duplicates_but_terminal_jobs_do_not()
+{
     let mut harness = DurableHarness::start().await;
     harness.open().await;
     let completed_id = 9_700_020u64;
@@ -514,26 +515,43 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
 
     let before_new = harness.engine().snapshot();
     let again_completed = submit(&harness, &article_url(&harness, completed_id)).await;
-    assert_eq!(
-        again_completed.added.len(),
-        1,
-        "a Completed job from before the restart must not block a new Download Job"
+    assert!(
+        again_completed.added.is_empty(),
+        "a completed Article is reported as already downloaded instead of adding a job"
     );
     assert!(again_completed.duplicates.is_empty());
-    assert_eq!(again_completed.added[0].article_id, completed_id);
-    assert_ne!(again_completed.added[0].job_id, completed_job.id);
+    assert_eq!(again_completed.already_downloaded.len(), 1);
     assert_eq!(
-        again_completed.snapshot.revision,
-        before_new.revision + 1,
-        "adding one queued job publishes one new snapshot"
+        again_completed.already_downloaded[0].article_id,
+        completed_id
     );
-    let new_queued = again_completed
+    assert_eq!(
+        again_completed.snapshot, before_new,
+        "already-downloaded detection creates no job and publishes no snapshot"
+    );
+    let forced_completed = harness
+        .engine()
+        .force_redownload(&[completed_id])
+        .await
+        .expect("force redownload of the completed Article succeeds");
+    assert_eq!(forced_completed.added.len(), 1);
+    assert_eq!(forced_completed.added[0].article_id, completed_id);
+    assert_ne!(forced_completed.added[0].job_id, completed_job.id);
+    assert!(forced_completed.duplicates.is_empty());
+    let forced_completed_id = forced_completed.added[0].job_id.clone();
+    assert_eq!(
+        forced_completed.snapshot.revision,
+        before_new.revision + 1,
+        "adding one replacement job publishes one new snapshot"
+    );
+    let new_queued = forced_completed
         .snapshot
         .jobs
         .iter()
-        .find(|job| job.id == again_completed.added[0].job_id)
+        .find(|job| job.id == forced_completed_id)
         .expect("added job present");
     assert_eq!(new_queued.status, JobStatus::Queued);
+    assert!(new_queued.is_replacement);
 
     let again_failed = submit(&harness, &article_url(&harness, failed_id)).await;
     assert_eq!(
@@ -580,7 +598,10 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
         gate.take().expect("new active gate").release();
     }
     let final_snapshot =
-        wait_until_all_terminal(harness.engine(), 6, "all jobs after recovery").await;
+        wait_for_snapshot(harness.engine(), "all jobs after recovery", |snapshot| {
+            snapshot.jobs.len() == 5 && snapshot.jobs.iter().all(|job| job.status.is_terminal())
+        })
+        .await;
     assert!(
         final_snapshot
             .jobs
@@ -588,13 +609,31 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
             .all(|job| job.status.is_terminal()),
         "every job must settle after recovery"
     );
-    assert_eq!(final_snapshot.jobs[1].status, JobStatus::Failed);
+    assert!(
+        !final_snapshot
+            .jobs
+            .iter()
+            .any(|job| job.id == completed_job.id),
+        "the old completed job is removed when its replacement completes"
+    );
+    assert!(final_snapshot
+        .jobs
+        .iter()
+        .any(|job| job.id == forced_completed_id && job.status == JobStatus::Completed));
+    assert_eq!(
+        final_snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == failed_job.id)
+            .expect("original failed job remains")
+            .status,
+        JobStatus::Failed
+    );
     assert!(
         final_snapshot
             .jobs
             .iter()
-            .enumerate()
-            .all(|(index, job)| index == 1 || job.status == JobStatus::Completed),
+            .all(|job| job.id == failed_job.id || job.status == JobStatus::Completed),
         "{:?}",
         final_snapshot
             .jobs
@@ -602,7 +641,7 @@ async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
             .map(|job| (job.id.clone(), job.status, job.error.clone()))
             .collect::<Vec<_>>()
     );
-    assert_eq!(final_snapshot.jobs.len(), 6);
+    assert_eq!(final_snapshot.jobs.len(), 5);
     harness.close().await;
 }
 
@@ -875,6 +914,79 @@ async fn a_failed_job_whose_failure_cannot_be_persisted_still_frees_its_slot() {
             JobStatus::Completed,
             JobStatus::Completed
         ]
+    );
+    harness.close().await;
+}
+
+/// R11: 종료 상태 저장이 실패해 메모리에서만 실패한 작업은, DB가 다시 쓰일 수
+/// 있게 된 뒤에도 DB 상태가 뒤처져 있다는 이유로 목록 제거를 거부하면 안 된다.
+#[tokio::test]
+async fn r11_memory_only_failed_job_is_removed_despite_a_stale_database_status() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let article_id = 9_700_031u64;
+    publish_article(&harness, article_id, 1);
+    let failing_path = format!("/articles/{article_id}");
+    harness.site.serve(&failing_path, TestResponse::status(500));
+    install_trigger(
+        &harness,
+        "CREATE TRIGGER refuse_job1_failed BEFORE UPDATE ON jobs
+         WHEN OLD.id = 'job-1' AND NEW.status = 'failed'
+         BEGIN SELECT RAISE(ABORT, 'failure blocked'); END;",
+    );
+    let result = submit(&harness, &article_url(&harness, article_id)).await;
+    assert_eq!(result.added.len(), 1);
+    let job_id = result.added[0].job_id.clone();
+    let failed = wait_for_snapshot(
+        harness.engine(),
+        "the job to end as failed in memory",
+        |snapshot| {
+            snapshot.jobs.len() == 1
+                && snapshot.jobs[0].id == job_id
+                && snapshot.jobs[0].status == JobStatus::Failed
+        },
+    )
+    .await;
+    assert_eq!(
+        failed.jobs[0].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::HttpError)
+    );
+    let stored_status: Option<String> = Connection::open(harness.database_path())
+        .expect("open observation database")
+        .query_row("SELECT status FROM jobs WHERE id = ?1", [&job_id], |row| {
+            row.get(0)
+        })
+        .ok();
+    assert_ne!(
+        stored_status.as_deref(),
+        Some("failed"),
+        "the database still has the stale unfinished status"
+    );
+
+    drop_trigger(&harness, "refuse_job1_failed");
+    let removed = harness
+        .engine()
+        .remove_job(&job_id)
+        .await
+        .expect("a memory-only terminal job can be removed once the DB accepts writes");
+    assert!(
+        removed.jobs.is_empty(),
+        "the failed job must actually disappear from the list"
+    );
+    let remaining: i64 = Connection::open(harness.database_path())
+        .expect("open observation database")
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE id = ?1",
+            [&job_id],
+            |row| row.get(0),
+        )
+        .expect("count removed job rows");
+    assert_eq!(remaining, 0, "the stale job row is deleted");
+    harness.close().await;
+    harness.open().await;
+    assert!(
+        harness.engine().snapshot().jobs.is_empty(),
+        "the removed job stays removed after restart"
     );
     harness.close().await;
 }

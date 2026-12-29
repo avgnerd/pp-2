@@ -13,6 +13,11 @@ export const tauriBackend: BackendAdapter = {
   listJobs: () => invoke<EngineSnapshot>('list_jobs'),
   submitText: (input) => invoke<SubmissionResult>('submit_text', { input }),
   controlJob: (command, jobId) => invoke<EngineSnapshot>(command, { jobId }),
+  forceRedownload: (articleIds) => invoke<SubmissionResult>('force_redownload', { articleIds }),
+  clearCompletedJobs: () => invoke<EngineSnapshot>('clear_completed_jobs'),
+  resetCompletedHistory: async () => {
+    await invoke('reset_completed_history')
+  },
   onJobsChanged: (listener) =>
     listen<EngineSnapshot>('jobs-changed', (event) => listener(event.payload)),
   getSettings: () => invoke<Settings>('get_settings'),

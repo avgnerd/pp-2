@@ -1,7 +1,17 @@
-import type { ArticleMetadata, DownloadJob, JobStatus, Language, TagRef } from './backend'
+import type {
+  ArticleMetadata,
+  DownloadJob,
+  JobCommand,
+  JobStatus,
+  Language,
+  TagRef,
+} from './backend'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
-import { jobTitle, knownProgress } from './job'
-import { CancelConfirm, JobActions, RefusedAction } from './JobControls'
+import { problemPath } from './failure'
+import { useFocusLoss } from './focus'
+import { asksFirst, isUnfinished, jobTitle, knownProgress } from './job'
+import { JobActions, JobConfirm, RefusedAction } from './JobControls'
+import { SavedLocation } from './SavedLocation'
 import { errorText, languageText, statusText, text } from './text'
 import { type ControlSink, useJobControl } from './useJobControl'
 
@@ -15,27 +25,33 @@ export function JobRow({
   downloader,
   confirming,
   onConfirming,
+  blocked,
   covered,
   popoverOpen,
+  onFocusLost,
 }: {
   job: DownloadJob
   /** 대기열이 보류되어 기다린다. */
   held: boolean
   downloader: ControlSink
-  /** 이 작업을 취소해도 되는지 묻는 중이다. */
-  confirming: boolean
-  onConfirming(confirming: boolean): void
+  /** 이 작업에 실행해도 되는지 묻고 있는 명령. */
+  confirming: JobCommand | null
+  onConfirming(command: JobCommand | null): void
+  /** 목록 전체를 다루는 명령이 이 작업도 다루는 중이다. */
+  blocked: boolean
   /** 대화상자가 메인 창을 덮고 있다. */
   covered: boolean
   popoverOpen: boolean
+  /** 행이 초점을 가진 채 목록에서 사라진다. */
+  onFocusLost(): void
 }) {
   const { metadata } = job
   const title = jobTitle(job)
-  const asksFirst = job.progress.completed > 0
   const control = useJobControl(job, downloader, {
     covered,
-    onSettled: () => onConfirming(false),
+    onSettled: () => onConfirming(null),
   })
+  useFocusLoss(control.row, onFocusLost)
   const stalled = held && job.status !== 'queued'
   const siteTitle = metadata?.title.trim() ? metadata.title : null
 
@@ -65,24 +81,34 @@ export function JobRow({
           </span>
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-meta text-secondary">
-          <div className="min-w-0 flex-auto">
+          <div className="flex min-w-0 flex-auto flex-wrap items-center gap-x-2 gap-y-1.5">
             {metadata ? (
               <MetadataLine metadata={metadata} articleId={job.articleId} />
             ) : (
               <PendingMetadata job={job} held={held} />
             )}
+            {job.isReplacement && (isUnfinished(job) || job.status === 'failed') && (
+              <>
+                <Separator />
+                <span
+                  title={text['row.replaceBadgeTitle']}
+                  className="pill rounded-sm border border-divider bg-subtle px-1.5 text-badge whitespace-nowrap text-secondary"
+                >
+                  {text['row.replaceBadge']}
+                </span>
+              </>
+            )}
           </div>
           <JobActions
             title={title}
+            job={job}
             control={control}
-            confirming={asksFirst ? confirming : undefined}
-            onMain={() => {
-              onConfirming(false)
-              control.run(control.main!)
-            }}
-            onCancel={() => {
-              if (asksFirst) onConfirming(!confirming)
-              else control.run('cancel_job')
+            confirming={confirming}
+            blocked={blocked}
+            onPress={(command) => {
+              const asks = asksFirst(command, job)
+              onConfirming(asks && confirming !== command ? command : null)
+              if (!asks) control.run(command)
             }}
           />
         </div>
@@ -90,11 +116,15 @@ export function JobRow({
           <Outcome job={job} held={held} />
         </div>
         {confirming && (
-          <CancelConfirm
+          <JobConfirm
+            // 묻는 것이 바뀌면 안전한 버튼으로 초점을 다시 옮긴다.
+            key={confirming}
             title={title}
+            job={job}
+            command={confirming}
             control={control}
             popoverOpen={popoverOpen}
-            onKeep={() => onConfirming(false)}
+            onKeep={() => onConfirming(null)}
           />
         )}
         {control.refusal && <RefusedAction title={title} control={control} />}
@@ -151,7 +181,7 @@ function MetadataLine({
         : undefined
 
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+    <>
       {first === undefined ? (
         <span className="text-muted">{text['row.artistUnknown']}</span>
       ) : (
@@ -165,7 +195,7 @@ function MetadataLine({
       <LanguagePill language={metadata.language} />
       <Separator />
       <span className="text-muted">#{articleId}</span>
-    </div>
+    </>
   )
 }
 
@@ -211,7 +241,11 @@ function Outcome({ job, held }: { job: DownloadJob; held: boolean }) {
     return (
       <div className="flex items-start gap-3 text-secondary">
         <div className="min-w-0 flex-1">
-          <SavedLocation job={job} />
+          {job.outputFolder || job.outputArchive ? (
+            <SavedLocation output={job} />
+          ) : (
+            <p className="text-muted">{text['completed.noLocation']}</p>
+          )}
         </div>
         <span className="shrink-0 whitespace-nowrap">
           {text['completed.slideCount'](job.progress.completed)}
@@ -224,35 +258,6 @@ function Outcome({ job, held }: { job: DownloadJob; held: boolean }) {
     return <p className="text-muted">{text['cancelled.note']}</p>
   }
   return <Progress job={job} held={held} />
-}
-
-/** 실제로 만든 것의 위치. 둘 다 만들었으면 이름이 같으므로 폴더 뒤에 덧붙여 알린다. */
-function SavedLocation({ job, onCallout }: { job: DownloadJob; onCallout?: boolean }) {
-  const { outputFolder, outputArchive } = job
-  const path = outputFolder ?? outputArchive
-  if (!path) return null
-  return (
-    <p className="relative">
-      {text['completed.savedLabel']}{' '}
-      <code
-        dir="ltr"
-        className={`path box-decoration-clone rounded-sm text-primary ${
-          onCallout ? 'bg-card px-[5px] py-px' : 'bg-subtle px-1.5 py-0.5'
-        }`}
-      >
-        {path}
-      </code>
-      {outputFolder && outputArchive && (
-        <>
-          {' '}
-          <span aria-hidden="true" title={outputArchive} className="whitespace-nowrap">
-            {text['completed.bothSuffix']}
-          </span>
-          <span className="sr-only">{text['completed.bothSuffixSr']}</span>
-        </>
-      )}
-    </p>
-  )
 }
 
 /** 진행률이 멈춰 있을 때의 문구와 모양. */
@@ -342,6 +347,7 @@ function Progress({ job, held }: { job: DownloadJob; held: boolean }) {
 function Failure({ job }: { job: DownloadJob }) {
   const { error, progress } = job
   const known = knownProgress(job)
+  const path = error && problemPath(error)
   const context: string[] = []
   if (error?.slideIndex) context.push(text['failed.slideContext'](error.slideIndex))
   if (progress.completed > 0) {
@@ -358,8 +364,8 @@ function Failure({ job }: { job: DownloadJob }) {
         {errorText(error, text['error.job.unknown'])}
       </p>
       {context.length > 0 && <p>{context.join(' · ')}</p>}
-      {progress.completed > 0 && <SavedLocation job={job} onCallout />}
-      {error?.path && <ProblemPath path={error.path} />}
+      {progress.completed > 0 && <SavedLocation output={job} tinted />}
+      {path && <ProblemPath path={path} />}
       {error && <TechnicalDetail>{`${error.code} · ${error.message}`}</TechnicalDetail>}
     </div>
   )

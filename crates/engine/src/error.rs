@@ -117,10 +117,27 @@ pub enum ErrorCode {
     OutputTemplateInvalidPath,
     /// 저장 폴더와 출력 템플릿이 240 UTF-16 코드 단위 경로 예산에 들어가지 못한다.
     OutputPathTooLong,
-    /// SQLite persistence failed. Carries `path` when the database location is known.
+    /// SQLite 저장이나 휴지통 기록 파일 쓰기에 실패했다. 위치를 알 수 있으면 `path`를 싣는다.
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.
     InternalError,
+    /// 교체 중 실패해 이전 결과물을 되돌리지 못했고, 기록된 백업이 남아 있다.
+    /// `path`는 남아 있는 백업 위치다.
+    ReplacementBackupRemaining,
+    /// 교체 중 이전 결과물을 옮기거나 새 결과물을 놓지 못했지만, 이전 결과물은
+    /// 원래 자리에 있다. `path`는 실패한 경로다.
+    ReplacementFailed,
+    /// 파일을 Windows 휴지통으로 보낼 수 없어 지우지 않았다. `path`는 대상 경로다.
+    TrashUnavailable,
+    /// 다른 Article의 **Completed History**도 같은 경로를 가리켜 파일을 지우지
+    /// 않았다. `path`는 그 경로다.
+    SharedOutputPath,
+    /// 결과물 경로가 연결(junction·symbolic link)이어서 지우지 않았다.
+    /// `path`는 연결 경로다.
+    OutputPathIsLink,
+    /// 진행 중인 교체 작업이 다루는 경로여서 지금은 지울 수 없다. `path`는
+    /// 대상 경로다.
+    OutputInUseByReplacement,
 }
 
 /// Structured error stored on a failed Download Job, or returned when an engine

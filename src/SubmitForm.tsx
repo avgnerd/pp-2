@@ -1,6 +1,7 @@
 import {
   type FormEvent,
   type KeyboardEvent,
+  type RefObject,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -15,21 +16,22 @@ import type { Feedback, Intake } from './useIntake'
 
 /** The text field: typing, submitting, and what came of the last submission. */
 export function SubmitForm({
+  input,
   disabled,
   covered,
   intake,
 }: {
+  input: RefObject<HTMLTextAreaElement | null>
   disabled: boolean
   /** A dialog is open above the form. */
   covered: boolean
   intake: Intake
 }) {
-  const input = useRef<HTMLTextAreaElement>(null)
   const { draft, pending, feedback } = intake
 
   useEffect(() => {
     if (!disabled) input.current?.focus()
-  }, [disabled])
+  }, [disabled, input])
 
   useEffect(() => {
     if (disabled || covered) return
@@ -41,13 +43,13 @@ export function SubmitForm({
     }
     window.addEventListener('keydown', jumpToInput)
     return () => window.removeEventListener('keydown', jumpToInput)
-  }, [disabled, covered])
+  }, [disabled, covered, input])
 
   // A drop disables the submit button too. Save the focus if it was there, and
   // leave it alone anywhere else.
   useLayoutEffect(() => {
     if (pending && input.current?.form?.contains(document.activeElement)) input.current.focus()
-  }, [pending])
+  }, [pending, input])
 
   function submit(event: FormEvent) {
     event.preventDefault()

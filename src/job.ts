@@ -1,4 +1,4 @@
-import type { DownloadJob, EngineSnapshot, JobStatus, QueueHold } from './backend'
+import type { DownloadJob, EngineSnapshot, JobCommand, JobStatus, QueueHold } from './backend'
 import { text } from './text'
 
 /** 차례를 기다리거나 받는 중이다. 멈춰 둔 작업은 들어가지 않는다. */
@@ -11,8 +11,39 @@ export function visibleHold({ jobs, hold }: Omit<EngineSnapshot, 'revision'>): Q
   return jobs.some((job) => isActive(job.status)) ? hold : null
 }
 
-export function isCancellable({ status }: DownloadJob): boolean {
+/** 완료·실패·취소 가운데 하나로 끝나지 않았다. */
+export function isUnfinished({ status }: DownloadJob): boolean {
   return isActive(status) || status === 'paused'
+}
+
+/** 작업의 상태에 맞는 동작 하나. 없으면 `null`이다. */
+export function mainCommand(job: DownloadJob): JobCommand | null {
+  if (isActive(job.status)) return 'pause_job'
+  if (job.status === 'paused') return 'resume_job'
+  if (job.status === 'completed') {
+    return job.outputFolder || job.outputArchive ? 'delete_job_files' : null
+  }
+  if (job.status !== 'failed') return null
+  return job.error?.code === 'article_changed' ? 'start_over_job' : 'retry_job'
+}
+
+/** 행의 맨 오른쪽에 놓이는 동작. */
+export function lastCommand(job: DownloadJob): 'cancel_job' | 'remove_job' {
+  return isUnfinished(job) ? 'cancel_job' : 'remove_job'
+}
+
+/** 되돌릴 수 없이 잃거나 파일을 옮기는 명령은 먼저 묻는다. */
+export function asksFirst(command: JobCommand, { status, progress }: DownloadJob): boolean {
+  switch (command) {
+    case 'cancel_job':
+      return progress.completed > 0
+    case 'remove_job':
+      return status === 'failed' && progress.completed > 0
+    case 'delete_job_files':
+      return true
+    default:
+      return false
+  }
 }
 
 /** The Article title, or its number while no usable title is known. */

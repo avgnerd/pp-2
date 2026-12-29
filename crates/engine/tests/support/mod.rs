@@ -14,8 +14,8 @@ use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
     ClearanceProvider, ClearanceSession, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
-    EngineSnapshot, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, Url,
-    VerifiedSession,
+    EngineSnapshot, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, TrashBin,
+    Url, VerifiedSession,
 };
 use tempfile::TempDir;
 use time::OffsetDateTime;
@@ -719,6 +719,7 @@ pub struct DurableHarness {
     clearance: Arc<TestClearanceProvider>,
     engine: Option<DownloaderEngine>,
     pending_output_template: Option<String>,
+    trash: Option<Arc<dyn TrashBin>>,
     _temp: TempDir,
 }
 
@@ -751,9 +752,15 @@ impl DurableHarness {
             default_download_root,
             clearance: TestClearanceProvider::new(),
             pending_output_template: pending_output_template.map(str::to_string),
+            trash: None,
             _temp: temp,
             engine: None,
         }
+    }
+
+    /// 이 하네스로 여는 엔진의 휴지통 경계를 바꾼다. 다음 `open`부터 적용된다.
+    pub fn use_trash(&mut self, trash: Arc<dyn TrashBin>) {
+        self.trash = Some(trash);
     }
 
     pub async fn open(&mut self) {
@@ -795,13 +802,27 @@ impl DurableHarness {
         );
         let config = EngineConfig::new(self.site.base_url().clone(), default_download_root)
             .expect("valid engine config");
-        DownloaderEngine::open(
-            config,
-            self.data_root.clone(),
-            transport,
-            self.clearance.clone(),
-        )
-        .await
+        match &self.trash {
+            Some(trash) => {
+                DownloaderEngine::open_with_trash(
+                    config,
+                    self.data_root.clone(),
+                    transport,
+                    self.clearance.clone(),
+                    Arc::clone(trash),
+                )
+                .await
+            }
+            None => {
+                DownloaderEngine::open(
+                    config,
+                    self.data_root.clone(),
+                    transport,
+                    self.clearance.clone(),
+                )
+                .await
+            }
+        }
     }
 
     /// Try opening an engine on the same data root without replacing any

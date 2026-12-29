@@ -7,7 +7,7 @@ export interface Failure {
   message: string
   /** English, for bug reports. */
   technicalDetail: string | null
-  path: string | null
+  path: { label: string; value: string } | null
 }
 
 export function explain(reason: unknown, engineText: (error: EngineError) => string): Failure {
@@ -15,7 +15,7 @@ export function explain(reason: unknown, engineText: (error: EngineError) => str
     return {
       message: engineText(reason),
       technicalDetail: `${reason.code} · ${reason.message}`,
-      path: reason.path ?? null,
+      path: problemPath(reason),
     }
   }
   return {
@@ -23,6 +23,13 @@ export function explain(reason: unknown, engineText: (error: EngineError) => str
     technicalDetail: describe(reason),
     path: null,
   }
+}
+
+/** 오류가 가리키는 경로. 되돌리지 못한 이전 결과물이면 그 백업의 위치다. */
+export function problemPath({ code, path }: EngineError): Failure['path'] {
+  if (!path) return null
+  const isBackup = code === 'replacement_backup_remaining'
+  return { label: text[isBackup ? 'failed.backupPathLabel' : 'failed.pathLabel'], value: path }
 }
 
 /** The raw text of something thrown by the IPC layer, if it has any. */

@@ -1,7 +1,7 @@
 /**
  * 사용자가 보거나 듣는 모든 한국어 문구. 키는 `docs/ux/main-window.md` 7절,
  * `docs/ux/url-intake.md` 5절, `docs/ux/settings.md` 6절,
- * `docs/ux/clearance.md` 6절을 따른다.
+ * `docs/ux/clearance.md` 6절, `docs/ux/redownload.md` 8절을 따른다.
  *
  * 치환 값 뒤에는 앞 글자에 따라 달라지는 조사(은/는, 을/를 등)를 붙이지 않는다.
  * 고칠 때도 지킨다.
@@ -118,6 +118,35 @@ export const text = {
   'settings.picker.failed':
     '폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.',
 
+  'settings.group.history': '완료 기록',
+  'settings.history.help':
+    '이미 받은 작품을 다시 추가할 때 중복을 알려 주는 기록입니다. 초기화해도 저장된 파일과 다운로드 작업 목록은 그대로 남습니다.',
+  'settings.history.reset': '완료 기록 초기화',
+  'settings.history.resetting': '초기화 중...',
+  'settings.history.confirmPrompt':
+    '완료 기록을 모두 지웁니다. 저장된 파일과 다운로드 작업 목록은 그대로 남지만, 앞으로는 이미 받은 작품을 다시 추가해도 묻지 않고 새로 받습니다. 되돌릴 수 없습니다.',
+  'settings.history.keep': '기록 유지',
+  'settings.history.confirm': '완료 기록 지우기',
+  'settings.history.done': '완료 기록을 초기화했습니다.',
+
+  'duplicate.titleSingle': '이미 받은 작품',
+  'duplicate.titleMultiple': (count: number) => `이미 받은 작품 ${count}건`,
+  'duplicate.closeAria': '닫기',
+  'duplicate.addedNotice': (added: number) =>
+    `같은 제출의 새 작품 ${added}건은 이미 다운로드 작업에 추가했습니다.`,
+  'duplicate.replaceInfo':
+    '다시 받으면 새 파일을 모두 받아 확인한 뒤에 기존 파일과 바꿉니다. 도중에 실패하거나 취소해도 기존 파일은 그대로 남습니다.',
+  'duplicate.replaceScope':
+    '지금 설정으로 저장하며, 같은 위치에 있는 기존 파일만 바꿉니다. 직접 넣은 파일이 있는 폴더는 그대로 두고 새 이름으로 저장합니다. 기존 이미지를 직접 고쳤다면 고친 내용은 사라집니다.',
+  'duplicate.listAriaLabel': '이미 받은 작품 목록',
+  'duplicate.completedAtLabel': '완료 시각:',
+  'duplicate.lastLocationLabel': '마지막 저장 위치:',
+  'duplicate.noLocation': '저장 위치 없음',
+  'duplicate.skip': '건너뛰기',
+  'duplicate.forceSingle': '다시 받기',
+  'duplicate.forceMultiple': '모두 다시 받기',
+  'duplicate.forcing': '추가 중...',
+
   'input.sectionAriaLabel': '작품 URL 입력',
   'input.label': '작품 URL',
   'input.placeholder': 'https://hentaipaw.com/articles/123456',
@@ -141,6 +170,10 @@ export const text = {
     `중복 ${duplicates}건은 건너뛰었습니다. 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
   'intake.summary.all': (added: number, duplicates: number, listings: number) =>
     `작품 ${added}건을 추가했습니다. 중복 ${duplicates}건은 건너뛰었고, 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
+  'intake.summary.completedSkippedOnly': (skipped: number) =>
+    `이미 받은 작품 ${skipped}건은 건너뛰었습니다.`,
+  'intake.summary.mixedDupOnly': (duplicates: number) =>
+    `중복 ${duplicates}건은 건너뛰었습니다.`,
 
   'drop.validTitle': '여기에 놓아 다운로드 작업 추가',
   'drop.validBody': '브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.',
@@ -166,6 +199,10 @@ export const text = {
   'queue.summaryFailed': (count: number) => `실패 ${count}건`,
   'queue.summaryCancelled': (count: number) => `취소 ${count}건`,
   'queue.listAriaLabel': '다운로드 작업 영역',
+  'queue.clearCompleted': '완료 항목 비우기',
+  'queue.clearingCompleted': '비우는 중...',
+  'queue.clearCompletedTooltip':
+    '완료된 작업만 목록에서 지웁니다. 저장된 파일과 완료 기록은 남습니다.',
 
   'status.queued': '대기 중',
   'status.resolving': '확인 중',
@@ -177,6 +214,9 @@ export const text = {
   'status.cancelled': '취소',
 
   'row.articleIdFallback': (articleId: number) => `작품 #${articleId}`,
+  'row.replaceBadge': '다시 받기',
+  'row.replaceBadgeTitle':
+    '이미 받은 작품을 다시 받는 작업입니다. 완료되면 같은 위치의 기존 파일을 새 파일로 바꿉니다.',
   'row.queuedMeta': '작품 정보 확인 대기 중',
   'row.resolvingMeta': '작품 정보와 이미지 구성을 확인하는 중...',
   'row.artistUnknown': '작가 미상',
@@ -211,12 +251,14 @@ export const text = {
     `일시정지됨, 이미지 ${completed}장 다운로드됨, 전체 수량 미정`,
 
   'completed.savedLabel': '저장 위치:',
+  'completed.noLocation': '저장 위치 없음',
   'completed.bothSuffix': '(+ .cbz)',
   'completed.bothSuffixSr': '같은 위치에 같은 이름의 .cbz 파일 함께 저장됨',
   'completed.slideCount': (count: number) => `이미지 ${count}장`,
 
   'failed.slideContext': (slideIndex: number) => `오류 위치: 이미지 #${slideIndex}`,
   'failed.pathLabel': '문제 경로:',
+  'failed.backupPathLabel': '백업 위치:',
   'failed.stoppedKnown': (completed: number, total: number) =>
     `이미지 ${total}장 중 ${completed}장 저장 후 중단됨`,
   'failed.stoppedUnknown': (completed: number) => `이미지 ${completed}장 저장 후 중단됨`,
@@ -236,8 +278,27 @@ export const text = {
   'action.startingOver': '다시 시작 중...',
   'action.cancelConfirm.prompt':
     '취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.',
+  'action.cancelConfirm.promptReplace':
+    '취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없으며, 기존 파일은 그대로 남습니다.',
   'action.cancelConfirm.keep': '작업 유지',
   'action.cancelConfirm.confirm': '이미지 지우고 취소',
+  'action.remove': '목록에서 제거',
+  'action.removing': '제거 중...',
+  'action.removeTooltip': '이 항목만 목록에서 지웁니다. 저장된 파일과 완료 기록은 남습니다.',
+  'action.removeConfirm.prompt':
+    '목록에서 제거하면 받아 둔 임시 이미지를 지웁니다. 저장된 기존 파일과 완료 기록은 그대로 남습니다.',
+  'action.removeConfirm.confirm': '임시 파일 지우고 제거',
+  'action.deleteFiles': '파일 삭제',
+  'action.deletingFiles': '삭제 중...',
+  'action.deleteFilesTooltip': '저장된 폴더나 .cbz 파일을 Windows 휴지통으로 보냅니다.',
+  'action.deleteConfirm.folder':
+    '저장된 작품 폴더를 Windows 휴지통으로 보냅니다. 폴더 안의 다른 파일도 함께 옮겨집니다. 다운로드 작업 목록과 완료 기록은 그대로 남습니다.',
+  'action.deleteConfirm.cbz':
+    '저장된 .cbz 파일을 Windows 휴지통으로 보냅니다. 다운로드 작업 목록과 완료 기록은 그대로 남습니다.',
+  'action.deleteConfirm.both':
+    '저장된 작품 폴더와 .cbz 파일을 모두 Windows 휴지통으로 보냅니다. 폴더 안의 다른 파일도 함께 옮겨집니다. 다운로드 작업 목록과 완료 기록은 그대로 남습니다.',
+  'action.deleteConfirm.keep': '파일 유지',
+  'action.deleteConfirm.confirm': '휴지통으로 보내기',
   'action.errorDismissAria': '오류 닫기',
 
   'sr.progressKnown': (title: string, completed: number, total: number, percent: number) =>
@@ -255,6 +316,13 @@ export const text = {
   'sr.jobStartedOver': (title: string) => `처음부터 다시 시작: ${title}.`,
   'sr.jobActionFailed': (title: string, message: string) =>
     `작업 제어 실패: ${title}. ${message}`,
+  'sr.jobRemoved': (title: string) => `목록에서 제거됨: ${title}.`,
+  'sr.completedCleared': (count: number) => `완료된 작업 ${count}건을 목록에서 비웠습니다.`,
+  'sr.clearCompletedFailed': (message: string) => `완료 항목 비우기 실패: ${message}`,
+  'sr.historyReset': '완료 기록을 초기화했습니다.',
+  'sr.filesDeleted': (title: string) => `파일을 휴지통으로 보냈습니다: ${title}.`,
+  'sr.filesDeleteFailed': (title: string, message: string) =>
+    `파일 삭제 실패: ${title}. ${message}`,
   'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
   'sr.clearanceReady': '보안 인증이 완료되었습니다.',
@@ -275,6 +343,34 @@ export const text = {
   'error.jobAction.storage':
     '작업 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.jobAction.unknown': '알 수 없는 오류로 요청을 처리하지 못했습니다.',
+  'error.duplicate.storage':
+    '다시 받기 작업을 추가하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.duplicate.unknown': '알 수 없는 오류로 다시 받기 작업을 추가하지 못했습니다.',
+  'error.remove.io':
+    '임시 파일을 지우거나 백업을 원래 위치로 되돌리지 못해 목록에서 제거하지 못했습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.',
+  'error.remove.storage':
+    '목록에서 작업을 제거하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.remove.unknown': '알 수 없는 오류로 목록에서 제거하지 못했습니다.',
+  'error.clearCompleted.io':
+    '임시 파일이나 백업을 지우지 못한 완료 항목은 목록에 남겼습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.',
+  'error.clearCompleted.storage':
+    '완료 항목을 비우지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.clearCompleted.unknown': '알 수 없는 오류로 완료 항목을 비우지 못했습니다.',
+  'error.historyReset.storage':
+    '완료 기록을 초기화하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.historyReset.unknown': '알 수 없는 오류로 완료 기록을 초기화하지 못했습니다.',
+  'error.deleteFiles.trashUnavailable':
+    '파일을 Windows 휴지통으로 보낼 수 없어 삭제하지 않았습니다. 휴지통을 지원하지 않는 위치이거나 파일이 휴지통 한도보다 클 수 있습니다. 필요하면 직접 삭제해 주세요.',
+  'error.deleteFiles.sharedPath':
+    '다른 작품의 완료 기록도 같은 경로를 가리키고 있어 파일을 삭제하지 않았습니다.',
+  'error.deleteFiles.symlink': '다른 위치로 연결된 폴더나 파일은 삭제하지 않습니다.',
+  'error.deleteFiles.inUseByReplace':
+    '같은 작품을 다시 받는 중이어서 지금은 파일을 삭제할 수 없습니다. 작업이 끝난 뒤 다시 시도해 주세요.',
+  'error.deleteFiles.io':
+    '파일을 휴지통으로 보내지 못했습니다. 다른 프로그램이 파일을 사용 중이거나 폴더 권한이 부족할 수 있습니다.',
+  'error.deleteFiles.storage':
+    '파일 삭제 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.deleteFiles.unknown': '알 수 없는 오류로 파일을 삭제하지 못했습니다.',
   'error.settings.storage':
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
@@ -295,13 +391,26 @@ export const statusText: Record<JobStatus, string> = {
   cancelled: text['status.cancelled'],
 }
 
-/** 명령마다 버튼에 쓰는 문구와, 응답을 기다리는 동안의 문구. */
-export const commandText: Record<JobCommand, { label: string; pending: string }> = {
+/** 명령마다 버튼에 쓰는 문구, 응답을 기다리는 동안의 문구, 그리고 도움말. */
+export const commandText: Record<
+  JobCommand,
+  { label: string; pending: string; tooltip?: string }
+> = {
   pause_job: { label: text['action.pause'], pending: text['action.pausing'] },
   resume_job: { label: text['action.resume'], pending: text['action.resuming'] },
   cancel_job: { label: text['action.cancel'], pending: text['action.cancelling'] },
   retry_job: { label: text['action.retry'], pending: text['action.retrying'] },
   start_over_job: { label: text['action.startOver'], pending: text['action.startingOver'] },
+  remove_job: {
+    label: text['action.remove'],
+    pending: text['action.removing'],
+    tooltip: text['action.removeTooltip'],
+  },
+  delete_job_files: {
+    label: text['action.deleteFiles'],
+    pending: text['action.deletingFiles'],
+    tooltip: text['action.deleteFilesTooltip'],
+  },
 }
 
 /** `lang.*`: the BCP 47 codes the engine maps site labels to. */
@@ -377,6 +486,14 @@ const errorTexts: Required<ErrorTexts> = {
     '폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
   output_path_too_long:
     '저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.',
+  replacement_failed:
+    "기존 파일을 새 파일로 바꾸지 못했습니다. 기존 파일은 원래 위치에 그대로 있습니다. 다른 프로그램이 파일을 사용 중이면 닫은 뒤 '재시도'를 눌러 주세요.",
+  replacement_backup_remaining:
+    "다른 프로그램이 파일을 사용 중이어서 기존 파일을 원래 이름으로 되돌리지 못했습니다. 기존 파일은 아래 백업 위치에 온전히 남아 있습니다. 사용 중인 프로그램을 닫은 뒤 '재시도'를 누르거나 앱을 다시 시작해 주세요.",
+  trash_unavailable: text['error.deleteFiles.trashUnavailable'],
+  shared_output_path: text['error.deleteFiles.sharedPath'],
+  output_path_is_link: text['error.deleteFiles.symlink'],
+  output_in_use_by_replacement: text['error.deleteFiles.inUseByReplace'],
   internal_error: '앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.',
 }
 
@@ -416,10 +533,47 @@ export function settingsErrorText(error: EngineError, fallback: string): string 
   return aboutField ? errorText(error, fallback) : fallback
 }
 
-/** 작업을 제어하는 명령이 거부된 이유. */
-export function jobActionErrorText(error: EngineError): string {
-  const texts: ErrorTexts = { storage_error: text['error.jobAction.storage'] }
-  return lookUp(texts, error, text['error.jobAction.unknown'])
+const removeErrors: ErrorTexts = {
+  io_error: text['error.remove.io'],
+  replacement_backup_remaining: text['error.remove.io'],
+  storage_error: text['error.remove.storage'],
+}
+
+const clearCompletedErrors: ErrorTexts = {
+  io_error: text['error.clearCompleted.io'],
+  replacement_backup_remaining: text['error.clearCompleted.io'],
+  storage_error: text['error.clearCompleted.storage'],
+}
+
+/** 완료된 작업을 모두 비우지 못한 이유. 일부는 이미 비웠을 수 있다. */
+export function clearCompletedErrorText(error: EngineError): string {
+  return lookUp(clearCompletedErrors, error, text['error.clearCompleted.unknown'])
+}
+
+const deleteFilesErrors: ErrorTexts = {
+  trash_unavailable: text['error.deleteFiles.trashUnavailable'],
+  shared_output_path: text['error.deleteFiles.sharedPath'],
+  output_path_is_link: text['error.deleteFiles.symlink'],
+  output_in_use_by_replacement: text['error.deleteFiles.inUseByReplace'],
+  io_error: text['error.deleteFiles.io'],
+  storage_error: text['error.deleteFiles.storage'],
+}
+
+/** 작업 하나에 보낸 명령이 거부된 이유. */
+export function jobActionErrorText(command: JobCommand, error: EngineError): string {
+  if (command === 'remove_job') return lookUp(removeErrors, error, text['error.remove.unknown'])
+  if (command === 'delete_job_files') {
+    return lookUp(deleteFilesErrors, error, text['error.deleteFiles.unknown'])
+  }
+  return storageErrorText('jobAction', error)
+}
+
+/** 앱 데이터에 쓰지 못한 것 말고는 이유를 따로 설명하지 않는 명령이 거부된 이유. */
+export function storageErrorText(
+  about: 'jobAction' | 'duplicate' | 'historyReset',
+  error: EngineError,
+): string {
+  return text[`error.${about}.${error.code === 'storage_error' ? 'storage' : 'unknown'}`]
 }
 
 const clearanceCheckErrors: ErrorTexts = {

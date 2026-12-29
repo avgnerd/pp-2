@@ -159,6 +159,7 @@ describe('the keyboard in Settings', () => {
   const reset = () => button('기본값으로 되돌리기')
   const token = () => button('{artist} 작가')
   const mode = () => modeRadio('폴더만')
+  const resetHistory = () => button('완료 기록 초기화')
   const cancel = () => button('취소')
   const save = () => button('저장')
   const retry = () => button('다시 불러오기')
@@ -173,10 +174,10 @@ describe('the keyboard in Settings', () => {
     await goesThrough(user, [cancel, close, retry])
 
     await user.click(retry())
-    await goesThrough(user, [browse, templateInput, token, mode, sidecarsCheckbox, cancel, close, rootInput])
+    await goesThrough(user, [browse, templateInput, token, mode, sidecarsCheckbox, resetHistory, cancel, close, rootInput])
 
     await user.keyboard('2')
-    const forwards = [browse, templateInput, token, mode, sidecarsCheckbox, cancel, save, close]
+    const forwards = [browse, templateInput, token, mode, sidecarsCheckbox, resetHistory, cancel, save, close]
     await goesThrough(user, [...forwards, rootInput])
     await goesThrough(user, [...forwards.reverse(), rootInput], { shift: true })
 
@@ -192,6 +193,7 @@ describe('the keyboard in Settings', () => {
       token,
       mode,
       sidecarsCheckbox,
+      resetHistory,
       keepEditing,
     ])
   })

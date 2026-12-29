@@ -3,6 +3,7 @@ import {
   type BackendAdapter,
   type ClearanceState,
   type ClearanceStatus,
+  type DownloadedArticle,
   type DownloadJob,
   type EngineError,
   type EngineSnapshot,
@@ -19,6 +20,9 @@ type Listing = SubmissionResult['listings'][number]
 type Command =
   | 'listJobs'
   | 'submitText'
+  | 'forceRedownload'
+  | 'clearCompletedJobs'
+  | 'resetCompletedHistory'
   | 'controlJob'
   | 'getSettings'
   | 'updateSettings'
@@ -42,6 +46,10 @@ export class MemoryBackend implements BackendAdapter {
   readonly #listings: Listing[]
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
+  /** 다시 받으라고 한 **Article**들. 거부된 호출도 센다. */
+  readonly forced: number[][] = []
+  /** 이미 받은 **Article**. 작업이 완료되면 저절로 쌓이고, 직접 넣을 수도 있다. */
+  readonly history = new Map<number, DownloadedArticle>()
   /** What is saved. Assign it to start from other settings. */
   settings: Settings = {
     downloadRoot: 'C:\\Downloads\\HentaiPaw',
@@ -56,6 +64,7 @@ export class MemoryBackend implements BackendAdapter {
 
   #revision = 0
   #jobs: DownloadJob[] = []
+  #jobCount = 0
   /** 작업을 추가할 때의 저장 형식. 나중에 설정을 바꿔도 그대로다. */
   #outputModes = new Map<string, OutputMode>()
   #queueHold: QueueHold | null = null
@@ -95,25 +104,68 @@ export class MemoryBackend implements BackendAdapter {
       for (const id of articleIds) mentions.set(id, (mentions.get(id) ?? 0) + 1)
       const jobs: DownloadJob[] = []
       const duplicates: SubmissionResult['duplicates'] = []
+      const alreadyDownloaded: DownloadedArticle[] = []
 
       for (const [articleId, count] of mentions) {
         if (active.has(articleId)) {
           duplicates.push({ articleId, reason: 'already_active' })
           continue
         }
-        jobs.push(this.#newJob(this.#jobs.length + jobs.length + 1, { articleId }))
+        const downloaded = this.history.get(articleId)
+        if (downloaded) alreadyDownloaded.push({ ...downloaded })
+        else jobs.push(this.#newJob({ articleId }))
         if (count > 1) duplicates.push({ articleId, reason: 'repeated_in_submission' })
       }
-      if (jobs.length > 0) this.#append(jobs)
-      const added = jobs.map(({ id, articleId }) => ({ jobId: id, articleId }))
-      return { snapshot: this.snapshot(), added, duplicates, listings }
+      return { ...this.#add(jobs), duplicates, alreadyDownloaded, listings }
     })
+  }
+
+  async forceRedownload(articleIds: number[]): Promise<SubmissionResult> {
+    this.forced.push(articleIds)
+    return this.#answer('forceRedownload', () => {
+      const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
+      const jobs = articleIds
+        .filter((articleId) => !active.has(articleId))
+        .map((articleId) => this.#newJob({ articleId, isReplacement: true }))
+      const duplicates = articleIds
+        .filter((articleId) => active.has(articleId))
+        .map((articleId) => ({ articleId, reason: 'already_active' as const }))
+      return { ...this.#add(jobs), duplicates, alreadyDownloaded: [], listings: [] }
+    })
+  }
+
+  #add(jobs: DownloadJob[]): Pick<SubmissionResult, 'snapshot' | 'added'> {
+    if (jobs.length > 0) this.#append(jobs)
+    const added = jobs.map(({ id, articleId }) => ({ jobId: id, articleId }))
+    return { snapshot: this.snapshot(), added }
+  }
+
+  async clearCompletedJobs(): Promise<EngineSnapshot> {
+    return this.#answer('clearCompletedJobs', () => {
+      this.#remove(({ status }) => status === 'completed')
+      return this.snapshot()
+    })
+  }
+
+  async resetCompletedHistory(): Promise<void> {
+    return this.#answer('resetCompletedHistory', () => this.history.clear())
+  }
+
+  #remove(unwanted: (job: DownloadJob) => boolean): void {
+    const left = this.#jobs.filter((job) => !unwanted(job))
+    if (left.length === this.#jobs.length) return
+    this.#jobs = left
+    this.#publish()
   }
 
   /** 받아들인 명령은 바로 끝난다. 통하지 않는 상태이면 아무것도 바꾸지 않는다. */
   async controlJob(command: JobCommand, jobId: string): Promise<EngineSnapshot> {
     return this.#answer('controlJob', () => {
       const job = this.#jobs.find(({ id }) => id === jobId)
+      if (command === 'remove_job') {
+        this.#remove((other) => other === job && !isUnfinished(job))
+        return this.snapshot()
+      }
       const { from, to } = transitions[command]
       if (job && from.includes(job.status)) this.updateJob(jobId, to)
       return this.snapshot()
@@ -190,17 +242,19 @@ export class MemoryBackend implements BackendAdapter {
    * `fields` put it in a later state. What they leave out fits that state.
    */
   addJob(fields: Partial<DownloadJob> = {}): string {
-    const job = this.#newJob(this.#jobs.length + 1, fields)
+    const job = this.#newJob(fields)
     this.#append([job])
     return job.id
   }
 
-  #newJob(number: number, fields: Partial<DownloadJob>): DownloadJob {
+  #newJob(fields: Partial<DownloadJob>): DownloadJob {
+    const number = ++this.#jobCount
     const articleId = fields.articleId ?? 1000 + number
     const job: DownloadJob = {
       id: `job-${number}`,
       articleId,
       sourceUrl: `${this.#origin}/articles/${articleId}`,
+      isReplacement: false,
       status: 'queued',
       progress: { completed: 0, total: null },
       metadata: null,
@@ -225,7 +279,18 @@ export class MemoryBackend implements BackendAdapter {
   updateJob(id: string, fields: Partial<DownloadJob>): void {
     const before = this.#jobs.find((job) => job.id === id)
     if (!before) throw new Error(`There is no ${id}`)
-    this.#jobs = this.#jobs.map((job) => (job === before ? this.#change(job, fields) : job))
+    const after = this.#change(before, fields)
+    // 교체를 마치면, 교체된 결과물을 가리키던 완료 작업은 함께 없어진다.
+    const replaced = (job: DownloadJob) =>
+      after.isReplacement &&
+      after.status === 'completed' &&
+      before.status !== 'completed' &&
+      job.status === 'completed' &&
+      job.articleId === after.articleId &&
+      (job.outputFolder ?? job.outputArchive) === (after.outputFolder ?? after.outputArchive)
+    this.#jobs = this.#jobs
+      .filter((job) => !replaced(job))
+      .map((job) => (job === before ? after : job))
     this.#startWaitingJobs()
     this.#publish()
   }
@@ -238,6 +303,12 @@ export class MemoryBackend implements BackendAdapter {
     const outputMode = this.#outputModes.get(job.id)!
     const next = { ...job, ...(fields.status && setBy(fields.status, job, outputMode)), ...fields }
     if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
+    if (next.status === 'completed' && job.status !== 'completed') {
+      const { articleId, outputFolder, outputArchive } = next
+      const completedAt = new Date().toISOString()
+      const title = next.metadata?.title ?? ''
+      this.history.set(articleId, { articleId, title, completedAt, outputFolder, outputArchive })
+    }
     return next
   }
 
@@ -336,7 +407,10 @@ const isUnfinished = (job: DownloadJob) =>
   isRunning(job) || job.status === 'queued' || job.status === 'paused'
 
 /** 명령이 통하는 상태와 그 결과. */
-const transitions: Record<JobCommand, { from: JobStatus[]; to: Partial<DownloadJob> }> = {
+const transitions: Record<
+  Exclude<JobCommand, 'remove_job'>,
+  {  from: JobStatus[]; to: Partial<DownloadJob> }
+> = {
   pause_job: { from: ['queued', 'resolving', 'downloading'], to: { status: 'paused' } },
   resume_job: { from: ['paused'], to: { status: 'queued' } },
   cancel_job: {
@@ -344,6 +418,7 @@ const transitions: Record<JobCommand, { from: JobStatus[]; to: Partial<DownloadJ
     to: { status: 'cancelled' },
   },
   retry_job: { from: ['failed'], to: { status: 'queued', error: null } },
+  delete_job_files: { from: ['completed'], to: { outputFolder: null, outputArchive: null } },
   start_over_job: {
     from: ['failed'],
     to: {

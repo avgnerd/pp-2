@@ -54,10 +54,11 @@ describe('작업 행의 동작', () => {
     [{ status: 'resolving' }, ['일시정지', '취소']],
     [{ status: 'downloading' }, ['일시정지', '취소']],
     [{ status: 'paused' }, ['재개', '취소']],
-    [{ status: 'failed' }, ['재시도']],
-    [{ status: 'failed', error: changed }, ['처음부터 다시 받기']],
-    [{ status: 'completed' }, []],
-    [{ status: 'cancelled' }, []],
+    [{ status: 'failed' }, ['재시도', '목록에서 제거']],
+    [{ status: 'failed', error: changed }, ['처음부터 다시 받기', '목록에서 제거']],
+    [{ status: 'completed' }, ['파일 삭제', '목록에서 제거']],
+    [{ status: 'completed', outputFolder: null }, ['목록에서 제거']],
+    [{ status: 'cancelled' }, ['목록에서 제거']],
   ] satisfies [Partial<DownloadJob>, string[]][])('%o이면 %j만 보여 준다', async (fields, shown) => {
     const { row } = await startWith(fields)
     expect(labels(row)).toEqual(shown)
@@ -101,6 +102,8 @@ describe('작업 행의 동작', () => {
     await toHear(heard, '취소됨: Quiet Harbor.')
     expect(status()).toBe('cancelled')
     expect(row).toHaveFocus()
+    await user.tab()
+    expect(action('목록에서 제거')).toHaveFocus()
     await user.tab()
     expect(button('재개: 작품 #5')).toHaveFocus()
   })

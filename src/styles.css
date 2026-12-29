@@ -237,7 +237,7 @@
   overflow-wrap: anywhere;
 }
 
-.settings-backdrop {
+.dialog-backdrop {
   animation: appear var(--duration-fast) var(--easing-standard);
 }
 @keyframes appear {
@@ -346,10 +346,10 @@
   .summary {
     border: 1px solid CanvasText;
   }
-  .settings-backdrop {
+  .dialog-backdrop {
     background: color-mix(in srgb, Canvas 75%, transparent);
   }
-  .settings-dialog,
+  .dialog,
   .clearance-popover {
     border: 2px solid CanvasText;
   }
@@ -357,7 +357,7 @@
     border-bottom: 2px solid CanvasText;
     background: Canvas;
   }
-  .cancel-confirm {
+  .confirm-bar {
     border: 2px solid CanvasText;
     background: Canvas;
   }

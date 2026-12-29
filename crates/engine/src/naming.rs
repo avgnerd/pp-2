@@ -20,13 +20,15 @@ pub(crate) const DEFAULT_OUTPUT_TEMPLATE: &str = "[{artist}] {title} ({id})";
 pub(crate) const STAGING_PARENT_NAME: &str = ".hentaipaw-staging";
 
 const MAX_SEGMENT_UTF16: usize = 255;
-const MAX_ABSOLUTE_PATH_UTF16: usize = 240;
+pub(crate) const MAX_ABSOLUTE_PATH_UTF16: usize = 240;
 
 /// 10자리 슬라이드 번호 + `.` + 최대 10자 확장자. 최종 폴더 안에서 가장 긴
 /// 파일 이름의 UTF-16 길이(21)를 나타내는 대표 이름이다.
 const LONGEST_FINAL_FILE_NAME: &str = "0000000000.xxxxxxxxxx";
 const ARCHIVE_PART_SUFFIX: &str = ".cbz.part";
 const PART_SUFFIX: &str = ".part";
+const BACKUP_SUFFIX: &str = ".hentaipaw-backup";
+const BACKUP_ARCHIVE_SUFFIX: &str = ".hentaipaw-backup.cbz";
 const JOB_ID_PREFIX: &str = "job-";
 const STAGING_RANDOM_HEX_DIGITS: usize = 32;
 const FORBIDDEN_VALUE_CHARS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
@@ -333,7 +335,7 @@ fn utf16_units(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
-fn path_units(path: &Path) -> usize {
+pub(crate) fn path_units(path: &Path) -> usize {
     path.to_string_lossy().encode_utf16().count()
 }
 
@@ -356,6 +358,25 @@ pub(crate) fn archive_path(folder: &Path) -> PathBuf {
     let mut name = folder.as_os_str().to_os_string();
     name.push(".cbz");
     PathBuf::from(name)
+}
+
+/// 교체 전 이전 결과물 폴더를 잠시 옮겨 둘 백업 경로.
+///
+/// 최종 이름과 무관하게 그 작업의 download root 아래 `.hentaipaw-staging`
+/// 안에서 작업 id로 정해진다. 이름 규칙은 `.hentaipaw-staging`을 출력 구간으로
+/// 쓸 수 없으므로 다른 작업의 결과물과 겹치지 않는다. 이 이름은 staging 경로
+/// 예산보다 짧아서 별도의 경로 길이 검사가 필요 없다.
+pub(crate) fn backup_folder_path(download_root: &Path, job_id: &str) -> PathBuf {
+    download_root
+        .join(STAGING_PARENT_NAME)
+        .join(format!("{job_id}{BACKUP_SUFFIX}"))
+}
+
+/// 교체 전 이전 `.cbz`를 잠시 옮겨 둘 같은 staging 부모 안의 백업 경로.
+pub(crate) fn backup_archive_path(download_root: &Path, job_id: &str) -> PathBuf {
+    download_root
+        .join(STAGING_PARENT_NAME)
+        .join(format!("{job_id}{BACKUP_ARCHIVE_SUFFIX}"))
 }
 
 /// 가장 불리한 조건의 staging `.part` 경로다. 작업 id는 SQLite rowid의 최댓값,
@@ -512,6 +533,15 @@ pub(crate) fn path_key(path: &Path) -> String {
     #[cfg(windows)]
     let text = text.replace('/', "\\");
     text.to_uppercase()
+}
+
+/// `path`가 `ancestor`의 하위 경로인지 [`path_key`] 규칙으로 구성 요소 단위로
+/// 본다. 같은 경로는 하위로 보지 않으며, `100`과 `1000`처럼 이름 앞부분만
+/// 같은 형제 경로도 하위가 아니다.
+pub(crate) fn is_strict_descendant(path: &Path, ancestor: &Path) -> bool {
+    let candidate_key = path_key(path);
+    let ancestor_key = path_key(ancestor);
+    candidate_key != ancestor_key && Path::new(&candidate_key).starts_with(Path::new(&ancestor_key))
 }
 
 /// 기록된 최종 경로가 이 작업의 템플릿과 작품 정보로 나올 수 있는 이름인지 본다.
@@ -911,6 +941,12 @@ mod tests {
         let error = validate_output_path_budget(&root, &literal).expect_err("literal too long");
         assert_eq!(error.code, ErrorCode::OutputPathTooLong);
 
+        // 교체 백업 이름은 최종 이름과 무관하게 짧은 작업별 이름이므로, 최종
+        // 경로가 fb6e975 예산 안이면 설정 검증도 그대로 통과해야 한다. 아래
+        // 템플릿은 fb6e975 예산 안이지만 백업 이름 자리를 더한 예산에서는 넘친다.
+        validate_output_path_budget(&absolute_root(20), &format!("{} {{id}}", "x".repeat(160)))
+            .expect("a template that only the backup budget would reject must stay accepted");
+
         // 루트 자체가 staging `.part` 경로 예산을 넘는 경우.
         let too_long_root = absolute_root(160);
         let error = validate_output_path_budget(&too_long_root, "{id}")
@@ -1127,5 +1163,35 @@ mod tests {
         assert_eq!(key, path_key(Path::new(r"C:\Downloads\shared\..\Foo (2)")));
         assert_eq!(path_key(Path::new("XΣ")), path_key(Path::new("xσ")));
         assert_ne!(key, path_key(Path::new(r"D:\Downloads\Foo (2)")));
+    }
+
+    #[test]
+    fn replacement_backup_names_are_per_job_inside_the_staging_parent() {
+        let root = absolute_root(60);
+        let expected_folder = root
+            .join(".hentaipaw-staging")
+            .join("job-42.hentaipaw-backup");
+        let expected_archive = root
+            .join(".hentaipaw-staging")
+            .join("job-42.hentaipaw-backup.cbz");
+        assert_eq!(backup_folder_path(&root, "job-42"), expected_folder);
+        assert_eq!(backup_archive_path(&root, "job-42"), expected_archive);
+        assert_ne!(
+            backup_folder_path(&root, "job-42"),
+            backup_folder_path(&root, "job-43")
+        );
+        // 가장 불리한 staging 경로보다 백업 경로가 짧아야 별도 예산 검사가 필요 없다.
+        assert!(
+            path_units(&expected_folder.join(LONGEST_FINAL_FILE_NAME))
+                < path_units(&staging_budget_path(&root))
+        );
+        assert!(path_units(&expected_archive) < path_units(&staging_budget_path(&root)));
+        let tight_root = absolute_root(100);
+        assert!(staging_path_fits(&tight_root));
+        assert!(
+            path_units(&backup_folder_path(&tight_root, "job-42").join(LONGEST_FINAL_FILE_NAME))
+                <= MAX_ABSOLUTE_PATH_UTF16
+        );
+        assert!(path_units(&backup_archive_path(&tight_root, "job-42")) <= MAX_ABSOLUTE_PATH_UTF16);
     }
 }

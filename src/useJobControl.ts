@@ -1,22 +1,18 @@
 import { type RefObject, useLayoutEffect, useRef, useState } from 'react'
 import type { DownloadJob, JobCommand } from './backend'
-import { explain, type Failure } from './failure'
-import { isActive, isCancellable, jobTitle } from './job'
+import { explain } from './failure'
+import { jobTitle, lastCommand, mainCommand } from './job'
 import { jobActionErrorText, text } from './text'
 import type { Downloader } from './useDownloader'
+import { type Refusal, useRefusal } from './useRefusal'
 
 export type ControlSink = Pick<Downloader, 'control' | 'tellAboutJob'>
 
-/** 거부된 명령. `alertId`는 `FailureCallout`에 넘기는 값이다. */
-interface Refusal {
-  failure: Failure
-  alertId: number | undefined
-}
-
 export interface JobControl {
-  /** `취소` 왼쪽에 놓이는 동작. */
+  /** 왼쪽에 놓이는 동작. */
   main: JobCommand | null
-  cancellable: boolean
+  /** 맨 오른쪽에 놓이는 동작. */
+  last: 'cancel_job' | 'remove_job'
   /** 응답을 기다리는 명령. 작업마다 하나뿐이다. */
   pending: JobCommand | null
   refusal: Refusal | null
@@ -24,9 +20,12 @@ export interface JobControl {
   dismissRefusal(): void
   row: RefObject<HTMLLIElement | null>
   mainButton: RefObject<HTMLButtonElement | null>
-  cancelButton: RefObject<HTMLButtonElement | null>
-  /** 초점을 가진 것이 사라질 때 부른다. 남은 것 중 `next`나 그다음 것이 초점을 받는다. */
-  loseFocus(next: 'main' | 'cancel'): void
+  lastButton: RefObject<HTMLButtonElement | null>
+  /**
+   * 초점을 가진 것이 사라질 때 부른다. `next` 동작이 남아 있으면 그 버튼이, 아니면
+   * 행 안의 다른 것이 초점을 받는다.
+   */
+  loseFocus(next: JobCommand | null): void
 }
 
 /** 작업 하나에 명령을 보내고, 버튼이 바뀌어도 초점을 행 안에 둔다. */
@@ -43,47 +42,49 @@ export function useJobControl(
   },
 ): JobControl {
   const [pending, setPending] = useState<JobCommand | null>(null)
-  const [refusal, setRefusal] = useState<Refusal | null>(null)
-  const refusalCount = useRef(0)
-  // 응답이 왔을 때 무엇이 열려 있는지 알아야 한다.
-  const isCovered = useRef(covered)
-  useLayoutEffect(() => {
-    isCovered.current = covered
-  }, [covered])
+  const { refusal, refuse, dismissRefusal } = useRefusal(covered, tellAboutJob)
+  const main = mainCommand(job)
+  const last = lastCommand(job)
 
   // 거부된 이유는 작업이 그 상태에 있는 동안만 맞다.
   const [seenStatus, setSeenStatus] = useState(job.status)
   if (seenStatus !== job.status) {
     setSeenStatus(job.status)
-    setRefusal(null)
+    dismissRefusal()
   }
 
   const row = useRef<HTMLLIElement>(null)
   const mainButton = useRef<HTMLButtonElement>(null)
-  const cancelButton = useRef<HTMLButtonElement>(null)
-  const nextFocus = useRef<'main' | 'cancel' | null>(null)
+  const lastButton = useRef<HTMLButtonElement>(null)
+  const nextFocus = useRef<{ command: JobCommand | null } | null>(null)
   useLayoutEffect(() => {
     if (nextFocus.current && document.activeElement === document.body) {
-      const preferred = nextFocus.current === 'cancel' ? cancelButton.current : null
-      const next = preferred ?? mainButton.current ?? row.current
+      const next = elementFor(nextFocus.current.command)
       next?.focus()
+      // 응답을 기다리느라 아직 누를 수 없는 버튼이면 다음 렌더에서 다시 옮긴다.
+      if (document.activeElement !== next) return
     }
     nextFocus.current = null
   })
 
+  function elementFor(command: JobCommand | null): HTMLElement | null {
+    if (command !== null && command === main) return mainButton.current
+    // 파일을 지우고 나면 남는 동작은 `목록에서 제거`뿐이다.
+    if (command === last || command === 'delete_job_files') return lastButton.current
+    // 하던 일이 끝나 새로 생긴 `파일 삭제`나 `목록에서 제거`로는 옮기지 않는다.
+    return main !== null && main !== 'delete_job_files' ? mainButton.current : row.current
+  }
+
   async function run(command: JobCommand) {
     if (pending) return
     setPending(command)
-    setRefusal(null)
+    dismissRefusal()
     try {
       await control(command, job)
     } catch (reason) {
-      const failure = explain(reason, jobActionErrorText)
-      refusalCount.current += 1
-      if (isCovered.current) {
-        tellAboutJob(text['sr.jobActionFailed'](jobTitle(job), failure.message))
-      }
-      setRefusal({ failure, alertId: isCovered.current ? undefined : refusalCount.current })
+      const failure = explain(reason, (error) => jobActionErrorText(command, error))
+      const spoken = text[command === 'delete_job_files' ? 'sr.filesDeleteFailed' : 'sr.jobActionFailed']
+      refuse(failure, spoken(jobTitle(job), failure.message))
     } finally {
       setPending(null)
       onSettled()
@@ -91,24 +92,17 @@ export function useJobControl(
   }
 
   return {
-    main: mainCommand(job),
-    cancellable: isCancellable(job),
+    main,
+    last,
     pending,
     refusal,
     run,
-    dismissRefusal: () => setRefusal(null),
+    dismissRefusal,
     row,
     mainButton,
-    cancelButton,
-    loseFocus(next) {
-      nextFocus.current = next
+    lastButton,
+    loseFocus(command) {
+      nextFocus.current = { command }
     },
   }
-}
-
-function mainCommand({ status, error }: DownloadJob): JobCommand | null {
-  if (isActive(status)) return 'pause_job'
-  if (status === 'paused') return 'resume_job'
-  if (status !== 'failed') return null
-  return error?.code === 'article_changed' ? 'start_over_job' : 'retry_job'
 }

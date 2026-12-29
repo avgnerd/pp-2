@@ -144,7 +144,7 @@ fn sidecar_io_error(path: &Path, action: &str, error: &io::Error) -> EngineError
 /// `symlink_metadata`의 `file_type().is_symlink()`만 본다. reparse point
 /// 속성만 보고 거부하면 OneDrive 같은 일반 폴더까지 막는다. 없는 경로는
 /// 연결 폴더가 아니므로 통과한다.
-fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineError> {
+pub(crate) fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(link_error(path, label)),
         Ok(_) => Ok(()),
@@ -443,6 +443,129 @@ impl OwnedStagingFolder {
         let _ = fs::remove_dir(&self.path);
         Ok(())
     }
+
+    /// 이 작업의 staging 폴더에서 앱이 만드는 이름의 파일만 지우고 빈 폴더와
+    /// 빈 staging 부모를 지운다. 기록된 Slide 목록이 사라진 뒤의 정리에 쓴다.
+    pub(crate) fn remove_app_created_files(&self) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        remove_app_created_folder(&self.path, true, "staging folder")?;
+        self.remove_parent_if_empty()
+    }
+}
+
+/// 앱이 최종 결과물과 staging에 만드는 Slide 파일 이름인지 본다.
+fn is_app_slide_cleanup_name(name: &str) -> bool {
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    stem.len() >= 3
+        && stem.bytes().all(|byte| byte.is_ascii_digit())
+        && !extension.is_empty()
+        && extension.len() <= 10
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn is_app_created_cleanup_file_name(name: &str, include_parts: bool) -> bool {
+    if name == sidecar::COMIC_INFO_XML || name == sidecar::INFO_JSON {
+        return true;
+    }
+    if include_parts {
+        if name == archive::PART_FILE_NAME {
+            return true;
+        }
+        if let Some(base) = name.strip_suffix(".part") {
+            if is_app_slide_cleanup_name(base) {
+                return true;
+            }
+        }
+    }
+    is_app_slide_cleanup_name(name)
+}
+
+/// 폴더 안에서 앱이 만드는 이름의 파일만 지우고, 폴더가 완전히 비었을 때만
+/// 폴더를 지운다. 다른 이름의 파일이나 하위 폴더는 건드리지 않고 남겨 둔다.
+pub(crate) fn remove_app_created_folder(
+    folder: &Path,
+    include_parts: bool,
+    label: &str,
+) -> Result<(), EngineError> {
+    match fs::symlink_metadata(folder) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(link_error(folder, label));
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(io_error(format!(
+                "The recorded {label} {} is not a folder.",
+                folder.display()
+            ))
+            .with_path(folder.to_string_lossy()));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(io_error(format!(
+                "Could not inspect the {label} {}: {error}",
+                folder.display()
+            ))
+            .with_path(folder.to_string_lossy()));
+        }
+    }
+    let entries = fs::read_dir(folder).map_err(|error| {
+        io_error(format!(
+            "Could not read the {label} {}: {error}",
+            folder.display()
+        ))
+        .with_path(folder.to_string_lossy())
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error(format!(
+                "Could not read an entry in the {label} {}: {error}",
+                folder.display()
+            ))
+            .with_path(folder.to_string_lossy())
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            let path = entry.path();
+            io_error(format!(
+                "Could not inspect {} in the {label} {}: {error}",
+                path.display(),
+                folder.display()
+            ))
+            .with_path(path.to_string_lossy())
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_app_created_cleanup_file_name(name, include_parts) {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io_error(format!(
+                    "Could not remove the app-created file {} from the {label}: {error}",
+                    path.display()
+                ))
+                .with_path(path.to_string_lossy()));
+            }
+        }
+    }
+    match fs::remove_dir(folder) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(format!(
+            "Could not remove the {label} {} after deleting app-created files; files not created by the app may remain: {error}",
+            folder.display()
+        ))
+        .with_path(folder.to_string_lossy())),
+    }
 }
 
 fn remove_file_if_present(path: &Path, slide_index: u32) -> Result<(), EngineError> {
@@ -545,7 +668,10 @@ impl OwnedStagingFolder {
 /// 하나라도 검증 기록이 없거나 파일이 없거나 다르면 `Ok(false)`다. 그 밖의
 /// 읽기 오류는 `path`와 `slideIndex`를 담은 `io_error`로 전파한다. 이 확인은
 /// 최종 폴더를 수정하지 않는다.
-fn final_folder_matches(folder: &Path, slides: &[SlideRecord]) -> Result<bool, EngineError> {
+pub(crate) fn final_folder_matches(
+    folder: &Path,
+    slides: &[SlideRecord],
+) -> Result<bool, EngineError> {
     for slide in slides {
         if !slide.is_verified() {
             return Ok(false);
@@ -955,6 +1081,7 @@ impl OwnedStagingFolder {
     /// `.cbz`를 staging의 `.cbz.part`로 되돌린다.
     ///
     /// 덮어쓰지 않는 이름 바꾸기만 한다. 원본이 연결 파일이면 옮기지 않는다.
+    /// staging에 이미 `.cbz.part`가 있으면 지우지 않고 `TargetExists` 오류로 남긴다.
     pub(crate) fn restore_archive_from(&self, source_archive: &Path) -> Result<(), EngineError> {
         self.ensure_not_link()?;
         ensure_not_link(source_archive, "published archive")?;
@@ -973,7 +1100,6 @@ impl OwnedStagingFolder {
             .with_path(source_archive.to_string_lossy()));
         }
         let part = self.archive_part_path();
-        remove_cleanup_file(&part)?;
         let outcome = rename_with_retry::<std::convert::Infallible>(
             source_archive,
             &part,
@@ -1004,6 +1130,46 @@ impl OwnedStagingFolder {
             .with_path(source_archive.to_string_lossy())),
             RenameOutcome::CheckFailed(error) => Err(error),
             RenameOutcome::Rejected(never) => match never {},
+        }
+    }
+
+    /// 공개한 새 폴더를 원래 staging 자리로 되돌린다. 덮어쓰지 않는 이름 바꾸기만 한다.
+    pub(crate) fn restore_folder_from(&self, source_folder: &Path) -> Result<(), EngineError> {
+        self.ensure_not_link()?;
+        ensure_not_link(source_folder, "published output folder")?;
+        let metadata = fs::symlink_metadata(source_folder).map_err(|error| {
+            io_error(format!(
+                "Could not inspect the published output folder {}: {error}",
+                source_folder.display()
+            ))
+            .with_path(source_folder.to_string_lossy())
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io_error(format!(
+                "The published output folder {} is not a non-link folder.",
+                source_folder.display()
+            ))
+            .with_path(source_folder.to_string_lossy()));
+        }
+        if let Some(parent) = self.path.parent() {
+            ensure_not_link(parent, "staging parent folder")?;
+            fs::create_dir_all(parent).map_err(|error| {
+                io_error(format!(
+                    "Could not create the staging parent folder {}: {error}",
+                    parent.display()
+                ))
+                .with_path(parent.to_string_lossy())
+            })?;
+        }
+        match move_no_replace(source_folder, &self.path) {
+            Ok(MoveNoReplace::Moved) => Ok(()),
+            Ok(MoveNoReplace::TargetExists) => Err(io_error(format!(
+                "Could not restore the published folder {} to {}: the target already exists.",
+                source_folder.display(),
+                self.path.display()
+            ))
+            .with_path(self.path.to_string_lossy())),
+            Err(error) => Err(error),
         }
     }
 
@@ -1108,6 +1274,42 @@ enum RenameOutcome<T> {
     CheckFailed(EngineError),
     SharingExhausted(io::Error),
     Failed(io::Error),
+}
+
+/// 같은 볼륨 안에서 기존 대상을 덮어쓰지 않고 이름을 바꾼다. 공유 위반은
+/// [`SHARING_RETRY_BUDGET`]까지 다시 시도한다. 교체의 백업 이동과 되돌리기가
+/// 쓰며, 대상이 그 사이 생겼으면 [`MoveNoReplace::TargetExists`]다.
+pub(crate) enum MoveNoReplace {
+    Moved,
+    TargetExists,
+}
+
+pub(crate) fn move_no_replace(source: &Path, target: &Path) -> Result<MoveNoReplace, EngineError> {
+    match rename_with_retry::<std::convert::Infallible>(
+        source,
+        target,
+        false,
+        || Ok(None),
+        rename_once,
+    ) {
+        RenameOutcome::Moved => Ok(MoveNoReplace::Moved),
+        RenameOutcome::TargetExists => Ok(MoveNoReplace::TargetExists),
+        RenameOutcome::Rejected(never) => match never {},
+        RenameOutcome::CheckFailed(error) => Err(error),
+        RenameOutcome::SharingExhausted(error) => Err(io_error(format!(
+            "Could not move {} to {} after retrying Windows sharing violations for {} seconds: {error}",
+            source.display(),
+            target.display(),
+            SHARING_RETRY_BUDGET.as_secs()
+        ))
+        .with_path(target.to_string_lossy())),
+        RenameOutcome::Failed(error) => Err(io_error(format!(
+            "Could not move {} to {}: {error}",
+            source.display(),
+            target.display()
+        ))
+        .with_path(target.to_string_lossy())),
+    }
 }
 
 /// 이름 바꾸기를 시도하고 공유 위반이면 짧은 간격으로 다시 시도한다.
@@ -1649,5 +1851,51 @@ mod tests {
             b"keep me"
         );
         fs::remove_dir(&parent).expect("remove junction");
+    }
+
+    #[test]
+    fn safe_cleanup_removes_only_app_created_files_and_empty_folders() {
+        let root = tempfile::tempdir().expect("create temporary root");
+        let folder = root.path().join("backup");
+        fs::create_dir_all(&folder).expect("create backup folder");
+        fs::write(folder.join("001.webp"), b"slide").expect("write Slide");
+        fs::write(folder.join("002.webp.part"), b"part").expect("write Slide part");
+        fs::write(folder.join(sidecar::COMIC_INFO_XML), b"xml").expect("write sidecar");
+        fs::write(folder.join(archive::PART_FILE_NAME), b"archive part")
+            .expect("write archive part");
+        fs::write(folder.join("keep.txt"), b"user file").expect("write user file");
+        fs::create_dir(folder.join("user-folder")).expect("create user subfolder");
+
+        let error = remove_app_created_folder(&folder, true, "replacement folder backup")
+            .expect_err("a folder with user content must not be removed");
+        assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+        assert!(folder.is_dir(), "the non-empty folder stays");
+        assert_eq!(
+            fs::read(folder.join("keep.txt")).expect("read user file"),
+            b"user file"
+        );
+        assert!(folder.join("user-folder").is_dir());
+        assert!(!folder.join("001.webp").exists());
+        assert!(!folder.join("002.webp.part").exists());
+        assert!(!folder.join(sidecar::COMIC_INFO_XML).exists());
+        assert!(!folder.join(archive::PART_FILE_NAME).exists());
+
+        // 최종 폴더 백업에는 `.part` 파일을 만들지 않으므로 그 이름도 남긴다.
+        fs::write(folder.join("001.webp.part"), b"user part").expect("write user part");
+        remove_app_created_folder(&folder, false, "replacement folder backup")
+            .expect_err("user content still keeps the folder");
+        assert!(
+            folder.join("001.webp.part").is_file(),
+            "backup cleanup must leave .part files that the app does not create in final folders"
+        );
+
+        fs::remove_file(folder.join("keep.txt")).expect("remove user file");
+        fs::remove_file(folder.join("001.webp.part")).expect("remove user part");
+        fs::remove_dir(folder.join("user-folder")).expect("remove user subfolder");
+        remove_app_created_folder(&folder, false, "replacement folder backup")
+            .expect("the empty app-created folder is removed");
+        assert!(!folder.exists());
+        remove_app_created_folder(&folder, false, "replacement folder backup")
+            .expect("an already missing folder is already clean");
     }
 }

@@ -145,9 +145,13 @@ async fn preview_matches_the_actual_saved_path_for_the_example_article() {
         .expect("save the all-token template");
     let preview_all = DownloaderEngine::preview_output_path(&harness.engine().settings())
         .expect("the all-token preview resolves");
-    let submitted_all =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article.id)).await;
-    let completed_all = wait_for_terminal(harness.engine(), &submitted_all.id).await;
+    let forced_all = harness
+        .engine()
+        .force_redownload(&[article.id])
+        .await
+        .expect("force redownload for the second template");
+    assert_eq!(forced_all.added.len(), 1);
+    let completed_all = wait_for_terminal(harness.engine(), &forced_all.added[0].job_id).await;
     assert_eq!(
         completed_all.status,
         JobStatus::Completed,

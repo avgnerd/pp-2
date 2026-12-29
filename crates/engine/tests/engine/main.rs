@@ -5,6 +5,7 @@
 mod support;
 
 mod article_metadata;
+mod cleanup;
 mod clearance;
 mod config;
 mod crash_recovery;
@@ -21,6 +22,10 @@ mod persisted_roots;
 mod persistence;
 mod proxy;
 mod recovery;
+mod recycle_bin;
+mod redownload;
+mod redownload_followup;
+mod redownload_review;
 mod request_retries;
 mod responsiveness;
 mod runtime_handoff;

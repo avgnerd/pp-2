@@ -1,13 +1,10 @@
-import {
-  type RefObject,
-  useEffect,
-  useEffectEvent,
-  useLayoutEffect,
-  useRef,
-} from 'react'
-import { rowButton, rowDangerButton } from './buttons'
+import { type RefObject, useEffect, useEffectEvent } from 'react'
+import type { DownloadJob, JobCommand } from './backend'
+import { rowButton } from './buttons'
+import { ConfirmBar } from './ConfirmBar'
 import { DismissButton, FailureCallout } from './ErrorDetails'
 import { useFocusLoss } from './focus'
+import { asksFirst } from './job'
 import { isComposing, isJumpToInput } from './keyboard'
 import { commandText, text } from './text'
 import type { JobControl } from './useJobControl'
@@ -15,48 +12,61 @@ import type { JobControl } from './useJobControl'
 /** 작업의 상태에 맞는 버튼들. */
 export function JobActions({
   title,
+  job,
   control,
   confirming,
-  onMain,
-  onCancel,
+  blocked,
+  onPress,
 }: {
   title: string
+  job: DownloadJob
   control: JobControl
-  /** 취소해도 되는지 묻는 중이다. 묻지 않고 바로 취소하는 작업이면 없다. */
-  confirming: boolean | undefined
-  onMain(): void
-  onCancel(): void
+  /** 실행해도 되는지 묻고 있는 명령. */
+  confirming: JobCommand | null
+  /** 목록 전체를 다루는 명령이 이 작업도 다루는 중이다. */
+  blocked: boolean
+  onPress(command: JobCommand): void
 }) {
-  const { main, cancellable, pending } = control
-  if (!main) return null
-  const cancelling = pending === 'cancel_job'
+  const { main, last, pending } = control
+  const asking = pending !== null && confirming === pending
   // 이벤트가 응답보다 먼저 와 동작이 바뀌어도, 누른 자리에서 기다린다.
-  const waiting = pending && !cancelling ? commandText[pending].pending : null
+  const waitingLast = pending === 'cancel_job' || pending === 'remove_job'
+  const waiting = pending !== null && !waitingLast && !asking ? pending : null
+  const lastBusy = pending === last && !asking
+  const expanded = (command: JobCommand) =>
+    asksFirst(command, job) ? confirming === command : undefined
 
   return (
-    <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
-      <ActionButton
-        element={control.mainButton}
-        title={title}
-        label={waiting ?? commandText[main].label}
-        busy={waiting !== null}
-        // 그사이 실패했으면 사라진 `취소`의 초점을 넘겨받아야 한다.
-        disabled={cancelling && cancellable}
-        onPress={onMain}
-        onFocusLost={() => control.loseFocus('main')}
-      />
-      {cancellable && (
+    <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+      {main && (
         <ActionButton
-          element={control.cancelButton}
+          // 초점을 가진 `일시정지`가 `파일 삭제`로 바뀌지 않게 한다.
+          key={main === 'delete_job_files' ? main : 'main'}
+          element={control.mainButton}
           title={title}
-          label={commandText.cancel_job[cancelling && !confirming ? 'pending' : 'label']}
-          busy={cancelling && !confirming}
-          disabled={waiting !== null || (cancelling && confirming)}
-          expanded={confirming}
-          onPress={onCancel}
-          onFocusLost={() => control.loseFocus('main')}
+          label={waiting ? commandText[waiting].pending : commandText[main].label}
+          tooltip={commandText[main].tooltip}
+          busy={waiting !== null}
+          // 그사이 실패했으면 사라진 `취소`의 초점을 넘겨받아야 한다.
+          disabled={blocked || asking || pending === last}
+          expanded={expanded(main)}
+          onPress={() => onPress(main)}
+          onFocusLost={() => control.loseFocus(null)}
         />
       )}
+      <ActionButton
+        // 초점을 가진 `취소`가 `목록에서 제거`로 바뀌지 않게 한다.
+        key={last}
+        element={control.lastButton}
+        title={title}
+        label={commandText[last][lastBusy ? 'pending' : 'label']}
+        tooltip={commandText[last].tooltip}
+        busy={lastBusy}
+        disabled={blocked || (pending !== null && !lastBusy)}
+        expanded={expanded(last)}
+        onPress={() => onPress(last)}
+        onFocusLost={() => control.loseFocus(null)}
+      />
     </div>
   )
 }
@@ -65,6 +75,7 @@ function ActionButton({
   element,
   title,
   label,
+  tooltip,
   busy,
   disabled,
   expanded,
@@ -74,6 +85,7 @@ function ActionButton({
   element: RefObject<HTMLButtonElement | null>
   title: string
   label: string
+  tooltip?: string
   /** 누른 명령의 응답을 기다린다. 초점을 지키려고 `disabled`를 쓰지 않는다. */
   busy: boolean
   disabled?: boolean
@@ -87,6 +99,7 @@ function ActionButton({
       ref={element}
       type="button"
       aria-label={text['action.ariaLabel'](label, title)}
+      title={tooltip}
       aria-expanded={expanded}
       aria-disabled={busy || undefined}
       aria-busy={busy || undefined}
@@ -100,26 +113,25 @@ function ActionButton({
   )
 }
 
-/** 받아 둔 이미지를 지워도 되는지 행 안에서 묻는다. */
-export function CancelConfirm({
+/** `command`를 실행해도 되는지 행 안에서 묻는다. */
+export function JobConfirm({
   title,
+  job,
+  command,
   control,
   popoverOpen,
   onKeep,
 }: {
   title: string
+  job: DownloadJob
+  command: JobCommand
   control: JobControl
   /** `Escape`는 먼저 팝오버를 닫는다. */
   popoverOpen: boolean
   onKeep(): void
 }) {
-  const bar = useRef<HTMLDivElement>(null)
-  const keepButton = useRef<HTMLButtonElement>(null)
-  const busy = control.pending === 'cancel_job'
-  const confirm = busy ? text['action.cancelling'] : text['action.cancelConfirm.confirm']
-
-  useLayoutEffect(() => keepButton.current!.focus(), [])
-  useFocusLoss(bar, () => control.loseFocus('cancel'))
+  const busy = control.pending === command
+  const { prompt, keep, confirm } = questionOf(command, job)
 
   const handleKey = useEffectEvent((event: KeyboardEvent) => {
     if (isComposing(event)) return
@@ -133,38 +145,41 @@ export function CancelConfirm({
   }, [])
 
   return (
-    <div
-      ref={bar}
-      className="cancel-confirm mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-sm border border-warn-border bg-warn px-2.5 py-2"
-    >
-      <p role="alert" className="text-meta font-medium text-warn-text">
-        {text['action.cancelConfirm.prompt']}
-      </p>
-      <div className="ml-auto flex shrink-0 gap-2">
-        <button
-          ref={keepButton}
-          type="button"
-          aria-label={text['action.ariaLabel'](text['action.cancelConfirm.keep'], title)}
-          disabled={busy}
-          onClick={onKeep}
-          className={rowButton}
-        >
-          {text['action.cancelConfirm.keep']}
-        </button>
-        <button
-          type="button"
-          aria-label={text['action.ariaLabel'](confirm, title)}
-          aria-disabled={busy || undefined}
-          aria-busy={busy || undefined}
-          onClick={() => control.run('cancel_job')}
-          className={rowDangerButton}
-        >
-          {busy && <span aria-hidden="true" className="spinner" />}
-          {confirm}
-        </button>
-      </div>
-    </div>
+    <ConfirmBar
+      prompt={prompt}
+      keep={keep}
+      confirm={busy ? commandText[command].pending : confirm}
+      busy={busy}
+      nameOf={(label) => text['action.ariaLabel'](label, title)}
+      onKeep={onKeep}
+      onConfirm={() => control.run(command)}
+      onFocusLost={() => control.loseFocus(command)}
+    />
   )
+}
+
+function questionOf(command: JobCommand, job: DownloadJob) {
+  if (command === 'delete_job_files') {
+    const kind = !job.outputArchive ? 'folder' : !job.outputFolder ? 'cbz' : 'both'
+    return {
+      prompt: text[`action.deleteConfirm.${kind}`],
+      keep: text['action.deleteConfirm.keep'],
+      confirm: text['action.deleteConfirm.confirm'],
+    }
+  }
+  const keep = text['action.cancelConfirm.keep']
+  if (command === 'remove_job') {
+    return {
+      prompt: text['action.removeConfirm.prompt'],
+      keep,
+      confirm: text['action.removeConfirm.confirm'],
+    }
+  }
+  return {
+    prompt: text[`action.cancelConfirm.${job.isReplacement ? 'promptReplace' : 'prompt'}`],
+    keep,
+    confirm: text['action.cancelConfirm.confirm'],
+  }
 }
 
 /** 명령이 거부된 이유. */
@@ -176,7 +191,7 @@ export function RefusedAction({ title, control }: { title: string; control: JobC
         <DismissButton
           label={text['action.ariaLabel'](text['action.errorDismissAria'], title)}
           onDismiss={control.dismissRefusal}
-          onFocusLost={() => control.loseFocus('main')}
+          onFocusLost={() => control.loseFocus(control.main ?? control.last)}
         />
       </FailureCallout>
     </div>

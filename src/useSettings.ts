@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useReducer } from 'react'
+import { useEffect, useEffectEvent, useReducer, useRef } from 'react'
 import {
   type BackendAdapter,
   type EngineError,
@@ -7,7 +7,13 @@ import {
   type Settings,
 } from './backend'
 import { explain, type Failure } from './failure'
-import { downloadRootErrors, outputTemplateErrors, settingsErrorText, text } from './text'
+import {
+  downloadRootErrors,
+  outputTemplateErrors,
+  settingsErrorText,
+  storageErrorText,
+  text,
+} from './text'
 
 type Phase =
   | 'loading'
@@ -27,6 +33,10 @@ export type FocusTarget =
   | 'outputTemplate'
   | 'save'
   | 'keepEditing'
+  | 'resetHistory'
+
+/** **Completed History**를 지우는 일이 어디까지 왔는지. `phase`와 따로 움직인다. */
+type HistoryReset = 'idle' | 'confirming' | 'resetting' | 'done'
 
 /** 엔진이 값을 거부한 입력란. */
 type RefusedField = 'downloadRoot' | 'outputTemplate'
@@ -64,6 +74,9 @@ interface State {
   /** 마지막으로 바꾼 것이 타이핑이면 참. 미리보기를 요청하기 전에 잠깐 기다린다. */
   typing: boolean
   failure: (Failure & { source: FailureSource }) | null
+  history: HistoryReset
+  /** `id`는 실패를 세어, 같은 실패도 다시 알리게 한다. */
+  historyFailure: { failure: Failure; id: number } | null
   /** Counts failures, so that repeating one is announced again. */
   failureId: number
   /** A new object each time the focus has to move. */
@@ -88,6 +101,11 @@ type Action =
   | { type: 'previewed'; preview: Preview }
   | { type: 'confirm_discard' }
   | { type: 'keep_editing' }
+  | { type: 'ask_to_reset_history' }
+  | { type: 'keep_history' }
+  | { type: 'reset_history' }
+  | { type: 'history_reset' }
+  | { type: 'history_reset_refused'; failure: Failure; id: number }
 
 const initialState: State = {
   phase: 'loading',
@@ -100,6 +118,8 @@ const initialState: State = {
   previewSlow: false,
   typing: false,
   failure: null,
+  history: 'idle',
+  historyFailure: null,
   failureId: 0,
   focus: { target: 'dialog' },
 }
@@ -171,6 +191,7 @@ function reduce(state: State, action: Action): State {
       return {
         ...edit(state, state.downloadRoot),
         phase: 'saving',
+        history: 'idle',
         focus: { target: 'downloadRoot' },
       }
     case 'save_refused':
@@ -185,9 +206,29 @@ function reduce(state: State, action: Action): State {
     case 'previewed':
       return { ...state, preview: action.preview, previewSlow: false }
     case 'confirm_discard':
-      return { ...state, phase: 'confirming_discard', focus: { target: 'keepEditing' } }
+      return {
+        ...state,
+        phase: 'confirming_discard',
+        history: 'idle',
+        focus: { target: 'keepEditing' },
+      }
     case 'keep_editing':
       return { ...state, phase: 'ready', focus: { target: 'downloadRoot' } }
+    case 'ask_to_reset_history':
+      return { ...state, phase: 'ready', history: 'confirming', historyFailure: null }
+    case 'keep_history':
+      return { ...state, history: 'idle', focus: { target: 'resetHistory' } }
+    case 'reset_history':
+      return { ...state, history: 'resetting' }
+    case 'history_reset':
+      return { ...state, history: 'done', focus: { target: 'resetHistory' } }
+    case 'history_reset_refused':
+      return {
+        ...state,
+        history: 'idle',
+        historyFailure: { failure: action.failure, id: action.id },
+        focus: { target: 'resetHistory' },
+      }
   }
 }
 
@@ -212,7 +253,7 @@ function fail(state: State, failure: Failure, source: FailureSource): State {
 
 export interface SettingsEditor extends State {
   canSave: boolean
-  /** Waiting for the folder picker or for the save, which cannot be abandoned. */
+  /** 폴더 선택, 저장, 완료 기록 초기화처럼 그만둘 수 없는 일을 기다린다. */
   busy: boolean
   retry(): void
   edit(downloadRoot: string): void
@@ -227,17 +268,26 @@ export interface SettingsEditor extends State {
   keepEditing(): void
   /** Closes and forgets the changes. */
   discard(): void
+  askToResetHistory(): void
+  keepHistory(): void
+  /** **Completed History**를 바로 지운다. 저장하지 않은 변경은 그대로 둔다. */
+  resetHistory(): void
 }
 
 /** One visit to Settings, from loading them to closing the dialog. */
 export function useSettings(
   backend: BackendAdapter,
-  { onClose, onSaved }: { onClose(): void; onSaved(): void },
+  {
+    onClose,
+    onSaved,
+    onHistoryReset,
+  }: { onClose(): void; onSaved(): void; onHistoryReset(): void },
 ): SettingsEditor {
   const [state, dispatch] = useReducer(reduce, initialState)
   const downloadRoot = state.downloadRoot.trim()
   const outputTemplate = state.outputTemplate.trim()
-  const busy = state.phase === 'picking' || state.phase === 'saving'
+  const resetting = state.history === 'resetting'
+  const busy = state.phase === 'picking' || state.phase === 'saving' || resetting
   const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
   const { saved, outputMode, metadataSidecars } = state
   const draft: Settings = { downloadRoot, outputTemplate, outputMode, metadataSidecars }
@@ -247,8 +297,9 @@ export function useSettings(
       outputTemplate !== saved.outputTemplate ||
       outputMode !== saved.outputMode ||
       metadataSidecars !== saved.metadataSidecars)
-  const canSave = dirty && downloadRoot !== '' && outputTemplate !== ''
+  const canSave = dirty && !resetting && downloadRoot !== '' && outputTemplate !== ''
 
+  const historyFailures = useRef(0)
   const [attempt, nextAttempt] = useReducer((count: number) => count + 1, 0)
   useEffect(() => {
     let active = true
@@ -340,6 +391,20 @@ export function useSettings(
     },
     keepEditing: () => dispatch({ type: 'keep_editing' }),
     discard: onClose,
+    askToResetHistory: () => dispatch({ type: 'ask_to_reset_history' }),
+    keepHistory: () => dispatch({ type: 'keep_history' }),
+    async resetHistory() {
+      dispatch({ type: 'reset_history' })
+      try {
+        await backend.resetCompletedHistory()
+      } catch (reason) {
+        const failure = explain(reason, (error) => storageErrorText('historyReset', error))
+        historyFailures.current += 1
+        return dispatch({ type: 'history_reset_refused', failure, id: historyFailures.current })
+      }
+      dispatch({ type: 'history_reset' })
+      onHistoryReset()
+    },
   }
 }
 
