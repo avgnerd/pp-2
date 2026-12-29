@@ -15,7 +15,12 @@ use crate::support::{
     VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 
-async fn settings_for(harness: &DurableHarness, template: &str, mode: OutputMode, sidecars: bool) {
+pub(crate) async fn settings_for(
+    harness: &DurableHarness,
+    template: &str,
+    mode: OutputMode,
+    sidecars: bool,
+) {
     harness
         .engine()
         .update_settings(Settings {
@@ -41,7 +46,7 @@ async fn use_settings(harness: &EngineHarness, template: &str, mode: OutputMode,
         .expect("save test Settings");
 }
 
-fn backup_folder(root: &Path, job_id: &str) -> PathBuf {
+pub(crate) fn backup_folder(root: &Path, job_id: &str) -> PathBuf {
     root.join(format!("{job_id}.hentaipaw-backup"))
 }
 
@@ -49,7 +54,7 @@ fn backup_archive(root: &Path, job_id: &str) -> PathBuf {
     root.join(format!("{job_id}.hentaipaw-backup.cbz"))
 }
 
-fn has_replacement_backup(root: &Path) -> bool {
+pub(crate) fn has_replacement_backup(root: &Path) -> bool {
     list_dir_sorted(root)
         .iter()
         .any(|name| name.ends_with(".hentaipaw-backup") || name.ends_with(".hentaipaw-backup.cbz"))
@@ -63,7 +68,7 @@ fn writes_archive(mode: OutputMode) -> bool {
     matches!(mode, OutputMode::Cbz | OutputMode::FolderAndCbz)
 }
 
-async fn wait_for_cleanup_at(root: &Path) {
+pub(crate) async fn wait_for_cleanup_at(root: &Path) {
     wait_for_condition("replacement backups and staging to be cleaned", || {
         !has_replacement_backup(root) && !root.join(".hentaipaw-staging").exists()
     })
@@ -74,7 +79,7 @@ async fn wait_for_replacement_cleanup(harness: &EngineHarness) {
     wait_for_cleanup_at(&harness.download_root()).await;
 }
 
-async fn force_redownload_job(engine: &DownloaderEngine, article_id: u64) -> String {
+pub(crate) async fn force_redownload_job(engine: &DownloaderEngine, article_id: u64) -> String {
     let result = engine
         .force_redownload(&[article_id])
         .await
@@ -91,7 +96,7 @@ async fn force_and_wait(harness: &EngineHarness, article_id: u64) -> DownloadJob
     wait_for_terminal(&harness.engine, &job_id).await
 }
 
-async fn replace_with_slides(
+pub(crate) async fn replace_with_slides(
     harness: &EngineHarness,
     article_id: u64,
     slides: &[&[u8]],
@@ -107,7 +112,7 @@ async fn replace_with_slides(
     completed
 }
 
-async fn complete_published_article(
+pub(crate) async fn complete_published_article(
     engine: &DownloaderEngine,
     site: &TestSite,
     article_id: u64,
@@ -133,7 +138,7 @@ async fn complete_published_article(
     completed
 }
 
-async fn complete_article_in(
+pub(crate) async fn complete_article_in(
     harness: &EngineHarness,
     article_id: u64,
     slides: &[&[u8]],
@@ -141,7 +146,7 @@ async fn complete_article_in(
     complete_published_article(&harness.engine, &harness.site, article_id, None, slides).await
 }
 
-fn replacement_job_row(database_path: &Path, job_id: &str) -> Vec<Option<String>> {
+pub(crate) fn replacement_job_row(database_path: &Path, job_id: &str) -> Vec<Option<String>> {
     rusqlite::Connection::open(database_path)
         .expect("open database to inspect the replacement job")
         .query_row(
@@ -288,11 +293,15 @@ async fn retry_and_start_over_do_nothing_while_a_replacement_is_running() {
     }
 }
 
-async fn complete_article(harness: &DurableHarness, article_id: u64, slides: &[&[u8]]) {
-    complete_published_article(harness.engine(), &harness.site, article_id, None, slides).await;
+pub(crate) async fn complete_article(
+    harness: &DurableHarness,
+    article_id: u64,
+    slides: &[&[u8]],
+) -> DownloadJob {
+    complete_published_article(harness.engine(), &harness.site, article_id, None, slides).await
 }
 
-fn publish_titled_slides(
+pub(crate) fn publish_titled_slides(
     site: &TestSite,
     article_id: u64,
     title: &str,
@@ -311,7 +320,7 @@ fn publish_titled_slides(
     paths
 }
 
-async fn complete_titled_article(
+pub(crate) async fn complete_titled_article(
     harness: &DurableHarness,
     article_id: u64,
     title: &str,
