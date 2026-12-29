@@ -8,8 +8,10 @@ import {
   type EngineError,
   type EngineSnapshot,
   type JobCommand,
+  type JobProgress,
   type JobStatus,
   type OutputMode,
+  type ProgressUpdate,
   type QueueHold,
   type Settings,
   type SubmissionResult,
@@ -24,6 +26,8 @@ type Command =
   | 'clearCompletedJobs'
   | 'resetCompletedHistory'
   | 'controlJob'
+  | 'openJobOutput'
+  | 'copyText'
   | 'getSettings'
   | 'updateSettings'
   | 'previewOutputPath'
@@ -32,12 +36,18 @@ type Command =
   | 'openClearanceWindow'
   | 'onClearanceChanged'
 
+/** 작업에서 정할 값들. 속도를 빼면 재지 않은 것이다. */
+export type JobFields = Partial<Omit<DownloadJob, 'progress'>> & {
+  progress?: Omit<JobProgress, 'bytesPerSecond'> & Partial<JobProgress>
+}
+
 /**
  * A stateful stand-in for the engine and its Tauri shell, shared by the tests
  * and the development preview. It keeps the real contract: jobs are appended
  * oldest first, every change raises the revision once and publishes a complete
- * snapshot, a waiting job starts as soon as fewer than two are running, and
- * snapshots published while nobody listens are lost.
+ * snapshot, or only the progress if nothing else has changed, a waiting job
+ * starts as soon as fewer than two are running, and what is published while
+ * nobody listens is lost.
  */
 export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
@@ -59,6 +69,12 @@ export class MemoryBackend implements BackendAdapter {
   }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null
+  /** 결과물을 연 작업들. 거부된 호출은 세지 않는다. */
+  readonly opened: string[] = []
+  /** 클립보드에 든 글. */
+  clipboard = ''
+  /** 전체 상태를 물어본 횟수. 거부된 호출도 센다. */
+  listRequests = 0
   /** 인증 창을 열거나 앞으로 가져온 횟수. 거부된 호출은 세지 않는다. */
   clearanceWindowRequests = 0
 
@@ -71,7 +87,8 @@ export class MemoryBackend implements BackendAdapter {
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
   #holds = new Map<Command, Promise<void>>()
-  #heldEvents: EngineSnapshot[] | null = null
+  #progressListeners = new Set<(update: ProgressUpdate) => void>()
+  #heldEvents: (() => void)[] | null = null
   #clearance: ClearanceStatus = { revision: 0, state: 'idle' }
   #clearanceListeners = new Set<(status: ClearanceStatus) => void>()
 
@@ -92,6 +109,7 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   async listJobs(): Promise<EngineSnapshot> {
+    this.listRequests += 1
     return this.#answer('listJobs', () => this.snapshot())
   }
 
@@ -177,6 +195,21 @@ export class MemoryBackend implements BackendAdapter {
     return () => this.#listeners.delete(listener)
   }
 
+  async onJobsProgress(listener: (update: ProgressUpdate) => void): Promise<() => void> {
+    this.#progressListeners.add(listener)
+    return () => this.#progressListeners.delete(listener)
+  }
+
+  async openJobOutput(jobId: string): Promise<void> {
+    return this.#answer('openJobOutput', () => void this.opened.push(jobId))
+  }
+
+  async copyText(text: string): Promise<void> {
+    return this.#answer('copyText', () => {
+      this.clipboard = text
+    })
+  }
+
   async getSettings(): Promise<Settings> {
     return this.#answer('getSettings', () => ({ ...this.settings }))
   }
@@ -241,13 +274,13 @@ export class MemoryBackend implements BackendAdapter {
    * Appends a job and returns its id. It waits, or starts if there is room, unless
    * `fields` put it in a later state. What they leave out fits that state.
    */
-  addJob(fields: Partial<DownloadJob> = {}): string {
+  addJob(fields: JobFields = {}): string {
     const job = this.#newJob(fields)
     this.#append([job])
     return job.id
   }
 
-  #newJob(fields: Partial<DownloadJob>): DownloadJob {
+  #newJob(fields: JobFields): DownloadJob {
     const number = ++this.#jobCount
     const articleId = fields.articleId ?? 1000 + number
     const job: DownloadJob = {
@@ -256,7 +289,7 @@ export class MemoryBackend implements BackendAdapter {
       sourceUrl: `${this.#origin}/articles/${articleId}`,
       isReplacement: false,
       status: 'queued',
-      progress: { completed: 0, total: null },
+      progress: { completed: 0, total: null, bytesPerSecond: null },
       metadata: null,
       outputFolder: null,
       outputArchive: null,
@@ -276,7 +309,8 @@ export class MemoryBackend implements BackendAdapter {
    * Changes a job. What `fields` leave out fits its new status. A job that ends
    * makes room for the next in the same revision.
    */
-  updateJob(id: string, fields: Partial<DownloadJob>): void {
+  updateJob(id: string, fields: JobFields): void {
+    const jobsBefore = this.#jobs
     const before = this.#jobs.find((job) => job.id === id)
     if (!before) throw new Error(`There is no ${id}`)
     const after = this.#change(before, fields)
@@ -292,16 +326,23 @@ export class MemoryBackend implements BackendAdapter {
       .filter((job) => !replaced(job))
       .map((job) => (job === before ? after : job))
     this.#startWaitingJobs()
-    this.#publish()
+    const onlyProgress =
+      Object.keys(fields).every((key) => key === 'progress') &&
+      this.#jobs.every((job, index) => job === after || job === jobsBefore[index])
+    this.#publish(onlyProgress ? after : undefined)
   }
 
   /**
    * Applies `fields`, and whatever else the engine has set once a job is that far.
    * The metadata always describes the job's own Article.
    */
-  #change(job: DownloadJob, fields: Partial<DownloadJob>): DownloadJob {
+  #change(job: DownloadJob, fields: JobFields): DownloadJob {
     const outputMode = this.#outputModes.get(job.id)!
-    const next = { ...job, ...(fields.status && setBy(fields.status, job, outputMode)), ...fields }
+    const merged = { ...job, ...(fields.status && setBy(fields.status, job, outputMode)), ...fields }
+    const next: DownloadJob = {
+      ...merged,
+      progress: { ...merged.progress, bytesPerSecond: fields.progress?.bytesPerSecond ?? null },
+    }
     if (next.metadata) next.metadata = { ...next.metadata, articleId: next.articleId }
     if (next.status === 'completed' && job.status !== 'completed') {
       const { articleId, outputFolder, outputArchive } = next
@@ -334,6 +375,11 @@ export class MemoryBackend implements BackendAdapter {
     for (const listener of [...this.#listeners]) listener(structuredClone(snapshot))
   }
 
+  /** 아무 진행률 갱신이나 그대로 보낸다. */
+  deliverProgress(update: ProgressUpdate): void {
+    for (const listener of [...this.#progressListeners]) listener(structuredClone(update))
+  }
+
   /** The next call of `command` rejects with `reason`. */
   failNext(command: Command, reason: unknown): void {
     this.#failures.set(command, [...(this.#failures.get(command) ?? []), reason])
@@ -353,7 +399,7 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   /**
-   * Snapshots published from now on stay in transit until the returned function
+   * Updates published from now on stay in transit until the returned function
    * is called, which delivers them in order.
    */
   holdEvents(): () => void {
@@ -361,7 +407,7 @@ export class MemoryBackend implements BackendAdapter {
     return () => {
       const held = this.#heldEvents ?? []
       this.#heldEvents = null
-      held.forEach((snapshot) => this.deliver(snapshot))
+      held.forEach((send) => send())
     }
   }
 
@@ -395,10 +441,20 @@ export class MemoryBackend implements BackendAdapter {
     }
   }
 
-  #publish(): void {
-    this.#revision += 1
-    if (this.#heldEvents) this.#heldEvents.push(this.snapshot())
-    else this.deliver(this.snapshot())
+  /** `progressed`가 있으면 그 작업의 진행률만 바뀌었다. */
+  #publish(progressed?: DownloadJob): void {
+    const baseRevision = this.#revision
+    const revision = ++this.#revision
+    let send: () => void
+    if (progressed) {
+      const { id, progress } = progressed
+      send = () => this.deliverProgress({ baseRevision, revision, jobs: [{ id, progress }] })
+    } else {
+      const snapshot = this.snapshot()
+      send = () => this.deliver(snapshot)
+    }
+    if (this.#heldEvents) this.#heldEvents.push(send)
+    else send()
   }
 }
 
@@ -409,7 +465,7 @@ const isUnfinished = (job: DownloadJob) =>
 /** 명령이 통하는 상태와 그 결과. */
 const transitions: Record<
   Exclude<JobCommand, 'remove_job'>,
-  {  from: JobStatus[]; to: Partial<DownloadJob> }
+  { from: JobStatus[]; to: JobFields }
 > = {
   pause_job: { from: ['queued', 'resolving', 'downloading'], to: { status: 'paused' } },
   resume_job: { from: ['paused'], to: { status: 'queued' } },
@@ -472,7 +528,7 @@ function setBy(
   status: JobStatus,
   job: DownloadJob,
   outputMode: OutputMode,
-): Partial<DownloadJob> {
+): JobFields {
   if (status === 'failed') {
     return { error: { code: 'network_error', message: 'the connection was closed' } }
   }

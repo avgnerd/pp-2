@@ -1,6 +1,6 @@
 import { fireEvent, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import type { DownloadJob, EngineError } from './backend'
+import type { EngineError } from './backend'
 import {
   button,
   click,
@@ -12,7 +12,7 @@ import {
   urlInput,
   type,
 } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 const harbor = metadata({ title: 'Quiet Harbor' })
 const some = { completed: 12, total: 45 }
@@ -20,7 +20,7 @@ const locked: EngineError = { code: 'storage_error', message: 'database is locke
 const unknown: EngineError = { code: 'new_code', message: 'raw' }
 
 /** 위아래에 일시정지한 작업 #5와 #6을 둔, 제목이 Quiet Harbor인 작업. */
-async function startWith(fields: Partial<DownloadJob>, { alone = false } = {}) {
+async function startWith(fields: JobFields, { alone = false } = {}) {
   const backend = new MemoryBackend()
   if (!alone) backend.addJob({ status: 'paused', articleId: 5 })
   const id = backend.addJob({ metadata: harbor, ...fields })
@@ -33,7 +33,7 @@ async function startWith(fields: Partial<DownloadJob>, { alone = false } = {}) {
     heard: listen(),
     row: rows()[alone ? 0 : 1]!,
     job: () => backend.snapshot().jobs.find((job) => job.id === id),
-    update: (change: Partial<DownloadJob>) => settle(() => backend.updateJob(id, change)),
+    update: (change: JobFields) => settle(() => backend.updateJob(id, change)),
   }
 }
 
@@ -109,12 +109,12 @@ describe('교체 작업', () => {
     expect(rows()[0]).toHaveFocus()
     expect(heard).toEqual(['다운로드 완료: Quiet Harbor, 이미지 3장 저장됨.'])
     await user.tab()
-    expect(action('파일 삭제')).toHaveFocus()
+    expect(action('폴더 열기')).toHaveFocus()
   })
 })
 
 describe('목록에서 제거', () => {
-  it.each([{ status: 'completed' }, { status: 'cancelled', progress: some }, { status: 'failed' }] satisfies Partial<DownloadJob>[])(
+  it.each([{ status: 'completed' }, { status: 'cancelled', progress: some }, { status: 'failed' }] satisfies JobFields[])(
     '%o이면 묻지 않고 제거하고, 초점을 아래 행에 둔다',
     async (fields) => {
       const { user, heard, job } = await startWith(fields)
@@ -213,7 +213,7 @@ describe('목록에서 제거', () => {
 })
 
 describe('완료 항목 비우기', () => {
-  const clear = () => button('완료 항목 비우기')
+  const clear = () => screen.getByRole('button', { name: /^완료 항목 비우기/ })
 
   it('완료된 작업만 비우고, 비울 것이 없으면 누를 수 없다', async () => {
     const { backend, user, heard } = await startWith({ status: 'completed' })
@@ -293,7 +293,7 @@ describe('완료 항목 비우기', () => {
     expect(job()).toBeUndefined()
     expect(backend.snapshot().jobs.map((left) => left.id)).toContain(stuck)
     expect(rows()).toHaveLength(3)
-    expect(screen.getByText('일시정지 2건, 완료 1건')).toBeVisible()
+    expect(clear()).toHaveTextContent('완료 항목 비우기 (1)')
     const alert = screen.getByRole('alert')
     expect(alert).toHaveTextContent(
       '임시 파일이나 백업을 지우지 못한 완료 항목은 목록에 남겼습니다. 다른 프로그램이 파일을 사용 중이면 닫고 다시 시도해 주세요.',
@@ -483,7 +483,7 @@ it.each([
   const command = label ? 'controlJob' : 'clearCompletedJobs'
   backend.failNext(command, locked)
   const release = backend.hold(command)
-  await click(user, label ? action(label) : button('완료 항목 비우기'))
+  await click(user, label ? action(label) : button('완료 항목 비우기 (1건 전체)'))
   if (confirm) await click(user, action(confirm))
   await click(user, settingsButton())
   await settle(release)

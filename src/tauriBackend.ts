@@ -4,6 +4,7 @@ import type {
   BackendAdapter,
   ClearanceStatus,
   EngineSnapshot,
+  ProgressUpdate,
   Settings,
   SubmissionResult,
 } from './backend'
@@ -18,8 +19,14 @@ export const tauriBackend: BackendAdapter = {
   resetCompletedHistory: async () => {
     await invoke('reset_completed_history')
   },
+  openJobOutput: async (jobId) => {
+    await invoke('open_job_output', { jobId })
+  },
+  copyText: (text) => navigator.clipboard.writeText(text),
   onJobsChanged: (listener) =>
     listen<EngineSnapshot>('jobs-changed', (event) => listener(event.payload)),
+  onJobsProgress: (listener) =>
+    listen<ProgressUpdate>('jobs-progress', (event) => listener(event.payload)),
   getSettings: () => invoke<Settings>('get_settings'),
   updateSettings: (settings) => invoke<Settings>('update_settings', { settings }),
   previewOutputPath: (settings) => invoke<string>('preview_output_path', { settings }),

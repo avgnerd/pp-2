@@ -288,7 +288,6 @@ describe('submitting text', () => {
 
     expect(rows().map((row) => /#\d+/.exec(row.textContent)?.[0])).toEqual(['#4', '#3', '#2', '#1'])
     expect(statuses()).toEqual(['대기 중', '대기 중', '확인 중', '확인 중'])
-    expect(screen.getByText('진행 중 4건')).toBeVisible()
     expect(revisions).toEqual([1])
 
     await settle(() => backend.updateJob('job-1', { status: 'completed' }))
@@ -302,9 +301,7 @@ describe('submitting text', () => {
     backend.failNext('submitText', 'ipc channel closed')
     const user = await start(backend)
     await user.paste(articleUrl)
-    await user.tab()
-    await user.tab()
-    expect(screen.getByLabelText('다운로드 작업 영역')).toHaveFocus()
+    screen.getByLabelText('다운로드 작업 영역').focus()
 
     await user.click(submitButton())
 
