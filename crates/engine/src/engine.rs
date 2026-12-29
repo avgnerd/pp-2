@@ -2333,14 +2333,20 @@ impl Inner {
     ///
     /// 호출자는 DB 연결 잠금을 쥐고 있어야 한다. 진행률은 커밋된 검증 기록과
     /// 같은 SQLite 트랜잭션 뒤에 메모리 상태에 적용해, 그 사이에 들어온
-    /// 일시정지 전이가 뒤처진 진행률을 저장하지 않게 한다. 발행은 상태 변경을
-    /// 즉시 알리는 것과 별개로 단일 진행률 발행기가 맡는다.
+    /// 일시정지 전이가 뒤처진 진행률을 저장하지 않게 한다. 받아 둔 **Slide**가
+    /// 없던 작업에 처음으로 **Slide**가 생기면 화면이 다음 진행률 간격을
+    /// 기다리지 않고 알 수 있도록 상태 변경과 같은 전체 Snapshot을 즉시
+    /// 발행한다. 그 뒤 증가는 단일 진행률 발행기가 간격을 지켜 발행한다.
     fn update_progress_locked(&self, job_id: &str, completed: u32) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
             return;
         };
+        let first_verified_slide = job.progress.completed == 0 && completed > 0;
         job.progress.completed = completed;
+        if first_verified_slide {
+            self.publish_locked(&mut state);
+        }
     }
 
     /// 복구한 작업이 이어서 내려받기 시작함을 표시한다.

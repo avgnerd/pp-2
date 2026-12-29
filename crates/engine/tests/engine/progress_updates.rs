@@ -1094,6 +1094,71 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
 }
 
 // ---------------------------------------------------------------------------
+// 첫 Slide 검증 즉시 전달
+// ---------------------------------------------------------------------------
+
+/// 첫 Slide의 검증 기록이 커밋되면 다음 진행률 간격까지 기다리지 않고 바로
+/// completed > 0을 알려야 한다. 진행률 ticker가 우연히 깨어나 통과하지 않도록
+/// Tokio 시간을 멈추고 runtime이 쉬지 않게 둔 채, 첫 Slide 검증 뒤 worker가
+/// 두 번째 Slide 요청을 보낼 때까지 기다린다.
+#[tokio::test(start_paused = true)]
+async fn first_verified_slide_is_published_without_waiting_for_the_progress_interval() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let article_id = 9_940_250u64;
+    let paths = publish_article(site, article_id, 2);
+    let second_gate = site.hold_response(&paths[1]);
+
+    // 시간이 멈춘 상태에서 runtime이 idle이 되면 Tokio가 125ms ticker를
+    // 깨울 수 있으므로, 시험이 끝날 때까지 항상 실행 가능한 작업을 둔다.
+    let keep_busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut updates = harness.engine.subscribe_updates();
+    let submitted = harness
+        .engine
+        .submit_text(&article_url(site, article_id))
+        .await
+        .expect("submit two-slide Article");
+    assert_eq!(submitted.added.len(), 1);
+    let job_id = submitted.added[0].job_id.clone();
+
+    // 두 번째 Slide 요청은 첫 Slide 검증 기록이 커밋된 뒤 worker가 다음
+    // Slide로 넘어갔다는 뜻이다. 응답은 게이트에 붙잡아 둔다.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while request_count(site, &paths[1]) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the second Slide request after the first Slide was verified"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let mut observed = Vec::new();
+    while let Ok(update) = updates.try_recv() {
+        observed.push(update);
+    }
+    keep_busy.abort();
+    second_gate.release();
+    harness.engine.shutdown().await;
+
+    let first_slide_seen = observed.iter().any(|update| match update {
+        EngineUpdate::Snapshot(snapshot) => snapshot.jobs.iter().any(|job| {
+            job.id == job_id && job.progress.completed == 1 && job.progress.total == Some(2)
+        }),
+        EngineUpdate::Progress(progress) => progress.jobs.iter().any(|entry| {
+            entry.id == job_id && entry.progress.completed == 1 && entry.progress.total == Some(2)
+        }),
+    });
+    assert!(
+        first_slide_seen,
+        "첫 Slide 검증 기록이 커밋되면 진행률 간격을 기다리지 않고 completed=1을 알려야 한다: {observed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 계약 3·4: revision 사슬, 놓친 갱신 뒤 수렴, 지연·중복 갱신 방어
 // ---------------------------------------------------------------------------
 
@@ -1150,12 +1215,14 @@ async fn revision_chain_recovers_missed_updates_and_ignores_stale_progress() {
         &mut tracker,
         &harness.engine,
         &mut tracker_updates,
-        "both jobs downloading with speed",
+        "both jobs downloading with speed after their first Slide",
         Duration::from_secs(8),
         |snapshot| {
             snapshot.jobs.len() == 2
                 && snapshot.jobs.iter().all(|job| {
-                    job.status == JobStatus::Downloading && job.progress.bytes_per_second.is_some()
+                    job.status == JobStatus::Downloading
+                        && job.progress.bytes_per_second.is_some()
+                        && job.progress.completed >= 1
                 })
         },
     )
