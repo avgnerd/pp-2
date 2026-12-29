@@ -16,7 +16,7 @@ export function useRefusal(
 ) {
   const [refusal, setRefusal] = useState<Refusal | null>(null)
   const count = useRef(0)
-  // 응답이 왔을 때 무엇이 열려 있는지 알아야 한다. 행이 가려져 없어졌어도 읽히지 않는다.
+  // 응답이 왔을 때 무엇이 열려 있는지 알아야 한다. 목록이 비어 없어졌어도 읽히지 않는다.
   const isUnheard = useRef(covered)
   useLayoutEffect(() => {
     isUnheard.current = covered

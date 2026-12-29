@@ -21,7 +21,7 @@ import { QueueToolbar } from './QueueToolbar'
 import { isInTab, search, searchNews, type Tab } from './filter'
 import { clearCompletedErrorText, text } from './text'
 import type { Downloader } from './useDownloader'
-import type { PendingAction } from './useJobControl'
+import type { PendingAction, ShownRows } from './useJobControl'
 import { useRefusal } from './useRefusal'
 
 /** 마지막 입력 뒤 검색 결과를 읽기까지의 시간. */
@@ -102,6 +102,8 @@ export function Queue({
       return next
     })
   }, [])
+
+  const shownRows = useRef<ShownRows>(new Map())
 
   const [clearing, setClearing] = useState(false)
   const { refusal, refuse, dismissRefusal } = useRefusal(covered, tellAboutJob)
@@ -245,6 +247,7 @@ export function Queue({
                       onConfirming={ask}
                       pending={pending.get(job.id) ?? null}
                       onPending={wait}
+                      shownRows={shownRows}
                       blocked={clearing && job.status === 'completed'}
                       covered={covered}
                       popoverOpen={confirming !== null && popoverOpen}
