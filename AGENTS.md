@@ -27,6 +27,7 @@ Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/
 작업을 시작하기 전에 자기 역할에 해당하는 문서를 반드시 읽고 따른다(위임 지시문에 규칙 커밋이 지정돼 있으면 이 파일과 함께 해당 커밋으로 읽는다). 복사한 `docs/agents/` 세 문서는 직접 고치지 않으며, 이 저장소만의 예외가 필요하면 이 파일에 적는다(우선순위: 이 파일의 명시적 예외 > `docs/agents/` 공통 규칙 > 외부 스킬).
 
 - **구현·수정 워커**: 코드를 읽거나 고치기 전에 `docs/agents/standards.md`를 읽는다.
+- **원인을 모르는 결함을 고칠 때**(병합 후 결함, 가끔 실패하는 시험, 성능 저하): `.agents/skills/diagnosing-bugs/SKILL.md`를 읽고 따른다. 가설 목록은 사용자에게 묻지 않고 최종 보고에 적는다. 재현 절차와 원인이 이미 확인된 리뷰 지적에는 쓰지 않는다.
 - **Spec · 재검토 리뷰어**: 검토를 시작하기 전에 `docs/agents/review-brief.md`를 읽는다(`codebase-memory-mcp`를 쓰는 코드 작업이면 `docs/agents/standards.md`의 "코드 인덱스" 절도 읽는다).
 - **Standards 첫 리뷰어**: 검토를 시작하기 전에 `docs/agents/review-brief.md`와 `docs/agents/standards.md`를 모두 읽는다.
 - **최상위 오케스트레이터**: 작업을 시작하기 전에 `docs/agents/orchestration.md`, `docs/agents/review-brief.md`, `docs/agents/standards.md`를 읽고 따른다(세션 인계 문서에도 이 경로들을 적는다). 컨텍스트가 압축된 직후에도 다음 작업 전에 세 문서를 다시 읽고 `orchestration.md`의 "압축 직후"를 따른다.
