@@ -23,9 +23,10 @@ mod windows_probe {
 
     impl RecycleBinProbe {
         pub fn new(original: &Path) -> Self {
-            Self {
-                original: original.to_path_buf(),
-            }
+            // `TEMP`가 짧은 이름(`RUNNER~1`)일 때 Windows가 `$I`에 적는 긴 경로와
+            // 비교할 수 있도록, 원본이 아직 있을 때 긴 경로로 바꿔 둔다.
+            let original = long_path(original);
+            Self { original }
         }
 
         pub fn entries(&self) -> Vec<RecycledEntry> {
@@ -42,6 +43,31 @@ mod windows_probe {
                 });
             }
         }
+    }
+
+    /// Windows 8.3 짧은 이름을 실제 긴 경로로 바꾼다. 경로가 없거나 변환할 수
+    /// 없으면 원래 경로를 그대로 쓴다.
+    fn long_path(path: &Path) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buffer = vec![0u16; 32_768];
+        // SAFETY: `wide`는 NUL로 끝나는 UTF-16이고 `buffer`는 쓸 수 있는 버퍼다.
+        let length =
+            unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+                as usize;
+        if length == 0 || length >= buffer.len() {
+            return path.to_path_buf();
+        }
+        buffer.truncate(length);
+        PathBuf::from(OsString::from_wide(&buffer))
     }
 
     impl Drop for RecycleBinProbe {

@@ -2,8 +2,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use hentaipaw_engine::{
     DownloadJob, EngineError, EngineSnapshot, ErrorCode, JobStatus, OutputMode, TrashBin,
@@ -1668,7 +1669,9 @@ async fn deleting_files_blocks_a_replacement_until_the_trash_move_finishes() {
     let fake = FakeTrash::new(move |path| {
         if first_for_action.swap(false, Ordering::SeqCst) {
             entered_tx.send(()).expect("signal trash entry");
-            release_rx.recv().expect("wait for release");
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("wait for release");
         }
         move_into_fake_trash(path, &closure_dir)
     });
@@ -1688,7 +1691,7 @@ async fn deleting_files_blocks_a_replacement_until_the_trash_move_finishes() {
         tokio::spawn(async move { delete_engine.delete_job_files(&delete_job_id).await });
     tokio::task::spawn_blocking(move || {
         entered_rx
-            .recv()
+            .recv_timeout(Duration::from_secs(10))
             .expect("delete entered the trash boundary")
     })
     .await
@@ -1777,7 +1780,9 @@ async fn deleting_files_waits_for_a_normal_job_claiming_the_same_name() {
         if first_for_action.swap(false, Ordering::SeqCst) {
             move_into_fake_trash(path, &closure_dir)?;
             entered_tx.send(()).expect("signal trash entry");
-            release_rx.recv().expect("wait for release");
+            release_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("wait for release");
             return Ok(());
         }
         move_into_fake_trash(path, &closure_dir)
@@ -1803,7 +1808,7 @@ async fn deleting_files_waits_for_a_normal_job_claiming_the_same_name() {
         tokio::spawn(async move { delete_engine.delete_job_files(&delete_job_id).await });
     tokio::task::spawn_blocking(move || {
         entered_rx
-            .recv()
+            .recv_timeout(Duration::from_secs(10))
             .expect("delete entered the trash boundary")
     })
     .await
@@ -1858,6 +1863,91 @@ async fn deleting_files_waits_for_a_normal_job_claiming_the_same_name() {
     assert_eq!(
         job_by_id(&final_snapshot, &completed.id).output_folder,
         None
+    );
+    harness.close().await;
+}
+
+/// R10: 완료했지만 저장 위치를 이미 지운 작업은 남은 출력 필드가 없으므로
+/// 같은 경로에 새로 받은 결과물의 파일 삭제를 막지 않아야 한다.
+#[tokio::test]
+async fn r10_deleted_completed_output_does_not_block_trashing_a_new_output_at_the_same_path() {
+    let mut harness = DurableHarness::start().await;
+    let trash_dir = fake_trash_dir(&harness);
+    let next_trash_name = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&next_trash_name);
+    let closure_dir = trash_dir.clone();
+    let fake = FakeTrash::new(move |path| {
+        fs::create_dir_all(&closure_dir).expect("create fake trash directory");
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        let destination = closure_dir.join(format!(
+            "{index}-{}",
+            path.file_name().expect("file name").to_string_lossy()
+        ));
+        fs::rename(path, destination)
+            .unwrap_or_else(|error| panic!("move {} to fake trash: {error}", path.display()));
+        Ok(())
+    });
+    harness.use_trash(fake.clone());
+    harness.open().await;
+    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+    let root = harness.default_download_root.clone();
+    let article_id = 9_604_861u64;
+    let folder = root.join(article_id.to_string());
+    let completed = complete_article(&harness, article_id, &[VALID_WEBP]).await;
+    wait_for_cleanup_at(&root).await;
+
+    let first = harness
+        .engine()
+        .delete_job_files(&completed.id)
+        .await
+        .expect("delete the first completed output");
+    assert_eq!(fake.calls(), vec![folder.clone()]);
+    assert_eq!(job_by_id(&first, &completed.id).output_folder, None);
+    let row = job_row(&harness.database_path(), &completed.id).expect("completed job row");
+    assert_eq!(row[1], None, "the saved output location is cleared");
+    assert_eq!(
+        row[5].as_deref(),
+        Some(folder.to_string_lossy().as_ref()),
+        "the completed row still records the final folder"
+    );
+
+    harness
+        .engine()
+        .reset_completed_history()
+        .await
+        .expect("allow a normal submission for the same Article");
+    publish_slides(&harness.site, article_id, &[VALID_PNG]);
+    let submitted =
+        submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
+    let second = wait_for_terminal(harness.engine(), &submitted.id).await;
+    assert_eq!(second.status, JobStatus::Completed, "{:?}", second.error);
+    assert_eq!(second.output_folder.as_deref(), Some(folder.as_path()));
+    let before_history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read history before deleting the new output");
+
+    let snapshot = harness
+        .engine()
+        .delete_job_files(&second.id)
+        .await
+        .expect("delete the new output at the same path");
+    assert_eq!(
+        fake.calls(),
+        vec![folder.clone(), folder.clone()],
+        "the new output must be sent to the trash boundary, not merely cleared"
+    );
+    assert_eq!(job_by_id(&snapshot, &second.id).output_folder, None);
+    assert_eq!(job_by_id(&snapshot, &completed.id).output_folder, None);
+    assert!(!folder.exists(), "the new output left the original path");
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history after deleting the new output"),
+        before_history
     );
     harness.close().await;
 }

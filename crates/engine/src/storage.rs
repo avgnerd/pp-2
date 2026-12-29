@@ -1688,6 +1688,35 @@ pub(crate) fn replace_failed_job_error(
     Ok(())
 }
 
+/// 작업 상태와 관계없이 오류만 바꿔 저장한다.
+pub(crate) fn replace_job_error(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    error: &EngineError,
+) -> Result<(), EngineError> {
+    let error_json = serde_json::to_string(error).map_err(|serialize| {
+        storage_error(format!(
+            "Could not serialize the error for Download Job {job_id}: {serialize}"
+        ))
+        .with_path(db_path.to_string_lossy())
+    })?;
+    let changed = conn
+        .execute(
+            "UPDATE jobs SET error_json = ?1 WHERE id = ?2",
+            rusqlite::params![error_json, job_id],
+        )
+        .map_err(|error| path_error(db_path, "save the error of", error))?;
+    if changed != 1 {
+        return Err(storage_error(format!(
+            "Download Job {job_id} was not found in the database at {}.",
+            db_path.display()
+        ))
+        .with_path(db_path.to_string_lossy()));
+    }
+    Ok(())
+}
+
 /// 복구 중인 작업 하나의 저장된 메타데이터와 캡처 설정, 백업 기록을 읽는다.
 pub(crate) fn load_job_for_recovery(
     conn: &Connection,
@@ -2812,7 +2841,7 @@ fn read_history_matching(
     Ok(records)
 }
 
-/// Read every Completed History record, ordered by Article id.
+/// **Completed History** 기록을 모두 Article id 순서로 읽는다.
 pub(crate) fn read_completed_history(
     conn: &Connection,
     db_path: &Path,
@@ -2820,7 +2849,7 @@ pub(crate) fn read_completed_history(
     read_history_matching(conn, db_path, None)
 }
 
-/// Read only the Completed History records of the given Articles.
+/// 주어진 Article들의 **Completed History** 기록만 읽는다.
 pub(crate) fn read_completed_history_for_articles(
     conn: &Connection,
     db_path: &Path,

@@ -914,7 +914,7 @@ impl DownloaderEngine {
                 return Err(shutting_down_error());
             }
             let _deletion_gate = inner.deletion_gate.lock().await;
-            let (eligible, running, post_processing) = {
+            let (eligible, memory_status, running, post_processing) = {
                 let state = inner.state.lock().expect("engine state mutex poisoned");
                 match state.jobs.iter().find(|job| job.id == job_id) {
                     Some(job)
@@ -925,6 +925,7 @@ impl DownloaderEngine {
                     {
                         (
                             true,
+                            Some(job.status),
                             state.running.get(job_id).cloned(),
                             state
                                 .post_processing
@@ -932,7 +933,7 @@ impl DownloaderEngine {
                                 .map(watch::Sender::subscribe),
                         )
                     }
-                    _ => (false, None, None),
+                    _ => (false, None, None, None),
                 }
             };
             if !eligible {
@@ -957,7 +958,12 @@ impl DownloaderEngine {
                 .run_db_op(move |inner| {
                     let _lifecycle = lifecycle;
                     let connection = inner.db.lock();
-                    inner.remove_job_with_connection(&connection, inner.db.path(), &job_id_for_op)
+                    inner.remove_job_with_connection(
+                        &connection,
+                        inner.db.path(),
+                        &job_id_for_op,
+                        memory_status,
+                    )
                 })
                 .await;
         }
@@ -1371,21 +1377,19 @@ impl Inner {
                 let record = history
                     .iter()
                     .find(|record| record.article_id == article_id);
-                if is_replacement {
-                    if record.is_none() {
+                if !is_replacement {
+                    if let Some(record) = record {
+                        if handled.insert(article_id) {
+                            already_downloaded.push(AlreadyDownloadedArticle {
+                                article_id,
+                                title: record.title.clone(),
+                                completed_at: record.completed_at,
+                                output_folder: record.output_folder.clone(),
+                                output_archive: record.output_archive.clone(),
+                            });
+                        }
                         continue;
                     }
-                } else if let Some(record) = record {
-                    if handled.insert(article_id) {
-                        already_downloaded.push(AlreadyDownloadedArticle {
-                            article_id,
-                            title: record.title.clone(),
-                            completed_at: record.completed_at,
-                            output_folder: record.output_folder.clone(),
-                            output_archive: record.output_archive.clone(),
-                        });
-                    }
-                    continue;
                 }
                 if !handled.insert(article_id) {
                     push_duplicate(
@@ -1958,7 +1962,14 @@ impl Inner {
             if !loaded.backups.is_empty() {
                 match rollback_replacement_for_job(&connection, self.db.path(), job_id)? {
                     RollbackOutcome::Failed(error) => return Err(error),
-                    RollbackOutcome::Restored { .. } => {}
+                    RollbackOutcome::Restored { .. } => {
+                        let refreshed = refresh_failed_error_after_rollback(
+                            &connection,
+                            self.db.path(),
+                            job_id,
+                        )?;
+                        update_state_error_after_rollback(self, job_id, refreshed);
+                    }
                     RollbackOutcome::NotNeeded => {}
                 }
             }
@@ -2075,11 +2086,15 @@ impl Inner {
         conn: &Connection,
         db_path: &Path,
         job_id: &str,
+        memory_status: Option<JobStatus>,
     ) -> Result<EngineSnapshot, EngineError> {
         let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
             return Ok(self.snapshot());
         };
-        match loaded.job.status {
+        let effective_status = memory_status
+            .filter(|status| status.is_terminal())
+            .unwrap_or(loaded.job.status);
+        match effective_status {
             JobStatus::Completed => {
                 Self::remove_completed_job_with_connection(conn, db_path, &loaded)?;
             }
@@ -2096,7 +2111,10 @@ impl Inner {
                             }
                         });
                     }
-                    RollbackOutcome::Restored { .. } => {}
+                    RollbackOutcome::Restored { .. } => {
+                        let refreshed = refresh_failed_error_after_rollback(conn, db_path, job_id)?;
+                        update_state_error_after_rollback(self, job_id, refreshed);
+                    }
                     RollbackOutcome::NotNeeded => {}
                 }
                 cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?;
@@ -2837,8 +2855,56 @@ fn rollback_replacement_for_job(
     Ok(outcome)
 }
 
-/// [`rollback_replacement_for_job`]을 blocking thread에서 실행한다. 되돌리기와
-/// 기록 비우기는 DB 연결 잠금 아래에서 한 번에 끝난다.
+/// 되돌리기에 성공한 실패 작업의 오류를 실제 상태에 맞춰 DB에 저장한다.
+fn refresh_failed_error_after_rollback(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+) -> Result<Option<EngineError>, EngineError> {
+    let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
+        return Ok(None);
+    };
+    if loaded.job.status != JobStatus::Failed {
+        return Ok(None);
+    }
+    let Some(error) = loaded.job.error.as_ref() else {
+        return Ok(None);
+    };
+    if error.code != ErrorCode::ReplacementBackupRemaining {
+        return Ok(None);
+    }
+    let restored = replacement_restored_error();
+    storage::replace_job_error(conn, db_path, job_id, &restored)?;
+    Ok(Some(restored))
+}
+
+/// 되돌리기 성공을 메모리 상태에 반영하고, 오류가 바뀌었으면 새 스냅샷을 발행한다.
+fn update_state_error_after_rollback(inner: &Inner, job_id: &str, refreshed: Option<EngineError>) {
+    let mut state = inner.state.lock().expect("engine state mutex poisoned");
+    let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(error) = refreshed {
+        job.error = Some(error);
+        changed = true;
+    } else if job.status == JobStatus::Failed
+        && matches!(
+            job.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::ReplacementBackupRemaining)
+        )
+    {
+        job.error = Some(replacement_restored_error());
+        changed = true;
+    }
+    if changed {
+        inner.publish_locked(&mut state);
+    }
+}
+
+/// [`rollback_replacement_for_job`]을 blocking thread에서 실행하고, 되돌렸으면
+/// 오류를 실제 상태에 맞춰 DB·메모리·스냅샷에 반영한다. 되돌리기와 기록
+/// 비우기는 DB 연결 잠금 아래에서 한 번에 끝난다.
 async fn roll_back_replacement(
     inner: &Arc<Inner>,
     job_id: &str,
@@ -2847,7 +2913,13 @@ async fn roll_back_replacement(
     inner
         .run_db_op(move |inner| {
             let conn = inner.db.lock();
-            rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)
+            let outcome = rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)?;
+            if let RollbackOutcome::Restored { .. } = &outcome {
+                let refreshed =
+                    refresh_failed_error_after_rollback(&conn, inner.db.path(), &job_id_owned)?;
+                update_state_error_after_rollback(inner, &job_id_owned, refreshed);
+            }
+            Ok(outcome)
         })
         .await
 }
@@ -2873,18 +2945,7 @@ fn recover_unfinished_replacements_at_startup(
         }
         match rollback_replacement_for_job(conn, db_path, job_id)? {
             RollbackOutcome::Restored { .. } => {
-                let was_backup_error = matches!(
-                    loaded_job.job.error.as_ref(),
-                    Some(error) if error.code == ErrorCode::ReplacementBackupRemaining
-                );
-                if loaded_job.job.status == JobStatus::Failed && was_backup_error {
-                    storage::replace_failed_job_error(
-                        conn,
-                        db_path,
-                        job_id,
-                        &replacement_restored_error(),
-                    )?;
-                }
+                let _ = refresh_failed_error_after_rollback(conn, db_path, job_id)?;
             }
             RollbackOutcome::Failed(error) => {
                 eprintln!(
@@ -3052,13 +3113,15 @@ fn job_claimed_output_paths(loaded: &LoadedJob) -> Vec<PathBuf> {
     if let Some(archive) = &loaded.job.output_archive {
         paths.push(archive.clone());
     }
-    if let Some(final_folder) = &loaded.final_folder {
-        match loaded.settings.output_mode {
-            OutputMode::Folder => paths.push(final_folder.clone()),
-            OutputMode::Cbz => paths.push(naming::archive_path(final_folder)),
-            OutputMode::FolderAndCbz => {
-                paths.push(final_folder.clone());
-                paths.push(naming::archive_path(final_folder));
+    if loaded.job.status != JobStatus::Completed {
+        if let Some(final_folder) = &loaded.final_folder {
+            match loaded.settings.output_mode {
+                OutputMode::Folder => paths.push(final_folder.clone()),
+                OutputMode::Cbz => paths.push(naming::archive_path(final_folder)),
+                OutputMode::FolderAndCbz => {
+                    paths.push(final_folder.clone());
+                    paths.push(naming::archive_path(final_folder));
+                }
             }
         }
     }
@@ -3462,7 +3525,12 @@ async fn roll_back_replacement_before_attempt(
             let conn = inner.db.lock();
             let outcome = rollback_replacement_for_job(&conn, inner.db.path(), &job_id_owned)?;
             match outcome {
-                RollbackOutcome::Restored { .. } => Ok(()),
+                RollbackOutcome::Restored { .. } => {
+                    let refreshed =
+                        refresh_failed_error_after_rollback(&conn, inner.db.path(), &job_id_owned)?;
+                    update_state_error_after_rollback(inner, &job_id_owned, refreshed);
+                    Ok(())
+                }
                 RollbackOutcome::Failed(error) => Err(error),
                 RollbackOutcome::NotNeeded => Ok(()),
             }
@@ -4180,7 +4248,14 @@ async fn roll_back_competing_replacements(
             .run_db_op(move |inner| {
                 let connection = inner.db.lock();
                 match rollback_replacement_for_job(&connection, inner.db.path(), &competing_id)? {
-                    RollbackOutcome::Restored { .. } => {}
+                    RollbackOutcome::Restored { .. } => {
+                        let refreshed = refresh_failed_error_after_rollback(
+                            &connection,
+                            inner.db.path(),
+                            &competing_id,
+                        )?;
+                        update_state_error_after_rollback(inner, &competing_id, refreshed);
+                    }
                     RollbackOutcome::Failed(_) | RollbackOutcome::NotNeeded => {}
                 }
                 Ok(())

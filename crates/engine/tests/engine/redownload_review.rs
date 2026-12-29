@@ -70,6 +70,26 @@ fn replacement_backups_recorded(database_path: &Path, job_id: &str) -> bool {
         .expect("read replacement backup records")
 }
 
+fn database_error_code(database_path: &Path, job_id: &str) -> Option<String> {
+    let connection =
+        rusqlite::Connection::open(database_path).expect("open database to read job error");
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT error_json FROM jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .expect("read stored job error");
+    raw.map(|raw| {
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .expect("parse stored job error")
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .expect("stored job error code")
+            .to_string()
+    })
+}
+
 async fn wait_for_folder_backup(root: &Path, job_id: &str, old_folder: &Path) -> PathBuf {
     let mut found = None;
     wait_for_condition("old folder moved to its backup", || {
@@ -1175,4 +1195,195 @@ async fn r9_cancelling_a_queued_replacement_after_restart_restores_its_backup() 
     drop(b_gate2);
     drop(c_gate2);
     harness.close().await;
+}
+
+/// R12: 완료한 Article의 Completed History를 초기화한 뒤 `force_redownload`를
+/// 해도 조용히 건너뛰지 않고 작업을 추가하며, 이전 결과물을 모르므로 이름 겹침
+/// 규칙에 따라 다음 이름에 저장한다.
+#[tokio::test]
+async fn r12_force_redownload_adds_a_job_after_completed_history_is_reset() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+    let article_id = 9_710_901u64;
+    let old_folder = root.join(article_id.to_string());
+    let old = complete_article(&harness, article_id, &[VALID_WEBP]).await;
+
+    let duplicate = harness
+        .engine()
+        .submit_text(&article_url(&harness.site, article_id))
+        .await
+        .expect("submit the completed Article");
+    assert_eq!(duplicate.added.len(), 0);
+    assert_eq!(duplicate.already_downloaded.len(), 1);
+    harness
+        .engine()
+        .reset_completed_history()
+        .await
+        .expect("reset Completed History");
+
+    publish_slides(&harness.site, article_id, &[VALID_PNG]);
+    let forced = harness
+        .engine()
+        .force_redownload(&[article_id])
+        .await
+        .expect("force redownload after resetting Completed History");
+    assert_eq!(
+        forced.added.len(),
+        1,
+        "force_redownload must add a job even without a Completed History record"
+    );
+    assert!(forced.duplicates.is_empty());
+    assert!(forced.already_downloaded.is_empty());
+    let completed = wait_for_terminal(harness.engine(), &forced.added[0].job_id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert!(completed.is_replacement);
+    let next = root.join(format!("{article_id} (2)"));
+    assert_eq!(
+        completed.output_folder.as_deref(),
+        Some(next.as_path()),
+        "without a history record the existing folder is avoided by the name-overlap rule"
+    );
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
+    assert_folder_contents(&next, &[VALID_PNG]);
+    wait_for_condition("new output cleanup", || {
+        !root.join(".hentaipaw-staging").exists()
+    })
+    .await;
+    let snapshot = harness.engine().snapshot();
+    assert_eq!(snapshot.jobs.len(), 2);
+    assert!(snapshot.jobs.iter().any(|job| job.id == old.id));
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].output_folder.as_deref(), Some(next.as_path()));
+    harness.close().await;
+}
+
+/// R13: 백업만 잠금 해제한 뒤 목록에서 제거하면, 되돌리기는 성공하고
+/// staging 정리만 실패한 상태다. 이때 작업 오류가 실제 상태에 맞게 DB·메모리·
+/// 스냅샷에 갱신되어 없어진 백업 위치를 계속 가리키면 안 된다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r13_successful_rollback_updates_the_replacement_error_before_staging_cleanup_fails() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let root = harness.default_download_root.clone();
+    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+    let article_id = 9_711_001u64;
+    let (failed, old_folder, backup, staging, staging_handle, backup_handle) =
+        failed_replacement_with_locked_backup(&harness, article_id).await;
+    let before_history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read history");
+    let old_completed_id = harness
+        .engine()
+        .snapshot()
+        .jobs
+        .iter()
+        .find(|job| job.article_id == article_id && job.status == JobStatus::Completed)
+        .expect("old completed job")
+        .id
+        .clone();
+    let mut snapshots = harness.engine().subscribe();
+    let before = snapshots.borrow_and_update().clone();
+
+    drop(backup_handle);
+    let error = harness
+        .engine()
+        .remove_job(&failed.id)
+        .await
+        .expect_err("the locked staging file keeps the job in the list");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+
+    let observed = snapshots.borrow_and_update().clone();
+    assert!(
+        observed.revision > before.revision,
+        "the restored state must be published even though removing the job fails"
+    );
+    let job = observed
+        .jobs
+        .iter()
+        .find(|job| job.id == failed.id)
+        .expect("failed job stays in the list");
+    assert_eq!(job.status, JobStatus::Failed);
+    let restored_error = job.error.clone().expect("updated failure detail");
+    assert_ne!(
+        restored_error.code,
+        ErrorCode::ReplacementBackupRemaining,
+        "the backup was restored, so the error must not claim it remains: {restored_error:?}"
+    );
+    assert_eq!(restored_error.code, ErrorCode::ReplacementFailed);
+    assert!(
+        restored_error.path.is_none(),
+        "the restored error must not point at the removed backup: {restored_error:?}"
+    );
+    assert_ne!(
+        database_error_code(&harness.database_path(), &failed.id).as_deref(),
+        Some("replacement_backup_remaining"),
+        "the database error must match the restored state"
+    );
+    assert_eq!(
+        database_error_code(&harness.database_path(), &failed.id).as_deref(),
+        Some("replacement_failed")
+    );
+    assert!(
+        old_folder.join("001.webp").is_file(),
+        "the backup was restored to the original folder"
+    );
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
+    assert!(!backup.exists());
+    assert!(
+        staging.join("001.webp").is_file(),
+        "the locked staging remains so cleanup still fails"
+    );
+    assert_eq!(
+        job_by_id(&harness.engine().snapshot(), &failed.id).error,
+        Some(restored_error.clone())
+    );
+
+    drop(staging_handle);
+    let snapshot = harness
+        .engine()
+        .remove_job(&failed.id)
+        .await
+        .expect("removing succeeds after the staging lock is released");
+    assert_eq!(
+        snapshot
+            .jobs
+            .iter()
+            .map(|job| job.id.clone())
+            .collect::<Vec<_>>(),
+        vec![old_completed_id]
+    );
+    assert!(!staging.exists());
+    assert!(!root.join(".hentaipaw-staging").exists());
+    assert_folder_contents(&old_folder, &[VALID_WEBP]);
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history after removal"),
+        before_history
+    );
+    harness.close().await;
+}
+
+fn job_by_id<'a>(snapshot: &'a hentaipaw_engine::EngineSnapshot, job_id: &str) -> &'a DownloadJob {
+    snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .unwrap_or_else(|| panic!("job {job_id} missing from snapshot"))
 }

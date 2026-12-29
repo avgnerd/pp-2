@@ -431,7 +431,8 @@ async fn restart_claims_only_two_jobs_and_waits_for_slots_in_order() {
 }
 
 #[tokio::test]
-async fn recovered_unfinished_jobs_block_duplicates_but_terminal_jobs_do_not() {
+async fn recovered_unfinished_jobs_and_completed_history_block_duplicates_but_terminal_jobs_do_not()
+{
     let mut harness = DurableHarness::start().await;
     harness.open().await;
     let completed_id = 9_700_020u64;
@@ -913,6 +914,79 @@ async fn a_failed_job_whose_failure_cannot_be_persisted_still_frees_its_slot() {
             JobStatus::Completed,
             JobStatus::Completed
         ]
+    );
+    harness.close().await;
+}
+
+/// R11: 종료 상태 저장이 실패해 메모리에서만 실패한 작업은, DB가 다시 쓰일 수
+/// 있게 된 뒤에도 DB 상태가 뒤처져 있다는 이유로 목록 제거를 거부하면 안 된다.
+#[tokio::test]
+async fn r11_memory_only_failed_job_is_removed_despite_a_stale_database_status() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let article_id = 9_700_031u64;
+    publish_article(&harness, article_id, 1);
+    let failing_path = format!("/articles/{article_id}");
+    harness.site.serve(&failing_path, TestResponse::status(500));
+    install_trigger(
+        &harness,
+        "CREATE TRIGGER refuse_job1_failed BEFORE UPDATE ON jobs
+         WHEN OLD.id = 'job-1' AND NEW.status = 'failed'
+         BEGIN SELECT RAISE(ABORT, 'failure blocked'); END;",
+    );
+    let result = submit(&harness, &article_url(&harness, article_id)).await;
+    assert_eq!(result.added.len(), 1);
+    let job_id = result.added[0].job_id.clone();
+    let failed = wait_for_snapshot(
+        harness.engine(),
+        "the job to end as failed in memory",
+        |snapshot| {
+            snapshot.jobs.len() == 1
+                && snapshot.jobs[0].id == job_id
+                && snapshot.jobs[0].status == JobStatus::Failed
+        },
+    )
+    .await;
+    assert_eq!(
+        failed.jobs[0].error.as_ref().map(|error| error.code),
+        Some(ErrorCode::HttpError)
+    );
+    let stored_status: Option<String> = Connection::open(harness.database_path())
+        .expect("open observation database")
+        .query_row("SELECT status FROM jobs WHERE id = ?1", [&job_id], |row| {
+            row.get(0)
+        })
+        .ok();
+    assert_ne!(
+        stored_status.as_deref(),
+        Some("failed"),
+        "the database still has the stale unfinished status"
+    );
+
+    drop_trigger(&harness, "refuse_job1_failed");
+    let removed = harness
+        .engine()
+        .remove_job(&job_id)
+        .await
+        .expect("a memory-only terminal job can be removed once the DB accepts writes");
+    assert!(
+        removed.jobs.is_empty(),
+        "the failed job must actually disappear from the list"
+    );
+    let remaining: i64 = Connection::open(harness.database_path())
+        .expect("open observation database")
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE id = ?1",
+            [&job_id],
+            |row| row.get(0),
+        )
+        .expect("count removed job rows");
+    assert_eq!(remaining, 0, "the stale job row is deleted");
+    harness.close().await;
+    harness.open().await;
+    assert!(
+        harness.engine().snapshot().jobs.is_empty(),
+        "the removed job stays removed after restart"
     );
     harness.close().await;
 }

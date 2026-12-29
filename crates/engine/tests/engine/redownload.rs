@@ -571,14 +571,22 @@ async fn force_redownload_reports_an_article_that_became_active_as_a_duplicate()
         .force_redownload(&[article_id, article_id, 9_600_999])
         .await
         .expect("a raced force redownload is a normal duplicate result");
-    assert!(raced.added.is_empty());
+    assert_eq!(
+        raced
+            .added
+            .iter()
+            .map(|added| added.article_id)
+            .collect::<Vec<_>>(),
+        vec![9_600_999],
+        "an Article without Completed History is still added by force_redownload"
+    );
     assert_eq!(
         raced.duplicates,
         vec![DuplicateArticle {
             article_id,
             reason: DuplicateReason::AlreadyActive,
         }],
-        "active wins, one duplicate entry per Article, and unknown ids are ignored"
+        "active wins and one duplicate entry is kept per Article"
     );
     assert_eq!(
         raced
