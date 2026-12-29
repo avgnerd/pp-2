@@ -29,7 +29,7 @@ Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/
 - **구현·수정 워커**: 코드를 읽거나 고치기 전에 `docs/agents/standards.md`를 읽는다.
 - **Spec · 재검토 리뷰어**: 검토를 시작하기 전에 `docs/agents/review-brief.md`를 읽는다(`codebase-memory-mcp`를 쓰는 코드 작업이면 `docs/agents/standards.md`의 "코드 인덱스" 절도 읽는다).
 - **Standards 첫 리뷰어**: 검토를 시작하기 전에 `docs/agents/review-brief.md`와 `docs/agents/standards.md`를 모두 읽는다.
-- **최상위 오케스트레이터**: 작업을 시작하기 전에 `docs/agents/orchestration.md`, `docs/agents/review-brief.md`, `docs/agents/standards.md`를 읽고 따른다(세션 인계 문서에도 이 경로들을 적는다).
+- **최상위 오케스트레이터**: 작업을 시작하기 전에 `docs/agents/orchestration.md`, `docs/agents/review-brief.md`, `docs/agents/standards.md`를 읽고 따른다(세션 인계 문서에도 이 경로들을 적는다). 컨텍스트가 압축된 직후에도 다음 작업 전에 세 문서를 다시 읽고 `orchestration.md`의 "압축 직후"를 따른다.
 
 규칙 개정 배경과 측정 기준은 `docs/agents/committee-2026-12-27-review-rules.md`, 문서 SSOT 구조 합의는 `docs/agents/committee-2026-12-27-shared-skill-ssot.md`에 있다.
 
@@ -42,16 +42,3 @@ Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/
   - 직전 `master` 빌드와 그 뒤 스키마가 바뀐 빌드로 만든 데이터를 열어 설정, 작업, 진행률, 완료 기록이 남는지
   - 작품 수백 개가 쌓인 목록에서 시작, 추가, 목록 조작이 되는지
   - 병합된 티켓 전체의 앱 확인
-
-## 오케스트레이터 압축과 세션 교체
-
-이 저장소만의 규칙이며 최상위 오케스트레이터에게만 적용한다. 인계 방법은 `docs/agents/orchestration.md`의 "세션 교체"를 따른다.
-
-- **교체 시점**: 티켓 도중에는 자동 압축을 쓰며 같은 세션을 유지한다. 티켓을 병합하고 하위 에이전트와 워크스페이스를 정리한 뒤, 인계 문서를 작성하고 그 경로와 함께 다음 티켓은 새 세션에서 시작하도록 사용자에게 알린다.
-- **도중 교체**: 압축 뒤 규칙이나 결정을 빠뜨린 일이 확인되면 진행 중인 단계를 마치고 인계 문서를 남긴 다음, 사용자에게 새 세션을 제안한다.
-- **압축에 대비한 기록**: 규칙 커밋, 사용자 승인, 리뷰 판정과 그 이유는 정해지는 즉시 이슈나 PR에 적는다. 대화에만 남겨 두지 않는다.
-- **압축 직후**: 다음 작업을 하기 전에 아래를 확인한다. 요약과 다르면 확인한 내용을 따른다.
-  1. `docs/agents/orchestration.md`, `docs/agents/review-brief.md`, `docs/agents/standards.md`를 티켓에 고정한 규칙 커밋으로 다시 읽는다.
-  2. 현재 티켓의 이슈, 구현 계약 댓글, PR을 다시 읽는다.
-  3. Paseo에서 하위 에이전트 상태와 대기 중인 권한 요청을 다시 조회한다.
-- **압축 요약에 남길 것**: 현재 티켓과 단계, 규칙 커밋, 하위 에이전트 ID와 역할, worktree 경로, 남은 지적, 사용자 승인 내역, 다음에 할 일.
