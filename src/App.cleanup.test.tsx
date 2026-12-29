@@ -1,6 +1,6 @@
 import { fireEvent, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import type { DownloadJob, EngineError } from './backend'
+import type { EngineError } from './backend'
 import {
   button,
   click,
@@ -12,7 +12,7 @@ import {
   urlInput,
   type,
 } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 const harbor = metadata({ title: 'Quiet Harbor' })
 const some = { completed: 12, total: 45 }
@@ -20,7 +20,7 @@ const locked: EngineError = { code: 'storage_error', message: 'database is locke
 const unknown: EngineError = { code: 'new_code', message: 'raw' }
 
 /** 위아래에 일시정지한 작업 #5와 #6을 둔, 제목이 Quiet Harbor인 작업. */
-async function startWith(fields: Partial<DownloadJob>, { alone = false } = {}) {
+async function startWith(fields: JobFields, { alone = false } = {}) {
   const backend = new MemoryBackend()
   if (!alone) backend.addJob({ status: 'paused', articleId: 5 })
   const id = backend.addJob({ metadata: harbor, ...fields })
@@ -33,7 +33,7 @@ async function startWith(fields: Partial<DownloadJob>, { alone = false } = {}) {
     heard: listen(),
     row: rows()[alone ? 0 : 1]!,
     job: () => backend.snapshot().jobs.find((job) => job.id === id),
-    update: (change: Partial<DownloadJob>) => settle(() => backend.updateJob(id, change)),
+    update: (change: JobFields) => settle(() => backend.updateJob(id, change)),
   }
 }
 
@@ -114,7 +114,7 @@ describe('교체 작업', () => {
 })
 
 describe('목록에서 제거', () => {
-  it.each([{ status: 'completed' }, { status: 'cancelled', progress: some }, { status: 'failed' }] satisfies Partial<DownloadJob>[])(
+  it.each([{ status: 'completed' }, { status: 'cancelled', progress: some }, { status: 'failed' }] satisfies JobFields[])(
     '%o이면 묻지 않고 제거하고, 초점을 아래 행에 둔다',
     async (fields) => {
       const { user, heard, job } = await startWith(fields)

@@ -1,7 +1,8 @@
 /**
  * 사용자가 보거나 듣는 모든 한국어 문구. 키는 `docs/ux/main-window.md` 7절,
  * `docs/ux/url-intake.md` 5절, `docs/ux/settings.md` 6절,
- * `docs/ux/clearance.md` 6절, `docs/ux/redownload.md` 8절을 따른다.
+ * `docs/ux/clearance.md` 6절, `docs/ux/redownload.md` 8절, `docs/ux/queue.md` 7절을
+ * 따른다.
  *
  * 치환 값 뒤에는 앞 글자에 따라 달라지는 조사(은/는, 을/를 등)를 붙이지 않는다.
  * 고칠 때도 지킨다.
@@ -198,11 +199,32 @@ export const text = {
   'queue.summaryCompleted': (count: number) => `완료 ${count}건`,
   'queue.summaryFailed': (count: number) => `실패 ${count}건`,
   'queue.summaryCancelled': (count: number) => `취소 ${count}건`,
+  'queue.tabsAriaLabel': '다운로드 작업 상태',
+  'queue.tab.all': '전체',
+  'queue.tab.active': '진행/대기',
+  'queue.tab.completed': '완료',
+  'queue.tab.failed': '실패',
+  'queue.tabCountSr': '건',
+  'queue.searchAriaLabel': '작업 검색',
+  'queue.searchPlaceholder': '제목, 작가, 작품 번호 검색',
+  'queue.searchClear': '검색어 지우기',
+  'queue.searchResultCount': (count: number) => `검색 결과 ${count}건`,
+  'queue.showAllTab': '전체 탭에서 보기',
   'queue.listAriaLabel': '다운로드 작업 영역',
   'queue.clearCompleted': '완료 항목 비우기',
+  'queue.clearCompletedCount': (count: number) => `완료 항목 비우기 (${count})`,
+  'queue.clearCompletedAria': (count: number) => `완료 항목 비우기 (${count}건 전체)`,
   'queue.clearingCompleted': '비우는 중...',
   'queue.clearCompletedTooltip':
-    '완료된 작업만 목록에서 지웁니다. 저장된 파일과 완료 기록은 남습니다.',
+    '완료된 작업 전체를 목록에서 지웁니다. 탭이나 검색으로 가려진 완료 항목도 함께 지워지며, 저장된 파일과 완료 기록은 남습니다.',
+  'queue.emptyTab.active': '진행 중이거나 대기 중인 작업이 없습니다.',
+  'queue.emptyTab.completed': '완료된 작업이 없습니다.',
+  'queue.emptyTab.failed': '실패한 작업이 없습니다.',
+  'queue.emptySearch.title': '검색 결과가 없습니다.',
+  'queue.emptySearch.help': '제목, 작가(또는 그룹), 작품 번호로 검색할 수 있습니다.',
+  'queue.emptySearch.inTabTitle': (tab: string) => `${tab} 탭에는 검색 결과가 없습니다.`,
+  'queue.emptySearch.otherTabHint': (count: number) =>
+    `전체 탭에 일치하는 작업 ${count}건이 있습니다.`,
 
   'status.queued': '대기 중',
   'status.resolving': '확인 중',
@@ -300,6 +322,15 @@ export const text = {
   'action.deleteConfirm.keep': '파일 유지',
   'action.deleteConfirm.confirm': '휴지통으로 보내기',
   'action.errorDismissAria': '오류 닫기',
+  'action.openFolder': '폴더 열기',
+  'action.openFolderTooltip': '저장된 작품 폴더를 엽니다.',
+  'action.openFile': '파일 열기',
+  'action.openFileTooltip': '저장된 .cbz 파일을 엽니다.',
+  'action.opening': '여는 중...',
+  'action.copyUrl': 'URL 복사',
+  'action.copyUrlTooltip': '작품의 원본 URL을 클립보드에 복사합니다.',
+  'action.copied': '복사됨',
+  'copyUrl.sourceLabel': '원본 URL:',
 
   'sr.progressKnown': (title: string, completed: number, total: number, percent: number) =>
     `진행 상황: ${title}, 이미지 ${total}장 중 ${completed}장 완료, ${percent}%.`,
@@ -323,6 +354,17 @@ export const text = {
   'sr.filesDeleted': (title: string) => `파일을 휴지통으로 보냈습니다: ${title}.`,
   'sr.filesDeleteFailed': (title: string, message: string) =>
     `파일 삭제 실패: ${title}. ${message}`,
+  'sr.searchResults': (count: number) => `검색 결과 ${count}건.`,
+  'sr.searchNoResults': '검색 결과가 없습니다.',
+  'sr.searchNoResultsOtherTab': (tab: string, count: number) =>
+    `${tab} 탭에는 검색 결과가 없습니다. 전체 탭에 일치하는 작업 ${count}건이 있습니다.`,
+  'sr.searchCleared': (count: number) => `검색을 지웠습니다. 작업 ${count}건이 보입니다.`,
+  'sr.urlCopied': (title: string) => `URL을 복사했습니다: ${title}.`,
+  'sr.urlCopyFailed': (title: string, message: string) => `URL 복사 실패: ${title}. ${message}`,
+  'sr.folderOpened': (title: string) => `폴더를 열었습니다: ${title}.`,
+  'sr.fileOpened': (title: string) => `파일을 열었습니다: ${title}.`,
+  'sr.openOutputFailed': (title: string, message: string) =>
+    `저장 위치 열기 실패: ${title}. ${message}`,
   'sr.submitFailed': (message: string) => `URL 추가 실패: ${message}`,
   'sr.settingsSaved': '설정이 저장되었습니다.',
   'sr.clearanceReady': '보안 인증이 완료되었습니다.',
@@ -371,6 +413,17 @@ export const text = {
   'error.deleteFiles.storage':
     '파일 삭제 상태를 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.deleteFiles.unknown': '알 수 없는 오류로 파일을 삭제하지 못했습니다.',
+  'error.copyUrl.failed':
+    'URL을 복사하지 못했습니다. 다른 프로그램이 클립보드를 사용 중일 수 있습니다.',
+  'error.openFolder.missing':
+    '저장된 폴더를 열 수 없습니다. 옮겨졌거나 삭제되었거나, 드라이브가 연결되어 있지 않을 수 있습니다.',
+  'error.openFile.missing':
+    '저장된 .cbz 파일을 열 수 없습니다. 옮겨졌거나 삭제되었거나, 드라이브가 연결되어 있지 않을 수 있습니다.',
+  'error.openFolder.io':
+    'Windows에서 폴더를 열지 못했습니다. 폴더 권한이나 드라이브 상태를 확인해 주세요.',
+  'error.openFile.io':
+    'Windows에서 .cbz 파일을 열지 못했습니다. 연결된 앱이나 파일 권한을 확인해 주세요.',
+  'error.openOutput.unknown': '알 수 없는 오류로 저장 위치를 열지 못했습니다.',
   'error.settings.storage':
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
@@ -494,6 +547,7 @@ const errorTexts: Required<ErrorTexts> = {
   shared_output_path: text['error.deleteFiles.sharedPath'],
   output_path_is_link: text['error.deleteFiles.symlink'],
   output_in_use_by_replacement: text['error.deleteFiles.inUseByReplace'],
+  output_missing: text['error.openFolder.missing'],
   internal_error: '앱 내부 오류로 다운로드 작업을 완료하지 못했습니다.',
 }
 
@@ -506,6 +560,19 @@ function lookUp(texts: ErrorTexts, error: EngineError | null, fallback: string):
   const entry = error && Object.hasOwn(texts, error.code) && texts[error.code as ErrorCode]
   if (!entry) return fallback
   return typeof entry === 'string' ? entry : entry(error)
+}
+
+const KILO = 1024
+
+/** 0보다 큰 속도. 반올림한 값이 다음 단위에 닿으면 그 단위로 쓴다. */
+export function speedText(bytesPerSecond: number): string {
+  if (Math.round(bytesPerSecond) < KILO) return `${Math.max(1, Math.round(bytesPerSecond))} B/s`
+  const kilobytes = bytesPerSecond / KILO
+  if (Math.round(kilobytes) < KILO) return `${Math.round(kilobytes)} KB/s`
+  const megabytes = kilobytes / KILO
+  if (megabytes < 99.95) return `${megabytes.toFixed(1)} MB/s`
+  if (Math.round(megabytes) < KILO) return `${Math.round(megabytes)} MB/s`
+  return `${(megabytes / KILO).toFixed(1)} GB/s`
 }
 
 /** 저장 폴더로 고른 경로가 잘못되었다는 오류 코드. */
@@ -566,6 +633,16 @@ export function jobActionErrorText(command: JobCommand, error: EngineError): str
     return lookUp(deleteFilesErrors, error, text['error.deleteFiles.unknown'])
   }
   return storageErrorText('jobAction', error)
+}
+
+const openOutputErrors: Record<'folder' | 'file', ErrorTexts> = {
+  folder: { output_missing: text['error.openFolder.missing'], io_error: text['error.openFolder.io'] },
+  file: { output_missing: text['error.openFile.missing'], io_error: text['error.openFile.io'] },
+}
+
+/** 결과물을 열지 못한 이유. */
+export function openOutputErrorText(kind: 'folder' | 'file', error: EngineError): string {
+  return lookUp(openOutputErrors[kind], error, text['error.openOutput.unknown'])
 }
 
 /** 앱 데이터에 쓰지 못한 것 말고는 이유를 따로 설명하지 않는 명령이 거부된 이유. */

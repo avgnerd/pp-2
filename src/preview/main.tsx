@@ -18,7 +18,7 @@ import type {
   QueueHold,
 } from '../backend'
 import '../styles.css'
-import { MemoryBackend, metadata } from '../test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from '../test/memoryBackend'
 
 const ja: Language = { kind: 'mapped', name: '日本語', code: 'ja' }
 const ko: Language = { kind: 'mapped', name: '한국어', code: 'ko' }
@@ -38,7 +38,7 @@ const broken = 'Broken Mirror Anthology'
 const rainy = 'Rainy Station Anthology'
 
 /** Every row state, oldest first. The engine never runs this many at once. */
-const everyState: Partial<DownloadJob>[] = [
+const everyState: JobFields[] = [
   {
     status: 'failed',
     metadata: metadata({ title: broken, language: { kind: 'missing' } }),
@@ -147,7 +147,7 @@ const everyState: Partial<DownloadJob>[] = [
   { status: 'queued' },
 ]
 
-function filled(jobs: Partial<DownloadJob>[]): MemoryBackend {
+function filled(jobs: JobFields[]): MemoryBackend {
   const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
   return backend

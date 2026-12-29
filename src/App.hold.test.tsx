@@ -1,6 +1,6 @@
 import { screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import type { ClearanceState, DownloadJob, EngineError, QueueHold } from './backend'
+import type { ClearanceState, EngineError, QueueHold } from './backend'
 import {
   badge,
   button,
@@ -15,7 +15,7 @@ import {
   submitButton,
   urlInput,
 } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 const required: QueueHold = { kind: 'clearanceRequired', rejected: false }
 const rejected: QueueHold = { kind: 'clearanceRequired', rejected: true }
@@ -31,7 +31,7 @@ const queue = () => screen.getByRole('group', { name: '다운로드 작업 영�
 async function startHeld(
   hold: QueueHold | null,
   state: ClearanceState = 'idle',
-  job?: Partial<DownloadJob>,
+  job?: JobFields,
 ) {
   const backend = new MemoryBackend()
   const id = backend.addJob({
@@ -264,7 +264,7 @@ describe('보류 중인 작업 행', () => {
       '일시정지됨, 이미지 45장 중 18장 완료, 40%',
       '18',
     ],
-  ] satisfies [Partial<DownloadJob>, string, string, string, string | null][])(
+  ] satisfies [JobFields, string, string, string, string | null][])(
     '%j: 멈춘 진행률을 보여 준다',
     async (job, badgeText, readout, spoken, now) => {
       const backend = new MemoryBackend()

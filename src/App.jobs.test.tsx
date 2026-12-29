@@ -2,15 +2,15 @@ import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { ArticleMetadata, DownloadJob } from './backend'
 import { keepBusy, rows, settle, start, urlInput } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 /** Starts with one job, or with one more than `backend` has, and returns its row. */
-async function rowOf(fields: Partial<DownloadJob>, backend = new MemoryBackend()) {
+async function rowOf(fields: JobFields, backend = new MemoryBackend()) {
   const id = backend.addJob(fields)
   await start(backend)
   return {
     row: rows()[0]!,
-    update: (change: Partial<DownloadJob>) => settle(() => backend.updateJob(id, change)),
+    update: (change: JobFields) => settle(() => backend.updateJob(id, change)),
   }
 }
 
@@ -201,7 +201,7 @@ describe('keyboard access to the queue', () => {
 })
 
 describe('a failed Download Job', () => {
-  const failed = (error: DownloadJob['error'], fields: Partial<DownloadJob> = {}) =>
+  const failed = (error: DownloadJob['error'], fields: JobFields = {}) =>
     rowOf({ status: 'failed', error, ...fields })
 
   it.each([

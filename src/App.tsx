@@ -59,7 +59,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const queue = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     if (queue.current) queue.current.scrollTop = 0
-  }, [downloader.additionCount])
+  }, [downloader.lastAdded])
 
   const settingsButton = useRef<HTMLButtonElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)

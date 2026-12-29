@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DownloadJob, EngineError } from './backend'
+import type { EngineError } from './backend'
 import {
   badge,
   button,
@@ -13,7 +13,7 @@ import {
   start,
   urlInput,
 } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 const harbor = metadata({ title: 'Quiet Harbor' })
 const some = { completed: 12, total: 45 }
@@ -24,7 +24,7 @@ const lockedText =
 const prompt = '취소하면 지금까지 받은 이미지를 지웁니다. 되돌릴 수 없습니다.'
 
 /** 제목이 Quiet Harbor인 작업 하나로 시작한다. */
-async function startWith(fields: Partial<DownloadJob>, backend = new MemoryBackend()) {
+async function startWith(fields: JobFields, backend = new MemoryBackend()) {
   const id = backend.addJob({ metadata: harbor, ...fields })
   const user = await start(backend)
   return {
@@ -33,7 +33,7 @@ async function startWith(fields: Partial<DownloadJob>, backend = new MemoryBacke
     user,
     row: rows()[0]!,
     status: () => backend.snapshot().jobs.find((job) => job.id === id)!.status,
-    update: (change: Partial<DownloadJob>) => settle(() => backend.updateJob(id, change)),
+    update: (change: JobFields) => settle(() => backend.updateJob(id, change)),
   }
 }
 
@@ -59,7 +59,7 @@ describe('작업 행의 동작', () => {
     [{ status: 'completed' }, ['파일 삭제', '목록에서 제거']],
     [{ status: 'completed', outputFolder: null }, ['목록에서 제거']],
     [{ status: 'cancelled' }, ['목록에서 제거']],
-  ] satisfies [Partial<DownloadJob>, string[]][])('%o이면 %j만 보여 준다', async (fields, shown) => {
+  ] satisfies [JobFields, string[]][])('%o이면 %j만 보여 준다', async (fields, shown) => {
     const { row } = await startWith(fields)
     expect(labels(row)).toEqual(shown)
     for (const label of shown) expect(action(label)).toBeVisible()
@@ -76,7 +76,7 @@ describe('작업 행의 동작', () => {
       '일시정지',
       '처음부터 다시 시작: Quiet Harbor.',
     ],
-  ] satisfies [string, Partial<DownloadJob>, string, string, string][])(
+  ] satisfies [string, JobFields, string, string, string][])(
     '키보드로 %s를 누르면 결과를 한 번 읽고 바뀐 버튼에 초점을 둔다',
     async (label, fields, after, next, said) => {
       const { user, row, status } = await startWith(fields)
@@ -110,7 +110,7 @@ describe('작업 행의 동작', () => {
 })
 
 describe('취소 확인', () => {
-  const open = async (fields: Partial<DownloadJob> = {}, backend?: MemoryBackend) => {
+  const open = async (fields: JobFields = {}, backend?: MemoryBackend) => {
     const started = await startWith(
       { status: 'downloading', progress: some, ...fields },
       backend,
@@ -190,7 +190,7 @@ describe('취소 확인', () => {
     [{ status: 'completed' }, null],
     [{ status: 'failed' }, '재시도'],
     [{ status: 'failed', error: changed }, '처음부터 다시 받기'],
-  ] satisfies [Partial<DownloadJob>, string | null][])(
+  ] satisfies [JobFields, string | null][])(
     '묻는 동안 작업이 %o로 끝나면 닫고, 다시 시작해도 열지 않는다',
     async (ending, next) => {
       const { user, row, update } = await open()

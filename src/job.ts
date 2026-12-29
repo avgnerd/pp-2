@@ -1,4 +1,12 @@
-import type { DownloadJob, EngineSnapshot, JobCommand, JobStatus, QueueHold } from './backend'
+import type {
+  ArticleMetadata,
+  DownloadJob,
+  EngineSnapshot,
+  JobCommand,
+  JobStatus,
+  QueueHold,
+  TagRef,
+} from './backend'
 import { text } from './text'
 
 /** 차례를 기다리거나 받는 중이다. 멈춰 둔 작업은 들어가지 않는다. */
@@ -20,9 +28,7 @@ export function isUnfinished({ status }: DownloadJob): boolean {
 export function mainCommand(job: DownloadJob): JobCommand | null {
   if (isActive(job.status)) return 'pause_job'
   if (job.status === 'paused') return 'resume_job'
-  if (job.status === 'completed') {
-    return job.outputFolder || job.outputArchive ? 'delete_job_files' : null
-  }
+  if (job.status === 'completed') return outputKind(job) ? 'delete_job_files' : null
   if (job.status !== 'failed') return null
   return job.error?.code === 'article_changed' ? 'start_over_job' : 'retry_job'
 }
@@ -30,6 +36,12 @@ export function mainCommand(job: DownloadJob): JobCommand | null {
 /** 행의 맨 오른쪽에 놓이는 동작. */
 export function lastCommand(job: DownloadJob): 'cancel_job' | 'remove_job' {
   return isUnfinished(job) ? 'cancel_job' : 'remove_job'
+}
+
+/** 완료된 작업에서 열 수 있는 것. 둘 다 만들었으면 폴더를 연다. */
+export function outputKind(job: DownloadJob): 'folder' | 'file' | null {
+  if (job.status !== 'completed') return null
+  return job.outputFolder ? 'folder' : job.outputArchive ? 'file' : null
 }
 
 /** 되돌릴 수 없이 잃거나 파일을 옮기는 명령은 먼저 묻는다. */
@@ -49,6 +61,16 @@ export function asksFirst(command: JobCommand, { status, progress }: DownloadJob
 /** The Article title, or its number while no usable title is known. */
 export function jobTitle(job: DownloadJob): string {
   return job.metadata?.title.trim() || text['row.articleIdFallback'](job.articleId)
+}
+
+/** 행에 보이는 작가들. 작가가 없으면 그룹이다. */
+export function creditedNames({ artists, groups }: ArticleMetadata): string[] {
+  const names = namesOf(artists)
+  return names.length > 0 ? names : namesOf(groups)
+}
+
+export function namesOf(tags: TagRef[]): string[] {
+  return tags.map((tag) => tag.name).filter((name) => name.trim())
 }
 
 /**
