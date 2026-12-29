@@ -3601,7 +3601,7 @@ async fn execute_job(
         }
         storage::StoredRecord::Invalid(error) => return Err(error.into()),
     };
-    let (staging_folder, mut slides, verified, recorded_final) = match prepared {
+    let (staging_folder, mut slides, verified, mut recorded_final) = match prepared {
         PreparedDownload::AlreadyPublished {
             outputs,
             staging_folder,
@@ -4020,6 +4020,9 @@ async fn execute_job(
         if !claimed {
             continue;
         }
+        // 이번 반복에서 기록한 최종 경로가 DB의 마지막 기록이다. 다음 반복에서
+        // 이름이 다시 바뀌지 않았다면 이 값을 기준으로 이미 기록된 경로인지 본다.
+        recorded_final = Some(candidate.clone());
         // 결과물을 놓기 직전에 DB 연결 잠금 안에서 취소되지 않았음을 확인하고
         // 공개를 시작한다. 공개가 시작된 뒤의 일시정지·취소는 상태를 바꾸지 않고
         // 이 시도가 끝나기를 기다린다.

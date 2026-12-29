@@ -1607,10 +1607,10 @@ pub(crate) fn claim_final_folder(
 }
 
 /// 교체 작업의 최종 이름과 백업 경로를 한 Immediate 트랜잭션으로 기록하고
-/// 공개를 시작한다. 다른 활성 작업이 같은 이름을 이미 예약했거나 끝나지 않은
-/// 다른 작업이 후보 아래를 이미 차지했으면 아무것도 쓰지 않고 `Taken`이다.
-/// 후보 위에 폴더 백업이 남은 작업이 있으면 `Blocked`다. 호출자는 `Claimed`일
-/// 때만 이전 결과물을 백업으로 옮긴다.
+/// 공개를 시작한다. 다른 활성 작업이 같은 이름을 이미 예약했거나, 폴더를
+/// 만드는 형식이면서 끝나지 않은 다른 작업이 후보 아래를 이미 차지했으면
+/// 아무것도 쓰지 않고 `Taken`이다. 후보 위에 폴더 백업이 남은 작업이 있으면
+/// `Blocked`다. 호출자는 `Claimed`일 때만 이전 결과물을 백업으로 옮긴다.
 pub(crate) fn begin_replacement_publishing(
     conn: &mut Connection,
     db_path: &Path,
@@ -1629,7 +1629,9 @@ pub(crate) fn begin_replacement_publishing(
     {
         return Ok(FinalFolderClaim::Taken);
     }
-    if has_unfinished_descendant_final_folder(&transaction, db_path, job_id, final_folder)? {
+    if mode.writes_folder()
+        && has_unfinished_descendant_final_folder(&transaction, db_path, job_id, final_folder)?
+    {
         return Ok(FinalFolderClaim::Taken);
     }
     let blockers = backup_folder_ancestors(&transaction, db_path, job_id, final_folder)?;
