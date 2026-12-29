@@ -378,12 +378,12 @@ fn journal_mode_for_data_root(data_root: &Path) -> JournalMode {
 }
 
 #[cfg(windows)]
-fn is_network_path(path: &Path) -> bool {
+pub(crate) fn is_network_path(path: &Path) -> bool {
     is_network_path_with(path, windows_drive_type)
 }
 
 #[cfg(not(windows))]
-fn is_network_path(path: &Path) -> bool {
+pub(crate) fn is_network_path(path: &Path) -> bool {
     is_network_path_with(path, |_| None)
 }
 

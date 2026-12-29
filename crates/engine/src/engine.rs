@@ -597,12 +597,13 @@ impl DownloaderEngine {
         transport: Arc<dyn SiteTransport>,
         clearance: Arc<dyn ClearanceProvider>,
     ) -> Result<Self, EngineError> {
+        let data_root = data_root.into();
         Self::open_with_trash(
             config,
-            data_root,
+            data_root.clone(),
             transport,
             clearance,
-            Arc::new(WindowsTrashBin),
+            Arc::new(WindowsTrashBin::new(data_root)),
         )
         .await
     }
@@ -635,6 +636,7 @@ impl DownloaderEngine {
         let database = Arc::new(database);
         let fallback_download_root = config.download_root().to_path_buf();
         let load_path = database_path.clone();
+        let startup_data_root = data_root.clone();
         let StartupState {
             jobs: loaded_jobs,
             job_settings,
@@ -643,7 +645,11 @@ impl DownloaderEngine {
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
-                load_startup_state(&database, &load_path, fallback_download_root)
+                let startup = load_startup_state(&database, &load_path, fallback_download_root)?;
+                // 기록이 있을 때만 그 경로 하나를 본다. 원격·연결 불가 경로는
+                // 건드리지 않고 기록을 남겨 다음 시작으로 미룬다.
+                crate::trash_journal::recover_trash_journal(&startup_data_root);
+                Ok::<StartupState, EngineError>(startup)
             })
             .await
             .map_err(|error| join_error(&database_path, error))??
@@ -2553,7 +2559,6 @@ fn load_startup_state(
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
     let mut started_replacements = HashSet::new();
-    let mut archive_paths = Vec::new();
     for LoadedJob {
         job,
         settings: captured,
@@ -2566,26 +2571,9 @@ fn load_startup_state(
         {
             started_replacements.insert(job.id.clone());
         }
-        if let Some(archive) = &job.output_archive {
-            archive_paths.push(archive.clone());
-        }
         job_settings.insert(job.id.clone(), captured);
         jobs.push(job);
     }
-    match storage::read_completed_history(&connection, database_path) {
-        Ok(history) => {
-            for record in history {
-                if let Some(archive) = record.output_archive {
-                    archive_paths.push(archive);
-                }
-            }
-        }
-        Err(error) => eprintln!(
-            "HentaiPaw Downloader: could not read Completed History to clean leftover Recycle Bin safety links: {error}"
-        ),
-    }
-    drop(connection);
-    crate::trash::recover_leftover_links(&archive_paths);
     Ok(StartupState {
         jobs,
         job_settings,

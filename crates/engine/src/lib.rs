@@ -27,6 +27,7 @@ mod storage;
 mod text;
 mod transport;
 mod trash;
+mod trash_journal;
 mod viewer;
 
 pub use clearance::ClearanceProvider;
@@ -47,4 +48,5 @@ pub use transport::{
     SiteResponse, SiteTransport, VerifiedSession,
 };
 pub use trash::{TrashBin, WindowsTrashBin};
+pub use trash_journal::{trash_journal_path, TRASH_JOURNAL_FILE_NAME};
 pub use url::Url;

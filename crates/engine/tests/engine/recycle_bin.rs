@@ -172,11 +172,14 @@ mod tests {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
-    use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, TrashBin, WindowsTrashBin};
+    use hentaipaw_engine::{
+        trash_journal_path, ErrorCode, JobStatus, OutputMode, TrashBin, WindowsTrashBin,
+    };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        FileStandardInfo, GetCompressedFileSizeW, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+        FileStandardInfo, GetCompressedFileSizeW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_STANDARD_INFO,
     };
     use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
     use windows::Win32::System::IO::DeviceIoControl;
@@ -188,6 +191,40 @@ mod tests {
     const EIGHT_TB: u64 = 8 * 1024 * 1024 * 1024 * 1024;
     const START_MARK: &[u8] = b"hentaipaw-8tb-sparse-start";
     const END_MARK: &[u8] = b"hentaipaw-8tb-sparse-end";
+
+    fn safety_link_for(path: &Path) -> std::path::PathBuf {
+        path.with_file_name(format!(
+            "{}.hentaipaw-trash-link",
+            path.file_name().expect("file name").to_string_lossy()
+        ))
+    }
+
+    fn file_identity(path: &Path) -> (u32, u64) {
+        let file = fs::File::open(path).expect("open file for identity");
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file은 열린 핸들이고 info는 이 함수가 채우는 출력 구조체다.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .expect("read file identity");
+        (
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    }
+
+    fn write_journal_record(data_root: &Path, state: &str, path: &Path, identity: (u32, u64)) {
+        let record = serde_json::json!({
+            "version": 1,
+            "state": state,
+            "path": path.to_string_lossy(),
+            "volume": identity.0,
+            "file_index": identity.1,
+        });
+        fs::write(
+            trash_journal_path(data_root),
+            serde_json::to_vec(&record).expect("serialize journal record"),
+        )
+        .expect("write journal record");
+    }
 
     /// 8TiB sparse 파일을 만든다. sparse 표시를 먼저 못 하면 크기를 늘리지 않고
     /// 바로 실패한다. 늘린 뒤에도 할당 크기가 작은지 확인하지 못하면 실패한다.
@@ -368,6 +405,10 @@ mod tests {
             Vec::<String>::new(),
             "the safety hard link is removed after a successful recycle"
         );
+        assert!(
+            !trash_journal_path(&harness.data_root).exists(),
+            "the journal is removed after the link is cleaned up"
+        );
         assert_eq!(
             harness
                 .engine()
@@ -406,7 +447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_cleans_a_leftover_safety_link_or_restores_the_original() {
+    async fn startup_recovers_the_three_interrupted_trash_steps_from_the_journal() {
         let mut harness = DurableHarness::start().await;
         harness.open().await;
         settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
@@ -415,42 +456,149 @@ mod tests {
         wait_for_cleanup_at(&root).await;
         let archive = completed.output_archive.clone().expect("archive");
         let archive_bytes = fs::read(&archive).expect("read archive bytes");
-        let link = archive.with_file_name(format!(
-            "{}.hentaipaw-trash-link",
-            archive.file_name().expect("archive name").to_string_lossy()
-        ));
+        let link = safety_link_for(&archive);
+        let identity = file_identity(&archive);
 
-        fs::hard_link(&archive, &link).expect("leave a safety link next to the original");
+        // 1. 링크를 만든 직후 멈춘 경우: 원본은 남아 있고 안전 링크만 지운다.
+        fs::hard_link(&archive, &link).expect("leave the safety link");
+        write_journal_record(&harness.data_root, "prepared", &archive, identity);
         harness.close().await;
         harness.open().await;
         assert!(archive.is_file());
-        assert!(
-            !link.exists(),
-            "startup removes a leftover safety link when the original still exists"
-        );
+        assert_eq!(fs::read(&archive).expect("read archive"), archive_bytes);
+        assert!(!link.exists(), "the leftover safety link is removed");
+        assert!(!trash_journal_path(&harness.data_root).exists());
 
+        // 2. 영구 삭제된 직후 멈춘 경우: 링크를 원래 이름으로 되돌린다.
         harness.close().await;
-        fs::hard_link(&archive, &link).expect("leave a safety link again");
-        fs::remove_file(&archive).expect("simulate the original disappearing");
+        fs::hard_link(&archive, &link).expect("leave the safety link");
+        fs::remove_file(&archive).expect("simulate permanent deletion");
+        write_journal_record(&harness.data_root, "prepared", &archive, identity);
         harness.open().await;
         assert!(
             archive.is_file(),
-            "startup restores the original from a leftover safety link"
+            "the permanently deleted file is restored"
         );
-        assert!(!link.exists(), "the restored link name is gone");
         assert_eq!(
             fs::read(&archive).expect("read restored archive"),
             archive_bytes
         );
-        let snapshot = harness.engine().snapshot();
-        let job = snapshot
-            .jobs
-            .iter()
-            .find(|job| job.id == completed.id)
-            .expect("completed job remains");
-        assert_eq!(job.status, JobStatus::Completed);
-        assert_eq!(job.output_archive.as_deref(), Some(archive.as_path()));
+        assert!(!link.exists(), "the restored link name is gone");
+        assert!(!trash_journal_path(&harness.data_root).exists());
+
+        // 3. 휴지통에 들어간 직후 멈춘 경우: 되살리지 않고 링크만 지운다.
         harness.close().await;
+        fs::hard_link(&archive, &link).expect("leave the safety link");
+        fs::remove_file(&archive).expect("simulate the recycle bin move");
+        write_journal_record(&harness.data_root, "recycled", &archive, identity);
+        harness.open().await;
+        assert!(
+            !archive.exists(),
+            "a file already moved to the Recycle Bin must not be restored on startup"
+        );
+        assert!(!link.exists(), "only the leftover safety link is removed");
+        assert!(!trash_journal_path(&harness.data_root).exists());
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn startup_ignores_a_corrupt_trash_journal_and_still_opens() {
+        let mut harness = DurableHarness::start().await;
+        fs::create_dir_all(&harness.data_root).expect("create data root");
+        let journal = trash_journal_path(&harness.data_root);
+        fs::write(&journal, b"{ this is not a valid journal").expect("write corrupt journal");
+
+        harness.open().await;
+        assert!(harness.engine().snapshot().jobs.is_empty());
+        assert_eq!(
+            fs::read(&journal).expect("read corrupt journal"),
+            b"{ this is not a valid journal",
+            "a corrupt journal is only logged and left for inspection"
+        );
+        harness.close().await;
+
+        fs::remove_file(&journal).expect("remove the corrupt journal");
+        fs::create_dir(&journal).expect("make the journal unreadable as a directory");
+        harness.open().await;
+        assert!(harness.engine().snapshot().jobs.is_empty());
+        assert!(journal.is_dir(), "an unreadable journal is left alone");
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn recycle_does_not_send_the_file_when_the_journal_cannot_be_written() {
+        let target_root = tempfile::tempdir().expect("temporary target folder");
+        let target = target_root.path().join("book.cbz");
+        fs::write(&target, b"archive bytes").expect("write target");
+        let data_root = tempfile::tempdir().expect("temporary data root");
+        let journal = trash_journal_path(data_root.path());
+        fs::create_dir(&journal).expect("make the journal path unwritable as a directory");
+        let probe = RecycleBinProbe::new(&target);
+        assert!(probe.entries().is_empty());
+
+        let error = WindowsTrashBin::new(data_root.path())
+            .recycle(&target)
+            .expect_err("a missing journal must reject the recycle before sending");
+        assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
+        assert_eq!(
+            error.path.as_deref(),
+            Some(journal.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            fs::read(&target).expect("read target"),
+            b"archive bytes",
+            "the target is untouched"
+        );
+        assert_eq!(
+            list_dir_sorted(target_root.path()),
+            vec!["book.cbz".to_string()],
+            "no safety link was created"
+        );
+        assert!(
+            probe.entries().is_empty(),
+            "a file without a journal record must never be sent to the Recycle Bin"
+        );
+        assert!(journal.is_dir(), "the conflicting directory is untouched");
+    }
+
+    #[tokio::test]
+    async fn startup_without_a_journal_does_not_touch_result_paths() {
+        let mut harness = DurableHarness::start().await;
+        harness.open().await;
+        settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
+        let root = harness.default_download_root.clone();
+        let in_list = complete_article(&harness, 9_604_904u64, &[VALID_WEBP]).await;
+        let history_only = complete_article(&harness, 9_604_905u64, &[VALID_WEBP]).await;
+        wait_for_cleanup_at(&root).await;
+        let in_list_archive = in_list.output_archive.clone().expect("archive");
+        let history_only_archive = history_only.output_archive.clone().expect("archive");
+        harness
+            .engine()
+            .remove_job(&history_only.id)
+            .await
+            .expect("remove the job row while keeping Completed History");
+        let in_list_link = safety_link_for(&in_list_archive);
+        let history_only_link = safety_link_for(&history_only_archive);
+        fs::hard_link(&in_list_archive, &in_list_link)
+            .expect("leave a safety link for the listed job");
+        fs::hard_link(&history_only_archive, &history_only_link)
+            .expect("leave a safety link for the history-only path");
+
+        harness.close().await;
+        harness.open().await;
+        assert!(
+            in_list_link.exists(),
+            "without a journal record startup must not inspect a listed job's result path"
+        );
+        assert!(
+            history_only_link.exists(),
+            "without a journal record startup must not inspect a Completed History path either"
+        );
+        assert!(in_list_archive.is_file());
+        assert!(history_only_archive.is_file());
+        harness.close().await;
+        fs::remove_file(&in_list_link).expect("clean up the listed job safety link");
+        fs::remove_file(&history_only_link).expect("clean up the history-only safety link");
     }
 
     #[tokio::test]
@@ -458,10 +606,12 @@ mod tests {
         let temp = tempfile::tempdir().expect("create temporary folder for the sparse file");
         let path = temp.path().join("oversized.cbz");
         create_8tb_sparse_file(&path);
+        let data_root = tempfile::tempdir().expect("create temporary data root");
+        let trash = WindowsTrashBin::new(data_root.path());
         let probe = RecycleBinProbe::new(&path);
         assert!(probe.entries().is_empty());
 
-        let error = WindowsTrashBin.recycle(&path).expect_err(
+        let error = trash.recycle(&path).expect_err(
             "a sparse file larger than the Recycle Bin must not be reported as recycled",
         );
         assert_eq!(error.code, ErrorCode::TrashUnavailable, "{error:?}");
@@ -478,6 +628,10 @@ mod tests {
             probe.entries().is_empty(),
             "the oversized file must not have been added to the Recycle Bin"
         );
+        assert!(
+            list_dir_sorted(data_root.path()).is_empty(),
+            "the journal is removed after the file is restored"
+        );
     }
 
     #[tokio::test]
@@ -487,8 +641,10 @@ mod tests {
         fs::create_dir(&folder).expect("create the oversized folder");
         let child = folder.join("huge.bin");
         create_8tb_sparse_file(&child);
+        let data_root = tempfile::tempdir().expect("create temporary data root");
+        let trash = WindowsTrashBin::new(data_root.path());
 
-        let error = WindowsTrashBin
+        let error = trash
             .recycle(&folder)
             .expect_err("a folder larger than the Recycle Bin must not be reported as recycled");
         assert_eq!(error.code, ErrorCode::TrashUnavailable, "{error:?}");
@@ -510,6 +666,10 @@ mod tests {
             list_dir_sorted(&folder),
             vec!["huge.bin".to_string()],
             "nothing extra must be left inside the folder"
+        );
+        assert!(
+            list_dir_sorted(data_root.path()).is_empty(),
+            "a folder does not need or leave a trash journal"
         );
     }
 }

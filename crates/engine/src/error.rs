@@ -117,7 +117,7 @@ pub enum ErrorCode {
     OutputTemplateInvalidPath,
     /// 저장 폴더와 출력 템플릿이 240 UTF-16 코드 단위 경로 예산에 들어가지 못한다.
     OutputPathTooLong,
-    /// SQLite persistence failed. Carries `path` when the database location is known.
+    /// SQLite persistence or a Recycle Bin journal write failed. Carries `path` when the location is known.
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.
     InternalError,
