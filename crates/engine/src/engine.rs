@@ -514,6 +514,44 @@ struct State {
     /// 지금 파일 삭제가 확인~휴지통 이동을 진행 중인 최종 이름(기준 경로) 키.
     /// 이 이름으로 새 작업이 결과물을 차지하지 않게 예약 집합에 더한다.
     deleting_outputs: HashSet<String>,
+    /// 완료 worker가 종료를 기록한 뒤 남은 백업과 staging을 정리하는 동안의
+    /// 작업. 목록 정리 명령은 이 뒤처리가 끝난 뒤에 같은 파일을 지운다.
+    post_processing: HashMap<String, watch::Sender<()>>,
+}
+
+/// 완료 worker의 파일 뒤처리 동안 살아 있는 표시. drop되면 기다리던 쪽이
+/// 깨어난다.
+struct PostProcessingGuard {
+    inner: Arc<Inner>,
+    job_id: String,
+}
+
+impl Inner {
+    fn begin_post_processing(self: &Arc<Self>, job_id: &str) -> PostProcessingGuard {
+        let (done, _) = watch::channel(());
+        self.state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .post_processing
+            .insert(job_id.to_string(), done);
+        PostProcessingGuard {
+            inner: Arc::clone(self),
+            job_id: job_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PostProcessingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.post_processing.remove(&self.job_id);
+        }
+    }
+}
+
+/// 완료 worker의 뒤처리가 끝나 표시가 지워질 때까지 기다린다.
+async fn wait_for_post_processing(mut receiver: watch::Receiver<()>) {
+    while receiver.changed().await.is_ok() {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +677,7 @@ impl DownloaderEngine {
                 succeeded_generation: 0,
                 started_replacements,
                 deleting_outputs: HashSet::new(),
+                post_processing: HashMap::new(),
             }),
             snapshot_tx,
             hold_tx,
@@ -870,7 +909,7 @@ impl DownloaderEngine {
                 return Err(shutting_down_error());
             }
             let _deletion_gate = inner.deletion_gate.lock().await;
-            let (eligible, running) = {
+            let (eligible, running, post_processing) = {
                 let state = inner.state.lock().expect("engine state mutex poisoned");
                 match state.jobs.iter().find(|job| job.id == job_id) {
                     Some(job)
@@ -879,9 +918,16 @@ impl DownloaderEngine {
                             JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled
                         ) =>
                     {
-                        (true, state.running.get(job_id).cloned())
+                        (
+                            true,
+                            state.running.get(job_id).cloned(),
+                            state
+                                .post_processing
+                                .get(job_id)
+                                .map(watch::Sender::subscribe),
+                        )
                     }
-                    _ => (false, None),
+                    _ => (false, None, None),
                 }
             };
             if !eligible {
@@ -892,6 +938,13 @@ impl DownloaderEngine {
                 drop(lifecycle);
                 drop(_cleanup_turn);
                 attempt.wait_finished().await;
+                continue;
+            }
+            if let Some(receiver) = post_processing {
+                drop(_deletion_gate);
+                drop(lifecycle);
+                drop(_cleanup_turn);
+                wait_for_post_processing(receiver).await;
                 continue;
             }
             let job_id_for_op = job_id_owned.clone();
@@ -918,19 +971,31 @@ impl DownloaderEngine {
         }
         let inner = Arc::clone(&self.inner);
         let _cleanup_turn = inner.cleanup_turn.lock().await;
-        let lifecycle = Arc::clone(&inner.lifecycle).read_owned().await;
-        if inner.shutdown_requested.load(Ordering::SeqCst)
-            || inner.shutting_down.load(Ordering::SeqCst)
-        {
-            return Err(shutting_down_error());
+        loop {
+            let lifecycle = Arc::clone(&inner.lifecycle).read_owned().await;
+            if inner.shutdown_requested.load(Ordering::SeqCst)
+                || inner.shutting_down.load(Ordering::SeqCst)
+            {
+                return Err(shutting_down_error());
+            }
+            let _deletion_gate = inner.deletion_gate.lock().await;
+            let attempt = inner
+                .run_db_op(move |inner| {
+                    let _lifecycle = lifecycle;
+                    let connection = inner.db.lock();
+                    inner.clear_completed_jobs_attempt(&connection)
+                })
+                .await?;
+            match attempt {
+                ClearCompletedAttempt::Done(result) => return result,
+                ClearCompletedAttempt::Wait(waiting) => {
+                    drop(_deletion_gate);
+                    for receiver in waiting {
+                        wait_for_post_processing(receiver).await;
+                    }
+                }
+            }
         }
-        let _deletion_gate = inner.deletion_gate.lock().await;
-        inner
-            .run_db_op(move |inner| {
-                let _lifecycle = lifecycle;
-                inner.clear_completed_jobs_blocking()
-            })
-            .await
     }
 
     /// **Completed History** 전체를 지운다. 작업 목록과 파일은 바꾸지 않는다.
@@ -999,12 +1064,8 @@ impl DownloaderEngine {
                 // DB 잠금 안에서 예약을 세우므로 이름 후보를 기록하는 다른
                 // 작업의 트랜잭션과 겹치지 않는다.
                 inner.register_deleting_outputs(&keys);
-                match plan_job_file_deletion(&connection, inner.db.path(), &job_id_owned) {
-                    Ok(Some(plan)) => Ok(Some((plan, keys))),
-                    Ok(None) => {
-                        inner.release_deleting_outputs(&keys);
-                        Ok(None)
-                    }
+                match plan_job_file_deletion(&connection, inner.db.path(), &loaded) {
+                    Ok(plan) => Ok(Some((plan, keys))),
                     Err(error) => {
                         inner.release_deleting_outputs(&keys);
                         Err(error)
@@ -1998,12 +2059,7 @@ impl Inner {
         };
         match loaded.job.status {
             JobStatus::Completed => {
-                if let Some(error) =
-                    cleanup_completed_replacement_backups_for_job(conn, db_path, job_id)?
-                {
-                    return Err(error);
-                }
-                cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?;
+                Self::remove_completed_job_with_connection(conn, db_path, &loaded)?;
             }
             JobStatus::Failed | JobStatus::Cancelled => {
                 match rollback_replacement_for_job(conn, db_path, job_id, false)? {
@@ -2028,42 +2084,78 @@ impl Inner {
                     RollbackOutcome::NotNeeded => {}
                 }
                 cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?;
+                storage::delete_job_row(conn, db_path, job_id)?;
             }
             _ => return Ok(self.snapshot()),
         }
-        storage::delete_job_row(conn, db_path, job_id)?;
         Ok(self.forget_jobs_and_publish(&[job_id.to_string()]))
     }
 
-    /// 호출자가 DB 연결 잠금을 쥔 채 완료된 작업을 모두 정리한다.
-    fn clear_completed_jobs_blocking(&self) -> Result<EngineSnapshot, EngineError> {
-        let connection = self.db.lock();
-        let completed = storage::load_jobs(&connection, self.db.path())?
+    /// 호출자가 DB 연결 잠금을 쥔 채 완료 작업 하나를 목록에서 없앤다.
+    /// 남은 교체 백업을 먼저 지우고, staging을 정리한 뒤 행을 삭제한다.
+    fn remove_completed_job_with_connection(
+        conn: &Connection,
+        db_path: &Path,
+        loaded: &LoadedJob,
+    ) -> Result<(), EngineError> {
+        if let Some(error) =
+            cleanup_completed_replacement_backups_for_loaded(conn, db_path, loaded)?
+        {
+            return Err(error);
+        }
+        cleanup_staging_for_job(
+            conn,
+            db_path,
+            &loaded.job.id,
+            &loaded.settings.download_root,
+        )?;
+        storage::delete_job_row(conn, db_path, &loaded.job.id)
+    }
+
+    /// 호출자가 DB 연결 잠금을 쥔 채 완료된 작업을 모두 정리할 수 있는지 본다.
+    /// 뒤처리 중인 worker가 있으면 아무것도 바꾸지 않고 그 신호를 돌려준다.
+    fn clear_completed_jobs_attempt(
+        &self,
+        connection: &Connection,
+    ) -> Result<ClearCompletedAttempt, EngineError> {
+        let completed = storage::load_jobs(connection, self.db.path())?
             .into_iter()
             .filter(|loaded| loaded.job.status == JobStatus::Completed)
             .collect::<Vec<_>>();
         if completed.is_empty() {
-            return Ok(self.snapshot());
+            return Ok(ClearCompletedAttempt::Done(Ok(self.snapshot())));
         }
+        let waiting = {
+            let state = self.state.lock().expect("engine state mutex poisoned");
+            completed
+                .iter()
+                .filter_map(|loaded| {
+                    state
+                        .post_processing
+                        .get(&loaded.job.id)
+                        .map(watch::Sender::subscribe)
+                })
+                .collect::<Vec<_>>()
+        };
+        if !waiting.is_empty() {
+            return Ok(ClearCompletedAttempt::Wait(waiting));
+        }
+        Ok(ClearCompletedAttempt::Done(
+            self.clear_completed_jobs_with_connection(connection, completed),
+        ))
+    }
+
+    /// 호출자가 DB 연결 잠금을 쥔 채 완료된 작업을 모두 정리한다.
+    fn clear_completed_jobs_with_connection(
+        &self,
+        connection: &Connection,
+        completed: Vec<LoadedJob>,
+    ) -> Result<EngineSnapshot, EngineError> {
         let mut removed = Vec::new();
         let mut first_error = None;
         for loaded in completed {
-            let result = (|| -> Result<(), EngineError> {
-                if let Some(error) = cleanup_completed_replacement_backups_for_job(
-                    &connection,
-                    self.db.path(),
-                    &loaded.job.id,
-                )? {
-                    return Err(error);
-                }
-                cleanup_staging_for_job(
-                    &connection,
-                    self.db.path(),
-                    &loaded.job.id,
-                    &loaded.settings.download_root,
-                )?;
-                storage::delete_job_row(&connection, self.db.path(), &loaded.job.id)
-            })();
+            let result =
+                Self::remove_completed_job_with_connection(connection, self.db.path(), &loaded);
             match result {
                 Ok(()) => removed.push(loaded.job.id),
                 Err(error) => {
@@ -2091,6 +2183,7 @@ impl Inner {
             state.job_settings.remove(job_id);
             state.started_replacements.remove(job_id);
             state.running.remove(job_id);
+            state.post_processing.remove(job_id);
         }
         self.publish_snapshot_locked(&mut state)
     }
@@ -2868,6 +2961,13 @@ struct DeleteReady {
     archive: Option<DeletePathPlan>,
 }
 
+/// `clear_completed_jobs` 한 번의 시도. 정리할 완료 작업의 worker 뒤처리가
+/// 아직 끝나지 않았으면 기다릴 신호를 돌려주고, 호출자가 기다린 뒤 다시 시도한다.
+enum ClearCompletedAttempt {
+    Done(Result<EngineSnapshot, EngineError>),
+    Wait(Vec<watch::Receiver<()>>),
+}
+
 /// 삭제 예약을 들고 있다가 성공·오류·취소 어느 경로로 끝나도 푼다.
 struct DeletingOutputsGuard {
     inner: Arc<Inner>,
@@ -2962,24 +3062,16 @@ fn deletion_reserved_keys(job: &DownloadJob) -> HashSet<String> {
     keys
 }
 
-/// 호출자가 DB 연결 잠금을 쥔 채 완료 작업의 파일 삭제를 확인한다.
+/// 호출자가 DB 연결 잠금을 쥔 채 이미 읽은 완료 작업의 파일 삭제를 확인한다.
 ///
 /// 두 경로를 모두 확인하고 거부 사유가 하나라도 있으면 아무것도 바꾸지 않고
-/// 오류를 돌려준다. 맞지 않는 상태이거나 경로가 없으면 `Ok(None)`이다.
+/// 오류를 돌려준다. 호출자는 작업이 완료 상태이고 저장 위치가 하나 이상 있는지
+/// 먼저 확인한다.
 fn plan_job_file_deletion(
     conn: &Connection,
     db_path: &Path,
-    job_id: &str,
-) -> Result<Option<DeleteReady>, EngineError> {
-    let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
-        return Ok(None);
-    };
-    if loaded.job.status != JobStatus::Completed {
-        return Ok(None);
-    }
-    if loaded.job.output_folder.is_none() && loaded.job.output_archive.is_none() {
-        return Ok(None);
-    }
+    loaded: &LoadedJob,
+) -> Result<DeleteReady, EngineError> {
     let history = storage::read_completed_history(conn, db_path)?;
     let all_jobs = storage::load_jobs(conn, db_path)?;
     let targets = [
@@ -3077,11 +3169,11 @@ fn plan_job_file_deletion(
             DeletePathPart::Archive => archive = Some(path_plan),
         }
     }
-    Ok(Some(DeleteReady {
-        job_id: loaded.job.id,
+    Ok(DeleteReady {
+        job_id: loaded.job.id.clone(),
         folder,
         archive,
-    }))
+    })
 }
 
 /// 완료된 교체 작업에 남은 백업 기록을 정리한다. 호출자는 DB 연결 잠금을 쥐고
@@ -3094,6 +3186,15 @@ fn cleanup_completed_replacement_backups_for_job(
     let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
         return Ok(None);
     };
+    cleanup_completed_replacement_backups_for_loaded(conn, db_path, &loaded)
+}
+
+fn cleanup_completed_replacement_backups_for_loaded(
+    conn: &Connection,
+    db_path: &Path,
+    loaded: &LoadedJob,
+) -> Result<Option<EngineError>, EngineError> {
+    let job_id = loaded.job.id.as_str();
     if loaded.backups.is_empty() {
         return Ok(None);
     }
@@ -3279,6 +3380,9 @@ async fn run_job(inner: Arc<Inner>, attempt: Arc<Attempt>, _worker_done: watch::
     let job_id = attempt.job_id.clone();
     match execute_job(&inner, &attempt).await {
         Ok(completed) => {
+            // 종료 기록이 보이기 전에 표시를 세워, 방금 끝난 작업을 정리하려는
+            // 명령이 worker의 백업·staging 정리와 겹치지 않게 한다.
+            let _post_processing = inner.begin_post_processing(&job_id);
             inner
                 .finish_job(
                     Arc::clone(&attempt),

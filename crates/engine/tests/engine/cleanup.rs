@@ -752,6 +752,37 @@ async fn removing_a_completed_job_cleans_its_leftover_staging_before_deleting_th
     harness.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_job_waits_for_a_just_finished_jobs_worker_cleanup() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
+    let root = harness.default_download_root.clone();
+    let completed = complete_article(&harness, 9_604_612u64, &[VALID_WEBP; 32]).await;
+    let archive = completed.output_archive.clone().expect("completed archive");
+    let archive_bytes = fs::read(&archive).expect("read completed archive");
+    let staging = staging_folder(&harness.database_path(), &completed.id);
+
+    let snapshot = harness
+        .engine()
+        .remove_job(&completed.id)
+        .await
+        .expect("removing while the worker cleans up its staging must not race");
+    assert!(snapshot.jobs.is_empty());
+    assert!(!staging.exists(), "the staging folder is gone");
+    assert!(
+        !root.join(".hentaipaw-staging").exists(),
+        "the empty staging parent is gone"
+    );
+    assert_eq!(
+        fs::read(&archive).expect("read archive after removal"),
+        archive_bytes,
+        "removing the completed job leaves its archive in place"
+    );
+    assert!(job_row(&harness.database_path(), &completed.id).is_none());
+    harness.close().await;
+}
+
 #[tokio::test]
 async fn clear_completed_jobs_removes_only_completed_jobs_and_survives_restart() {
     let mut harness = DurableHarness::start().await;
@@ -826,6 +857,62 @@ async fn clear_completed_jobs_removes_only_completed_jobs_and_survives_restart()
     );
     assert_folder_contents(&folder_a, &[VALID_WEBP]);
     assert_folder_contents(&folder_b, &[VALID_JPEG]);
+    harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_completed_jobs_waits_for_a_just_finished_jobs_worker_cleanup() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
+    let root = harness.default_download_root.clone();
+
+    // .cbz 모드는 완료 직후에도 staging에 Slide 파일이 남아 있어 worker의
+    // 뒤처리와 clear가 같은 파일을 동시에 지울 수 있다. 완료를 본 즉시 clear를
+    // 호출해도 오류 없이 worker 뒤처리가 끝난 뒤 정리되어야 한다.
+    let completed = complete_article(&harness, 9_604_611u64, &[VALID_WEBP; 32]).await;
+    let archive = completed.output_archive.clone().expect("completed archive");
+    let archive_bytes = fs::read(&archive).expect("read completed archive");
+    let staging = staging_folder(&harness.database_path(), &completed.id);
+    let before_history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read history");
+
+    let snapshot = harness
+        .engine()
+        .clear_completed_jobs()
+        .await
+        .expect("clearing while the worker cleans up its staging must not race");
+    assert!(snapshot.jobs.is_empty());
+    assert!(!staging.exists(), "the staging folder is gone");
+    assert!(
+        !root.join(".hentaipaw-staging").exists(),
+        "the empty staging parent is gone"
+    );
+    assert_eq!(
+        fs::read(&archive).expect("read archive after clear"),
+        archive_bytes,
+        "clearing leaves the completed archive in place"
+    );
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read history after clear"),
+        before_history
+    );
+    assert!(job_row(&harness.database_path(), &completed.id).is_none());
+
+    harness.close().await;
+    harness.open().await;
+    assert!(harness.engine().snapshot().jobs.is_empty());
+    assert_eq!(
+        fs::read(&archive).expect("read archive after restart"),
+        archive_bytes
+    );
     harness.close().await;
 }
 
