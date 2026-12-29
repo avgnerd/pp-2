@@ -2460,6 +2460,7 @@ fn load_startup_state(
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
     let mut started_replacements = HashSet::new();
+    let mut archive_paths = Vec::new();
     for LoadedJob {
         job,
         settings: captured,
@@ -2472,9 +2473,26 @@ fn load_startup_state(
         {
             started_replacements.insert(job.id.clone());
         }
+        if let Some(archive) = &job.output_archive {
+            archive_paths.push(archive.clone());
+        }
         job_settings.insert(job.id.clone(), captured);
         jobs.push(job);
     }
+    match storage::read_completed_history(&connection, database_path) {
+        Ok(history) => {
+            for record in history {
+                if let Some(archive) = record.output_archive {
+                    archive_paths.push(archive);
+                }
+            }
+        }
+        Err(error) => eprintln!(
+            "HentaiPaw Downloader: could not read Completed History to clean leftover Recycle Bin safety links: {error}"
+        ),
+    }
+    drop(connection);
+    crate::trash::recover_leftover_links(&archive_paths);
     Ok(StartupState {
         jobs,
         job_settings,

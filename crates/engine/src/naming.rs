@@ -20,7 +20,7 @@ pub(crate) const DEFAULT_OUTPUT_TEMPLATE: &str = "[{artist}] {title} ({id})";
 pub(crate) const STAGING_PARENT_NAME: &str = ".hentaipaw-staging";
 
 const MAX_SEGMENT_UTF16: usize = 255;
-const MAX_ABSOLUTE_PATH_UTF16: usize = 240;
+pub(crate) const MAX_ABSOLUTE_PATH_UTF16: usize = 240;
 
 /// 10자리 슬라이드 번호 + `.` + 최대 10자 확장자. 최종 폴더 안에서 가장 긴
 /// 파일 이름의 UTF-16 길이(21)를 나타내는 대표 이름이다.
@@ -335,7 +335,7 @@ fn utf16_units(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
-fn path_units(path: &Path) -> usize {
+pub(crate) fn path_units(path: &Path) -> usize {
     path.to_string_lossy().encode_utf16().count()
 }
 

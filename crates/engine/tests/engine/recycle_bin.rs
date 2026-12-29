@@ -167,12 +167,93 @@ mod windows_probe {
 #[cfg(windows)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
 
-    use hentaipaw_engine::{JobStatus, OutputMode};
+    use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, TrashBin, WindowsTrashBin};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetCompressedFileSizeW, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    use windows::Win32::System::IO::DeviceIoControl;
 
     use super::windows_probe::RecycleBinProbe;
     use crate::redownload::{complete_article, settings_for, wait_for_cleanup_at};
     use crate::support::{list_dir_sorted, DurableHarness, VALID_WEBP};
+
+    const EIGHT_TB: u64 = 8 * 1024 * 1024 * 1024 * 1024;
+    const START_MARK: &[u8] = b"hentaipaw-8tb-sparse-start";
+    const END_MARK: &[u8] = b"hentaipaw-8tb-sparse-end";
+
+    /// 8TiB sparse 파일을 만든다. sparse 표시를 먼저 못 하면 크기를 늘리지 않고
+    /// 바로 실패한다. 늘린 뒤에도 할당 크기가 작은지 확인하지 못하면 실패한다.
+    fn create_8tb_sparse_file(path: &Path) {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap_or_else(|error| panic!("create {}: {error}", path.display()));
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: handle은 열린 파일 핸들이며 FSCTL_SET_SPARSE는 입력·출력 버퍼가 필요 없다.
+        unsafe { DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, None, None) }
+            .expect("mark the file sparse before extending it");
+        file.write_all(START_MARK).expect("write start marker");
+        file.seek(SeekFrom::Start(EIGHT_TB - END_MARK.len() as u64))
+            .expect("seek to the end of the sparse file");
+        file.write_all(END_MARK).expect("write end marker");
+        file.set_len(EIGHT_TB).expect("extend to exactly 8 TiB");
+        file.sync_all().expect("flush the sparse file");
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: FILE_STANDARD_INFO는 FileStandardInfo에 맞는 출력 버퍼다.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                &mut info as *mut FILE_STANDARD_INFO as *mut core::ffi::c_void,
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        }
+        .expect("read sparse file standard info");
+        assert_eq!(info.EndOfFile as u64, EIGHT_TB);
+        assert_eq!(info.NumberOfLinks, 1);
+        assert!(
+            info.AllocationSize >= 0 && (info.AllocationSize as u64) < 1024 * 1024 * 1024,
+            "the 8 TiB file must stay sparse: allocation {} bytes",
+            info.AllocationSize
+        );
+    }
+
+    fn assert_8tb_sparse_content(path: &Path) {
+        let mut file = fs::File::open(path).expect("open the restored sparse file");
+        assert_eq!(file.metadata().expect("file metadata").len(), EIGHT_TB);
+        let mut start = vec![0u8; START_MARK.len()];
+        file.read_exact(&mut start).expect("read start marker");
+        assert_eq!(start, START_MARK);
+        file.seek(SeekFrom::Start(EIGHT_TB - END_MARK.len() as u64))
+            .expect("seek to the end marker");
+        let mut end = vec![0u8; END_MARK.len()];
+        file.read_exact(&mut end).expect("read end marker");
+        assert_eq!(end, END_MARK);
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut high = 0u32;
+        // SAFETY: wide는 NUL로 끝나는 UTF-16 경로다.
+        let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
+        assert_ne!(low, u32::MAX, "GetCompressedFileSizeW must succeed");
+        let allocated = (u64::from(high) << 32) | u64::from(low);
+        assert!(
+            allocated < 1024 * 1024 * 1024,
+            "the restored file must still be sparse: allocation {allocated} bytes"
+        );
+    }
 
     #[tokio::test]
     async fn real_recycle_bin_holds_a_deleted_completed_folder_and_only_the_test_cleans_it() {
@@ -283,6 +364,11 @@ mod tests {
         assert_eq!(job.output_archive, None);
         assert!(!archive.exists(), "the .cbz left its original location");
         assert_eq!(
+            list_dir_sorted(&root),
+            Vec::<String>::new(),
+            "the safety hard link is removed after a successful recycle"
+        );
+        assert_eq!(
             harness
                 .engine()
                 .completed_history()
@@ -317,5 +403,113 @@ mod tests {
         assert!(!entry.metadata_path.exists());
         assert!(!entry.content_path.exists());
         harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn restart_cleans_a_leftover_safety_link_or_restores_the_original() {
+        let mut harness = DurableHarness::start().await;
+        harness.open().await;
+        settings_for(&harness, "{id}", OutputMode::Cbz, true).await;
+        let root = harness.default_download_root.clone();
+        let completed = complete_article(&harness, 9_604_903u64, &[VALID_WEBP]).await;
+        wait_for_cleanup_at(&root).await;
+        let archive = completed.output_archive.clone().expect("archive");
+        let archive_bytes = fs::read(&archive).expect("read archive bytes");
+        let link = archive.with_file_name(format!(
+            "{}.hentaipaw-trash-link",
+            archive.file_name().expect("archive name").to_string_lossy()
+        ));
+
+        fs::hard_link(&archive, &link).expect("leave a safety link next to the original");
+        harness.close().await;
+        harness.open().await;
+        assert!(archive.is_file());
+        assert!(
+            !link.exists(),
+            "startup removes a leftover safety link when the original still exists"
+        );
+
+        harness.close().await;
+        fs::hard_link(&archive, &link).expect("leave a safety link again");
+        fs::remove_file(&archive).expect("simulate the original disappearing");
+        harness.open().await;
+        assert!(
+            archive.is_file(),
+            "startup restores the original from a leftover safety link"
+        );
+        assert!(!link.exists(), "the restored link name is gone");
+        assert_eq!(
+            fs::read(&archive).expect("read restored archive"),
+            archive_bytes
+        );
+        let snapshot = harness.engine().snapshot();
+        let job = snapshot
+            .jobs
+            .iter()
+            .find(|job| job.id == completed.id)
+            .expect("completed job remains");
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(job.output_archive.as_deref(), Some(archive.as_path()));
+        harness.close().await;
+    }
+
+    #[tokio::test]
+    async fn real_trash_keeps_an_8tb_sparse_file_and_returns_trash_unavailable() {
+        let temp = tempfile::tempdir().expect("create temporary folder for the sparse file");
+        let path = temp.path().join("oversized.cbz");
+        create_8tb_sparse_file(&path);
+        let probe = RecycleBinProbe::new(&path);
+        assert!(probe.entries().is_empty());
+
+        let error = WindowsTrashBin.recycle(&path).expect_err(
+            "a sparse file larger than the Recycle Bin must not be reported as recycled",
+        );
+        assert_eq!(error.code, ErrorCode::TrashUnavailable, "{error:?}");
+        assert_eq!(error.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+
+        assert!(path.is_file(), "the original file must remain at its name");
+        assert_8tb_sparse_content(&path);
+        assert_eq!(
+            list_dir_sorted(temp.path()),
+            vec!["oversized.cbz".to_string()],
+            "the safety hard link must not remain next to the restored file"
+        );
+        assert!(
+            probe.entries().is_empty(),
+            "the oversized file must not have been added to the Recycle Bin"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_trash_keeps_an_8tb_sparse_folder_and_returns_trash_unavailable() {
+        let temp = tempfile::tempdir().expect("create temporary parent for the sparse folder");
+        let folder = temp.path().join("oversized-folder");
+        fs::create_dir(&folder).expect("create the oversized folder");
+        let child = folder.join("huge.bin");
+        create_8tb_sparse_file(&child);
+
+        let error = WindowsTrashBin
+            .recycle(&folder)
+            .expect_err("a folder larger than the Recycle Bin must not be reported as recycled");
+        assert_eq!(error.code, ErrorCode::TrashUnavailable, "{error:?}");
+        assert_eq!(
+            error.path.as_deref(),
+            Some(folder.to_string_lossy().as_ref())
+        );
+        assert!(
+            folder.is_dir(),
+            "the oversized folder must remain at its name"
+        );
+        assert_8tb_sparse_content(&child);
+        assert_eq!(
+            list_dir_sorted(temp.path()),
+            vec!["oversized-folder".to_string()],
+            "nothing extra must be left in the parent of the folder"
+        );
+        assert_eq!(
+            list_dir_sorted(&folder),
+            vec!["huge.bin".to_string()],
+            "nothing extra must be left inside the folder"
+        );
     }
 }
