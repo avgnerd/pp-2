@@ -253,15 +253,22 @@
   }
 }
 
-/* The accent bar is painted: the inner edge of a border or an inset shadow
-   would curve with the corners. */
+/* 강조 막대는 따로 그린다. 테두리나 안쪽 그림자는 안쪽 가장자리까지 모서리를 따라
+   휘고, 그라데이션이나 `clip-path`는 앱을 연 뒤 처음 그릴 때 GPU 셰이더를 컴파일하느라
+   화면이 0.3초 넘게 멈춘다. */
 .callout {
+  position: relative;
   padding-left: 13px;
-  background: linear-gradient(
-    to right,
-    var(--status-failed-border) 3px,
-    var(--status-failed-bg) 3px
-  );
+  background: var(--status-failed-bg);
+}
+.callout::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  /* 폭 3px 안에서 바탕의 4px 모서리를 따른다. */
+  border-radius: 3px 0 0 3px / 4px 0 0 4px;
+  background: var(--status-failed-border);
 }
 
 /* 보류 배너까지 있는 짧은 창에는 도구 모음을 고정하면 행 하나도 다 보이지 않는다.
@@ -296,9 +303,13 @@
 .progress {
   position: relative;
   height: 4px;
-  overflow: hidden;
   border-radius: 4px;
   background: var(--progress-track);
+}
+/* 둥근 채움을 둥글게 자르면 처음 그릴 때 GPU 셰이더를 컴파일하느라 화면이 멈춘다.
+   막대 밖으로 나가는 것만 자른다. */
+.progress:has(> .indeterminate) {
+  overflow: hidden;
 }
 .progress.paused {
   --progress-fill: var(--status-warn-border);
@@ -414,6 +425,9 @@
     border-left: 3px solid ButtonText;
     border-radius: 0;
     background: none;
+  }
+  .callout::before {
+    content: none;
   }
   .progress {
     height: 6px;
