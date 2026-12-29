@@ -727,6 +727,23 @@ fn rollback_part(
             );
             return;
         }
+        if matches!(part, OutputPart::Folder) {
+            match folder_has_only_job_names(&target, context.slides, context.sidecars) {
+                Ok(true) => {}
+                Ok(false) => {
+                    errors.push(format!(
+                        "Could not return the new output folder {} to staging because it contains files or folders not created by Download Job {}.",
+                        target.display(),
+                        context.job_id
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    errors.push(error.message);
+                    return;
+                }
+            }
+        }
         if let Err(error) = context.restore_new_output(part, &target) {
             errors.push(error.message);
             return;
@@ -756,6 +773,54 @@ fn rollback_part(
         )),
         Err(error) => errors.push(error.message),
     }
+}
+
+/// 최종 폴더에 이 작업이 만드는 **Slide**와 **Metadata Sidecar** 이름의
+/// 파일만 있는지 본다. 내용·크기·개수는 보지 않는다.
+fn folder_has_only_job_names(
+    folder: &Path,
+    slides: &[SlideRecord],
+    sidecars: &[(String, Vec<u8>)],
+) -> Result<bool, EngineError> {
+    let (expected_names, _) = expected_folder_entries(slides, sidecars);
+    let entries = fs::read_dir(folder).map_err(|error| {
+        io_error_at(
+            format!(
+                "Could not read the new output folder {}: {error}",
+                folder.display()
+            ),
+            folder,
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error_at(
+                format!(
+                    "Could not read an entry in the new output folder {}: {error}",
+                    folder.display()
+                ),
+                folder,
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|error| {
+            let path = entry.path();
+            io_error_at(
+                format!("Could not inspect {}: {error}", path.display()),
+                &path,
+            )
+        })?;
+        if !file_type.is_file() {
+            return Ok(false);
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        if !expected_names.contains(name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn existing_backups(backups: &ReplacementBackups) -> Vec<PathBuf> {
