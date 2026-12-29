@@ -11,6 +11,7 @@ export function ConfirmBar({
   keep,
   confirm,
   busy,
+  spacing = 'mt-2 px-2.5 py-2',
   nameOf = (label) => label,
   onKeep,
   onConfirm,
@@ -22,6 +23,8 @@ export function ConfirmBar({
   /** 위험한 버튼의 문구. 응답을 기다리는 동안에는 그때의 문구다. */
   confirm: string
   busy: boolean
+  /** 위쪽 간격과 안쪽 여백의 클래스. */
+  spacing?: string
   /** 버튼 문구로 접근 가능한 이름을 만든다. */
   nameOf?(label: string): string
   onKeep(): void
@@ -37,7 +40,7 @@ export function ConfirmBar({
   return (
     <div
       ref={bar}
-      className="confirm-bar mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-sm border border-warn-border bg-warn px-2.5 py-2"
+      className={`confirm-bar flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-sm border border-warn-border bg-warn ${spacing}`}
     >
       <p role="alert" className="text-meta font-medium text-warn-text">
         {prompt}

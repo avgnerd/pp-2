@@ -10,10 +10,10 @@ import { CloseIcon } from './CloseIcon'
 import { isComposing } from './keyboard'
 
 /**
- * A modal above a main window that the caller makes `inert`.
+ * 호출하는 쪽이 `inert`로 만든 메인 창 위에 여는 모달.
  *
- * Not a native modal `<dialog>`: that would make everything else inert too,
- * including the live region that speaks for the whole app.
+ * 네이티브 모달 `<dialog>`는 앱 전체의 알림을 읽는 라이브 영역까지, 나머지를 모두
+ * `inert`로 만들기 때문에 쓰지 않는다.
  */
 export function Dialog({
   element,

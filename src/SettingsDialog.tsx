@@ -13,7 +13,7 @@ import { isComposing } from './keyboard'
 import { text } from './text'
 import { type FocusTarget, type SettingsEditor, useSettings } from './useSettings'
 
-/** Settings, above a main window that the caller makes `inert`. */
+/** 설정. 호출하는 쪽이 `inert`로 만든 메인 창 위에 연다. */
 export function SettingsDialog({
   backend,
   onClose,
@@ -281,6 +281,7 @@ function HistoryGroup({ settings }: { settings: SettingsEditor }) {
           keep={text['settings.history.keep']}
           confirm={text[resetting ? 'settings.history.resetting' : 'settings.history.confirm']}
           busy={resetting}
+          spacing="mt-2.5 px-3 py-2.5"
           onKeep={settings.keepHistory}
           onConfirm={settings.resetHistory}
         />

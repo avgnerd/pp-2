@@ -107,7 +107,7 @@ export type QueueHold =
 export interface EngineSnapshot {
   /** Grows with every change; numbers may be skipped. */
   revision: number
-  /** Submission order, oldest first. New jobs are appended. */
+  /** 제출한 순서이며 오래된 것이 먼저다. 새 작업은 끝에 붙는다. */
   jobs: DownloadJob[]
   /** 앱 전체에 하나뿐이다. 이어 갈 작업이 없어도 남아 있을 수 있다. */
   hold: QueueHold | null
@@ -128,7 +128,7 @@ export type ListingKind =
 export interface DownloadedArticle {
   articleId: number
   title: string
-  /** RFC 3339. */
+  /** RFC 3339 형식. */
   completedAt: string
   outputFolder: string | null
   outputArchive: string | null
@@ -198,9 +198,9 @@ export interface BackendAdapter {
   /** Rejects only when the backend cannot be reached. */
   listJobs(): Promise<EngineSnapshot>
   /**
-   * Adds one job for each Article mentioned anywhere in `input`, skipping those
-   * that already have an unfinished job or are in the Completed History. Rejects with an `EngineError` when the
-   * engine fails, and with anything else when the backend cannot be reached.
+   * `input` 어디에든 나온 **Article**마다 작업을 하나씩 추가한다. 끝나지 않은 작업이
+   * 있거나 **Completed History**에 있는 것은 건너뛴다. 엔진이 실패하면 `EngineError`로,
+   * 백엔드에 닿을 수 없으면 그 밖의 값으로 거부된다.
    */
   submitText(input: string): Promise<SubmissionResult>
   /**

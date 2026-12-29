@@ -64,7 +64,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const settingsButton = useRef<HTMLButtonElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const lastDialog = useRef(dialog)
-  // They can take the focus only once the main window is no longer inert.
+  // 메인 창의 `inert`가 풀린 뒤에야 초점을 받을 수 있다.
   useLayoutEffect(() => {
     if (!dialog && lastDialog.current === 'settings') settingsButton.current?.focus()
     if (!dialog && lastDialog.current === 'duplicates') input.current?.focus()

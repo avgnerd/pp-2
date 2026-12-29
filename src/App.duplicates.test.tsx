@@ -329,6 +329,31 @@ describe('중복 확인과 다른 화면', () => {
     expect(urlInput()).toHaveFocus()
   })
 
+  it('묻기 전에 설정에서 완료 기록을 초기화해도 다시 받는다', async () => {
+    const backend = having(7)
+    const user = await start(backend)
+    const heard = listen()
+    const release = backend.hold('submitText')
+    await click(user, urlInput())
+    await user.paste(urls(7))
+    await type(user, '{Enter}')
+    await click(user, settingsButton())
+    await settle(release)
+    await click(user, button('완료 기록 초기화'))
+    await click(user, button('완료 기록 지우기'))
+    expect(backend.history.size).toBe(0)
+    await type(user, '{Escape}')
+    expect(settingsDialog()).toBeNull()
+
+    await click(user, button('다시 받기'))
+    expect(dialog()).toBeNull()
+    expect(backend.forced).toEqual([[7]])
+    expect(rows()).toHaveLength(1)
+    expect(rows()[0]).toHaveTextContent('#7')
+    expect(summary()).toHaveTextContent('작품 1건을 추가했습니다.')
+    expect(heard).toEqual(['완료 기록을 초기화했습니다.', '작품 1건을 추가했습니다.'])
+  })
+
   it('묻는 동안의 진행률은 버리고, 답한 뒤 3초 동안 읽지 않는다', async () => {
     vi.useFakeTimers({ toFake: ['performance'] })
     try {

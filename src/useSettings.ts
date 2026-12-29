@@ -253,7 +253,7 @@ function fail(state: State, failure: Failure, source: FailureSource): State {
 
 export interface SettingsEditor extends State {
   canSave: boolean
-  /** Waiting for something that cannot be abandoned: the folder picker, the save, or the reset. */
+  /** 폴더 선택, 저장, 완료 기록 초기화처럼 그만둘 수 없는 일을 기다린다. */
   busy: boolean
   retry(): void
   edit(downloadRoot: string): void
