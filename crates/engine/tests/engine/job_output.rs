@@ -139,6 +139,55 @@ fn assert_io_error(error: EngineError, expected_path: &Path, context: &str) {
     );
 }
 
+/// 기록된 경로를 확인할 수 없을 때 opener를 부르지 않고 기록된 경로를 싣는
+/// `output_missing`으로 실패하며, 작업 목록과 **Completed History**가 그대로인지
+/// 확인한다. 호출 전에 기록된 경로를 없애거나 종류를 바꾸거나 닿을 수 없게 해 둔다.
+async fn assert_open_output_missing_with_path(
+    harness: &EngineHarness,
+    job_id: &str,
+    recorded_path: &Path,
+    context: &str,
+) {
+    let before = observe(&harness.engine, &format!("before {context}")).await;
+    let opener = FakeOpener::succeeding();
+    let error = match harness.engine.open_job_output(job_id, opener.clone()).await {
+        Ok(()) => {
+            panic!("{context}: open_job_output must report output_missing, but it succeeded")
+        }
+        Err(error) => error,
+    };
+    assert_output_missing(error, Some(recorded_path), context);
+    assert!(
+        opener.calls().is_empty(),
+        "{context}: opener must not be called"
+    );
+    assert_observed_unchanged(&harness.engine, &before, &format!("after {context}")).await;
+}
+
+/// 기록된 결과물 위치가 없을 때 opener를 부르지 않고 `path == None`인
+/// `output_missing`으로 실패하며, 작업 목록과 **Completed History**가 그대로인지
+/// 확인한다.
+async fn assert_open_output_missing_without_path(
+    harness: &EngineHarness,
+    job_id: &str,
+    context: &str,
+) {
+    let before = observe(&harness.engine, &format!("before {context}")).await;
+    let opener = FakeOpener::succeeding();
+    let error = match harness.engine.open_job_output(job_id, opener.clone()).await {
+        Ok(()) => {
+            panic!("{context}: open_job_output must report output_missing, but it succeeded")
+        }
+        Err(error) => error,
+    };
+    assert_output_missing(error, None, context);
+    assert!(
+        opener.calls().is_empty(),
+        "{context}: opener must not be called"
+    );
+    assert_observed_unchanged(&harness.engine, &before, &format!("after {context}")).await;
+}
+
 type FakeOpenAction = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
 /// 실제 탐색기나 다른 프로그램을 띄우지 않고 받은 경로와 결과만 기록하는
@@ -324,159 +373,131 @@ async fn opening_prefers_the_folder_and_never_falls_back_to_the_archive() {
     harness.engine.shutdown().await;
 }
 
-/// 완료 후 기록된 폴더가 그 자리에 없으면 opener를 부르지 않고 기록된 폴더
-/// 경로를 싣는 `output_missing`으로 실패한다.
-#[tokio::test]
-async fn opening_a_missing_folder_reports_output_missing_with_the_recorded_path() {
-    let harness = EngineHarness::start().await;
-    let article_id = 9_950_031u64;
-    let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
-    let folder = completed
-        .output_folder
-        .clone()
-        .expect("folder mode must record output_folder");
-    fs::remove_dir_all(&folder)
-        .unwrap_or_else(|error| panic!("remove recorded folder {}: {error}", folder.display()));
-    assert!(!folder.exists());
-
-    let before = observe(&harness.engine, "before missing folder open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output(&completed.id, opener.clone())
-        .await
-        .expect_err("a missing recorded folder must report output_missing");
-    assert_output_missing(error, Some(&folder), "missing recorded folder");
-    assert!(
-        opener.calls().is_empty(),
-        "opener must not be called when the recorded folder is missing"
-    );
-    assert_observed_unchanged(&harness.engine, &before, "after missing folder open").await;
-    harness.engine.shutdown().await;
-}
-
-/// 기록된 폴더 자리에 같은 이름의 파일이 있으면 폴더가 없는 것으로 보고
-/// `output_missing`과 기록된 경로를 돌려준다.
-#[tokio::test]
-async fn opening_reports_output_missing_when_a_file_sits_at_the_recorded_folder_path() {
-    let harness = EngineHarness::start().await;
-    let article_id = 9_950_041u64;
-    let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
-    let folder = completed
-        .output_folder
-        .clone()
-        .expect("folder mode must record output_folder");
-    fs::remove_dir_all(&folder)
-        .unwrap_or_else(|error| panic!("remove recorded folder {}: {error}", folder.display()));
-    fs::write(&folder, b"not a folder")
-        .unwrap_or_else(|error| panic!("write a file at {}: {error}", folder.display()));
-    assert!(folder.is_file(), "the folder slot now holds a file");
-
-    let before = observe(&harness.engine, "before wrong-kind folder open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output(&completed.id, opener.clone())
-        .await
-        .expect_err("a file at the recorded folder path must report output_missing");
-    assert_output_missing(error, Some(&folder), "file at recorded folder path");
-    assert!(
-        opener.calls().is_empty(),
-        "opener must not be called for a wrong-kind folder slot"
-    );
-    assert_observed_unchanged(&harness.engine, &before, "after wrong-kind folder open").await;
-    harness.engine.shutdown().await;
-}
-
-/// 기록된 `.cbz` 자리에 같은 이름의 폴더가 있으면 파일이 없는 것으로 보고
-/// `output_missing`과 기록된 `.cbz` 경로를 돌려준다.
-#[tokio::test]
-async fn opening_reports_output_missing_when_a_folder_sits_at_the_recorded_archive_path() {
-    let harness = EngineHarness::start().await;
-    let article_id = 9_950_051u64;
-    let completed = complete_job(&harness, article_id, OutputMode::Cbz).await;
-    let archive = completed
-        .output_archive
-        .clone()
-        .expect("cbz mode must record output_archive");
-    fs::remove_file(&archive)
-        .unwrap_or_else(|error| panic!("remove recorded archive {}: {error}", archive.display()));
-    fs::create_dir(&archive)
-        .unwrap_or_else(|error| panic!("create a folder at {}: {error}", archive.display()));
-    assert!(archive.is_dir(), "the archive slot now holds a folder");
-
-    let before = observe(&harness.engine, "before wrong-kind archive open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output(&completed.id, opener.clone())
-        .await
-        .expect_err("a folder at the recorded archive path must report output_missing");
-    assert_output_missing(error, Some(&archive), "folder at recorded archive path");
-    assert!(
-        opener.calls().is_empty(),
-        "opener must not be called for a wrong-kind archive slot"
-    );
-    assert_observed_unchanged(&harness.engine, &before, "after wrong-kind archive open").await;
-    harness.engine.shutdown().await;
-}
-
-/// 저장 위치에 닿을 수 없어 경로 확인(`metadata`)이 실패하면 기록된 경로를 싣는
-/// `output_missing`이 된다.
+/// 완료 후 기록된 폴더가 그 자리에 없거나, 같은 자리에 종류가 다른 항목이 있거나,
+/// 저장 위치에 닿을 수 없어 경로 확인(`metadata`)이 실패하면 opener를 부르지 않고
+/// 기록된 경로를 싣는 `output_missing`으로 실패한다. 네 경우 모두 작업 목록과
+/// **Completed History**를 바꾸지 않는다.
 ///
-/// 실제 네트워크 드라이브 대신 로컬에서 결정적으로 같은 오류 경로를 만든다:
-/// 다운로드 루트 폴더를 지우고 그 자리에 같은 이름의 일반 파일을 둔다. 그러면
-/// 기록된 하위 경로 `<download_root>/<articleId>`의 상위 경로 탐색이 OS
-/// `metadata` 오류로 실패한다.
+/// 닿을 수 없는 경로는 실제 네트워크 드라이브 대신 로컬에서 결정적으로 만든다:
+/// 다운로드 루트 폴더를 지우고 그 자리에 같은 이름의 일반 파일을 두면 기록된
+/// 하위 경로 `<download_root>/<articleId>`의 상위 경로 탐색이 OS `metadata`
+/// 오류로 실패한다.
 #[tokio::test]
-async fn opening_reports_output_missing_when_the_recorded_path_cannot_be_reached() {
-    let harness = EngineHarness::start().await;
-    let article_id = 9_950_061u64;
-    let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
-    let folder = completed
-        .output_folder
-        .clone()
-        .expect("folder mode must record output_folder");
-    let root = harness.download_root();
-    assert!(folder.is_dir());
-
-    fs::remove_dir_all(&root).unwrap_or_else(|error| {
-        panic!(
-            "remove download root {} to make the recorded path unreachable: {error}",
-            root.display()
+async fn opening_reports_output_missing_with_the_recorded_path() {
+    // 기록된 폴더가 그 자리에 없다.
+    {
+        let harness = EngineHarness::start().await;
+        let article_id = 9_950_031u64;
+        let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
+        let folder = completed
+            .output_folder
+            .clone()
+            .expect("folder mode must record output_folder");
+        fs::remove_dir_all(&folder)
+            .unwrap_or_else(|error| panic!("remove recorded folder {}: {error}", folder.display()));
+        assert!(!folder.exists());
+        assert_open_output_missing_with_path(
+            &harness,
+            &completed.id,
+            &folder,
+            "missing recorded folder",
         )
-    });
-    fs::write(&root, b"not a directory").unwrap_or_else(|error| {
-        panic!(
-            "put a file in place of download root {}: {error}",
-            root.display()
-        )
-    });
-    let metadata_error = fs::metadata(&folder)
-        .expect_err("the recorded child path must be unreachable below a file download root");
-    assert!(
-        !metadata_error.to_string().is_empty(),
-        "the OS metadata error must explain the unreachable recorded path"
-    );
-    assert!(
-        !folder.exists(),
-        "the recorded folder path must not resolve while its ancestor is a file"
-    );
+        .await;
+        harness.engine.shutdown().await;
+    }
 
-    let before = observe(&harness.engine, "before unreachable path open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output(&completed.id, opener.clone())
-        .await
-        .expect_err("an unreachable recorded path must report output_missing");
-    assert_output_missing(error, Some(&folder), "unreachable recorded path");
-    assert!(
-        opener.calls().is_empty(),
-        "opener must not be called when path validation cannot reach the recorded path"
-    );
-    assert_observed_unchanged(&harness.engine, &before, "after unreachable path open").await;
-    harness.engine.shutdown().await;
+    // 기록된 폴더 자리에 같은 이름의 파일이 있다.
+    {
+        let harness = EngineHarness::start().await;
+        let article_id = 9_950_041u64;
+        let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
+        let folder = completed
+            .output_folder
+            .clone()
+            .expect("folder mode must record output_folder");
+        fs::remove_dir_all(&folder)
+            .unwrap_or_else(|error| panic!("remove recorded folder {}: {error}", folder.display()));
+        fs::write(&folder, b"not a folder")
+            .unwrap_or_else(|error| panic!("write a file at {}: {error}", folder.display()));
+        assert!(folder.is_file(), "the folder slot now holds a file");
+        assert_open_output_missing_with_path(
+            &harness,
+            &completed.id,
+            &folder,
+            "file at recorded folder path",
+        )
+        .await;
+        harness.engine.shutdown().await;
+    }
+
+    // 기록된 `.cbz` 자리에 같은 이름의 폴더가 있다.
+    {
+        let harness = EngineHarness::start().await;
+        let article_id = 9_950_051u64;
+        let completed = complete_job(&harness, article_id, OutputMode::Cbz).await;
+        let archive = completed
+            .output_archive
+            .clone()
+            .expect("cbz mode must record output_archive");
+        fs::remove_file(&archive).unwrap_or_else(|error| {
+            panic!("remove recorded archive {}: {error}", archive.display())
+        });
+        fs::create_dir(&archive)
+            .unwrap_or_else(|error| panic!("create a folder at {}: {error}", archive.display()));
+        assert!(archive.is_dir(), "the archive slot now holds a folder");
+        assert_open_output_missing_with_path(
+            &harness,
+            &completed.id,
+            &archive,
+            "folder at recorded archive path",
+        )
+        .await;
+        harness.engine.shutdown().await;
+    }
+
+    // 기록된 경로의 상위인 다운로드 루트를 파일로 바꿔 닿을 수 없게 한다.
+    {
+        let harness = EngineHarness::start().await;
+        let article_id = 9_950_061u64;
+        let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
+        let folder = completed
+            .output_folder
+            .clone()
+            .expect("folder mode must record output_folder");
+        let root = harness.download_root();
+        assert!(folder.is_dir());
+
+        fs::remove_dir_all(&root).unwrap_or_else(|error| {
+            panic!(
+                "remove download root {} to make the recorded path unreachable: {error}",
+                root.display()
+            )
+        });
+        fs::write(&root, b"not a directory").unwrap_or_else(|error| {
+            panic!(
+                "put a file in place of download root {}: {error}",
+                root.display()
+            )
+        });
+        let metadata_error = fs::metadata(&folder)
+            .expect_err("the recorded child path must be unreachable below a file download root");
+        assert!(
+            !metadata_error.to_string().is_empty(),
+            "the OS metadata error must explain the unreachable recorded path"
+        );
+        assert!(
+            !folder.exists(),
+            "the recorded folder path must not resolve while its ancestor is a file"
+        );
+        assert_open_output_missing_with_path(
+            &harness,
+            &completed.id,
+            &folder,
+            "unreachable recorded path",
+        )
+        .await;
+        harness.engine.shutdown().await;
+    }
 }
 
 /// 경로 확인은 통과했지만 여는 동작이 실패하면 `io_error`와 기록된 경로를
@@ -533,127 +554,96 @@ async fn opening_reports_io_error_with_the_recorded_path_when_the_opener_fails()
 }
 
 /// 없는 `job_id`는 기록된 경로가 없으므로 `path == None`인 `output_missing`이고
-/// opener를 부르지 않는다. 목록에 있는 다른 완료 작업의 결과물도 열지 않는다.
+/// opener를 부르지 않는다. 목록에 있는 다른 완료 작업의 결과물도 열지 않으며 그
+/// 작업은 Completed로 남는다. 완료 전 작업(실패·취소)도 결과물 기록이 없으므로
+/// `path == None`인 `output_missing`이고 opener를 부르지 않는다. 세 경우 모두
+/// 작업 목록과 **Completed History**를 바꾸지 않는다.
 #[tokio::test]
-async fn opening_a_missing_job_reports_output_missing_without_a_path() {
-    let harness = EngineHarness::start().await;
-    let article_id = 9_950_111u64;
-    let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
-
-    let before = observe(&harness.engine, "before missing job open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output("missing-job-id", opener.clone())
-        .await
-        .expect_err("a missing job id must report output_missing");
-    assert_output_missing(error, None, "missing job id");
-    assert!(
-        opener.calls().is_empty(),
-        "a missing job id must not open any other job's output"
-    );
-    assert_observed_unchanged(&harness.engine, &before, "after missing job open").await;
-    assert_eq!(
-        job_by_id(&harness.engine.snapshot(), &completed.id).status,
-        JobStatus::Completed,
-        "the existing completed job must remain listed and completed"
-    );
-    harness.engine.shutdown().await;
-}
-
-/// 완료 전 작업(실패·취소)은 결과물 기록이 없으므로 `path == None`인
-/// `output_missing`이고 opener를 부르지 않는다.
-#[tokio::test]
-async fn opening_unfinished_jobs_reports_output_missing_without_a_path() {
-    let harness = EngineHarness::start().await;
-    use_settings(
-        &harness.engine,
-        &harness.download_root(),
-        "{id}",
-        OutputMode::Folder,
-    )
-    .await;
+async fn opening_missing_or_unfinished_jobs_reports_output_missing_without_a_path() {
+    // 없는 job id.
+    {
+        let harness = EngineHarness::start().await;
+        let article_id = 9_950_111u64;
+        let completed = complete_job(&harness, article_id, OutputMode::Folder).await;
+        assert_open_output_missing_without_path(&harness, "missing-job-id", "missing job id").await;
+        assert_eq!(
+            job_by_id(&harness.engine.snapshot(), &completed.id).status,
+            JobStatus::Completed,
+            "the existing completed job must remain listed and completed"
+        );
+        harness.engine.shutdown().await;
+    }
 
     // 실패 작업: 두 번째 Slide가 HTTP 500으로 끝난다.
-    let failed_article = 9_950_121u64;
-    let failed_paths = publish_slides(&harness.site, failed_article, &[VALID_WEBP, VALID_PNG]);
-    harness
-        .site
-        .serve(&failed_paths[1], TestResponse::status(500));
-    let failed_submitted =
-        submit_one_article(&harness.engine, &article_url(&harness.site, failed_article)).await;
-    let failed = wait_for_terminal(&harness.engine, &failed_submitted.id).await;
-    assert_eq!(
-        failed.status,
-        JobStatus::Failed,
-        "failed job error: {:?}",
-        failed.error
-    );
-    assert_eq!(failed.output_folder, None);
-    assert_eq!(failed.output_archive, None);
-
-    let before_failed = observe(&harness.engine, "before failed job open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output(&failed.id, opener.clone())
-        .await
-        .expect_err("a failed job has no completed output to open");
-    assert_output_missing(error, None, "failed job");
-    assert!(
-        opener.calls().is_empty(),
-        "opener must not be called for a failed job"
-    );
-    assert_observed_unchanged(&harness.engine, &before_failed, "after failed job open").await;
+    {
+        let harness = EngineHarness::start().await;
+        use_settings(
+            &harness.engine,
+            &harness.download_root(),
+            "{id}",
+            OutputMode::Folder,
+        )
+        .await;
+        let failed_article = 9_950_121u64;
+        let failed_paths = publish_slides(&harness.site, failed_article, &[VALID_WEBP, VALID_PNG]);
+        harness
+            .site
+            .serve(&failed_paths[1], TestResponse::status(500));
+        let failed_submitted =
+            submit_one_article(&harness.engine, &article_url(&harness.site, failed_article)).await;
+        let failed = wait_for_terminal(&harness.engine, &failed_submitted.id).await;
+        assert_eq!(
+            failed.status,
+            JobStatus::Failed,
+            "failed job error: {:?}",
+            failed.error
+        );
+        assert_eq!(failed.output_folder, None);
+        assert_eq!(failed.output_archive, None);
+        assert_open_output_missing_without_path(&harness, &failed.id, "failed job").await;
+        harness.engine.shutdown().await;
+    }
 
     // 취소 작업: Slide 응답을 붙잡아 두었다가 Downloading 중 취소한다.
-    let cancelled_article = 9_950_122u64;
-    let cancelled_paths = publish_slides(&harness.site, cancelled_article, &[VALID_PNG]);
-    let gate = harness.site.hold_response(&cancelled_paths[0]);
-    let cancelled_submitted = submit_one_article(
-        &harness.engine,
-        &article_url(&harness.site, cancelled_article),
-    )
-    .await;
-    wait_for_job(&harness.engine, &cancelled_submitted.id, |job| {
-        job.status == JobStatus::Downloading
-    })
-    .await;
-    let snapshot = harness
-        .engine
-        .cancel_job(&cancelled_submitted.id)
-        .await
-        .expect("cancel the downloading job");
-    let cancelled = job_by_id(&snapshot, &cancelled_submitted.id).clone();
-    assert_eq!(cancelled.status, JobStatus::Cancelled);
-    assert_eq!(cancelled.output_folder, None);
-    assert_eq!(cancelled.output_archive, None);
-    gate.release();
-    let cancelled_staging = staging_folder(&harness.database_path(), &cancelled.id);
-    wait_for_condition("취소 작업 staging 정리", || {
-        !cancelled_staging.exists()
-    })
-    .await;
-
-    let before_cancelled = observe(&harness.engine, "before cancelled job open").await;
-    let opener = FakeOpener::succeeding();
-    let error = harness
-        .engine
-        .open_job_output(&cancelled.id, opener.clone())
-        .await
-        .expect_err("a cancelled job has no completed output to open");
-    assert_output_missing(error, None, "cancelled job");
-    assert!(
-        opener.calls().is_empty(),
-        "opener must not be called for a cancelled job"
-    );
-    assert_observed_unchanged(
-        &harness.engine,
-        &before_cancelled,
-        "after cancelled job open",
-    )
-    .await;
-    harness.engine.shutdown().await;
+    {
+        let harness = EngineHarness::start().await;
+        use_settings(
+            &harness.engine,
+            &harness.download_root(),
+            "{id}",
+            OutputMode::Folder,
+        )
+        .await;
+        let cancelled_article = 9_950_122u64;
+        let cancelled_paths = publish_slides(&harness.site, cancelled_article, &[VALID_PNG]);
+        let gate = harness.site.hold_response(&cancelled_paths[0]);
+        let cancelled_submitted = submit_one_article(
+            &harness.engine,
+            &article_url(&harness.site, cancelled_article),
+        )
+        .await;
+        wait_for_job(&harness.engine, &cancelled_submitted.id, |job| {
+            job.status == JobStatus::Downloading
+        })
+        .await;
+        let snapshot = harness
+            .engine
+            .cancel_job(&cancelled_submitted.id)
+            .await
+            .expect("cancel the downloading job");
+        let cancelled = job_by_id(&snapshot, &cancelled_submitted.id).clone();
+        assert_eq!(cancelled.status, JobStatus::Cancelled);
+        assert_eq!(cancelled.output_folder, None);
+        assert_eq!(cancelled.output_archive, None);
+        gate.release();
+        let cancelled_staging = staging_folder(&harness.database_path(), &cancelled.id);
+        wait_for_condition("취소 작업 staging 정리", || {
+            !cancelled_staging.exists()
+        })
+        .await;
+        assert_open_output_missing_without_path(&harness, &cancelled.id, "cancelled job").await;
+        harness.engine.shutdown().await;
+    }
 }
 
 type FakeTrashAction = Box<dyn FnMut(&Path) -> Result<(), EngineError> + Send>;

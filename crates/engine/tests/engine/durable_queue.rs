@@ -1338,35 +1338,23 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
         "shutdown must not launch a waiting job even while a job ending was in flight"
     );
     let after = harness.engine().snapshot();
-    assert_eq!(
-        after.jobs.len(),
-        3,
-        "shutdown must keep all three jobs in the snapshot; failed jobs: {}",
-        failed_job_details(&after)
-    );
+    assert_eq!(after.jobs.len(), 3);
     assert!(
         matches!(
             after.jobs[0].status,
             JobStatus::Completed | JobStatus::Resolving | JobStatus::Downloading
         ),
-        "the in-flight completion either settled or was aborted by shutdown: {:?}; failed jobs: {}",
-        after.jobs[0].status,
-        failed_job_details(&after)
+        "the in-flight completion either settled or was aborted by shutdown: {:?}",
+        after.jobs[0].status
     );
-    assert_eq!(
-        after.jobs[1].status,
-        JobStatus::Resolving,
-        "the gated job must remain resolving after shutdown; failed jobs: {}",
-        failed_job_details(&after)
-    );
+    assert_eq!(after.jobs[1].status, JobStatus::Resolving);
     assert!(
         matches!(
             after.jobs[2].status,
             JobStatus::Queued | JobStatus::Resolving
         ),
-        "the waiting job stays unfinished without a worker: {:?}; failed jobs: {}",
-        after.jobs[2].status,
-        failed_job_details(&after)
+        "the waiting job stays unfinished without a worker: {:?}",
+        after.jobs[2].status
     );
     assert_slot_and_active_article_invariants(&after);
 
