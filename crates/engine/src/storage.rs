@@ -2251,15 +2251,19 @@ fn delete_superseded_completed_jobs(
         let (id, folder, archive) = row.map_err(|error| {
             StorageWriteError::sqlite(db_path, "read an earlier completed job from", error)
         })?;
-        let folder_matches = match (&new_folder, folder) {
+        let folder_matches = match (&new_folder, folder.as_deref()) {
             (Some(new), Some(old)) => naming::path_key(Path::new(&old)) == *new,
             _ => false,
         };
-        let archive_matches = match (&new_archive, archive) {
+        let archive_matches = match (&new_archive, archive.as_deref()) {
             (Some(new), Some(old)) => naming::path_key(Path::new(&old)) == *new,
             _ => false,
         };
         if folder_matches || archive_matches {
+            superseded.push(id);
+        } else if folder.is_none() && archive.is_none() {
+            // 파일 삭제로 저장 위치가 비워진 같은 Article의 이전 완료 작업은
+            // 더 이상 다른 결과물을 가리키지 않는다. 교체가 완료되면 함께 없앤다.
             superseded.push(id);
         }
     }
@@ -2591,6 +2595,61 @@ pub(crate) fn read_completed_history_for_articles(
 ) -> Result<Vec<CompletedHistoryRecord>, EngineError> {
     read_history_matching(conn, db_path, Some(article_ids))
 }
+
+/// Download Job 행 하나를 지운다. `job_slides`는 외래 키 연쇄 삭제로 함께 지워진다.
+pub(crate) fn delete_job_row(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+) -> Result<(), EngineError> {
+    let changed = conn
+        .execute("DELETE FROM jobs WHERE id = ?1", [job_id])
+        .map_err(|error| path_error(db_path, "delete a Download Job from", error))?;
+    if changed != 1 {
+        return Err(storage_error(format!(
+            "Download Job {job_id} was not found in the database at {}.",
+            db_path.display()
+        ))
+        .with_path(db_path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+/// 결과물을 휴지통으로 보낸 뒤 그 종류의 저장 위치만 비운다.
+pub(crate) fn clear_job_output_field(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    folder: bool,
+) -> Result<(), EngineError> {
+    let sql = if folder {
+        "UPDATE jobs SET output_folder = NULL WHERE id = ?1"
+    } else {
+        "UPDATE jobs SET output_archive = NULL WHERE id = ?1"
+    };
+    let changed = conn
+        .execute(sql, [job_id])
+        .map_err(|error| path_error(db_path, "clear a saved location of", error))?;
+    if changed != 1 {
+        return Err(storage_error(format!(
+            "Download Job {job_id} was not found in the database at {}.",
+            db_path.display()
+        ))
+        .with_path(db_path.to_string_lossy()));
+    }
+    Ok(())
+}
+
+/// **Completed History** 전체를 지운다. 작업 목록과 파일은 건드리지 않는다.
+pub(crate) fn clear_completed_history(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<(), EngineError> {
+    conn.execute("DELETE FROM completed_history", [])
+        .map_err(|error| path_error(db_path, "clear Completed History in", error))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;

@@ -305,6 +305,13 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
             "replacement_backup_remaining",
         ),
         (ErrorCode::ReplacementFailed, "replacement_failed"),
+        (ErrorCode::TrashUnavailable, "trash_unavailable"),
+        (ErrorCode::SharedOutputPath, "shared_output_path"),
+        (ErrorCode::OutputPathIsLink, "output_path_is_link"),
+        (
+            ErrorCode::OutputInUseByReplacement,
+            "output_in_use_by_replacement",
+        ),
     ] {
         assert_eq!(
             serde_json::to_value(code).expect("serialize error code"),
