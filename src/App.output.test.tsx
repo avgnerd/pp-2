@@ -1,4 +1,5 @@
 import { act, screen, within } from '@testing-library/react'
+import type { UserEvent } from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { button, click, listen, rows, settingsButton, settle, start, type } from './test/app'
 import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
@@ -170,6 +171,57 @@ describe('URL 복사', () => {
     expect(within(row).queryByRole('alert')).toBeNull()
   })
 
+  it('복사됨이 보이는 동안 다시 복사하다 실패하면 실패만 보여 준다', async () => {
+    const { backend, row } = await startWith()
+    await press('URL 복사')
+    await pass(1_000)
+    backend.failNext('copyText', 'denied')
+    await press('복사됨')
+    expect(within(row).getByRole('alert')).toBeVisible()
+    expect(maybe('복사됨')).toBeNull()
+    expect(action('URL 복사')).toBeEnabled()
+  })
+
+  it('앞의 복사가 실패하고 뒤의 복사가 성공하면 성공만 보여 준다', async () => {
+    const { backend, row } = await startWith()
+    backend.failNext('copyText', 'denied')
+    const releaseFirst = backend.hold('copyText')
+    await press('URL 복사')
+    const releaseSecond = backend.hold('copyText')
+    await press('URL 복사')
+    await settle(() => {
+      releaseFirst()
+      releaseSecond()
+    })
+    expect(action('복사됨')).toBeVisible()
+    expect(within(row).queryByRole('alert')).toBeNull()
+  })
+
+  it('답을 기다리는 동안 다른 탭에 다녀와도 복사됨을 보여 준다', async () => {
+    const { backend } = await startWith()
+    const release = backend.hold('copyText')
+    await press('URL 복사')
+    await settle(() => tab(/^진행/).click())
+    await settle(() => tab(/^전체/).click())
+    await settle(release)
+    expect(action('복사됨')).toBeVisible()
+    await pass(2_000)
+    expect(action('URL 복사')).toBeVisible()
+  })
+
+  it.each([
+    ['목록에서 제거', 'failed', '임시 파일 지우고 제거'],
+    ['취소', 'paused', '이미지 지우고 취소'],
+  ] as const)('%s를 묻고 있었으면 닫고, 초점은 누른 버튼에 둔다', async (label, status, confirm) => {
+    await startWith({ status, progress: { completed: 2, total: 5 } })
+    await press(label)
+    expect(maybe(confirm)).toBeVisible()
+    action('URL 복사').focus()
+    await press('URL 복사')
+    expect(maybe(confirm)).toBeNull()
+    expect(action('복사됨')).toHaveFocus()
+  })
+
   it('닫으면 URL 복사로 초점을 되돌린다', async () => {
     const { backend, row } = await startWith()
     backend.failNext('copyText', 'denied')
@@ -193,15 +245,31 @@ describe.each([
     'URL 복사 실패: Quiet Harbor. URL을 복사하지 못했습니다. 다른 프로그램이 클립보드를 사용 중일 수 있습니다.',
   ],
 ] as const)('%s가 늦게 거부될 때', (command, label, said) => {
-  it('행이 가려졌으면 알림 영역으로 한 번 읽는다', async () => {
+  it('행이 가려졌으면 알림 영역으로 한 번 읽고, 돌아온 행에는 남기지 않는다', async () => {
     const { backend, user, heard } = await startWith()
     backend.failNext(command, 'gone')
     const release = backend.hold(command)
     await click(user, action(label))
     await click(user, tab(/^진행/))
     await settle(release)
+    await click(user, tab(/^전체/))
     expect(heard).toEqual([said])
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(action(label)).toBeEnabled()
+    expect(rows()[0]).not.toHaveTextContent('gone')
+  })
+
+  it('기다리는 동안 작업이 없어졌으면 다른 행에 붙이지 않고 한 번 읽는다', async () => {
+    const { backend, id, user, heard } = await startWith()
+    backend.failNext(command, 'gone')
+    const release = backend.hold(command)
+    await click(user, action(label))
+    await settle(() => void backend.controlJob('remove_job', id))
+    await settle(release)
+    expect(rows()).toHaveLength(1)
+    expect(heard.filter((message) => message === said)).toHaveLength(1)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(rows()[0]).not.toHaveTextContent('gone')
   })
 
   it('설정이 열려 있으면 닫은 뒤에 읽고, 이유는 행에 남긴다', async () => {
@@ -216,5 +284,36 @@ describe.each([
     expect(heard).toEqual([said])
     expect(screen.queryByRole('alert')).toBeNull()
     expect(row).toHaveTextContent(command === 'copyText' ? `원본 URL: ${url}` : '응답하지 않습니다')
+  })
+})
+
+describe('기다리는 동안 가려졌다 돌아온 행이 거부되면 처음부터 보이던 것처럼 알린다', () => {
+  const missing = { code: 'output_missing', message: 'raw', path: 'Z:\\gone' }
+  const away = {
+    async tab(user: UserEvent) {
+      await click(user, tab(/^진행/))
+      await click(user, tab(/^전체/))
+    },
+    async search(user: UserEvent) {
+      await user.type(screen.getByRole('searchbox'), '#5')
+      expect(rows()).toHaveLength(1)
+      await type(user, '{Escape}')
+    },
+  }
+  it.each([
+    ['openJobOutput', '폴더 열기', 'tab', '문제 경로: Z:\\gone'],
+    ['copyText', 'URL 복사', 'search', `원본 URL: ${url}`],
+    ['controlJob', '목록에서 제거', 'tab', 'output_missing · raw'],
+  ] as const)('%s', async (command, label, how, shown) => {
+    const { backend, user, heard } = await startWith()
+    backend.failNext(command, missing)
+    const release = backend.hold(command)
+    await click(user, action(label))
+    await away[how](user)
+    heard.length = 0
+    await settle(release)
+    expect(rows()[0]).toHaveTextContent(shown)
+    expect(within(rows()[0]!).getByRole('alert')).toBeVisible()
+    expect(heard).toEqual([])
   })
 })

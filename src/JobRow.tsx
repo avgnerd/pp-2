@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, type RefObject } from 'react'
 import type { ArticleMetadata, DownloadJob, JobCommand, JobStatus, Language } from './backend'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
 import { problemPath } from './failure'
@@ -14,7 +14,12 @@ import {
 import { JobActions, JobConfirm, RefusedAction } from './JobControls'
 import { SavedLocation } from './SavedLocation'
 import { errorText, languageText, speedText, statusText, text } from './text'
-import { type ControlSink, type PendingAction, useJobControl } from './useJobControl'
+import {
+  type ControlSink,
+  type PendingAction,
+  type ShownRows,
+  useJobControl,
+} from './useJobControl'
 
 /**
  * Download Job 하나: 작품, 상태, 할 수 있는 동작, 그리고 진행률이나 결과. 나중에
@@ -29,6 +34,7 @@ export const JobRow = memo(function JobRow({
   onConfirming,
   pending,
   onPending,
+  shownRows,
   blocked,
   covered,
   popoverOpen,
@@ -44,6 +50,7 @@ export const JobRow = memo(function JobRow({
   /** 이 작업에서 응답을 기다리는 동작. */
   pending: PendingAction | null
   onPending(jobId: string, action: PendingAction | null): void
+  shownRows: RefObject<ShownRows>
   /** 목록 전체를 다루는 명령이 이 작업도 다루는 중이다. */
   blocked: boolean
   /** 대화상자가 메인 창을 덮고 있다. */
@@ -57,6 +64,7 @@ export const JobRow = memo(function JobRow({
   const control = useJobControl(job, downloader, {
     pending,
     onPending: (action) => onPending(job.id, action),
+    shownRows,
     covered,
     onSettled: () => onConfirming(job.id, null),
   })
@@ -122,6 +130,10 @@ export const JobRow = memo(function JobRow({
             onOpen={() => {
               onConfirming(job.id, null)
               control.openOutput()
+            }}
+            onCopy={() => {
+              onConfirming(job.id, null)
+              control.copyUrl()
             }}
           />
         </div>

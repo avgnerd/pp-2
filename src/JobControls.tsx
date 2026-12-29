@@ -18,6 +18,7 @@ export function JobActions({
   blocked,
   onPress,
   onOpen,
+  onCopy,
 }: {
   title: string
   job: DownloadJob
@@ -28,6 +29,7 @@ export function JobActions({
   blocked: boolean
   onPress(command: JobCommand): void
   onOpen(): void
+  onCopy(): void
 }) {
   const { main, last, pending, copied } = control
   const output = outputKind(job)
@@ -84,7 +86,7 @@ export function JobActions({
         disabled={blocked || pending !== null}
         // 문구가 바뀌어도 옆 버튼이 움직이지 않게 한다.
         look={`${copied ? rowDoneButton : rowButton} min-w-[73px]`}
-        onPress={control.copyUrl}
+        onPress={onCopy}
         onFocusLost={() => control.loseFocus(null)}
       />
       {main === 'delete_job_files' && mainAction}

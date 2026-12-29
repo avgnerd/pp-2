@@ -13,6 +13,17 @@ export type PendingAction = JobCommand | 'open_output'
 /** 행에서 할 수 있는 모든 동작. */
 type RowAction = PendingAction | 'copy_url'
 
+/** 늦게 온 응답을 보여 주는 행. */
+interface ShownRow {
+  refused(action: RowAction, failure: Failure, spoken: string): void
+  copied(): void
+}
+/**
+ * 작업마다 지금 보이는 행. 응답을 기다리는 동안 행이 가려졌다 돌아오면 다른 행이므로,
+ * 응답은 누른 행이 아니라 여기에 있는 행이 받는다.
+ */
+export type ShownRows = Map<string, ShownRow>
+
 /** URL을 복사한 뒤 버튼이 그 사실을 보여 주는 시간. */
 const COPIED_FOR = 2_000
 
@@ -51,12 +62,14 @@ export function useJobControl(
   {
     pending,
     onPending,
+    shownRows,
     covered,
     onSettled,
   }: {
     pending: PendingAction | null
     /** 행이 가려져도 이어지도록 목록이 기억한다. */
     onPending(action: PendingAction | null): void
+    shownRows: RefObject<ShownRows>
     /** 대화상자가 열려 있어, 이 행의 `alert`는 읽히지 않는다. */
     covered: boolean
     onSettled(): void
@@ -101,9 +114,33 @@ export function useJobControl(
     return main !== null && main !== 'delete_job_files' ? mainButton.current : row.current
   }
 
+  const copiedTimer = useRef<number>(undefined)
+  const [copied, setCopied] = useState(false)
+  useLayoutEffect(() => () => clearTimeout(copiedTimer.current), [])
+  // 겹친 복사는 마지막 결과만 남긴다.
+  if (copied && refusal && refused === 'copy_url') dismissRefusal()
+
+  useLayoutEffect(() => {
+    const rows = shownRows.current
+    rows.set(job.id, {
+      refused(action, failure, spoken) {
+        if (action === 'copy_url') setCopied(false)
+        setRefused(action)
+        refuse(failure, spoken)
+      },
+      copied() {
+        setCopied(true)
+        clearTimeout(copiedTimer.current)
+        copiedTimer.current = window.setTimeout(() => setCopied(false), COPIED_FOR)
+      },
+    })
+    return () => void rows.delete(job.id)
+  })
+
   function explainRefusal(action: RowAction, failure: Failure, spoken: string) {
-    setRefused(action)
-    refuse(failure, spoken)
+    const shown = shownRows.current.get(job.id)
+    if (shown) shown.refused(action, failure, spoken)
+    else tellAboutJob(spoken)
   }
 
   async function perform(
@@ -123,10 +160,6 @@ export function useJobControl(
       onSettled()
     }
   }
-
-  const copiedTimer = useRef<number>(undefined)
-  const [copied, setCopied] = useState(false)
-  useLayoutEffect(() => () => clearTimeout(copiedTimer.current), [])
 
   return {
     main,
@@ -160,10 +193,7 @@ export function useJobControl(
         explainRefusal('copy_url', failure, text['sr.urlCopyFailed'](jobTitle(job), message))
         return
       }
-      setCopied(true)
-      clearTimeout(copiedTimer.current)
-      copiedTimer.current = window.setTimeout(() => setCopied(false), COPIED_FOR)
-      if (refused === 'copy_url') dismissRefusal()
+      shownRows.current.get(job.id)?.copied()
     },
     dismissRefusal,
     returnFromRefusal() {
