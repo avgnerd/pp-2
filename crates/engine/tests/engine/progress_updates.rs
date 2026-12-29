@@ -1752,6 +1752,7 @@ async fn speed_is_none_before_any_slide_bytes_and_unchanged_progress_emits_nothi
 // ---------------------------------------------------------------------------
 
 /// 일시정지·재개: 멈춘 동안 속도를 지우고, 재개 뒤 새 Slide 바이트만 센다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_and_resume_clear_speed_and_skip_previous_slide_bytes() {
     let harness = EngineHarness::start().await;
     let site = &harness.site;
@@ -1982,6 +1983,7 @@ async fn pause_and_resume_clear_speed_and_skip_previous_slide_bytes() {
 }
 
 /// 보류(hold): 보류 중 속도를 지우고, 해제 뒤 이전 Slide 바이트를 다시 쓰지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hold_clears_speed_and_release_does_not_reuse_pre_hold_bytes() {
     let harness = EngineHarness::start().await;
     let site = &harness.site;
@@ -2153,6 +2155,7 @@ async fn hold_clears_speed_and_release_does_not_reuse_pre_hold_bytes() {
 }
 
 /// 완료·실패·취소: 종료된 작업의 속도는 null이고 다시 나타나지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn completion_failure_and_cancellation_all_clear_speed() {
     let harness = EngineHarness::start().await;
     let site = &harness.site;
@@ -2362,11 +2365,4 @@ async fn completion_failure_and_cancellation_all_clear_speed() {
     }
 
     harness.engine.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pause_hold_completion_failure_and_cancellation_clear_speed() {
-    pause_and_resume_clear_speed_and_skip_previous_slide_bytes().await;
-    hold_clears_speed_and_release_does_not_reuse_pre_hold_bytes().await;
-    completion_failure_and_cancellation_all_clear_speed().await;
 }
