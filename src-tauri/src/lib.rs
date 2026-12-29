@@ -223,20 +223,22 @@ fn start() -> Result<(), StartupError> {
             let mut updates = app.state::<AppState>().engine.subscribe_updates();
             let engine = app.state::<AppState>().engine.clone();
             let mut bridge = JobsBridge::new();
-            let snapshot = engine.snapshot();
-            let _ = bridge.send_initial(snapshot, |event| emit_to_main_window(&app_handle, event));
+            bridge.send_snapshot(
+                || engine.snapshot(),
+                |event| emit_to_main_window(&app_handle, event),
+            );
             tauri::async_runtime::spawn(async move {
                 loop {
                     match updates.recv().await {
                         Ok(update) => {
-                            let _ = bridge.dispatch(
+                            bridge.dispatch(
                                 update,
                                 || engine.snapshot(),
                                 |event| emit_to_main_window(&app_handle, event),
                             );
                         }
                         Err(RecvError::Lagged(_)) => {
-                            let _ = bridge.recover_from_lag(
+                            bridge.send_snapshot(
                                 || engine.snapshot(),
                                 |event| emit_to_main_window(&app_handle, event),
                             );
