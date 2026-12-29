@@ -1,24 +1,20 @@
-import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { BackendAdapter, JobCommand, JobStatus } from './backend'
-import { headerButton, primaryButton, rowButton } from './buttons'
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { BackendAdapter } from './backend'
+import { headerButton, primaryButton } from './buttons'
 import { ClearanceBadge } from './ClearanceBadge'
 import { DropOverlay } from './DropOverlay'
 import { DuplicateDialog } from './DuplicateDialog'
-import { DismissButton, FailureCallout } from './ErrorDetails'
-import { explain } from './failure'
-import { useFocusLoss } from './focus'
 import { HoldBanner } from './HoldBanner'
-import { JobRow } from './JobRow'
-import { isActive, lastCommand, mainCommand, visibleHold } from './job'
+import { visibleHold } from './job'
 import { bar, column } from './layout'
+import { Queue } from './Queue'
 import { useRepeatGuard } from './repeats'
 import { SettingsDialog } from './SettingsDialog'
 import { SubmitForm } from './SubmitForm'
-import { clearCompletedErrorText, text } from './text'
+import { text } from './text'
 import { useClearance } from './useClearance'
 import { type Downloader, useDownloader } from './useDownloader'
 import { useIntake } from './useIntake'
-import { useRefusal } from './useRefusal'
 import { useWindowDrop } from './useWindowDrop'
 
 export function App({ backend }: { backend: BackendAdapter }) {
@@ -55,12 +51,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
   }, [dragging, closeClearance])
   const populated = ready && downloader.jobs.length > 0
 
-  // Bring added jobs into view. Nothing else moves the scroll position.
   const queue = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    if (queue.current) queue.current.scrollTop = 0
-  }, [downloader.lastAdded])
-
   const settingsButton = useRef<HTMLButtonElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const lastDialog = useRef(dialog)
@@ -136,39 +127,28 @@ export function App({ backend }: { backend: BackendAdapter }) {
               onFocusLost={() => queue.current?.focus()}
             />
           )}
-          <section aria-labelledby="queue-heading" className="flex min-h-0 flex-1 flex-col">
-            <div
-              ref={queue}
-              {...(populated && {
-                role: 'group',
-                tabIndex: 0,
-                'aria-label': text['queue.listAriaLabel'],
-              })}
-              className="min-h-0 flex-1 -outline-offset-2 overflow-y-auto [scrollbar-gutter:stable]"
+          {populated ? (
+            <Queue
+              downloader={downloader}
+              scroller={queue}
+              held={hold !== null}
+              covered={covered}
+              popoverOpen={clearance.popover !== 'closed'}
+              onEmptied={() => input.current?.focus()}
+            />
+          ) : (
+            <section
+              aria-labelledby="queue-heading"
+              className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-gutter:stable]"
             >
-              <div className={`${column} min-h-full p-4 ${populated ? '' : 'flex flex-col'}`}>
-                {populated ? (
-                  <Queue
-                    downloader={downloader}
-                    held={hold !== null}
-                    covered={covered}
-                    popoverOpen={clearance.popover !== 'closed'}
-                    onFocusLost={() => queue.current?.focus()}
-                    onEmptied={() => input.current?.focus()}
-                  />
-                ) : (
-                  <>
-                    <h2 id="queue-heading" className="sr-only">
-                      {text['queue.heading']}
-                    </h2>
-                    <div className="m-auto">
-                      <QueuePlaceholder downloader={downloader} />
-                    </div>
-                  </>
-                )}
+              <h2 id="queue-heading" className="sr-only">
+                {text['queue.heading']}
+              </h2>
+              <div className="m-auto p-4">
+                <QueuePlaceholder downloader={downloader} />
               </div>
-            </div>
-          </section>
+            </section>
+          )}
         </main>
         {dragged && <DropOverlay content={dragged} />}
       </div>
@@ -190,164 +170,6 @@ export function App({ backend }: { backend: BackendAdapter }) {
       </div>
     </div>
   )
-}
-
-function Queue({
-  downloader,
-  held,
-  covered,
-  popoverOpen,
-  onFocusLost,
-  onEmptied,
-}: {
-  downloader: Downloader
-  /** 대기열이 보류되어 작업들이 기다린다. */
-  held: boolean
-  covered: boolean
-  popoverOpen: boolean
-  /** 초점을 가진 버튼을 더는 쓸 수 없는데, 작업은 남아 있다. */
-  onFocusLost(): void
-  /** 초점을 가진 채 마지막 작업까지 사라진다. */
-  onEmptied(): void
-}) {
-  const { jobs } = downloader
-  // Never sort by id: ids are opaque, and the order is guaranteed.
-  const newestFirst = [...jobs].reverse()
-  /** 실행해도 되는지 묻고 있는 명령과 그 작업. 한 번에 하나뿐이다. */
-  const [asked, setAsked] = useState<{ jobId: string; command: JobCommand } | null>(null)
-  const stillAsking =
-    !covered &&
-    jobs.some(
-      (job) =>
-        job.id === asked?.jobId &&
-        (mainCommand(job) === asked.command || lastCommand(job) === asked.command),
-    )
-  // 감추기만 하면, 끝난 작업을 재시도할 때 다시 나타난다.
-  if (asked !== null && !stillAsking) setAsked(null)
-
-  const whole = useRef<HTMLDivElement>(null)
-  useFocusLoss(whole, onEmptied)
-  const list = useRef<HTMLUListElement>(null)
-  const loseRowFocus = useRowFocus(list, newestFirst.map(({ id }) => id))
-
-  const [clearing, setClearing] = useState(false)
-  const { refusal, refuse, dismissRefusal } = useRefusal(covered, downloader.tellAboutJob)
-  const clearButton = useRef<HTMLButtonElement>(null)
-
-  async function clearCompleted() {
-    setAsked(null)
-    setClearing(true)
-    dismissRefusal()
-    try {
-      await downloader.clearCompleted()
-    } catch (reason) {
-      const failure = explain(reason, clearCompletedErrorText)
-      refuse(failure, text['sr.clearCompletedFailed'](failure.message))
-    } finally {
-      setClearing(false)
-    }
-  }
-
-  const count = (status: JobStatus) => jobs.filter((job) => job.status === status).length
-  const active = jobs.filter((job) => isActive(job.status)).length
-  const paused = count('paused')
-  const completed = count('completed')
-  const failed = count('failed')
-  const cancelled = count('cancelled')
-  const nothingToClear = completed === 0 && !clearing
-  useLayoutEffect(() => {
-    if (nothingToClear && document.activeElement === clearButton.current) onFocusLost()
-  })
-  const summary = [
-    active > 0 && text[held ? 'queue.summaryHeld' : 'queue.summaryActive'](active),
-    paused > 0 && text['queue.summaryPaused'](paused),
-    completed > 0 && text['queue.summaryCompleted'](completed),
-    failed > 0 && text['queue.summaryFailed'](failed),
-    cancelled > 0 && text['queue.summaryCancelled'](cancelled),
-  ].filter(Boolean)
-
-  return (
-    <div ref={whole}>
-      <div className="flex min-h-8 flex-wrap items-baseline gap-x-2 gap-y-1 pb-2 whitespace-nowrap">
-        <h2 id="queue-heading" className="text-body font-semibold">
-          {text['queue.heading']}
-        </h2>
-        <span className="text-meta text-secondary">{jobs.length}</span>
-        <span className="ml-auto text-meta text-secondary">{summary.join(', ')}</span>
-        <button
-          ref={clearButton}
-          type="button"
-          title={text['queue.clearCompletedTooltip']}
-          disabled={nothingToClear}
-          aria-disabled={clearing || undefined}
-          aria-busy={clearing || undefined}
-          onClick={clearing ? undefined : clearCompleted}
-          className={rowButton}
-        >
-          {clearing && <span aria-hidden="true" className="spinner" />}
-          {text[clearing ? 'queue.clearingCompleted' : 'queue.clearCompleted']}
-        </button>
-      </div>
-      {refusal && (
-        <div className="mb-2">
-          <FailureCallout failure={refusal.failure} alertId={refusal.alertId}>
-            <DismissButton
-              label={text['action.errorDismissAria']}
-              onDismiss={dismissRefusal}
-              onFocusLost={() => clearButton.current?.focus()}
-            />
-          </FailureCallout>
-        </div>
-      )}
-      <ul
-        ref={list}
-        role="list"
-        className="divide-y divide-divider rounded-lg border border-divider bg-card"
-      >
-        {newestFirst.map((job) => (
-          <JobRow
-            key={job.id}
-            job={job}
-            held={held && isActive(job.status)}
-            downloader={downloader}
-            confirming={job.id === asked?.jobId ? asked.command : null}
-            onConfirming={(command) =>
-              setAsked((now) =>
-                command ? { jobId: job.id, command } : now?.jobId === job.id ? null : now,
-              )
-            }
-            blocked={clearing && job.status === 'completed'}
-            covered={covered}
-            popoverOpen={popoverOpen}
-            onFocusLost={() => loseRowFocus(job.id)}
-          />
-        ))}
-      </ul>
-    </div>
-  )
-}
-
-/**
- * 초점을 가진 행이 사라지면 바로 아래에 남은 행으로, 없으면 위의 행으로 옮긴다.
- * 버튼이 아니라 행이 받으므로, 키를 연달아 눌러도 다음 작업에는 아무 일도 없다.
- * 행이 사라지기 직전에 부를 함수를 돌려준다.
- */
-function useRowFocus(list: RefObject<HTMLUListElement | null>, ids: string[]) {
-  const shown = useRef(ids)
-  const lost = useRef<string | null>(null)
-  useLayoutEffect(() => {
-    if (lost.current !== null) {
-      const at = shown.current.indexOf(lost.current)
-      const nearest = [...shown.current.slice(at), ...shown.current.slice(0, at).reverse()]
-      const next = nearest.find((id) => ids.includes(id))
-      if (next) (list.current!.children[ids.indexOf(next)] as HTMLElement).focus()
-      lost.current = null
-    }
-    shown.current = ids
-  })
-  return (id: string) => {
-    lost.current = id
-  }
 }
 
 /** What stands in for the list while there is nothing to list. */

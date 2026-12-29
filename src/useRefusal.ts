@@ -16,10 +16,13 @@ export function useRefusal(
 ) {
   const [refusal, setRefusal] = useState<Refusal | null>(null)
   const count = useRef(0)
-  // 응답이 왔을 때 무엇이 열려 있는지 알아야 한다.
-  const isCovered = useRef(covered)
+  // 응답이 왔을 때 무엇이 열려 있는지 알아야 한다. 행이 가려져 없어졌어도 읽히지 않는다.
+  const isUnheard = useRef(covered)
   useLayoutEffect(() => {
-    isCovered.current = covered
+    isUnheard.current = covered
+    return () => {
+      isUnheard.current = true
+    }
   }, [covered])
 
   return {
@@ -27,8 +30,8 @@ export function useRefusal(
     /** `spoken`은 `alert` 대신 알릴 때의 글이다. */
     refuse(failure: Failure, spoken: string) {
       count.current += 1
-      if (isCovered.current) tell(spoken)
-      setRefusal({ failure, alertId: isCovered.current ? undefined : count.current })
+      if (isUnheard.current) tell(spoken)
+      setRefusal({ failure, alertId: isUnheard.current ? undefined : count.current })
     },
     dismissRefusal: () => setRefusal(null),
   }

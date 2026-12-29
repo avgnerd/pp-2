@@ -50,15 +50,23 @@ const labels = (row: HTMLElement) =>
 
 describe('작업 행의 동작', () => {
   it.each([
-    [{ status: 'queued' }, ['일시정지', '취소']],
-    [{ status: 'resolving' }, ['일시정지', '취소']],
-    [{ status: 'downloading' }, ['일시정지', '취소']],
-    [{ status: 'paused' }, ['재개', '취소']],
-    [{ status: 'failed' }, ['재시도', '목록에서 제거']],
-    [{ status: 'failed', error: changed }, ['처음부터 다시 받기', '목록에서 제거']],
-    [{ status: 'completed' }, ['파일 삭제', '목록에서 제거']],
-    [{ status: 'completed', outputFolder: null }, ['목록에서 제거']],
-    [{ status: 'cancelled' }, ['목록에서 제거']],
+    [{ status: 'queued' }, ['일시정지', 'URL 복사', '취소']],
+    [{ status: 'resolving' }, ['일시정지', 'URL 복사', '취소']],
+    [{ status: 'downloading' }, ['일시정지', 'URL 복사', '취소']],
+    [{ status: 'paused' }, ['재개', 'URL 복사', '취소']],
+    [{ status: 'failed' }, ['재시도', 'URL 복사', '목록에서 제거']],
+    [{ status: 'failed', error: changed }, ['처음부터 다시 받기', 'URL 복사', '목록에서 제거']],
+    [{ status: 'completed' }, ['폴더 열기', 'URL 복사', '파일 삭제', '목록에서 제거']],
+    [
+      { status: 'completed', outputArchive: 'C:\\Out.cbz' },
+      ['폴더 열기', 'URL 복사', '파일 삭제', '목록에서 제거'],
+    ],
+    [
+      { status: 'completed', outputFolder: null, outputArchive: 'C:\\Out.cbz' },
+      ['파일 열기', 'URL 복사', '파일 삭제', '목록에서 제거'],
+    ],
+    [{ status: 'completed', outputFolder: null }, ['URL 복사', '목록에서 제거']],
+    [{ status: 'cancelled' }, ['URL 복사', '목록에서 제거']],
   ] satisfies [JobFields, string[]][])('%o이면 %j만 보여 준다', async (fields, shown) => {
     const { row } = await startWith(fields)
     expect(labels(row)).toEqual(shown)
@@ -102,6 +110,8 @@ describe('작업 행의 동작', () => {
     await toHear(heard, '취소됨: Quiet Harbor.')
     expect(status()).toBe('cancelled')
     expect(row).toHaveFocus()
+    await user.tab()
+    expect(action('URL 복사')).toHaveFocus()
     await user.tab()
     expect(action('목록에서 제거')).toHaveFocus()
     await user.tab()

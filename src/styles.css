@@ -205,6 +205,13 @@
   }
 }
 
+/* 새로 나온 행이 화면 밖에 있으면 배치와 그리기를 미룬다. 미루는 동안에는 화면 읽기
+   프로그램에 내용이 보이지 않으므로, `useSettledRows`가 곧 모두 푼다. */
+.job-row:not([data-settled]) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 112px;
+}
+
 /* Site text in its own language: matching glyph shapes, and Japanese and
    Chinese may break between any two characters. */
 .site-text {
@@ -255,6 +262,21 @@
     var(--status-failed-border) 3px,
     var(--status-failed-bg) 3px
   );
+}
+
+/* 보류 배너까지 있는 짧은 창에는 도구 모음을 고정하면 행 하나도 다 보이지 않는다.
+   목록과 함께 스크롤한다. */
+@media (max-height: 540px) {
+  .queue.held {
+    display: block;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+  .queue.held > .queue-toolbar,
+  .queue.held > .queue-list {
+    overflow: visible;
+    scrollbar-gutter: auto;
+  }
 }
 
 .spinner {
@@ -343,8 +365,18 @@
   input[aria-invalid='true'] {
     border-width: 2px;
   }
-  .summary {
+  .summary,
+  .queue-tabs {
     border: 1px solid CanvasText;
+  }
+  .queue-tabs > [aria-selected='true'] {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+  .queue-tabs > [aria-selected='true'] > span {
+    color: inherit;
   }
   .dialog-backdrop {
     background: color-mix(in srgb, Canvas 75%, transparent);

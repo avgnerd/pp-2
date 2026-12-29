@@ -193,12 +193,6 @@ export const text = {
     "위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.",
 
   'queue.heading': '다운로드 작업',
-  'queue.summaryActive': (count: number) => `진행 중 ${count}건`,
-  'queue.summaryHeld': (count: number) => `보류 중 ${count}건`,
-  'queue.summaryPaused': (count: number) => `일시정지 ${count}건`,
-  'queue.summaryCompleted': (count: number) => `완료 ${count}건`,
-  'queue.summaryFailed': (count: number) => `실패 ${count}건`,
-  'queue.summaryCancelled': (count: number) => `취소 ${count}건`,
   'queue.tabsAriaLabel': '다운로드 작업 상태',
   'queue.tab.all': '전체',
   'queue.tab.active': '진행/대기',

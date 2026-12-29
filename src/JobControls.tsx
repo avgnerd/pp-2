@@ -1,10 +1,10 @@
 import { type RefObject, useEffect, useEffectEvent } from 'react'
 import type { DownloadJob, JobCommand } from './backend'
-import { rowButton } from './buttons'
+import { rowAccentButton, rowButton, rowDoneButton } from './buttons'
 import { ConfirmBar } from './ConfirmBar'
 import { DismissButton, FailureCallout } from './ErrorDetails'
 import { useFocusLoss } from './focus'
-import { asksFirst } from './job'
+import { asksFirst, outputKind } from './job'
 import { isComposing, isJumpToInput } from './keyboard'
 import { commandText, text } from './text'
 import type { JobControl } from './useJobControl'
@@ -17,6 +17,7 @@ export function JobActions({
   confirming,
   blocked,
   onPress,
+  onOpen,
 }: {
   title: string
   job: DownloadJob
@@ -26,34 +27,67 @@ export function JobActions({
   /** 목록 전체를 다루는 명령이 이 작업도 다루는 중이다. */
   blocked: boolean
   onPress(command: JobCommand): void
+  onOpen(): void
 }) {
-  const { main, last, pending } = control
+  const { main, last, pending, copied } = control
+  const output = outputKind(job)
+  const opening = pending === 'open_output'
   const asking = pending !== null && confirming === pending
   // 이벤트가 응답보다 먼저 와 동작이 바뀌어도, 누른 자리에서 기다린다.
   const waitingLast = pending === 'cancel_job' || pending === 'remove_job'
-  const waiting = pending !== null && !waitingLast && !asking ? pending : null
+  const waiting = pending !== null && !opening && !waitingLast && !asking ? pending : null
   const lastBusy = pending === last && !asking
   const expanded = (command: JobCommand) =>
     asksFirst(command, job) ? confirming === command : undefined
 
+  const mainAction = main && (
+    <ActionButton
+      // 초점을 가진 `일시정지`가 `파일 삭제`로 바뀌지 않게 한다.
+      key={main === 'delete_job_files' ? main : 'main'}
+      element={control.mainButton}
+      title={title}
+      label={waiting ? commandText[waiting].pending : commandText[main].label}
+      tooltip={commandText[main].tooltip}
+      busy={waiting !== null}
+      // 그사이 실패했으면 사라진 `취소`의 초점을 넘겨받아야 한다.
+      disabled={blocked || opening || asking || pending === last}
+      expanded={expanded(main)}
+      onPress={() => onPress(main)}
+      onFocusLost={() => control.loseFocus(null)}
+    />
+  )
+
   return (
     <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-      {main && (
+      {output && (
         <ActionButton
-          // 초점을 가진 `일시정지`가 `파일 삭제`로 바뀌지 않게 한다.
-          key={main === 'delete_job_files' ? main : 'main'}
-          element={control.mainButton}
+          key="open"
+          element={control.openButton}
           title={title}
-          label={waiting ? commandText[waiting].pending : commandText[main].label}
-          tooltip={commandText[main].tooltip}
-          busy={waiting !== null}
-          // 그사이 실패했으면 사라진 `취소`의 초점을 넘겨받아야 한다.
-          disabled={blocked || asking || pending === last}
-          expanded={expanded(main)}
-          onPress={() => onPress(main)}
+          label={text[opening ? 'action.opening' : output === 'folder' ? 'action.openFolder' : 'action.openFile']}
+          tooltip={text[output === 'folder' ? 'action.openFolderTooltip' : 'action.openFileTooltip']}
+          busy={opening}
+          disabled={blocked || (pending !== null && !opening)}
+          look={rowAccentButton}
+          onPress={onOpen}
           onFocusLost={() => control.loseFocus(null)}
         />
       )}
+      {main !== 'delete_job_files' && mainAction}
+      <ActionButton
+        key="copy"
+        element={control.copyButton}
+        title={title}
+        label={text[copied ? 'action.copied' : 'action.copyUrl']}
+        tooltip={text['action.copyUrlTooltip']}
+        busy={false}
+        disabled={blocked || pending !== null}
+        // 문구가 바뀌어도 옆 버튼이 움직이지 않게 한다.
+        look={`${copied ? rowDoneButton : rowButton} min-w-[73px]`}
+        onPress={control.copyUrl}
+        onFocusLost={() => control.loseFocus(null)}
+      />
+      {main === 'delete_job_files' && mainAction}
       <ActionButton
         // 초점을 가진 `취소`가 `목록에서 제거`로 바뀌지 않게 한다.
         key={last}
@@ -79,6 +113,7 @@ function ActionButton({
   busy,
   disabled,
   expanded,
+  look = rowButton,
   onPress,
   onFocusLost,
 }: {
@@ -90,6 +125,8 @@ function ActionButton({
   busy: boolean
   disabled?: boolean
   expanded?: boolean
+  /** 모양과 크기의 클래스. */
+  look?: string
   onPress(): void
   onFocusLost(): void
 }) {
@@ -105,7 +142,7 @@ function ActionButton({
       aria-busy={busy || undefined}
       disabled={disabled}
       onClick={busy ? undefined : onPress}
-      className={rowButton}
+      className={look}
     >
       {busy && <span aria-hidden="true" className="spinner" />}
       {label}
@@ -191,7 +228,7 @@ export function RefusedAction({ title, control }: { title: string; control: JobC
         <DismissButton
           label={text['action.ariaLabel'](text['action.errorDismissAria'], title)}
           onDismiss={control.dismissRefusal}
-          onFocusLost={() => control.loseFocus(control.main ?? control.last)}
+          onFocusLost={control.returnFromRefusal}
         />
       </FailureCallout>
     </div>

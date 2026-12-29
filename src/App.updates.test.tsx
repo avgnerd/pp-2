@@ -1,4 +1,4 @@
-import { within } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { button, click, rows, settle, start } from './test/app'
 import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
@@ -151,5 +151,62 @@ describe('놓친 갱신', () => {
     await settle(() => backend.updateJob(id, { progress: progress(20) }))
     await settle(release)
     expect(rows()[0]).toHaveTextContent('이미지 20 / 100 · 20%')
+  })
+})
+
+describe('속도', () => {
+  const KB = 1024
+  const MB = KB * KB
+  it.each([
+    [0.2, '1 B/s'],
+    [512, '512 B/s'],
+    [1023.6, '1 KB/s'],
+    [842 * KB, '842 KB/s'],
+    [1023.6 * KB, '1.0 MB/s'],
+    [4.2 * MB, '4.2 MB/s'],
+    [99.94 * MB, '99.9 MB/s'],
+    [99.96 * MB, '100 MB/s'],
+    [125.4 * MB, '125 MB/s'],
+    [1023.6 * MB, '1.0 GB/s'],
+    [1.2 * KB * MB, '1.2 GB/s'],
+  ])('%d는 %s로 보여 준다', async (bytesPerSecond, shown) => {
+    const { row } = await startWith({ progress: progress(10, bytesPerSecond) })
+    expect(within(row).getByText(shown)).toHaveAttribute('aria-hidden', 'true')
+    expect(within(row).getByRole('progressbar')).toHaveAttribute(
+      'aria-valuetext',
+      '이미지 100장 중 10장 완료, 10%',
+    )
+  })
+
+  const speed = () => screen.queryByText(/ [KMG]?B\/s$/)
+
+  it.each([null, 0])('%s이면 자리를 비워 둔다', async (bytesPerSecond) => {
+    await startWith({ progress: progress(10, bytesPerSecond) })
+    expect(speed()).toBeNull()
+  })
+
+  it.each(['queued', 'resolving', 'paused', 'completed', 'failed', 'cancelled'] as const)(
+    '%s 상태가 되면 이전 값이 남아 있어도 보이지 않는다',
+    async (status) => {
+      const { backend, id, revision } = await startWith({ progress: progress(10, 5 * MB) })
+      expect(speed()).toHaveTextContent('5.0 MB/s')
+      const { jobs, hold } = backend.snapshot()
+      await settle(() =>
+        backend.deliver({
+          revision: revision + 1,
+          hold,
+          jobs: jobs.map((job) => (job.id === id ? { ...job, status } : job)),
+        }),
+      )
+      expect(speed()).toBeNull()
+    },
+  )
+
+  it('대기열이 보류되면 숨기고, 풀리면 다시 보여 준다', async () => {
+    const { backend } = await startWith({ progress: progress(10, 5 * MB) })
+    await settle(() => backend.setQueueHold({ kind: 'networkBlocked' }))
+    expect(speed()).toBeNull()
+    await settle(() => backend.setQueueHold(null))
+    expect(speed()).toBeVisible()
   })
 })

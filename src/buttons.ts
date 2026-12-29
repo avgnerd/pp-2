@@ -16,6 +16,11 @@ export const compactSecondaryButton = `${secondary} ${compactSize}`
 /** 작업 행 안에 놓이는 버튼. */
 export const rowButton = `${secondary} ${rowSize}`
 
+/** 완료된 행에서 가장 자주 쓰는 동작. */
+export const rowAccentButton = `${button} border border-accent bg-active text-active-text hover:bg-active-hover disabled:border-divider ${rowSize}`
+/** 방금 한 일이 되었음을 버튼 자리에서 보여 준다. */
+export const rowDoneButton = `${button} border border-done-border bg-done text-done-text hover:bg-done-hover disabled:border-divider ${rowSize}`
+
 /** For an answer that loses something. */
 const danger = `${button} border border-failed-border bg-failed text-failed-text hover:bg-danger-hover`
 export const dangerButton = `${danger} ${fullSize}`
