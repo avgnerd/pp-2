@@ -1736,9 +1736,13 @@ async fn deleting_files_blocks_a_replacement_until_the_trash_move_finishes() {
     let final_snapshot = harness.engine().snapshot();
     assert_eq!(
         job_ids(&final_snapshot),
-        vec![replacement_id],
-        "the completed replacement supersedes the old completed job"
+        vec![completed.id.clone(), replacement_id.clone()],
+        "the completed replacement leaves the old job whose saved location was cleared"
     );
+    let old_without_location = job_by_id(&final_snapshot, &completed.id);
+    assert_eq!(old_without_location.status, JobStatus::Completed);
+    assert_eq!(old_without_location.output_folder, None);
+    assert_eq!(old_without_location.output_archive, None);
     assert_eq!(
         new_paths.len(),
         2,
@@ -1918,9 +1922,13 @@ async fn after_file_deletion_a_restarted_job_is_redownloaded_at_its_recorded_pat
     let final_snapshot = harness.engine().snapshot();
     assert_eq!(
         job_ids(&final_snapshot),
-        vec![replacement_id],
-        "the completed replacement supersedes the old job without a saved location"
+        vec![completed.id.clone(), replacement_id.clone()],
+        "the completed replacement leaves the earlier completed job whose files were deleted"
     );
+    let old_without_location = job_by_id(&final_snapshot, &completed.id);
+    assert_eq!(old_without_location.status, JobStatus::Completed);
+    assert_eq!(old_without_location.output_folder, None);
+    assert_eq!(old_without_location.output_archive, None);
     let history = harness
         .engine()
         .completed_history()

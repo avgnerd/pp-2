@@ -2261,10 +2261,6 @@ fn delete_superseded_completed_jobs(
         };
         if folder_matches || archive_matches {
             superseded.push(id);
-        } else if folder.is_none() && archive.is_none() {
-            // 파일 삭제로 저장 위치가 비워진 같은 Article의 이전 완료 작업은
-            // 더 이상 다른 결과물을 가리키지 않는다. 교체가 완료되면 함께 없앤다.
-            superseded.push(id);
         }
     }
     drop(statement);
