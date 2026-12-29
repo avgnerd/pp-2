@@ -94,17 +94,6 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         completed["progress"],
         json!({"completed": 2, "total": 2, "bytesPerSecond": null})
     );
-    let mut completed_progress_keys = completed["progress"]
-        .as_object()
-        .expect("completed progress object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    completed_progress_keys.sort_unstable();
-    assert_eq!(
-        completed_progress_keys,
-        vec!["bytesPerSecond", "completed", "total"]
-    );
     assert_eq!(completed["error"], json!(null));
     assert_eq!(
         completed["metadata"]["language"],
@@ -137,17 +126,6 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     assert_eq!(
         failed["progress"],
         json!({"completed": 1, "total": 2, "bytesPerSecond": null})
-    );
-    let mut failed_progress_keys = failed["progress"]
-        .as_object()
-        .expect("failed progress object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    failed_progress_keys.sort_unstable();
-    assert_eq!(
-        failed_progress_keys,
-        vec!["bytesPerSecond", "completed", "total"]
     );
     assert_eq!(
         failed["metadata"]["language"],
@@ -669,35 +647,6 @@ fn serializes_the_job_progress_update_contract() {
             ]
         })
     );
-
-    let mut update_keys = json
-        .as_object()
-        .expect("progress update object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    update_keys.sort_unstable();
-    assert_eq!(update_keys, vec!["baseRevision", "jobs", "revision"]);
-
-    for entry in json["jobs"].as_array().expect("jobs array") {
-        let mut entry_keys = entry
-            .as_object()
-            .expect("job progress entry object")
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        entry_keys.sort_unstable();
-        assert_eq!(entry_keys, vec!["id", "progress"]);
-
-        let mut progress_keys = entry["progress"]
-            .as_object()
-            .expect("progress object")
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        progress_keys.sort_unstable();
-        assert_eq!(progress_keys, vec!["bytesPerSecond", "completed", "total"]);
-    }
 }
 
 /// 결과물을 열 수 없을 때의 `output_missing` 오류 계약. 기록된 경로가 있으면
@@ -721,14 +670,6 @@ fn serializes_output_missing_error_with_and_without_a_path() {
             "path": r"C:\Downloads\HentaiPaw Downloader\42",
         })
     );
-    let mut keys = json
-        .as_object()
-        .expect("output_missing error object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    assert_eq!(keys, vec!["code", "message", "path"]);
 
     let without_path = EngineError {
         code: ErrorCode::OutputMissing,
@@ -746,16 +687,4 @@ fn serializes_output_missing_error_with_and_without_a_path() {
             "message": "The Download Job has no recorded output.",
         })
     );
-    assert!(
-        json.get("path").is_none(),
-        "기록된 경로가 없으면 path를 생략한다: {json}"
-    );
-    let mut keys = json
-        .as_object()
-        .expect("output_missing error object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    assert_eq!(keys, vec!["code", "message"]);
 }

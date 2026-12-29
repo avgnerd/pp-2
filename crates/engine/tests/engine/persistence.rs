@@ -5,36 +5,14 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    staging_folder, submit_one_article, wait_for_condition, wait_for_terminal, DurableHarness,
-    TestArticle, TestResponse, VALID_WEBP,
+    staging_folder, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
+    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
-    CURRENT_SCHEMA_VERSION,
+    DownloadJob, ErrorCode, JobProgress, JobStatus, Settings, CURRENT_SCHEMA_VERSION,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
-
-async fn wait_for_job<F>(engine: &DownloaderEngine, job_id: &str, mut predicate: F) -> DownloadJob
-where
-    F: FnMut(&DownloadJob) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        // 진행률만 바뀐 갱신은 subscribe()로 오지 않으므로 현재 스냅샷을 폴링한다.
-        let snapshot = engine.snapshot();
-        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
-            if predicate(job) {
-                return job.clone();
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for Download Job {job_id} to match"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
 
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
     let deadline = tokio::time::Instant::now() + WAIT;

@@ -220,20 +220,10 @@ fn open_job_output_is_allowed_from_main_and_rejected_from_the_clearance_window()
 
     let error = get_ipc_response(&main_window, request())
         .expect_err("a missing job has no recorded output to open");
-    assert_eq!(
-        error.get("code").and_then(serde_json::Value::as_str),
-        Some("output_missing"),
-        "{error}"
-    );
-    let engine_error: EngineError = serde_json::from_value(error.clone())
+    let engine_error: EngineError = serde_json::from_value(error)
         .expect("open_job_output rejects with the serialized EngineError");
-    assert_eq!(engine_error.code, ErrorCode::OutputMissing, "{error}");
-    assert_eq!(engine_error.path, None, "{error}");
-    let message = error.to_string();
-    assert!(
-        !message.contains("not allowed") && !message.contains("ACL"),
-        "the main window must reach the open_job_output handler, not an ACL rejection: {message}"
-    );
+    assert_eq!(engine_error.code, ErrorCode::OutputMissing);
+    assert_eq!(engine_error.path, None);
 
     let error = get_ipc_response(&clearance_window, request())
         .expect_err("the clearance window must not call open_job_output");

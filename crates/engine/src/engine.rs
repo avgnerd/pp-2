@@ -800,12 +800,7 @@ impl DownloaderEngine {
 
     /// Latest complete view of all **Download Jobs**.
     pub fn snapshot(&self) -> EngineSnapshot {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .expect("engine state mutex poisoned");
-        self.inner.snapshot_locked(&mut state)
+        self.inner.snapshot()
     }
 
     /// 상태가 바뀐 전체 스냅샷만 순서대로 받는다. 진행률과 속도만 바뀐 갱신은
@@ -2467,7 +2462,6 @@ impl Inner {
                     });
                 }
             }
-            published_progress.retain(|id, _| jobs.iter().any(|job| job.id == *id));
             changed
         };
         if changed.is_empty() {
@@ -2490,20 +2484,14 @@ impl Inner {
 
     /// **Slide** 본문에서 실제로 받은 바이트를 그 작업의 현재 시도에 더한다.
     ///
-    /// 일시정지·취소됐거나, 다른 시도·작업 상태·보류 중이면 버린다. 문서 요청은
-    /// 호출자가 이 함수를 부르지 않는다.
+    /// 일시정지·취소됐거나, 작업 상태가 받는 중이 아니거나 보류 중이면 버린다.
+    /// 문서 요청은 호출자가 이 함수를 부르지 않는다.
     fn record_received_bytes(&self, attempt: &Arc<Attempt>, bytes: u64) {
-        if bytes == 0 || attempt.is_cancelled() {
+        if attempt.is_cancelled() {
             return;
         }
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         if state.hold.is_some() {
-            return;
-        }
-        let Some(running) = state.running.get(&attempt.job_id) else {
-            return;
-        };
-        if !Arc::ptr_eq(running, attempt) {
             return;
         }
         let downloading = state

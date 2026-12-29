@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article,
+    list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_job,
     wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, Settings};
@@ -194,33 +194,6 @@ async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for the fixture server to receive {path}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-async fn wait_for_downloading_progress(
-    engine: &hentaipaw_engine::DownloaderEngine,
-    job_id: &str,
-    completed: u32,
-    total: u32,
-) -> hentaipaw_engine::DownloadJob {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        // 진행률만 바뀐 갱신은 subscribe()로 오지 않으므로 현재 스냅샷을 폴링한다.
-        let snapshot = engine.snapshot();
-        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
-            if job.status == JobStatus::Downloading
-                && job.progress.completed == completed
-                && job.progress.total == Some(total)
-            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
-            {
-                return job.clone();
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for Download Job {job_id} to reach progress {completed}/{total}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -858,7 +831,12 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
         &harness.site.url(&format!("/articles/{old_job_id}")),
     )
     .await;
-    let partial = wait_for_downloading_progress(harness.engine(), &old_job.id, 1, 3).await;
+    let partial = wait_for_job(harness.engine(), &old_job.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
+    })
+    .await;
     assert!(
         partial.output_folder.is_none(),
         "내려받는 중인 Download Job의 outputFolder는 null이어야 한다"
@@ -888,7 +866,12 @@ async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
     // 재시작 뒤 검증되지 않은 Slide 2 요청을 붙잡아 복구된 진행률을 본다.
     let new_gate = harness.site.hold_response(&slide_paths[1]);
     harness.open().await;
-    let resumed = wait_for_downloading_progress(harness.engine(), &old_job.id, 1, 3).await;
+    let resumed = wait_for_job(harness.engine(), &old_job.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
+    })
+    .await;
     assert_eq!(resumed.metadata, partial.metadata);
     assert!(
         resumed.output_folder.is_none(),
