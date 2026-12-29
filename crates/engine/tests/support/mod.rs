@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
+use futures_util::stream;
 use hentaipaw_engine::{
     ClearanceProvider, ClearanceSession, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
     EngineSnapshot, EngineUpdate, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings,
@@ -242,6 +243,10 @@ pub struct TestResponse {
     pub content_type: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// `Some`이면 본문을 이 개수만큼 나눠 보낸다.
+    pub chunks: Option<usize>,
+    /// 본문을 나눠 보낼 때 각 조각 전에 기다리는 시간.
+    pub gap: Duration,
 }
 
 impl TestResponse {
@@ -251,6 +256,8 @@ impl TestResponse {
             content_type: "text/html; charset=utf-8".to_string(),
             headers: Vec::new(),
             body: body.into().into_bytes(),
+            chunks: None,
+            gap: Duration::ZERO,
         }
     }
 
@@ -260,6 +267,8 @@ impl TestResponse {
             content_type: "application/octet-stream".to_string(),
             headers: Vec::new(),
             body: body.into(),
+            chunks: None,
+            gap: Duration::ZERO,
         }
     }
 
@@ -269,7 +278,17 @@ impl TestResponse {
             content_type: "text/plain; charset=utf-8".to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            chunks: None,
+            gap: Duration::ZERO,
         }
+    }
+
+    /// 본문을 `chunks`개로 나눠 각 조각을 보내기 전에 `gap`만큼 기다린다.
+    /// 응답 헤더는 첫 조각보다 먼저 보낸다.
+    pub fn chunks(mut self, chunks: usize, gap: Duration) -> Self {
+        self.chunks = Some(chunks);
+        self.gap = gap;
+        self
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
@@ -284,6 +303,8 @@ impl TestResponse {
             content_type: "text/html; charset=utf-8".to_string(),
             headers: vec![("cf-mitigated".to_string(), "challenge".to_string())],
             body: b"<html><body>Just a moment...</body></html>".to_vec(),
+            chunks: None,
+            gap: Duration::ZERO,
         }
     }
 }
@@ -555,9 +576,28 @@ fn build_response(response: TestResponse) -> Response<Body> {
     for (name, value) in &response.headers {
         builder = builder.header(name, value);
     }
-    builder
-        .body(Body::from(response.body))
-        .expect("valid test response")
+    let body = match response.chunks {
+        None => Body::from(response.body),
+        Some(chunks) => {
+            let gap = response.gap;
+            let chunk_size = response.body.len().div_ceil(chunks.max(1)).max(1);
+            let parts = response
+                .body
+                .chunks(chunk_size)
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            // 응답 헤더를 먼저 보낸 뒤 각 조각 전에 gap만큼 기다려 보낸다.
+            Body::from_stream(stream::unfold(
+                parts.into_iter(),
+                move |mut parts| async move {
+                    let part = parts.next()?;
+                    tokio::time::sleep(gap).await;
+                    Some((Ok::<_, std::convert::Infallible>(part), parts))
+                },
+            ))
+        }
+    };
+    builder.body(body).expect("valid test response")
 }
 
 /// 챌린지 알림만 기록하는 셸 대역. 세션 설치는 시험이 전송에 직접 한다.
