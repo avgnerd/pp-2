@@ -241,8 +241,9 @@ export interface BackendAdapter {
   resetCompletedHistory(): Promise<void>
   /**
    * 작업에 기록된 폴더를, 폴더가 없으면 `.cbz` 파일을 연다. 엔진에서는
-   * `output_missing`이나 `io_error`로 거부되고, 둘 다 `path`가 있다. 백엔드에 닿을 수
-   * 없으면 그 밖의 값으로 거부된다.
+   * `output_missing`이나 `io_error`로 거부된다. `path`는 연 경로이며, 작업이 이미
+   * 없어졌거나 기록된 경로가 없어 `output_missing`으로 거부될 때는 없다. 백엔드에 닿을
+   * 수 없으면 그 밖의 값으로 거부된다.
    */
   openJobOutput(jobId: string): Promise<void>
   /** 클립보드에 넣는다. 거부되는 값은 `EngineError`가 아니다. */

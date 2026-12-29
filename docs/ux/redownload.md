@@ -124,8 +124,8 @@
 
 ### 상단 `완료 항목 비우기` 배치, 비활성·대기 상태, 초점 이동
 
-- **위치:** 메인 목록 상단 요약 줄(`#queue-heading` 행, [main-window.md Part 2](./main-window.md#placement-rules-by-feature) 예고 자리)의 오른쪽 끝, 상태 건수 문자열 바로 오른쪽에 보조 버튼 **`완료 항목 비우기`**(`rowButton`, `white-space: nowrap`, `title="완료된 작업만 목록에서 지웁니다. 저장된 파일과 완료 기록은 남습니다."`)를 둔다.
-  - #14에서 상태 탭과 검색 입력란이 들어가도 `완료 항목 비우기`는 도구 모음 맨 오른쪽 자리를 유지하며, 가려진 완료 항목을 포함한 전체 건수를 함께 보여 준다([queue.md 1절](./queue.md#1-탭-검색-완료-항목-비우기-배치) 참조).
+- **위치:** 목록 위 도구 모음의 맨 오른쪽([queue.md 1절](./queue.md#1-탭-검색-완료-항목-비우기-배치))에 보조 버튼 **`완료 항목 비우기`**(`compactSecondaryButton`, `white-space: nowrap`, `title="완료된 작업만 목록에서 지웁니다. 저장된 파일과 완료 기록은 남습니다."`)를 둔다.
+  - 탭이나 검색으로 가려진 완료 항목을 포함한 전체 건수를 함께 보여 준다.
 - **비활성 상태:** `populated` 상태에서 자리를 고정해 레이아웃이 흔들리지 않게 하되, 완료 작업이 `0`건이면 `disabled`한다.
 - **대기 상태 (`clearingCompleted`):**
   - 버튼은 `비우는 중...` + `12px` `.spinner`, `aria-disabled="true"` · `aria-busy="true"`(초점 유지, 중복 클릭 무시).
@@ -181,7 +181,7 @@
   - **대기 상태 (`deletingFiles`):** 확인 버튼은 `aria-disabled="true"` · `aria-busy="true"`, 같은 행의 `파일 유지`·Row 2 버튼(`파일 삭제`·`목록에서 제거`)은 `disabled`, `Escape` 무시.
 - **삭제 성공 뒤 행 표시 (계약 14):**
   - 완료 기록과 목록의 행은 그대로 남는다(`완료` 배지 유지, 오른쪽 `이미지 {count}장` 유지).
-  - `outputFolder === null && outputArchive === null`이 되므로 Row 2의 `파일 삭제` 버튼은 사라지고 **`목록에서 제거`**만 남는다.
+  - `outputFolder === null && outputArchive === null`이 되므로 Row 2의 `폴더 열기`(또는 `파일 열기`)와 `파일 삭제` 버튼은 사라지고 **`URL 복사`**와 **`목록에서 제거`**가 남는다.
   - Row 3의 저장 위치 자리는 비워 두지 않고 차분한 문구 **`저장 위치 없음`**(`--text-muted`, `completed.noLocation`)을 표시해, 파일이 삭제된 완료 상태임을 한눈에 알아볼 수 있게 한다(기존 [main-window.md](./main-window.md#전체-일곱-가지-download-job-행-상태)의 "둘 다 `null`이면 생략" 규칙을 갱신).
   - 초점이 행 안에 있었으면 같은 행의 **`목록에서 제거`** 버튼으로 옮긴다(없으면 `<li tabIndex={-1}>`).
   - 공유 `role="status"`로 `파일을 휴지통으로 보냈습니다: {title}.`을 1회 알린다.

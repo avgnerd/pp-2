@@ -263,7 +263,7 @@ const scenarios: Record<string, () => MemoryBackend> = {
   'clear-error'() {
     const backend = filled(everyState)
     backend.failNext('clearCompletedJobs', { code: 'storage_error', message: 'database is locked' })
-    whenReady(() => document.querySelector<HTMLElement>('.queue-toolbar button:last-child')?.click())
+    whenReady(() => document.querySelector<HTMLElement>('.queue-toolbar button:not([role=tab])')?.click())
     return backend
   },
   // 중복 확인. 이미 받은 작품을 창에 놓은 것처럼 연다.
