@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    DownloaderEngine, EngineConfig, FetchOutcome, JobStatus, QueueHold, ReqwestSiteTransport,
-    RetryPolicy, SiteOrigin, SiteRequest, SiteTransport, TransportError, VerifiedSession,
+    DownloadJob, DownloaderEngine, EngineConfig, EngineUpdate, FetchOutcome, JobStatus, QueueHold,
+    ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport, TransportError,
+    VerifiedSession,
 };
 use tokio::sync::watch;
 
@@ -292,6 +293,18 @@ async fn a_challenge_after_a_success_then_expiry_is_a_fresh_clearance_hold() {
     harness.engine.shutdown().await;
 }
 
+/// 속도는 보류 전환에서 정상적으로 사라지므로, 작업 상태 비교 전에 양쪽의
+/// `bytes_per_second`를 `None`으로 맞춘다.
+fn without_speed(jobs: &[DownloadJob]) -> Vec<DownloadJob> {
+    jobs.iter()
+        .map(|job| {
+            let mut job = job.clone();
+            job.progress.bytes_per_second = None;
+            job
+        })
+        .collect()
+}
+
 /// 받은 Slide와 진행률을 잃지 않고, 보류가 풀리면 기다리던 Slide 요청부터 잇는다.
 #[tokio::test]
 async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_slide() {
@@ -308,23 +321,74 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
         request_count(site, &paths[1]) == 1
     })
     .await;
+    // 보류 전후의 갱신을 직접 받아, 보류가 생길 때 전체 스냅샷이 정확히 한 번
+    // 발행되는지 확인한다. 구독을 먼저 만들고 현재 스냅샷을 읽는다.
+    let mut updates = harness.engine.subscribe_updates();
     let before_hold = harness.engine.snapshot();
     assert_eq!(before_hold.hold, None);
     first_slide_gate.release();
-    let held = wait_for_hold(&harness.engine, |hold| {
-        hold == Some(QueueHold::ClearanceRequired { rejected: false })
-    })
-    .await;
-    assert_eq!(
-        held.revision,
-        before_hold.revision + 1,
-        "보류가 생길 때만 revision이 1 커진다: before {} held {}",
+    let mut prior_progress_revisions = Vec::new();
+    let held = loop {
+        let update = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+            .await
+            .expect("timed out waiting for the hold update")
+            .expect("engine update channel closed before the hold was set");
+        match update {
+            EngineUpdate::Progress(progress) if progress.revision > before_hold.revision => {
+                prior_progress_revisions.push(progress.revision);
+            }
+            // 구독 직후 읽은 스냅샷에 이미 반영된 오래된 갱신은 버린다.
+            EngineUpdate::Progress(_) => {}
+            EngineUpdate::Snapshot(snapshot) if snapshot.revision <= before_hold.revision => {}
+            EngineUpdate::Snapshot(snapshot) => {
+                assert_eq!(
+                    snapshot.hold,
+                    Some(QueueHold::ClearanceRequired { rejected: false }),
+                    "보류 전환 전에 다른 전체 스냅샷이 발행되면 안 된다: before {} snapshot {}",
+                    before_hold.revision,
+                    snapshot.revision
+                );
+                break snapshot;
+            }
+        }
+    };
+    let last_prior_revision = prior_progress_revisions
+        .last()
+        .copied()
+        .unwrap_or(before_hold.revision);
+    assert!(
+        held.revision > before_hold.revision,
+        "보류 전환은 before_hold 뒤의 새 revision이어야 한다: before {} held {}",
         before_hold.revision,
         held.revision
     );
     assert_eq!(
-        held.jobs, before_hold.jobs,
-        "보류를 거는 전환은 작업 상태를 바꾸지 않는다"
+        held.revision,
+        last_prior_revision + 1,
+        "보류 전환은 진행률 갱신 뒤 정확히 한 번의 전체 스냅샷으로 발행된다: before {} progress {:?} held {}",
+        before_hold.revision,
+        prior_progress_revisions,
+        held.revision
+    );
+    assert_eq!(
+        held.hold,
+        Some(QueueHold::ClearanceRequired { rejected: false }),
+        "보류 전환 스냅샷은 승인 대기 중인 챌린지 보류를 실어야 한다"
+    );
+    assert_eq!(
+        without_speed(&held.jobs),
+        without_speed(&before_hold.jobs),
+        "보류를 거는 전환은 속도 제거 말고 작업 상태를 바꾸지 않는다"
+    );
+    assert!(
+        held.jobs
+            .iter()
+            .all(|job| job.progress.bytes_per_second.is_none()),
+        "보류 중에는 이전 속도가 남아 보이지 않는다: {:?}",
+        held.jobs
+            .iter()
+            .map(|job| (job.id.as_str(), job.progress))
+            .collect::<Vec<_>>()
     );
     let waiting = held
         .jobs
@@ -334,6 +398,10 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
     assert_eq!(waiting.status, JobStatus::Downloading);
     assert_eq!(waiting.progress.completed, 1);
     assert_eq!(waiting.progress.total, Some(3));
+    assert_eq!(
+        waiting.progress.bytes_per_second, None,
+        "보류 뒤에는 이전 속도가 남아 보이지 않는다"
+    );
     assert_eq!(waiting.error, None);
     assert_eq!(request_count(site, &paths[0]), 1);
     assert_eq!(request_count(site, &paths[1]), 1);
@@ -353,7 +421,6 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
 
     // 확인 요청은 보류 중에도 전송으로 직접 보낸다. 이어지는 재시도 요청만
     // 게이트에 붙잡아 두어, 보류가 풀린 직후의 스냅샷을 진행과 섞이지 않게 본다.
-    let mut snapshots = harness.engine.subscribe();
     let verified = verified_test_session(
         &harness.transport,
         &site.url(&paths[1]),
@@ -365,22 +432,43 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
         .transport
         .install_session(verified)
         .expect("the renewed session installs");
-    let cleared = loop {
-        let snapshot = snapshots.borrow_and_update().clone();
-        if snapshot.hold.is_none() && snapshot.revision > held.revision {
-            break snapshot;
+    let update = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        .await
+        .expect("timed out waiting for the hold to clear")
+        .expect("engine update channel closed before the hold cleared");
+    let cleared = match update {
+        EngineUpdate::Snapshot(snapshot)
+            if snapshot.hold.is_none() && snapshot.revision > held.revision =>
+        {
+            snapshot
         }
-        snapshots
-            .changed()
-            .await
-            .expect("engine snapshot channel closed before the hold cleared");
+        EngineUpdate::Progress(progress) => panic!(
+            "보류 중에는 진행률·속도 갱신이 발행되면 안 된다: held {} progress {}",
+            held.revision, progress.revision
+        ),
+        EngineUpdate::Snapshot(snapshot) => panic!(
+            "보류가 풀리기 전에 다른 전체 스냅샷이 발행되면 안 된다: held {} snapshot {} hold {:?}",
+            held.revision, snapshot.revision, snapshot.hold
+        ),
     };
     assert_eq!(
         cleared.revision,
         held.revision + 1,
-        "보류가 풀릴 때만 revision이 1 커진다: held {} cleared {}",
+        "보류를 풀 때도 전체 스냅샷을 정확히 한 번만 발행한다: held {} cleared {}",
         held.revision,
         cleared.revision
+    );
+    assert!(
+        cleared
+            .jobs
+            .iter()
+            .all(|job| job.progress.bytes_per_second.is_none()),
+        "보류가 풀린 직후에도 이전 속도가 남아 보이지 않는다: {:?}",
+        cleared
+            .jobs
+            .iter()
+            .map(|job| (job.id.as_str(), job.progress))
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         cleared.jobs, held.jobs,

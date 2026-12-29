@@ -145,11 +145,9 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
     let engine = harness.engine().clone();
     wait_for_snapshot(&engine, "active job at 1/3", |snapshot| {
         job(snapshot, &active_job_id).status == JobStatus::Downloading
-            && job(snapshot, &active_job_id).progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
+            && job(snapshot, &active_job_id).progress.completed == 1
+            && job(snapshot, &active_job_id).progress.total == Some(3)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let active_staging = staging_folder(&harness.database_path(), &active_job_id);
@@ -199,11 +197,15 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
     // Slide 2 파일은 이미 이름이 바뀌었지만, 검증 기록은 writer lock 때문에
     // 커밋되지 않았다. 계약상 커밋된 기록만 진행률에 센다.
     assert_eq!(
-        job(&snapshot_before_slide, &active_job_id).progress,
-        JobProgress {
-            completed: 1,
-            total: Some(3),
-        },
+        job(&snapshot_before_slide, &active_job_id)
+            .progress
+            .completed,
+        1,
+        "검증 기록이 커밋되기 전에는 진행률을 세지 않는다"
+    );
+    assert_eq!(
+        job(&snapshot_before_slide, &active_job_id).progress.total,
+        Some(3),
         "검증 기록이 커밋되기 전에는 진행률을 세지 않는다"
     );
     assert_eq!(snapshot_before_slide.jobs.len(), 1);
@@ -237,22 +239,21 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
         "active job at 2/3 after the lock was released",
         |snapshot| {
             job(snapshot, &active_job_id).status == JobStatus::Downloading
-                && job(snapshot, &active_job_id).progress
-                    == JobProgress {
-                        completed: 2,
-                        total: Some(3),
-                    }
+                && job(snapshot, &active_job_id).progress.completed == 2
+                && job(snapshot, &active_job_id).progress.total == Some(3)
+            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
         },
     )
     .await;
     let after_submission = engine.snapshot();
     let active_after_submission = job(&after_submission, &active_job_id).clone();
     assert_eq!(
-        active_after_submission.progress,
-        JobProgress {
-            completed: 2,
-            total: Some(3),
-        },
+        active_after_submission.progress.completed, 2,
+        "blocked submission이 스냅샷을 발행해도 먼저 커밋된 진행률을 잃지 않는다"
+    );
+    assert_eq!(
+        active_after_submission.progress.total,
+        Some(3),
         "blocked submission이 스냅샷을 발행해도 먼저 커밋된 진행률을 잃지 않는다"
     );
     assert_eq!(active_after_submission.status, JobStatus::Downloading);
@@ -274,6 +275,7 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
         JobProgress {
             completed: 3,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
 
@@ -329,17 +331,12 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
         |snapshot| {
             snapshot.jobs.len() == 2
                 && job(snapshot, &ending_job_id).status == JobStatus::Downloading
-                && job(snapshot, &ending_job_id).progress
-                    == JobProgress {
-                        completed: 1,
-                        total: Some(2),
-                    }
+                && job(snapshot, &ending_job_id).progress.completed == 1
+                && job(snapshot, &ending_job_id).progress.total == Some(2)
                 && job(snapshot, &active_job_id).status == JobStatus::Downloading
-                && job(snapshot, &active_job_id).progress
-                    == JobProgress {
-                        completed: 2,
-                        total: Some(3),
-                    }
+                && job(snapshot, &active_job_id).progress.completed == 2
+                && job(snapshot, &active_job_id).progress.total == Some(3)
+            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
         },
     )
     .await;
@@ -385,11 +382,14 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
         "완료되기 전에는 outputFolder가 null이어야 한다"
     );
     assert_eq!(
-        job(&snapshot_while_locked, &active_job_id).progress,
-        JobProgress {
-            completed: 2,
-            total: Some(3),
-        }
+        job(&snapshot_while_locked, &active_job_id)
+            .progress
+            .completed,
+        2
+    );
+    assert_eq!(
+        job(&snapshot_while_locked, &active_job_id).progress.total,
+        Some(3)
     );
 
     // active의 마지막 Slide도 파일은 쓰이지만 DB 기록은 잠금 때문에 기다린다.
@@ -400,11 +400,17 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
     .await;
     let snapshot_while_both_blocked = engine.snapshot();
     assert_eq!(
-        job(&snapshot_while_both_blocked, &active_job_id).progress,
-        JobProgress {
-            completed: 2,
-            total: Some(3),
-        },
+        job(&snapshot_while_both_blocked, &active_job_id)
+            .progress
+            .completed,
+        2,
+        "writer lock 동안에는 Slide 3이 진행률에 세지지 않는다"
+    );
+    assert_eq!(
+        job(&snapshot_while_both_blocked, &active_job_id)
+            .progress
+            .total,
+        Some(3),
         "writer lock 동안에는 Slide 3이 진행률에 세지지 않는다"
     );
 
@@ -445,6 +451,7 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_ending(
         JobProgress {
             completed: 3,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
 
@@ -498,16 +505,14 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
         |snapshot| {
             snapshot.jobs.len() == 3
                 && job(snapshot, &ending_job_id).status == JobStatus::Downloading
-                && job(snapshot, &ending_job_id).progress
-                    == JobProgress {
-                        completed: 1,
-                        total: Some(2),
-                    }
+                && job(snapshot, &ending_job_id).progress.completed == 1
+                && job(snapshot, &ending_job_id).progress.total == Some(2)
                 && snapshot
                     .jobs
                     .iter()
                     .any(|job| job.id == gated_job_id && job.status == JobStatus::Resolving)
                 && snapshot.jobs[2].status == JobStatus::Queued
+            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
         },
     )
     .await;
@@ -577,6 +582,7 @@ async fn a_busy_ending_uses_one_busy_timeout_and_frees_the_slot() {
         JobProgress {
             completed: 2,
             total: Some(2),
+            bytes_per_second: None,
         },
         "완료 직전까지 검증된 Slide 수는 유지된다"
     );

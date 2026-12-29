@@ -335,13 +335,12 @@ async fn completion_is_atomic_when_writing_completed_history_fails() {
             .expect("install failing history trigger");
     }
 
-    let receiver = harness.engine().subscribe();
     let submitted = submit_one_article(
         harness.engine(),
         &harness.site.url(&format!("/articles/{article_id}")),
     )
     .await;
-    let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
+    let (job, seen) = collect_states_until_terminal(harness.engine(), &submitted.id).await;
 
     assert_eq!(
         job.status,
@@ -441,13 +440,12 @@ async fn a_completion_with_blocked_history_and_blocked_fallback_is_recovered_wit
             .expect("install the two closing-write triggers");
     }
 
-    let receiver = harness.engine().subscribe();
     let submitted = submit_one_article(
         harness.engine(),
         &harness.site.url(&format!("/articles/{article_id}")),
     )
     .await;
-    let (job, seen) = collect_states_until_terminal(receiver, &submitted.id).await;
+    let (job, seen) = collect_states_until_terminal(harness.engine(), &submitted.id).await;
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(
         job.error.as_ref().map(|error| error.code),

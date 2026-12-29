@@ -3,8 +3,8 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    CompletedHistoryRecord, DuplicateReason, ErrorCode, JobStatus, Language, ListingKind,
-    OutputMode, Settings, Url,
+    CompletedHistoryRecord, DuplicateReason, EngineError, ErrorCode, JobProgress, JobProgressEntry,
+    JobProgressUpdate, JobStatus, Language, ListingKind, OutputMode, Settings, Url,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -90,7 +90,21 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     );
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["isReplacement"], false);
-    assert_eq!(completed["progress"], json!({"completed": 2, "total": 2}));
+    assert_eq!(
+        completed["progress"],
+        json!({"completed": 2, "total": 2, "bytesPerSecond": null})
+    );
+    let mut completed_progress_keys = completed["progress"]
+        .as_object()
+        .expect("completed progress object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    completed_progress_keys.sort_unstable();
+    assert_eq!(
+        completed_progress_keys,
+        vec!["bytesPerSecond", "completed", "total"]
+    );
     assert_eq!(completed["error"], json!(null));
     assert_eq!(
         completed["metadata"]["language"],
@@ -120,7 +134,21 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
     assert_eq!(failed["articleId"], failed_id);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["isReplacement"], false);
-    assert_eq!(failed["progress"], json!({"completed": 1, "total": 2}));
+    assert_eq!(
+        failed["progress"],
+        json!({"completed": 1, "total": 2, "bytesPerSecond": null})
+    );
+    let mut failed_progress_keys = failed["progress"]
+        .as_object()
+        .expect("failed progress object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    failed_progress_keys.sort_unstable();
+    assert_eq!(
+        failed_progress_keys,
+        vec!["bytesPerSecond", "completed", "total"]
+    );
     assert_eq!(
         failed["metadata"]["language"],
         json!({"kind": "unrecognized", "name": "Klingon"})
@@ -312,6 +340,7 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
             ErrorCode::OutputInUseByReplacement,
             "output_in_use_by_replacement",
         ),
+        (ErrorCode::OutputMissing, "output_missing"),
     ] {
         assert_eq!(
             serde_json::to_value(code).expect("serialize error code"),
@@ -594,4 +623,139 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
             output_archive.map_or(json!(null), |path| json!(path))
         );
     }
+}
+
+/// 진행률 갱신의 UI 계약. `jobs-progress` 이벤트 본문은 전체 상태가 아니라 바뀐
+/// 작업의 절댓값만 싣고, `baseRevision`과 `revision`으로 앞선 갱신과 이어진다.
+#[test]
+fn serializes_the_job_progress_update_contract() {
+    let update = JobProgressUpdate {
+        base_revision: 4,
+        revision: 5,
+        jobs: vec![
+            JobProgressEntry {
+                id: "job-1".to_string(),
+                progress: JobProgress {
+                    completed: 2,
+                    total: Some(3),
+                    bytes_per_second: Some(1024),
+                },
+            },
+            JobProgressEntry {
+                id: "job-2".to_string(),
+                progress: JobProgress {
+                    completed: 0,
+                    total: None,
+                    bytes_per_second: None,
+                },
+            },
+        ],
+    };
+    let json = serde_json::to_value(&update).expect("serialize JobProgressUpdate");
+    assert_eq!(
+        json,
+        json!({
+            "baseRevision": 4,
+            "revision": 5,
+            "jobs": [
+                {
+                    "id": "job-1",
+                    "progress": {"completed": 2, "total": 3, "bytesPerSecond": 1024}
+                },
+                {
+                    "id": "job-2",
+                    "progress": {"completed": 0, "total": null, "bytesPerSecond": null}
+                }
+            ]
+        })
+    );
+
+    let mut update_keys = json
+        .as_object()
+        .expect("progress update object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    update_keys.sort_unstable();
+    assert_eq!(update_keys, vec!["baseRevision", "jobs", "revision"]);
+
+    for entry in json["jobs"].as_array().expect("jobs array") {
+        let mut entry_keys = entry
+            .as_object()
+            .expect("job progress entry object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        entry_keys.sort_unstable();
+        assert_eq!(entry_keys, vec!["id", "progress"]);
+
+        let mut progress_keys = entry["progress"]
+            .as_object()
+            .expect("progress object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        progress_keys.sort_unstable();
+        assert_eq!(progress_keys, vec!["bytesPerSecond", "completed", "total"]);
+    }
+}
+
+/// 결과물을 열 수 없을 때의 `output_missing` 오류 계약. 기록된 경로가 있으면
+/// `path`를 함께 싣고, 없는 작업이나 기록 자체가 없으면 `path`를 생략한다.
+#[test]
+fn serializes_output_missing_error_with_and_without_a_path() {
+    let with_path = EngineError {
+        code: ErrorCode::OutputMissing,
+        message: "The recorded output is missing.".to_string(),
+        status: None,
+        path: Some(r"C:\Downloads\HentaiPaw Downloader\42".to_string()),
+        retry_after_seconds: None,
+        slide_index: None,
+    };
+    let json = serde_json::to_value(&with_path).expect("serialize output_missing with path");
+    assert_eq!(
+        json,
+        json!({
+            "code": "output_missing",
+            "message": "The recorded output is missing.",
+            "path": r"C:\Downloads\HentaiPaw Downloader\42",
+        })
+    );
+    let mut keys = json
+        .as_object()
+        .expect("output_missing error object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["code", "message", "path"]);
+
+    let without_path = EngineError {
+        code: ErrorCode::OutputMissing,
+        message: "The Download Job has no recorded output.".to_string(),
+        status: None,
+        path: None,
+        retry_after_seconds: None,
+        slide_index: None,
+    };
+    let json = serde_json::to_value(&without_path).expect("serialize output_missing without path");
+    assert_eq!(
+        json,
+        json!({
+            "code": "output_missing",
+            "message": "The Download Job has no recorded output.",
+        })
+    );
+    assert!(
+        json.get("path").is_none(),
+        "기록된 경로가 없으면 path를 생략한다: {json}"
+    );
+    let mut keys = json
+        .as_object()
+        .expect("output_missing error object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["code", "message"]);
 }

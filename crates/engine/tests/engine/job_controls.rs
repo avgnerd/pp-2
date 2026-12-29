@@ -79,11 +79,9 @@ async fn wait_for_downloading(
 ) -> DownloadJob {
     wait_for_job(engine, job_id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed,
-                    total: Some(total),
-                }
+            && job.progress.completed == completed
+            && job.progress.total == Some(total)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await
 }
@@ -123,6 +121,7 @@ async fn retry_expecting_article_changed(
         JobProgress {
             completed: 1,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_eq!(slide_facts(&harness.database_path(), job_id), facts);
@@ -271,6 +270,7 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
         JobProgress {
             completed: 1,
             total: Some(3),
+            bytes_per_second: None,
         },
         "일시정지한 작업은 받은 Slide 수를 보여 준다"
     );
@@ -306,11 +306,9 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
     .await;
     wait_for_job(engine, &a_id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     wait_for_condition("resumed job requests only the missing Slide 2", || {
@@ -337,6 +335,7 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
         JobProgress {
             completed: 3,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_resumed_three_slide_requests(site, a, &a_paths);
@@ -375,6 +374,7 @@ async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
                 == JobProgress {
                     completed: 1,
                     total: Some(3),
+                    bytes_per_second: None,
                 }
     })
     .await;
@@ -405,6 +405,7 @@ async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
         JobProgress {
             completed: 3,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_resumed_three_slide_requests(&harness.site, article_id, &paths);
@@ -850,6 +851,7 @@ async fn retry_with_44_of_45_verified_requests_only_the_missing_slide_with_refre
         JobProgress {
             completed: 44,
             total: Some(45),
+            bytes_per_second: None,
         }
     );
     assert_eq!(request_count(site, &old_paths[44]), 4);
@@ -892,6 +894,7 @@ async fn retry_with_44_of_45_verified_requests_only_the_missing_slide_with_refre
         JobProgress {
             completed: 45,
             total: Some(45),
+            bytes_per_second: None,
         }
     );
     assert_eq!(request_count(site, &old_paths[44]), 4);
@@ -981,6 +984,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
         JobProgress {
             completed: 1,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_eq!(request_count(&harness.site, &old_paths[1]), 4);
@@ -1111,6 +1115,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
         JobProgress {
             completed: 2,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     let expected = root
@@ -1188,6 +1193,7 @@ async fn viewer_read_failure_keeps_progress_and_a_later_retry_recovers() {
         JobProgress {
             completed: 1,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -1216,6 +1222,7 @@ async fn viewer_read_failure_keeps_progress_and_a_later_retry_recovers() {
         JobProgress {
             completed: 1,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_eq!(
@@ -1427,6 +1434,7 @@ async fn transition_storage_failure_keeps_the_original_state_and_a_later_attempt
         JobProgress {
             completed: 1,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     let staging = staging_folder(&harness.database_path(), &submitted.id);

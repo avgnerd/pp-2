@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hentaipaw_engine::{DownloadJob, ErrorCode, JobProgress, JobStatus, Settings};
+use hentaipaw_engine::{DownloadJob, ErrorCode, JobStatus, Settings};
 use roxmltree::Document;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -102,11 +102,9 @@ async fn pause_after_first_slide(
         submit_one_article(harness.engine(), &article_url(&harness.site, article.id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     wait_for_condition("두 번째 Slide 요청", || {
@@ -134,11 +132,9 @@ async fn resume_after_first_slide(
     harness.open().await;
     wait_for_job(harness.engine(), &paused.job_id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     wait_for_condition("재시작 뒤 두 번째 Slide 요청", || {

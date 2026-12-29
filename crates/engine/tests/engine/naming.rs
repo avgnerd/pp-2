@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hentaipaw_engine::{DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings};
+use hentaipaw_engine::{DownloaderEngine, ErrorCode, JobStatus, Settings};
 use rusqlite::Connection;
 use serde_json::json;
 
@@ -322,11 +322,9 @@ async fn a_jobs_output_template_is_captured_and_survives_restart() {
     let first = submit_one_article(harness.engine(), &article_url(&harness.site, first_id)).await;
     wait_for_job(harness.engine(), &first.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     wait_for_condition("first Slide 2 request arrives before close", || {
@@ -501,11 +499,9 @@ async fn an_active_jobs_recorded_final_path_reserves_that_name_case_insensitivel
     let first = submit_one_article(harness.engine(), &article_url(&harness.site, first_id)).await;
     wait_for_job(harness.engine(), &first.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let first_staging = staging_folder(&harness.database_path(), &first.id);
@@ -1024,11 +1020,9 @@ async fn a_recorded_final_path_for_another_article_is_rejected_without_touching_
         submit_one_article(harness.engine(), &article_url(&harness.site, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);

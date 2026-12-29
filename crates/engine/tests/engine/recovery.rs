@@ -78,11 +78,9 @@ async fn interrupt_two_jobs(harness: &mut DurableHarness) -> InterruptedPair {
     for (job_id, paths) in [(&bad_job, &bad_paths), (&good_job, &good_paths)] {
         wait_for_job(harness.engine(), job_id, |job| {
             job.status == JobStatus::Downloading
-                && job.progress
-                    == JobProgress {
-                        completed: 1,
-                        total: Some(2),
-                    }
+                && job.progress.completed == 1
+                && job.progress.total == Some(2)
+            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
         })
         .await;
         wait_for_condition("두 번째 Slide 요청 도착", || {
@@ -204,6 +202,7 @@ async fn reopen_and_assert_bad_job_isolated(
         JobProgress {
             completed: baseline.progress.0,
             total: baseline.progress.1,
+            bytes_per_second: None,
         },
         "case {kind:?}"
     );
@@ -243,6 +242,7 @@ async fn reopen_and_assert_bad_job_isolated(
         JobProgress {
             completed: 2,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     assert_eq!(
@@ -271,11 +271,9 @@ async fn stop_with_verified_slides(
     let submitted = submit_one_article(harness.engine(), &article_url(harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: verified,
-                    total: Some(slide_count),
-                }
+            && job.progress.completed == verified
+            && job.progress.total == Some(slide_count)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     // 진행률만 보고 종료하지 않는다. 다음 Slide 요청이 실제로 응답을 기다리고
@@ -526,12 +524,10 @@ async fn resumes_from_the_recorded_sequence_and_keeps_verified_slides() {
     harness.open().await;
     let resumed = wait_for_job(harness.engine(), "job-1", |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
             && job.output_folder.is_none()
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     assert_eq!(resumed.progress.completed, 1);
@@ -820,6 +816,7 @@ async fn a_matching_final_folder_without_staging_completes_without_network_reque
         JobProgress {
             completed: 2,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     let history = harness
@@ -906,6 +903,7 @@ async fn a_temporarily_unreadable_final_slide_fails_with_io_error_and_keeps_reco
         JobProgress {
             completed: 2,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     assert_eq!(
@@ -938,12 +936,10 @@ async fn missing_staging_clears_verification_and_redownloads_into_a_new_staging(
     harness.open().await;
     let restarted = wait_for_job(harness.engine(), "job-1", |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 0,
-                    total: Some(3),
-                }
+            && job.progress.completed == 0
+            && job.progress.total == Some(3)
             && job.output_folder.is_none()
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     wait_for_condition("새 staging에서 첫 Slide 요청 도착", || {
@@ -1137,6 +1133,7 @@ async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verificatio
         JobProgress {
             completed: 2,
             total: Some(3),
+            bytes_per_second: None,
         },
         "복구한 진행률은 검증된 Slide 수에서 이어진다"
     );
@@ -1374,6 +1371,7 @@ async fn clearing_verification_records_updates_progress_before_a_failed_cleanup(
         JobProgress {
             completed: 0,
             total: Some(3),
+            bytes_per_second: None,
         },
         "검증 기록을 지운 직후 정리가 실패해도 스냅샷 진행률은 실제 검증 수여야 한다"
     );
@@ -1419,6 +1417,7 @@ async fn resetting_to_a_new_staging_updates_progress_before_a_failed_creation() 
         JobProgress {
             completed: 0,
             total: Some(3),
+            bytes_per_second: None,
         },
         "새 staging을 만들기 전에 스냅샷 진행률을 0으로 맞춰야 한다"
     );

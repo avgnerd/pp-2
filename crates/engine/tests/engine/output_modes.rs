@@ -2248,12 +2248,15 @@ async fn pausing_while_a_cbz_is_building_stops_it_and_resume_reuses_verified_sli
         .into_iter()
         .find(|job| job.id == submitted.id)
         .expect("submitted job is in the snapshot");
+    // .cbz를 만드는 동안에도 작업 상태는 Downloading이므로 속도는 타이밍에 따라
+    // Some/None일 수 있다. 검증된 Slide 수와 전체 수만 단언한다.
     assert_eq!(
-        building.progress,
-        hentaipaw_engine::JobProgress {
-            completed: 2,
-            total: Some(2)
-        },
+        building.progress.completed, 2,
+        "the archive may only start after every Slide is verified"
+    );
+    assert_eq!(
+        building.progress.total,
+        Some(2),
         "the archive may only start after every Slide is verified"
     );
     assert!(

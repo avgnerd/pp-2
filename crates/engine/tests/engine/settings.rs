@@ -205,30 +205,24 @@ async fn wait_for_downloading_progress(
     completed: u32,
     total: u32,
 ) -> hentaipaw_engine::DownloadJob {
-    let mut receiver = engine.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let snapshot = receiver.borrow_and_update().clone();
+        // 진행률만 바뀐 갱신은 subscribe()로 오지 않으므로 현재 스냅샷을 폴링한다.
+        let snapshot = engine.snapshot();
         if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
             if job.status == JobStatus::Downloading
-                && job.progress
-                    == (hentaipaw_engine::JobProgress {
-                        completed,
-                        total: Some(total),
-                    })
+                && job.progress.completed == completed
+                && job.progress.total == Some(total)
+            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
             {
                 return job.clone();
             }
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
-            !remaining.is_zero(),
+            tokio::time::Instant::now() < deadline,
             "timed out waiting for Download Job {job_id} to reach progress {completed}/{total}"
         );
-        tokio::time::timeout(remaining, receiver.changed())
-            .await
-            .expect("timed out waiting for a snapshot")
-            .expect("snapshot channel closed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 

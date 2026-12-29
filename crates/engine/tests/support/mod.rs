@@ -14,14 +14,14 @@ use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use hentaipaw_engine::{
     ClearanceProvider, ClearanceSession, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
-    EngineSnapshot, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, TrashBin,
-    Url, VerifiedSession,
+    EngineSnapshot, EngineUpdate, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings,
+    SiteOrigin, TrashBin, Url, VerifiedSession,
 };
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot};
 
 pub const VALID_WEBP: &[u8] = include_bytes!("../fixtures/images/slide.webp");
 pub const VALID_JPEG: &[u8] = include_bytes!("../fixtures/images/slide.jpg");
@@ -853,9 +853,7 @@ impl DurableHarness {
 }
 
 pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
-    collect_states_until_terminal(engine.subscribe(), job_id)
-        .await
-        .0
+    collect_states_until_terminal(engine, job_id).await.0
 }
 
 /// Submits text through the public intake and returns the one added Download
@@ -886,43 +884,55 @@ pub async fn submit_one_article(engine: &DownloaderEngine, input: &str) -> Downl
 
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Collects every snapshot observed for `job_id` until it is terminal, without
-/// dropping duplicates or out-of-order revisions.
+/// Collects every observed state for `job_id` until it is terminal.
+///
+/// 진행률만 바뀐 갱신도 `subscribe_updates()`로 받아 화면처럼 절댓값을 적용하므로,
+/// Slide 수백 장을 받는 동안에도 마지막 갱신 뒤 10초 안에 다음 갱신이 와야 한다.
+/// 진행이 멎으면 원래처럼 10초 뒤 실패한다.
 pub async fn collect_states_until_terminal(
-    rx: watch::Receiver<EngineSnapshot>,
+    engine: &DownloaderEngine,
     job_id: &str,
 ) -> (DownloadJob, Vec<(u64, DownloadJob)>) {
-    collect_states_until_terminal_with(rx, job_id, |_| {}).await
+    collect_states_until_terminal_with(engine, job_id, |_| {}).await
 }
 
-/// Shared snapshot loop: every snapshot for `job_id` is collected unfiltered
-/// and passed to `on_job`, then the loop returns once the job is terminal.
-/// Every channel wait is bounded.
+/// Shared snapshot loop: every observed state for `job_id` is collected and passed
+/// to `on_job`, then the loop returns once the job is terminal. Every wait for the
+/// next engine update is bounded so a stalled Download Job still fails promptly.
 pub async fn collect_states_until_terminal_with<F>(
-    mut rx: watch::Receiver<EngineSnapshot>,
+    engine: &DownloaderEngine,
     job_id: &str,
     mut on_job: F,
 ) -> (DownloadJob, Vec<(u64, DownloadJob)>)
 where
     F: FnMut(&DownloadJob),
 {
+    let (mut tracker, mut updates) = track_snapshots(engine);
     let mut seen = Vec::new();
+    let mut recorded_revision = None;
     loop {
-        let snapshot = rx.borrow_and_update().clone();
-        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
-            seen.push((snapshot.revision, job.clone()));
-            on_job(job);
-            if job.status.is_terminal() {
-                // terminal 스냅샷은 worker의 마지막 데이터베이스 쓰기 안에서
-                // 발행된다. 호출자가 worker가 엔진 참조를 놓칠 때까지 기다릴 수
-                // 있도록 여기서는 바로 반환하고, 대기 메서드가 그 동기화를 맡는다.
-                return (job.clone(), seen);
+        if recorded_revision != Some(tracker.snapshot.revision) {
+            recorded_revision = Some(tracker.snapshot.revision);
+            if let Some(job) = tracker.snapshot.jobs.iter().find(|job| job.id == job_id) {
+                seen.push((tracker.snapshot.revision, job.clone()));
+                on_job(job);
+                if job.status.is_terminal() {
+                    // terminal 스냅샷은 worker의 마지막 데이터베이스 쓰기 안에서
+                    // 발행된다. 호출자가 worker가 엔진 참조를 놓칠 때까지 기다릴 수
+                    // 있도록 여기서는 바로 반환하고, 대기 메서드가 그 동기화를 맡는다.
+                    return (job.clone(), seen);
+                }
             }
         }
-        tokio::time::timeout(SNAPSHOT_TIMEOUT, rx.changed())
+        let advanced = tokio::time::timeout(SNAPSHOT_TIMEOUT, tracker.next(engine, &mut updates))
             .await
-            .expect("timed out waiting for the engine snapshot channel to change")
-            .expect("engine snapshot channel closed before the Download Job finished");
+            .expect(
+                "timed out waiting for engine progress or a state change while waiting for the Download Job",
+            );
+        assert!(
+            advanced,
+            "engine update channel closed before the Download Job finished"
+        );
     }
 }
 
@@ -1134,11 +1144,10 @@ pub async fn wait_for_job<F>(
 where
     F: FnMut(&DownloadJob) -> bool,
 {
-    let mut receiver = engine.subscribe();
+    let (mut tracker, mut updates) = track_snapshots(engine);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let snapshot = receiver.borrow_and_update().clone();
-        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
+        if let Some(job) = tracker.snapshot.jobs.iter().find(|job| job.id == job_id) {
             if predicate(job) {
                 return job.clone();
             }
@@ -1148,10 +1157,13 @@ where
             !remaining.is_zero(),
             "timed out waiting for Download Job {job_id} to match"
         );
-        tokio::time::timeout(remaining, receiver.changed())
+        let advanced = tokio::time::timeout(remaining, tracker.next(engine, &mut updates))
             .await
-            .expect("timed out waiting for a snapshot")
-            .expect("snapshot channel closed");
+            .expect("timed out waiting for an engine update");
+        assert!(
+            advanced,
+            "engine update channel closed before Download Job {job_id} matched"
+        );
     }
 }
 
@@ -1160,23 +1172,120 @@ pub async fn wait_for_hold<F>(engine: &DownloaderEngine, mut predicate: F) -> En
 where
     F: FnMut(Option<QueueHold>) -> bool,
 {
-    let mut receiver = engine.subscribe();
+    let (mut tracker, mut updates) = track_snapshots(engine);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let snapshot = receiver.borrow_and_update().clone();
-        if predicate(snapshot.hold) {
-            return snapshot;
+        if predicate(tracker.snapshot.hold) {
+            return tracker.snapshot.clone();
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
             "timed out waiting for hold; last hold was {:?}",
-            snapshot.hold
+            tracker.snapshot.hold
         );
-        tokio::time::timeout(remaining, receiver.changed())
+        let advanced = tokio::time::timeout(remaining, tracker.next(engine, &mut updates))
             .await
-            .expect("timed out waiting for a snapshot with the expected hold")
-            .expect("snapshot channel closed");
+            .expect("timed out waiting for an engine update with the expected hold");
+        assert!(
+            advanced,
+            "engine update channel closed before the expected hold arrived"
+        );
+    }
+}
+
+/// 엔진 갱신을 화면과 같은 규칙으로 적용해 최신 완전한 스냅샷을 유지한다.
+///
+/// 구독을 먼저 만들고 현재 스냅샷을 읽으므로, 그 사이에 발행된 갱신은
+/// 수신 버퍼에 남아 있다가 오래된 것은 버려지고 새 것은 반영된다.
+pub struct SnapshotTracker {
+    pub snapshot: EngineSnapshot,
+    /// `baseRevision`이 현재 revision보다 커서 `engine.snapshot()`으로 다시 맞춘 횟수.
+    pub missed: usize,
+}
+
+/// [`SnapshotTracker`]와 갱신 구독을 함께 만든다.
+pub fn track_snapshots(
+    engine: &DownloaderEngine,
+) -> (SnapshotTracker, broadcast::Receiver<EngineUpdate>) {
+    let updates = engine.subscribe_updates();
+    let snapshot = engine.snapshot();
+    (
+        SnapshotTracker {
+            snapshot,
+            missed: 0,
+        },
+        updates,
+    )
+}
+
+impl SnapshotTracker {
+    /// 갱신 하나를 화면 규칙으로 적용한다.
+    ///
+    /// - 전체 스냅샷은 더 새 revision일 때만 받는다.
+    /// - 진행률 갱신은 `base_revision`이 현재 revision과 같을 때만 절댓값으로
+    ///   적용한다. 이미 반영한 revision 이하면 버리고, `base_revision`이 더
+    ///   크거나 맞지 않으면 놓친 것으로 보고 `reload`로 완전한 상태를 다시 읽는다.
+    pub fn apply(&mut self, update: EngineUpdate, reload: impl FnOnce() -> EngineSnapshot) -> bool {
+        match update {
+            EngineUpdate::Snapshot(snapshot) => {
+                if snapshot.revision > self.snapshot.revision {
+                    self.snapshot = snapshot;
+                    true
+                } else {
+                    false
+                }
+            }
+            EngineUpdate::Progress(update) => {
+                if update.revision <= self.snapshot.revision {
+                    return false;
+                }
+                if update.base_revision != self.snapshot.revision {
+                    self.missed += 1;
+                    let snapshot = reload();
+                    if snapshot.revision > self.snapshot.revision {
+                        self.snapshot = snapshot;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    for entry in update.jobs {
+                        if let Some(job) =
+                            self.snapshot.jobs.iter_mut().find(|job| job.id == entry.id)
+                        {
+                            job.progress = entry.progress;
+                        }
+                    }
+                    self.snapshot.revision = update.revision;
+                    true
+                }
+            }
+        }
+    }
+
+    /// 다음 갱신을 기다려 적용한다. 수신 버퍼가 밀렸으면 현재 스냅샷으로 다시
+    /// 맞춘다. 채널이 닫혔으면 `false`다.
+    pub async fn next(
+        &mut self,
+        engine: &DownloaderEngine,
+        updates: &mut broadcast::Receiver<EngineUpdate>,
+    ) -> bool {
+        match updates.recv().await {
+            Ok(update) => {
+                self.apply(update, || engine.snapshot());
+                true
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                self.missed += 1;
+                let snapshot = engine.snapshot();
+                if snapshot.revision > self.snapshot.revision {
+                    self.snapshot = snapshot;
+                }
+                true
+            }
+            Err(broadcast::error::RecvError::Closed) => false,
+        }
     }
 }
 

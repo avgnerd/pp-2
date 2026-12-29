@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use crate::support::{
-    collect_states_until_terminal, collect_states_until_terminal_with, install_verified_session,
-    list_dir_sorted, request_count, slide_facts, staging_folder, submit_one_article,
-    viewer_html_with_payload, wait_for_hold, wait_for_terminal, EngineHarness, RawBodyServer,
-    TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    collect_states_until_terminal, install_verified_session, list_dir_sorted, request_count,
+    slide_facts, staging_folder, submit_one_article, track_snapshots, viewer_html_with_payload,
+    wait_for_hold, wait_for_terminal, EngineHarness, RawBodyServer, TestArticle, TestResponse,
+    TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobStatus, Language, QueueHold, TagRef, Url};
 use serde_json::json;
@@ -48,31 +48,54 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     article.slide_urls = slide_urls.clone();
     site.publish(&article);
 
-    let rx = harness.engine.subscribe();
+    // 진행률만 바뀐 갱신은 subscribe()로 오지 않으므로 모든 갱신을 순서대로
+    // 적용하는 SnapshotTracker로 중간 진행률을 관찰한다.
+    let (mut tracker, mut updates) = track_snapshots(&harness.engine);
     let submitted = submit_one_article(&harness.engine, &site.url("/articles/9000001")).await;
     assert_eq!(submitted.article_id, 9000001);
     assert_eq!(submitted.source_url.as_str(), site.url("/articles/9000001"));
 
     let mut released = 0usize;
-    let (job, seen) = collect_states_until_terminal_with(rx, &submitted.id, |job| {
-        if job.status == JobStatus::Downloading && job.progress.total == Some(3) {
-            let expected = match released {
-                0 => Some(0),
-                1 => Some(1),
-                2 => Some(2),
-                _ => None,
-            };
-            if let Some(completed) = expected {
-                if job.progress.completed == completed {
-                    if let Some(gate) = gates[completed as usize].take() {
-                        gate.release();
-                        released += 1;
+    let mut seen = Vec::new();
+    let mut last_revision = None;
+    let job = loop {
+        let snapshot = tracker.snapshot.clone();
+        if last_revision != Some(snapshot.revision) {
+            last_revision = Some(snapshot.revision);
+            if let Some(job) = snapshot.jobs.iter().find(|job| job.id == submitted.id) {
+                seen.push((snapshot.revision, job.clone()));
+                if job.status == JobStatus::Downloading && job.progress.total == Some(3) {
+                    let expected = match released {
+                        0 => Some(0),
+                        1 => Some(1),
+                        2 => Some(2),
+                        _ => None,
+                    };
+                    if let Some(completed) = expected {
+                        if job.progress.completed == completed {
+                            if let Some(gate) = gates[completed as usize].take() {
+                                gate.release();
+                                released += 1;
+                            }
+                        }
                     }
+                }
+                if job.status.is_terminal() {
+                    break job.clone();
                 }
             }
         }
-    })
-    .await;
+        let advanced = tokio::time::timeout(
+            Duration::from_secs(10),
+            tracker.next(&harness.engine, &mut updates),
+        )
+        .await
+        .expect("timed out waiting for an engine update while watching progress");
+        assert!(
+            advanced,
+            "engine update channel closed before the Download Job finished"
+        );
+    };
     // terminal 스냅샷을 확인한 뒤 shutdown이 worker와 남은 데이터베이스 작업을 기다린다.
     harness.engine.shutdown().await;
     assert_eq!(
@@ -594,13 +617,12 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     article.slide_urls = vec![harness.site.url(&first), harness.site.url(&second)];
     harness.site.publish(&article);
 
-    let rx = harness.engine.subscribe();
     let submitted = submit_one_article(
         &harness.engine,
         &harness.site.url(&format!("/articles/{article_id}")),
     )
     .await;
-    let (job, seen) = collect_states_until_terminal(rx, &submitted.id).await;
+    let (job, seen) = collect_states_until_terminal(&harness.engine, &submitted.id).await;
     harness.engine.shutdown().await;
 
     assert_eq!(job.status, JobStatus::Failed);
