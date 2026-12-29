@@ -96,7 +96,9 @@ export function QueueToolbar({
                 className={`flex items-center gap-1 rounded-sm border px-2.5 text-meta whitespace-nowrap transition-colors duration-(--duration-fast) ${
                   selected
                     ? 'border-divider bg-card font-semibold text-primary'
-                    : 'border-transparent text-secondary hover:bg-hover hover:text-primary'
+                    : // 테두리가 투명에서 바뀌면 앱을 연 뒤 처음에 GPU 셰이더를 컴파일하느라
+                      // 화면이 멈춘다. 바탕과 같은 색으로 숨긴다.
+                      'border-subtle text-secondary hover:border-hover hover:bg-hover hover:text-primary'
                 }`}
               >
                 {text[`queue.tab.${id}`]}{' '}
