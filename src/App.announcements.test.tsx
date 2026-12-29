@@ -1,7 +1,6 @@
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DownloadJob } from './backend'
 import {
   button,
   keepBusy,
@@ -13,7 +12,7 @@ import {
   urlInput,
 } from './test/app'
 import { dragOf, dragOnto, send } from './test/drag'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['performance'] })
@@ -25,7 +24,7 @@ afterEach(() => {
 const seconds = (count: number) => vi.advanceTimersByTime(count * 1000)
 
 /** Starts with one downloading job and collects everything that is announced. */
-async function listenTo(progress: DownloadJob['progress']) {
+async function listenTo(progress: NonNullable<JobFields['progress']>) {
   const backend = new MemoryBackend()
   const id = backend.addJob({
     status: 'downloading',
@@ -34,7 +33,7 @@ async function listenTo(progress: DownloadJob['progress']) {
   })
   await start(backend)
   const heard = listen()
-  const update = (fields: Partial<DownloadJob>) =>
+  const update = (fields: JobFields) =>
     settle(() => backend.updateJob(id, fields))
   const save = (completed: number) =>
     update({ progress: { completed, total: progress.total } })

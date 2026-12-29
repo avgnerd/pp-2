@@ -18,6 +18,7 @@ mod intake;
 mod language;
 mod model;
 mod naming;
+mod output;
 mod replacement;
 mod session;
 mod settings;
@@ -36,9 +37,11 @@ pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportIn
 pub use intake::{Listing, ListingKind};
 pub use model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
-    DuplicateArticle, DuplicateReason, EngineSnapshot, JobProgress, JobStatus, Language,
-    OutputMode, QueueHold, Settings, SubmissionResult, TagRef,
+    DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
+    JobProgressUpdate, JobStatus, Language, OutputMode, QueueHold, Settings, SubmissionResult,
+    TagRef,
 };
+pub use output::OutputOpener;
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,

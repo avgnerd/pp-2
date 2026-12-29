@@ -28,12 +28,18 @@ impl JobStatus {
     }
 }
 
-/// How many **Slides** of the resolved **Slide Sequence** have been saved.
+/// How many **Slides** of the resolved **Slide Sequence** have been saved, and
+/// the current download speed.
+///
+/// `completed`는 DB에 커밋된 검증 **Slide** 수다. `bytes_per_second`는 받는 중인
+/// 작업의 최근 몇 초 평균 속도이며, 받는 중이 아니거나 아직 모르면 `None`이다.
+/// DB에는 저장하지 않는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct JobProgress {
     pub completed: u32,
     pub total: Option<u32>,
+    pub bytes_per_second: Option<u64>,
 }
 
 /// 완료할 때 만들 결과물의 모양.
@@ -135,6 +141,40 @@ pub struct EngineSnapshot {
     pub jobs: Vec<DownloadJob>,
     /// 대기열 보류. 없으면 `null`이다.
     pub hold: Option<QueueHold>,
+}
+
+/// 진행률 갱신에 실린 **Download Job** 하나의 현재 값.
+///
+/// 증가분이 아니라 그 갱신을 만든 시점의 절댓값이다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobProgressEntry {
+    pub id: String,
+    pub progress: JobProgress,
+}
+
+/// 진행률과 속도만 바뀐 갱신. 셸의 `jobs-progress` 이벤트 본문이다.
+///
+/// `base_revision`은 바로 앞에 발행한 갱신(전체 스냅샷이든 진행률이든)의
+/// `revision`이고, `revision`은 이 갱신의 revision이다. `jobs`에는 그 사이 값이
+/// 바뀐 작업만 들어간다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobProgressUpdate {
+    pub base_revision: u64,
+    pub revision: u64,
+    pub jobs: Vec<JobProgressEntry>,
+}
+
+/// 엔진이 관찰자에게 내보내는 갱신.
+///
+/// `Snapshot`은 작업 추가·제거, 상태, 작품 정보, 저장 위치, 오류, 대기열 보류
+/// 처럼 진행률 간격을 기다리지 않고 알리는 전체 상태다. `Progress`는 진행률과
+/// 속도만 바뀐 갱신이다. 모든 갱신의 `revision`은 발행마다 1씩 커진다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineUpdate {
+    Snapshot(EngineSnapshot),
+    Progress(JobProgressUpdate),
 }
 
 /// Persistent user Settings.

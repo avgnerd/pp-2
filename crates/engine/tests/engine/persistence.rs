@@ -5,40 +5,14 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    staging_folder, submit_one_article, wait_for_condition, wait_for_terminal, DurableHarness,
-    TestArticle, TestResponse, VALID_WEBP,
+    staging_folder, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
+    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    DownloadJob, DownloaderEngine, ErrorCode, JobProgress, JobStatus, Settings,
-    CURRENT_SCHEMA_VERSION,
+    DownloadJob, ErrorCode, JobProgress, JobStatus, Settings, CURRENT_SCHEMA_VERSION,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
-
-async fn wait_for_job<F>(engine: &DownloaderEngine, job_id: &str, mut predicate: F) -> DownloadJob
-where
-    F: FnMut(&DownloadJob) -> bool,
-{
-    let mut receiver = engine.subscribe();
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let snapshot = receiver.borrow_and_update().clone();
-        if let Some(job) = snapshot.jobs.iter().find(|job| job.id == job_id) {
-            if predicate(job) {
-                return job.clone();
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out waiting for Download Job {job_id} to match"
-        );
-        tokio::time::timeout(remaining, receiver.changed())
-            .await
-            .expect("timed out waiting for a snapshot")
-            .expect("snapshot channel closed");
-    }
-}
 
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -177,7 +151,8 @@ async fn jobs_survive_restart_with_order_status_metadata_output_folder_and_error
         before.jobs[1].progress,
         JobProgress {
             completed: 1,
-            total: Some(2)
+            total: Some(2),
+            bytes_per_second: None,
         }
     );
     let requests_before_restart = harness.site.request_paths().len();
@@ -247,7 +222,8 @@ async fn a_queued_job_survives_restart_and_starts_automatically() {
         submitted.progress,
         JobProgress {
             completed: 0,
-            total: None
+            total: None,
+            bytes_per_second: None,
         }
     );
 
@@ -282,7 +258,8 @@ async fn a_queued_job_survives_restart_and_starts_automatically() {
         completed.progress,
         JobProgress {
             completed: 1,
-            total: Some(1)
+            total: Some(1),
+            bytes_per_second: None,
         }
     );
     assert_saved_one_slide(&harness, &completed);
@@ -386,11 +363,9 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
     .await;
     let partial = wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     assert!(partial.metadata.is_some());
@@ -426,12 +401,10 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
 
     let resumed = wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
             && job.output_folder.is_none()
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     assert_eq!(resumed.metadata, partial.metadata);
@@ -490,7 +463,8 @@ async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_
         completed.progress,
         JobProgress {
             completed: 3,
-            total: Some(3)
+            total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_eq!(completed.metadata, partial.metadata);

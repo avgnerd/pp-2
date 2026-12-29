@@ -1,6 +1,6 @@
 import { screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import type { ClearanceState, DownloadJob, EngineError, QueueHold } from './backend'
+import type { ClearanceState, EngineError, QueueHold } from './backend'
 import {
   badge,
   button,
@@ -15,7 +15,7 @@ import {
   submitButton,
   urlInput,
 } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 const required: QueueHold = { kind: 'clearanceRequired', rejected: false }
 const rejected: QueueHold = { kind: 'clearanceRequired', rejected: true }
@@ -31,7 +31,7 @@ const queue = () => screen.getByRole('group', { name: '다운로드 작업 영�
 async function startHeld(
   hold: QueueHold | null,
   state: ClearanceState = 'idle',
-  job?: Partial<DownloadJob>,
+  job?: JobFields,
 ) {
   const backend = new MemoryBackend()
   const id = backend.addJob({
@@ -137,7 +137,7 @@ describe('대기열 보류 배너', () => {
     await user.keyboard('{Enter}')
     expect(backend.clearanceWindowRequests).toBe(1)
     await user.tab()
-    expect(queue()).toHaveFocus()
+    expect(screen.getByRole('tab', { name: /^전체/ })).toHaveFocus()
   })
 
   it.each([null, blocked])('버튼에 초점을 둔 채 %j로 바뀌면 목록으로 옮긴다', async (next) => {
@@ -264,7 +264,7 @@ describe('보류 중인 작업 행', () => {
       '일시정지됨, 이미지 45장 중 18장 완료, 40%',
       '18',
     ],
-  ] satisfies [Partial<DownloadJob>, string, string, string, string | null][])(
+  ] satisfies [JobFields, string, string, string, string | null][])(
     '%j: 멈춘 진행률을 보여 준다',
     async (job, badgeText, readout, spoken, now) => {
       const backend = new MemoryBackend()
@@ -284,22 +284,23 @@ describe('보류 중인 작업 행', () => {
     },
   )
 
-  it('요약에 보류 중으로 세고, 일시정지와 취소는 바로 통하며, 풀리면 되돌아온다', async () => {
+  it('일시정지와 취소는 바로 통하고, 재개하면 다시 보류되며, 풀리면 이어진다', async () => {
     const { backend, user } = await startHeld(required, 'idle', { progress: none })
     backend.addJob({ status: 'downloading', metadata: metadata({ title: 'Second' }), progress: none })
     await settle(() => backend.addJob({ status: 'completed' }))
-    expect(screen.getByText('보류 중 2건, 완료 1건')).toBeVisible()
+    const badges = () => rows().map((row) => row.querySelector('.pill')!.textContent)
+    expect(badges()).toEqual(['완료', '보류 중', '보류 중'])
 
     await user.click(button('일시정지: Quiet Harbor'))
     await user.click(button('취소: Second'))
     await settle(() => {})
-    expect(screen.getByText('일시정지 1건, 완료 1건, 취소 1건')).toBeVisible()
+    expect(badges()).toEqual(['완료', '취소', '일시정지'])
 
     await user.click(button('재개: Quiet Harbor'))
     await settle(() => {})
-    expect(screen.getByText('보류 중 1건, 완료 1건, 취소 1건')).toBeVisible()
+    expect(badges()).toEqual(['완료', '취소', '보류 중'])
     await settle(() => backend.setQueueHold(null))
-    expect(screen.getByText('진행 중 1건, 완료 1건, 취소 1건')).toBeVisible()
+    expect(badges()).toEqual(['완료', '취소', '확인 중'])
   })
 })
 

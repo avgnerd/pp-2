@@ -29,6 +29,29 @@ fn statuses(snapshot: &EngineSnapshot) -> Vec<JobStatus> {
     snapshot.jobs.iter().map(|job| job.status).collect()
 }
 
+/// 실패한 작업의 id·상태와 오류 코드·메시지·path를 단언 실패 메시지용으로 요약한다.
+fn failed_job_details(snapshot: &EngineSnapshot) -> String {
+    let failed = snapshot
+        .jobs
+        .iter()
+        .filter(|job| job.status == JobStatus::Failed || job.error.is_some())
+        .map(|job| {
+            let error = job
+                .error
+                .as_ref()
+                .map(|error| {
+                    format!(
+                        "code={:?} message={:?} path={:?}",
+                        error.code, error.message, error.path
+                    )
+                })
+                .unwrap_or_else(|| "error=None".to_string());
+            format!("(id={}, status={:?}, error={})", job.id, job.status, error)
+        })
+        .collect::<Vec<_>>();
+    format!("{failed:?}")
+}
+
 fn article_url(harness: &DurableHarness, article_id: u64) -> String {
     harness.site.url(&format!("/articles/{article_id}"))
 }
@@ -1245,11 +1268,9 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
         |snapshot| {
             snapshot.jobs.len() == 3
                 && snapshot.jobs[0].status == JobStatus::Downloading
-                && snapshot.jobs[0].progress
-                    == JobProgress {
-                        completed: 1,
-                        total: Some(2),
-                    }
+                && snapshot.jobs[0].progress.completed == 1
+                && snapshot.jobs[0].progress.total == Some(2)
+            // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
         },
     )
     .await;
@@ -1352,7 +1373,9 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
             JobStatus::Completed,
             JobStatus::Completed,
             JobStatus::Completed
-        ]
+        ],
+        "all jobs must complete after shutdown during a job ending; failed jobs: {}",
+        failed_job_details(&final_snapshot)
     );
     harness.close().await;
 }

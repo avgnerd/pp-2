@@ -2,15 +2,15 @@ import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { ArticleMetadata, DownloadJob } from './backend'
 import { keepBusy, rows, settle, start, urlInput } from './test/app'
-import { MemoryBackend, metadata } from './test/memoryBackend'
+import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
 
 /** Starts with one job, or with one more than `backend` has, and returns its row. */
-async function rowOf(fields: Partial<DownloadJob>, backend = new MemoryBackend()) {
+async function rowOf(fields: JobFields, backend = new MemoryBackend()) {
   const id = backend.addJob(fields)
   await start(backend)
   return {
     row: rows()[0]!,
-    update: (change: Partial<DownloadJob>) => settle(() => backend.updateJob(id, change)),
+    update: (change: JobFields) => settle(() => backend.updateJob(id, change)),
   }
 }
 
@@ -112,27 +112,6 @@ describe('a Download Job', () => {
     expect(row).toHaveTextContent('이미지 3장')
     expect(row).not.toHaveTextContent('저장 위치:')
   })
-
-  it('sums up the queue by outcome and leaves out empty groups', async () => {
-    const backend = new MemoryBackend()
-    const first = backend.addJob({ status: 'downloading' })
-    const second = backend.addJob()
-    backend.addJob()
-    await start(backend)
-
-    expect(screen.getByRole('heading', { name: '다운로드 작업' })).toBeVisible()
-    expect(screen.getByText('진행 중 3건')).toBeVisible()
-
-    await settle(() => backend.updateJob(first, { status: 'failed' }))
-    expect(screen.getByText('진행 중 2건, 실패 1건')).toBeVisible()
-
-    await settle(() => backend.updateJob(second, { status: 'completed' }))
-    backend.addJob({ status: 'cancelled' })
-    await settle(() => backend.addJob({ status: 'paused' }))
-    expect(
-      screen.getByText('진행 중 1건, 일시정지 1건, 완료 1건, 실패 1건, 취소 1건'),
-    ).toBeVisible()
-  })
 })
 
 describe('일시정지하거나 취소한 작업', () => {
@@ -177,7 +156,7 @@ describe('일시정지하거나 취소한 작업', () => {
 })
 
 describe('keyboard access to the queue', () => {
-  it('makes the populated queue a labelled stop after the URL input', async () => {
+  it('makes the populated queue a labelled stop after the URL input and the toolbar', async () => {
     const backend = new MemoryBackend()
     backend.addJob()
     const user = await start(backend)
@@ -186,6 +165,11 @@ describe('keyboard access to the queue', () => {
     expect(within(queue).getByRole('listitem')).toBeVisible()
 
     expect(urlInput()).toHaveFocus()
+    const stops = ['queue-tab-all', 'queue-search-input']
+    for (const id of stops) {
+      await user.tab()
+      expect(document.activeElement).toHaveAttribute('id', id)
+    }
     await user.tab()
     expect(queue).toHaveFocus()
   })
@@ -201,7 +185,7 @@ describe('keyboard access to the queue', () => {
 })
 
 describe('a failed Download Job', () => {
-  const failed = (error: DownloadJob['error'], fields: Partial<DownloadJob> = {}) =>
+  const failed = (error: DownloadJob['error'], fields: JobFields = {}) =>
     rowOf({ status: 'failed', error, ...fields })
 
   it.each([

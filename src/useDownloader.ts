@@ -1,20 +1,24 @@
-import { useCallback, useEffect, useReducer } from 'react'
+import { useCallback, useEffect, useReducer, useState } from 'react'
 import { announceChanges, commandOutcome, holdNews, type ProgressLog } from './announcements'
 import type {
   BackendAdapter,
   DownloadJob,
   EngineSnapshot,
   JobCommand,
+  ProgressUpdate,
   QueueHold,
   SubmissionResult,
 } from './backend'
 import { describe } from './failure'
-import { visibleHold } from './job'
+import { jobTitle, outputKind, visibleHold } from './job'
+import { newer, withProgress } from './snapshot'
 import { summarize, tally } from './submission'
 import { text } from './text'
 
 /** 사용자가 한 일의 결과나 보류 소식을 읽은 뒤 진행률을 읽지 않는 시간. */
 const QUIET_WINDOW = 3_000
+/** 전체 상태를 다시 받지 못했을 때 또 물어보기까지의 시간. */
+const RESYNC_RETRY = 1_000
 
 type Phase = 'booting' | 'unreachable' | 'reconnecting' | 'ready'
 
@@ -24,8 +28,10 @@ interface State {
   failureDetail: string | null
   /** The newest snapshot received, whichever way it arrived. */
   snapshot: EngineSnapshot
-  /** How many submissions have added jobs. */
-  additionCount: number
+  /** 앞의 것을 놓쳐 반영하지 못한 갱신 중 가장 새로운 `revision`. */
+  missedRevision: number
+  /** 작업을 추가한 마지막 제출이 만든 작업들. 제출마다 새 배열이다. */
+  lastAdded: string[]
   /** What a screen reader should say next, and what it was last given. */
   unspoken: string[]
   /**
@@ -50,6 +56,7 @@ export interface Announcement {
 
 type Action =
   | { type: 'snapshot'; snapshot: EngineSnapshot; now: number }
+  | { type: 'progress'; update: ProgressUpdate; now: number }
   | { type: 'connected'; snapshot: EngineSnapshot }
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
@@ -81,7 +88,8 @@ const initialState: State = {
   phase: 'booting',
   failureDetail: null,
   snapshot: { revision: -1, jobs: [], hold: null },
-  additionCount: 0,
+  missedRevision: -1,
+  lastAdded: [],
   unspoken: [],
   deferred: null,
   progressLog: new Map(),
@@ -94,21 +102,30 @@ function reduce(state: State, action: Action): State {
   switch (action.type) {
     case 'snapshot':
       return receive(state, action.snapshot, action.now)
+    case 'progress': {
+      const { baseRevision, revision } = action.update
+      if (baseRevision > state.snapshot.revision) {
+        return { ...state, missedRevision: Math.max(state.missedRevision, revision) }
+      }
+      return receive(state, withProgress(state.snapshot, action.update), action.now)
+    }
     case 'connected':
       return { ...state, phase: 'ready', snapshot: newer(state.snapshot, action.snapshot) }
     case 'unreachable':
       return { ...state, phase: 'unreachable', failureDetail: action.detail }
     case 'reconnect':
       return { ...state, phase: 'reconnecting' }
-    case 'submitted':
+    case 'submitted': {
+      const added = action.result.added.map(({ jobId }) => jobId)
       return receive(
         {
           ...(action.message === null ? state : tellUser(state, action.message, action.now)),
-          additionCount: state.additionCount + (action.result.added.length > 0 ? 1 : 0),
+          lastAdded: added.length > 0 ? added : state.lastAdded,
         },
         action.result.snapshot,
         action.now,
       )
+    }
     case 'restarting':
       return { ...state, restarting: new Set(state.restarting).add(action.jobId) }
     case 'controlled': {
@@ -211,18 +228,14 @@ function receive(state: State, incoming: EngineSnapshot, now: number): State {
   }
 }
 
-/** Answers and events travel separately, so either can overtake the other. */
-function newer(current: EngineSnapshot, incoming: EngineSnapshot): EngineSnapshot {
-  return incoming.revision > current.revision ? incoming : current
-}
-
 export interface Downloader {
   phase: Phase
   failureDetail: string | null
-  /** Submission order, oldest first. */
+  /** Submission order, oldest first. 바뀌지 않은 작업은 같은 객체로 남는다. */
   jobs: DownloadJob[]
   hold: QueueHold | null
-  additionCount: number
+  /** 작업을 추가한 마지막 제출이 만든 작업들. 제출마다 새 배열이다. */
+  lastAdded: string[]
   announcement: Announcement
   reconnect(): void
   /**
@@ -236,6 +249,10 @@ export interface Downloader {
   clearCompleted(): Promise<void>
   /** `BackendAdapter.controlJob`과 같이 끝난다. 뜻대로 되었으면 결과를 알린다. */
   control(command: JobCommand, job: DownloadJob): Promise<void>
+  /** `BackendAdapter.openJobOutput`과 같이 끝난다. 열었으면 알린다. */
+  openOutput(job: DownloadJob): Promise<void>
+  /** 원본 URL을 복사하고 알린다. `BackendAdapter.copyText`와 같이 거부된다. */
+  copyUrl(job: DownloadJob): Promise<void>
   /** 작업 목록에 관해 `message`를 알린다. 대화상자가 열려 있으면 닫힌 뒤에 알린다. */
   tellAboutJob(message: string): void
   /** Has a screen reader say `message`, an answer to something the user did. */
@@ -257,27 +274,36 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const [attempt, nextAttempt] = useReducer((count: number) => count + 1, 0)
   useEffect(() => {
     let active = true
-    let stopListening: (() => void) | undefined
+    const subscriptions: (() => void)[] = []
+    const stopListening = () => subscriptions.splice(0).forEach((stop) => stop())
 
     async function connect() {
       try {
         // Events sent before this resolves are lost, so listen first.
-        const stop = await backend.onJobsChanged((snapshot) => {
-          if (active) dispatch({ type: 'snapshot', snapshot, now: performance.now() })
-        })
-        if (!active) return stop()
-        stopListening = stop
+        subscriptions.push(
+          await backend.onJobsChanged((snapshot) => {
+            if (active) dispatch({ type: 'snapshot', snapshot, now: performance.now() })
+          }),
+        )
+        subscriptions.push(
+          await backend.onJobsProgress((update) => {
+            if (active) dispatch({ type: 'progress', update, now: performance.now() })
+          }),
+        )
+        if (!active) return
         const snapshot = await backend.listJobs()
         if (active) dispatch({ type: 'connected', snapshot })
       } catch (reason) {
         if (active) dispatch({ type: 'unreachable', detail: describe(reason) })
+      } finally {
+        if (!active) stopListening()
       }
     }
     void connect()
 
     return () => {
       active = false
-      stopListening?.()
+      stopListening()
     }
   }, [backend, attempt])
 
@@ -286,6 +312,22 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     dispatch({ type: 'reconnect' })
     nextAttempt()
   }, [connecting])
+
+  // 갱신이 여기서 멎어도 맞춰지도록, 따라잡을 때까지 한 번에 하나씩 물어본다.
+  const [resyncing, setResyncing] = useState(false)
+  const behind = state.phase === 'ready' && state.missedRevision > state.snapshot.revision
+  const resync = behind && !resyncing
+  useEffect(() => {
+    if (!resync) return
+    setResyncing(true)
+    backend.listJobs().then(
+      (snapshot) => {
+        dispatch({ type: 'snapshot', snapshot, now: performance.now() })
+        setResyncing(false)
+      },
+      () => setTimeout(() => setResyncing(false), RESYNC_RETRY),
+    )
+  }, [backend, resync])
 
   const submit = useCallback(
     async (input: string) => {
@@ -330,6 +372,23 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     [],
   )
 
+  const openOutput = useCallback(
+    async (job: DownloadJob) => {
+      await backend.openJobOutput(job.id)
+      const opened = text[outputKind(job) === 'folder' ? 'sr.folderOpened' : 'sr.fileOpened']
+      tellAboutJob(opened(jobTitle(job)))
+    },
+    [backend, tellAboutJob],
+  )
+
+  const copyUrl = useCallback(
+    async (job: DownloadJob) => {
+      await backend.copyText(job.sourceUrl)
+      tellAboutJob(text['sr.urlCopied'](jobTitle(job)))
+    },
+    [backend, tellAboutJob],
+  )
+
   const tell = useCallback(
     (message: string) => dispatch({ type: 'told', message, now: performance.now() }),
     [],
@@ -350,13 +409,15 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     failureDetail: state.failureDetail,
     jobs,
     hold: state.snapshot.hold,
-    additionCount: state.additionCount,
+    lastAdded: state.lastAdded,
     announcement: state.announcement,
     reconnect,
     submit,
     forceRedownload,
     clearCompleted,
     control,
+    openOutput,
+    copyUrl,
     tellAboutJob,
     tell,
     pauseJobNews,

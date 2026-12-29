@@ -11,6 +11,7 @@ This document is the shared baseline for the main window (originally built for I
 - [clearance.md](./clearance.md) — **Issue #5**, **Issue #8** (헤더 `보안 인증` 배지, 상태 팝오버, 인증 창 규격, 대기열 보류 배너와의 역할 분담 및 자동 재개 문구·알림 조율).
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
 - [redownload.md](./redownload.md) — **Issue #12** (중복 확인 모달, 다시 받기 안내와 `다시 받기` 배지, 목록 정리, 설정 `완료 기록` 초기화, 완료 행 로컬 파일 삭제 — 확정(#12, 2026-12-28)).
+- [queue.md](./queue.md) — **Issue #14** (상태 탭, 로컬 검색, 다운로드 속도, 폴더·파일 열기, URL 복사 — 확정(#14, 2026-12-29)).
 
 Part 2 at the end tracks remaining future layout slots that are not yet designed.
 
@@ -100,13 +101,13 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
 | **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
 | **빈 대기열** (`empty`) | 초기 불러오기가 끝났고 `EngineSnapshot.jobs`에 **Download Job**이 0건일 때. | Header bar와 활성화된 초점 상태의 Input bar. Main queue 영역 가운데에 카드(`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`)를 두고 제목 `다운로드 작업이 없습니다`, 본문 `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` *(Issue #11에서 갱신)* 를 표시한다. 기본 저장 폴더 경로는 여기에 표시하지 않는다(9절 참조). | **Article** URL이나 글을 붙여넣고 `Enter`·`다운로드`를 누르거나, 브라우저 링크를 창에 끌어다 놓기. |
-| **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar(보류 중이면 사이에 보류 배너 표시). Main queue 영역 안에는 상단 요약 줄(`min-height: 32px`, `display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-bottom: 8px;`)을 둔다. 왼쪽에는 `다운로드 작업` (`<h2>`)과 전체 건수(예: `6`), 오른쪽(`margin-left: auto`)에는 `0`보다 큰 상태 건수만 `, `로 이어 표시한다: 평소에는 `진행 중 {count}건`(`queued`, `resolving`, `downloading`만 합산 — `paused` 제외), 대기열 보류 배너가 보일 때는 같은 합산 건수를 `보류 중 {count}건`으로 표시하며, 이어서 `일시정지 {count}건`, `완료 {count}건`, `실패 {count}건`, `취소 {count}건`. 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 보류 해제 대기·인증 창 열기, 완료 경로 복사, 목록 스크롤, 새 **Article** URL 추가. |
+| **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar(보류 중이면 사이에 보류 배너 표시). Main queue 영역 안에는 상단 요약 줄을 둔다(*Issue #14에서 상태 탭·검색·`완료 항목 비우기` 도구 모음으로 대체 — [queue.md](./queue.md) 참조*). 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 탭·검색 필터링, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 폴더·파일 열기·URL 복사, 보류 해제 대기·인증 창 열기, 목록 스크롤, 새 **Article** URL 추가. |
 
 #### Download Job row layout and metadata selection
 
-각 **Download Job**은 `<li role="listitem" tabIndex={-1}>`(React key: `job.id`, `padding: 12px 16px`, 가로 플렉스 컨테이너 — 향후 #14 썸네일이 왼쪽 형제로 붙음)로 렌더링하며, 내부 텍스트 열(`flex: 1; min-width: 0`)은 세 줄과 선택적 인라인 보조 영역으로 구성한다.
+각 **Download Job**은 `<li role="listitem" tabIndex={-1}>`(React key: `job.id`, `padding: 12px 16px`, 가로 플렉스 컨테이너 — 향후 #41 표지 썸네일이 왼쪽 형제로 붙음)로 렌더링하며, 내부 텍스트 열(`flex: 1; min-width: 0`)은 세 줄과 선택적 인라인 보조 영역으로 구성한다.
 
-1. **Row 1 (제목과 상태 배지 — 동작 버튼을 넣지 않음):** 왼쪽은 **Article** 제목(`text-row-title`, `flex: 1`, `min-width: 0`, `cancelled`일 때만 `--text-secondary`로 차분하게 구분). 제목 우선순위는 (1) `metadata.title`이 비어 있지 않으면 사이트 원문 그대로, (2) `작품 #{articleId}`(`row.articleIdFallback`, `title` 툴팁에 `sourceUrl`). 오른쪽은 명시적 한국어 상태 배지(`text-badge`, `flex-shrink: 0`, `white-space: nowrap`)만 둔다. 동작 버튼을 Row 1에 넣지 않아 최소 창 너비(`560px`)와 향후 #14 썸네일(`48px`)이 들어와도 제목과 배지가 절대 밀리지 않는다.
+1. **Row 1 (제목과 상태 배지 — 동작 버튼을 넣지 않음):** 왼쪽은 **Article** 제목(`text-row-title`, `flex: 1`, `min-width: 0`, `cancelled`일 때만 `--text-secondary`로 차분하게 구분). 제목 우선순위는 (1) `metadata.title`이 비어 있지 않으면 사이트 원문 그대로, (2) `작품 #{articleId}`(`row.articleIdFallback`, `title` 툴팁에 `sourceUrl`). 오른쪽은 명시적 한국어 상태 배지(`text-badge`, `flex-shrink: 0`, `white-space: nowrap`)만 둔다. 동작 버튼을 Row 1에 넣지 않아 최소 창 너비(`560px`)와 향후 #41 표지 썸네일(`48px`)이 들어와도 제목과 배지가 절대 밀리지 않는다.
 2. **Row 2 (보조 메타데이터 + 행 동작 자리):** 가로 줄바꿈 플렉스(`display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 4px;`).
    - **왼쪽 메타데이터(`flex: 1 1 auto; min-width: 0`, `text-meta`):** `metadata`가 있으면 작가(`metadata.artists`, 없으면 `metadata.groups`의 `TagRef.name` 원문), 가운뎃점(`·`, `aria-hidden="true"`), 언어 배지(`mapped`, `unrecognized`, `missing`), 작품 번호(`#{articleId}`, 고정폭 숫자)를 `flex-wrap: wrap`으로 표시한다. `metadata`가 없으면 `queued`는 `작품 정보 확인 대기 중`, `resolving`은 `작품 정보와 이미지 구성을 확인하는 중...`, `paused`·`failed`·`cancelled`는 `sourceUrl`을 고정폭(`--text-muted`, `word-break: break-all`)으로 표시한다.
    - **표시·생략 규칙:** `title`, `artists`(없으면 `groups`), `language`만 표시하고 `parodies`, `characters`, `tags`, `category`, `coverUrl`, `groups`(`artists`가 있을 때)는 생략한다.
@@ -131,7 +132,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 ### 3-1. 작업별 제어 동작 (Issue #7)
 
-이슈 #7은 개별 **Download Job**의 `일시정지`, `재개`, `취소`, `재시도`, `처음부터 다시 받기`만 제공한다. 모두 일시정지(#20), 대기열 보류(#8), 목록에서 제거·폴더 열기·URL 복사(#14), 다중 선택, 순서 바꾸기는 이 티켓 범위가 아니므로 넣지 않는다.
+이슈 #7은 개별 **Download Job**의 `일시정지`, `재개`, `취소`, `재시도`, `처음부터 다시 받기`만 제공한다. 모두 일시정지(#20), 대기열 보류(#8), 목록에서 제거(#12), 폴더·파일 열기·URL 복사(#14, [queue.md](./queue.md)), 다중 선택, 순서 바꾸기는 이 티켓 범위가 아니므로 넣지 않는다.
 
 #### 행 동작의 상태별 표시와 순서
 
@@ -143,12 +144,12 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | `failed` (`error?.code === 'article_changed'`) | `처음부터 다시 받기` | `start_over_job` | `재시도` 대신 표시한다. 저장된 진행과 임시 파일을 버리고 새로 받는다. |
 | `completed`, `cancelled` | 없음 | — | #7에서는 동작 슬롯을 렌더링하지 않는다. |
 
-- **버튼 모양과 크기:** 모든 기본 행 동작 버튼은 `height: 28px`, `padding: 0 10px`, `text-meta` (`12px`, `font-weight: 500`), `--radius-md` (`6px`), `white-space: nowrap`의 보조 버튼 스타일(`--bg-card`, `--text-primary`, `1px solid var(--border-control)`, 호버 `--bg-hover`, 비활성 `--disabled-bg`·`--disabled-text`·`--border-subtle`)을 쓴다. 아이콘 전용 대신 명시적 한국어 글자를 써서 `취소`와 후속 #14 `작업 제거`, `재시도`와 `처음부터 다시 받기`가 시각적으로 혼동되지 않게 하고, 목록 안에서 강한 파란색·빨간색 채움이 과도하게 반복되지 않게 한다.
-- **최소 창 너비(`560 × 440`)와 #14 확장 여지 검증:**
-  - `560px` 창에서 스크롤바 여백(`~17px`), 외부 패딩(`32px`), 카드 테두리(`2px`), 행 패딩(`32px`)을 뺀 행 내부 가용 폭은 **`477px`**이다(#14에서 왼쪽 `48px` 썸네일과 `12px` 간격이 붙으면 **`417px`**).
+- **버튼 모양과 크기:** 모든 기본 행 동작 버튼은 `height: 28px`, `padding: 0 10px`, `text-meta` (`12px`, `font-weight: 500`), `--radius-md` (`6px`), `white-space: nowrap`의 보조 버튼 스타일(`--bg-card`, `--text-primary`, `1px solid var(--border-control)`, 호버 `--bg-hover`, 비활성 `--disabled-bg`·`--disabled-text`·`--border-subtle`)을 쓴다. 아이콘 전용 대신 명시적 한국어 글자를 써서 `취소`와 #12 `목록에서 제거`, `재시도`와 `처음부터 다시 받기`가 시각적으로 혼동되지 않게 하고, 목록 안에서 강한 파란색·빨간색 채움이 과도하게 반복되지 않게 한다.
+- **최소 창 너비(`560 × 440`)와 #14·#41 확장 여지 검증:**
+  - `560px` 창에서 스크롤바 여백(`~17px`), 외부 패딩(`32px`), 카드 테두리(`2px`), 행 패딩(`32px`)을 뺀 행 내부 가용 폭은 **`477px`**이다(#41에서 왼쪽 `48px` 표지 썸네일과 `12px` 간격이 붙으면 **`417px`**).
   - Row 1에는 제목과 상태 배지(`최대 ~76px`)만 두므로, 제목은 `560px` 창에서 `~389px`(썸네일 포함 시 `~329px`)을 온전히 쓰고 배지가 밀리지 않는다.
   - Row 2의 버튼 묶음 폭은 `일시정지` + `취소` 약 `116px`, `재개` + `취소` 약 `94px`, `재시도` 약 `56px`, `처음부터 다시 받기` 약 `122px`이다. 기본 창(`860px`, 행 폭 `~777px`)에서는 메타데이터 오른쪽 같은 줄에 여유 있게 들어가며, `560px` 창에서 메타데이터가 길거나 125% 확대 시에는 Row 2의 `flex-wrap: wrap`과 동작 그룹의 `margin-left: auto`로 다음 줄 오른쪽 정렬로 자연스럽게 내려간다.
-  - **#14 확장 규칙(지금은 만들지 않음):** 후속 #14에서 추가되는 `폴더 열기`와 `URL 복사`는 같은 Row 2 오른쪽 동작 슬롯에서 #7 제어 버튼의 **왼쪽**에(완료·취소 행에서는 슬롯에 단독으로), `작업 제거`는 맨 **오른쪽**에 붙인다. 같은 `flex-wrap: wrap` 동작 슬롯을 공유하므로 행 구조를 고치지 않고 확장된다.
+  - **#12·#14 확장 규칙:** 후속 #12(`파일 삭제`·`목록에서 제거`, [redownload.md](./redownload.md))와 #14(`폴더 열기`/`파일 열기`·`URL 복사`, [queue.md 4절](./queue.md#4-행-동작-배치와-최소-창-폭-검증))의 최종 버튼 순서와 `560px` 폭 검증은 [queue.md](./queue.md)를 따른다.
 
 #### 취소 확인 (`progress.completed > 0`)
 
@@ -244,7 +245,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 `visibleHold !== null`인 동안 엔진의 `job.status`는 `resolving`·`downloading` 그대로지만 실제 요청은 기다리고 있다. 받은 **Slide**와 진행률은 그대로 유지하면서, 진행 중처럼 보이지 않도록 아래 최소 표시를 적용한다.
 
-1. **대기열 상단 요약 줄:** `진행 중 {count}건` 대신 **`보류 중 {count}건`**(`queue.summaryHeld`, `queued`·`resolving`·`downloading` 합산)을 표시한다. `일시정지`, `완료`, `실패`, `취소` 건수는 그대로 둔다.
+1. **대기열 상단 요약 줄:** `진행 중 {count}건` 대신 **`보류 중 {count}건`**(`queue.summaryHeld`, `queued`·`resolving`·`downloading` 합산)을 표시한다. `일시정지`, `완료`, `실패`, `취소` 건수는 그대로 둔다. *(Issue #14에서 상단 요약 줄이 상태 탭·검색 도구 모음으로 대체되면 보류 배너와 행의 `보류 중` 배지만 유지한다 — [queue.md](./queue.md) 참조.)*
 2. **Row 1 상태 배지 (`resolving`·`downloading` 행):** 파란색 `확인 중`·`다운로드 중` 배지 대신 중립 회색 **`보류 중`**(`status.held`, `--status-queued-bg` / `--status-queued-text`) 배지를 표시한다. 활성 진행 중(파랑)과 사용자가 직접 멈춘 `일시정지`(주황) 모두와 색·글자로 구분된다.
 3. **Row 2 메타데이터와 동작:**
    - `resolving`이면서 `metadata === null`이면 진행형 문구(`작품 정보와 이미지 구성을 확인하는 중...`) 대신 대기 문구 **`작품 정보 확인 대기 중`**(`row.queuedMeta`, `--text-muted`)을 표시한다.
@@ -316,7 +317,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
   - 모든 행 동작 버튼은 기본 `Enter`·`Space`로 실행한다.
   - **`Escape`** (설정·보안 인증 팝오버 닫힘, 한국어 IME 비조합, 취소 명령 대기 중이 아닐 때): 열린 취소 확인 막대를 닫는다. 초점이 확인 막대 안에 있었으면 그 행의 `취소` 버튼으로 되돌리고, 바깥에 있었으면 현재 초점을 유지한다.
   - **`Ctrl+L`** (기존 유지, 설정 닫힘): 열린 취소 확인 막대가 있으면 닫고 `#article-url-input`으로 초점을 옮겨 전체 선택한다.
-  - **전역 단일 키 행 단축키(`P`, `R`, `Delete` 등)는 넣지 않는다:** #7에는 행 선택 모델이 없으므로 전역 단축키 대상이 모호하고, 입력 및 향후 #14 검색·선택 기능과 충돌할 위험이 있다.
+  - **전역 단일 키 행 단축키(`P`, `R`, `Delete` 등)는 넣지 않는다:** 행 선택 모델이 없으므로 전역 단축키 대상이 모호하고, 입력 및 검색(#14)·향후 선택 기능과 충돌할 위험이 있다.
 
 #### ARIA labels and live announcements
 
@@ -1028,7 +1029,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] 세 가지 보류 상태(`clearanceRequired` `rejected: false`, `clearanceRequired` `rejected: true`, `networkBlocked`)를 서로 다른 아이콘·제목·본문과 버튼 유무로 구분해 표시한다. `networkBlocked` 배너에는 바로 다시 확인하는 버튼이 없고, 앱·Windows 프록시 설정 변경·차단 원인 단정·재확인 간격 안내 없이 `서버에 연결할 수 없음` 제목과 `서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`를 표시한다.
 - [ ] `clearanceRequired` 보류에서 `ClearanceStatus.state`에 따라 배너가 정확히 바뀐다: 창 미열림(`idle`·`required`·`ready`)은 `보안 인증 필요`(`rejected: true`는 `보안 인증 다시 필요`) + `인증 창 열기`(`인증 창 다시 열기`), `verifying`은 `보안 인증 진행 중` + `인증 창 앞으로 가져오기`, `checking`은 `보안 인증 확인 중` + `확인 중...`(`aria-disabled="true"`, `aria-busy="true"`, 클릭 무시), `failed`(`rejected: false`)는 `보안 인증 실패` + `인증 창 다시 열기`(영문 기술 상세는 배너에 중복 넣지 않음).
 - [ ] 배너의 동작 버튼을 누르면 `openClearanceWindow()`를 호출하고 대기 중 `창 여는 중...`(`aria-disabled="true"`, `aria-busy="true"`)을 표시한다. 호출이 거부되면 헤더 팝오버를 열지 않고 배너 안 `.callout`(`role="alert"`, `오류 닫기`)에만 1회 표시하며 초점을 배너 버튼에 유지한다(반대로 팝오버 버튼에서 호출해 거부됐으면 팝오버에만 표시한다). `오류 닫기` 클릭 시 배너 동작 버튼으로 초점을 되돌린다.
-- [ ] 보류 배너가 보일 때 대기열 요약 줄은 `진행 중 {count}건` 대신 `보류 중 {count}건`을 표시하고, `resolving`·`downloading` 행은 `보류 중` 배지(중립 회색)와 애니메이션 없는 `.progress.held` 진행 막대를 쓰며 받은 **Slide** 수와 퍼센트를 유지한다(`resolving`은 `작품 정보 확인 대기 중`과 `보류 중`, 수량 있음 `downloading`은 `이미지 {completed} / {total} · {percent}%`와 `progress.ariaHeldKnown`, 수량 미정 `completed > 0`은 `이미지 {completed}장 다운로드됨`과 `progress.ariaHeldUnknown`, 수량 미정 `0`장은 `보류 중`). `paused` 행은 주황색 `일시정지`와 `재개`·`취소`를 그대로 유지하고, 보류 중인 행의 `일시정지`·`취소` 버튼도 즉시 동작한다.
+- [ ] 보류 배너가 보일 때 `resolving`·`downloading` 행은 `보류 중` 배지(중립 회색)와 애니메이션 없는 `.progress.held` 진행 막대를 쓰며 받은 **Slide** 수와 퍼센트를 유지한다(`resolving`은 `작품 정보 확인 대기 중`과 `보류 중`, 수량 있음 `downloading`은 `이미지 {completed} / {total} · {percent}%`와 `progress.ariaHeldKnown`, 수량 미정 `completed > 0`은 `이미지 {completed}장 다운로드됨`과 `progress.ariaHeldUnknown`, 수량 미정 `0`장은 `보류 중`). `paused` 행은 주황색 `일시정지`와 `재개`·`취소`를 그대로 유지하고, 보류 중인 행의 `일시정지`·`취소` 버튼도 즉시 동작한다.
 - [ ] `Tab` 순서에서 보류 배너의 동작 버튼은 입력 영역(제출 요약 `결과 닫기`) 뒤, 메인 작업 목록 스크롤 영역 바로 앞에 놓인다. 배너가 새로 나타나도 바깥 초점을 뺏지 않으며, 배너가 사라지거나 버튼 없는 `networkBlocked`로 바뀔 때 초점이 배너 안에 있었으면 메인 작업 목록 스크롤 영역(`role="group"`, `tabIndex={0}`)으로 옮긴다(초점이 바깥에 있었으면 건드리지 않는다).
 - [ ] 보류가 걸리고 풀릴 때 단일 공유 `role="status"`로 정확한 한국어 문구(`sr.holdClearance`, `sr.holdClearanceRejected`, `sr.holdNetworkBlocked`, `sr.holdClearanceCleared`, `sr.holdNetworkCleared`)를 1회씩 알리고 3초간 진행률 알림을 억제한다. 초기 `list_jobs`에 이미 있던 보류나, 마지막 활성 작업을 일시정지·취소해 활성 작업이 0건이 된 경우에는 보류 해제 알림을 읽지 않는다.
 - [ ] `clearanceRequired` 보류가 풀릴 때 `clearance-changed(ready)`와 `jobs-changed(hold: null)`가 어느 순서로 도착하든 `보안 인증이 완료되어 다운로드를 이어갑니다.`만 1회 읽고 `sr.clearanceReady`를 중복 낭독하지 않으며, 팝오버를 자동으로 열지 않는다. 보류가 걸린 동안 창을 통과하지 않고 닫거나 확인에 실패하면 `sr.clearanceIncomplete`·`sr.clearanceFailed`만 1회 읽는다.
@@ -1056,7 +1057,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | +------------------------------------------------------------------------+ |
 | | [썸네일] 작품 제목                                     [상태] [동작]   | |
 | | [48x68]  작가 · [언어] · #123456                                       | |
-| | ^-- #14 local cover thumbnail                     #7, #14 actions --^  | |
+| | ^-- #41 local cover thumbnail                     #7, #12, #14 --^     | |
 | |          [===============...................]  이미지 18 / 45 · 40%    | |
 | +------------------------------------------------------------------------+ |
 +----------------------------------------------------------------------------+
@@ -1072,7 +1073,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | **Header status badges** | #20 *(Header `보안 인증` badge designed in [clearance.md](./clearance.md), #5; Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
 | **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
 | **Queue-level banners** | #8 *(본 문서 3-2절에 명세)* | Dedicated non-scrolling banner slot directly between the Input bar and the Main queue region (shows `보안 인증 필요`, `보안 인증 다시 필요`, `서버에 연결할 수 없음` holds when active jobs exist). | Keep Input bar and Main queue region as separate flex siblings so the single hold banner inserts cleanly between them without overlapping rows. |
-| **Status tabs and search** | #14, #12 *(`완료 항목 비우기`는 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행 / 대기`, `완료`, `실패`) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
-| **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #12 *(`목록에서 제거`·`파일 삭제`·`다시 받기` 배지는 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))*, #14 | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작(`일시정지`/`재개`, `재시도`/`처음부터 다시 받기`, `취소`)을 넣고, #12는 완료 행의 `파일 삭제`와 `completed`·`failed`·`cancelled` 행 맨 오른쪽의 `목록에서 제거`를 넣으며, #14는 같은 슬롯의 맨 왼쪽에 `폴더 열기`·`URL 복사`를 더한다. #14의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다. | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 썸네일과 #12·#14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
+| **Status tabs and search** | #14 *([queue.md](./queue.md)에 명세 — 확정(#14, 2026-12-29))*, #12 *(`완료 항목 비우기`는 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행/대기`, `완료`, `실패`, 각 전체 건수 포함) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
+| **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #12 *([redownload.md](./redownload.md) — 확정(#12, 2026-12-28))*, #14 *([queue.md](./queue.md) — 확정(#14, 2026-12-29))*, #41 *(표지 썸네일)* | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작, #12는 `파일 삭제`·`목록에서 제거`, #14는 `폴더 열기`/`파일 열기`·`URL 복사`와 속도 표시를 넣는다([queue.md](./queue.md)). #41의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다. | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 #41 표지 썸네일과 #12·#14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
 | **Settings** | #4, #9, #10, #11 *([settings.md](./settings.md)에 명세)*; #12 *([redownload.md](./redownload.md)에 `완료 기록` 묶음 명세 — 확정(#12, 2026-12-28))*; 후속 항목 #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `저장 형식`(#11), `메타데이터 파일 저장`(#10)을 두며, 아래 형제 묶음으로 `완료 기록`(#12)과 후속 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
 | **Listing selection window** | #16, #17, #18 *(같은 모달 레이어의 #12 중복 확인은 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `다시 받기` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |

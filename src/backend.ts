@@ -46,6 +46,8 @@ export type ErrorCode =
   | 'shared_output_path'
   | 'output_path_is_link'
   | 'output_in_use_by_replacement'
+  /** 작업에 기록된 결과물이 그 자리에 없거나, 저장 위치에 닿을 수 없다. */
+  | 'output_missing'
 
 export interface EngineError {
   /** An `ErrorCode`, or a code added by an engine newer than this interface. */
@@ -82,6 +84,13 @@ export interface ArticleMetadata {
   coverUrl: string
 }
 
+export interface JobProgress {
+  completed: number
+  total: number | null
+  /** 최근 몇 초의 평균 속도. 재지 않았거나 받는 중이 아니면 `null`. */
+  bytesPerSecond: number | null
+}
+
 export interface DownloadJob {
   id: string
   articleId: number
@@ -89,7 +98,7 @@ export interface DownloadJob {
   /** 이미 받은 **Article**을 다시 받아 이전 결과물을 교체한다. */
   isReplacement: boolean
   status: JobStatus
-  progress: { completed: number; total: number | null }
+  progress: JobProgress
   metadata: ArticleMetadata | null
   /** 만든 작품 폴더. 폴더를 만들지 않았으면 `null`. */
   outputFolder: string | null
@@ -111,6 +120,15 @@ export interface EngineSnapshot {
   jobs: DownloadJob[]
   /** 앱 전체에 하나뿐이다. 이어 갈 작업이 없어도 남아 있을 수 있다. */
   hold: QueueHold | null
+}
+
+/** 진행률만 바뀌었을 때의 갱신. */
+export interface ProgressUpdate {
+  /** 바로 앞에 보낸 갱신의 `revision`. 화면의 것보다 크면 그 사이를 놓쳤다. */
+  baseRevision: number
+  revision: number
+  /** 바뀐 작업만 있고, 값은 그 `revision`의 현재 값이다. */
+  jobs: { id: string; progress: JobProgress }[]
 }
 
 export type ListingKind =
@@ -222,10 +240,21 @@ export interface BackendAdapter {
   /** **Completed History**를 모두 지운다. `submitText`와 같이 거부된다. */
   resetCompletedHistory(): Promise<void>
   /**
+   * 작업에 기록된 폴더를, 폴더가 없으면 `.cbz` 파일을 연다. 엔진에서는
+   * `output_missing`이나 `io_error`로 거부된다. `path`는 연 경로이며, 작업이 이미
+   * 없어졌거나 기록된 경로가 없어 `output_missing`으로 거부될 때는 없다. 백엔드에 닿을
+   * 수 없으면 그 밖의 값으로 거부된다.
+   */
+  openJobOutput(jobId: string): Promise<void>
+  /** 클립보드에 넣는다. 거부되는 값은 `EngineError`가 아니다. */
+  copyText(text: string): Promise<void>
+  /**
    * Resolves once listening. Snapshots published earlier are lost, so listen
    * before calling `listJobs`.
    */
   onJobsChanged(listener: (snapshot: EngineSnapshot) => void): Promise<() => void>
+  /** `onJobsChanged`와 같다. 진행률 말고 다른 것이 바뀌면 이쪽으로는 오지 않는다. */
+  onJobsProgress(listener: (update: ProgressUpdate) => void): Promise<() => void>
   /** Like every settings command, rejects in the same two ways as `submitText`. */
   getSettings(): Promise<Settings>
   /** Resolves with what was saved, or rejects and changes nothing. */

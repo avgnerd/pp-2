@@ -1,30 +1,40 @@
-import type {
-  ArticleMetadata,
-  DownloadJob,
-  JobCommand,
-  JobStatus,
-  Language,
-  TagRef,
-} from './backend'
+import { memo, type RefObject } from 'react'
+import type { ArticleMetadata, DownloadJob, JobCommand, JobStatus, Language } from './backend'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
 import { problemPath } from './failure'
 import { useFocusLoss } from './focus'
-import { asksFirst, isUnfinished, jobTitle, knownProgress } from './job'
+import {
+  asksFirst,
+  creditedNames,
+  isUnfinished,
+  jobTitle,
+  knownProgress,
+  namesOf,
+} from './job'
 import { JobActions, JobConfirm, RefusedAction } from './JobControls'
 import { SavedLocation } from './SavedLocation'
-import { errorText, languageText, statusText, text } from './text'
-import { type ControlSink, useJobControl } from './useJobControl'
+import { errorText, languageText, speedText, statusText, text } from './text'
+import {
+  type ControlSink,
+  type PendingAction,
+  type ShownRows,
+  useJobControl,
+} from './useJobControl'
 
 /**
  * Download Job 하나: 작품, 상태, 할 수 있는 동작, 그리고 진행률이나 결과. 나중에
- * 썸네일이 옆에 놓일 수 있도록 글은 모두 flex 자식 하나에 담는다.
+ * 썸네일이 옆에 놓일 수 있도록 글은 모두 flex 자식 하나에 담는다. 목록이 길어도
+ * 바뀐 행만 다시 그리도록, 받는 함수는 모두 렌더마다 같아야 한다.
  */
-export function JobRow({
+export const JobRow = memo(function JobRow({
   job,
   held,
   downloader,
   confirming,
   onConfirming,
+  pending,
+  onPending,
+  shownRows,
   blocked,
   covered,
   popoverOpen,
@@ -36,22 +46,29 @@ export function JobRow({
   downloader: ControlSink
   /** 이 작업에 실행해도 되는지 묻고 있는 명령. */
   confirming: JobCommand | null
-  onConfirming(command: JobCommand | null): void
+  onConfirming(jobId: string, command: JobCommand | null): void
+  /** 이 작업에서 응답을 기다리는 동작. */
+  pending: PendingAction | null
+  onPending(jobId: string, action: PendingAction | null): void
+  shownRows: RefObject<ShownRows>
   /** 목록 전체를 다루는 명령이 이 작업도 다루는 중이다. */
   blocked: boolean
   /** 대화상자가 메인 창을 덮고 있다. */
   covered: boolean
   popoverOpen: boolean
   /** 행이 초점을 가진 채 목록에서 사라진다. */
-  onFocusLost(): void
+  onFocusLost(jobId: string): void
 }) {
   const { metadata } = job
   const title = jobTitle(job)
   const control = useJobControl(job, downloader, {
+    pending,
+    onPending: (action) => onPending(job.id, action),
+    shownRows,
     covered,
-    onSettled: () => onConfirming(null),
+    onSettled: () => onConfirming(job.id, null),
   })
-  useFocusLoss(control.row, onFocusLost)
+  useFocusLoss(control.row, () => onFocusLost(job.id))
   const stalled = held && job.status !== 'queued'
   const siteTitle = metadata?.title.trim() ? metadata.title : null
 
@@ -60,7 +77,7 @@ export function JobRow({
       ref={control.row}
       role="listitem"
       tabIndex={-1}
-      className="flex px-4 py-3 -outline-offset-2"
+      className="job-row flex px-4 py-3 -outline-offset-2"
     >
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-3">
@@ -107,8 +124,16 @@ export function JobRow({
             blocked={blocked}
             onPress={(command) => {
               const asks = asksFirst(command, job)
-              onConfirming(asks && confirming !== command ? command : null)
+              onConfirming(job.id, asks && confirming !== command ? command : null)
               if (!asks) control.run(command)
+            }}
+            onOpen={() => {
+              onConfirming(job.id, null)
+              control.openOutput()
+            }}
+            onCopy={() => {
+              onConfirming(job.id, null)
+              control.copyUrl()
             }}
           />
         </div>
@@ -124,14 +149,14 @@ export function JobRow({
             command={confirming}
             control={control}
             popoverOpen={popoverOpen}
-            onKeep={() => onConfirming(null)}
+            onKeep={() => onConfirming(job.id, null)}
           />
         )}
         {control.refusal && <RefusedAction title={title} control={control} />}
       </div>
     </li>
   )
-}
+})
 
 const badgeColors: Record<JobStatus, string> = {
   queued: 'bg-queued text-queued-text',
@@ -170,7 +195,7 @@ function MetadataLine({
   articleId: number
 }) {
   const artists = namesOf(metadata.artists)
-  const credited = artists.length > 0 ? artists : namesOf(metadata.groups)
+  const credited = creditedNames(metadata)
   const [first, second] = credited
   const everyone = credited.join(', ')
   const tooltip =
@@ -197,10 +222,6 @@ function MetadataLine({
       <span className="text-muted">#{articleId}</span>
     </>
   )
-}
-
-function namesOf(tags: TagRef[]): string[] {
-  return tags.map((tag) => tag.name).filter((name) => name.trim())
 }
 
 function Separator() {
@@ -279,6 +300,7 @@ const stops = {
 function Progress({ job, held }: { job: DownloadJob; held: boolean }) {
   const known = knownProgress(job)
   const saved = job.progress.completed
+  const speed = job.status === 'downloading' && !held ? (job.progress.bytesPerSecond ?? 0) : 0
   const stop = held ? stops.held : job.status === 'paused' ? stops.paused : null
   // 재개하거나 재시도한 작업은 차례를 기다리는 동안에도 받아 둔 만큼을 보여 준다.
   const waitingEmpty = job.status === 'queued' && !(known && saved > 0)
@@ -325,7 +347,7 @@ function Progress({ job, held }: { job: DownloadJob; held: boolean }) {
           'aria-valuemax': measured.total,
           'aria-valuenow': measured.completed,
         })}
-        className={`progress min-w-[160px] flex-1 ${stop?.bar ?? ''}`}
+        className={`progress min-w-[120px] flex-1 ${stop?.bar ?? ''}`}
       >
         {measured ? (
           <div style={{ width: `${measured.percent}%` }} />
@@ -333,13 +355,17 @@ function Progress({ job, held }: { job: DownloadJob; held: boolean }) {
           <div className={stop ? 'striped' : 'indeterminate'} />
         )}
       </div>
-      <span
-        className={`min-w-[164px] text-right whitespace-nowrap ${
-          muted ? 'text-muted' : 'text-secondary'
-        }`}
-      >
-        {readout}
-      </span>
+      <div className="ml-auto flex items-center justify-end gap-3 text-right whitespace-nowrap">
+        {speed > 0 && (
+          // 초당 여러 번 바뀌므로 읽지 않는다.
+          <span aria-hidden="true" className="w-[72px] text-muted">
+            {speedText(speed)}
+          </span>
+        )}
+        <span className={`min-w-[164px] ${muted ? 'text-muted' : 'text-secondary'}`}>
+          {readout}
+        </span>
+      </div>
     </div>
   )
 }

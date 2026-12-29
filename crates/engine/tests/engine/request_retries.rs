@@ -48,6 +48,7 @@ async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
         JobProgress {
             completed: 3,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_eq!(

@@ -42,11 +42,9 @@ async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
 
     let one = wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(3),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(3)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     assert!(one.output_folder.is_none());
@@ -72,11 +70,9 @@ async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
     gate_two.release();
     let two = wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 2,
-                    total: Some(3),
-                }
+            && job.progress.completed == 2
+            && job.progress.total == Some(3)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     assert!(two.output_folder.is_none());
@@ -104,6 +100,7 @@ async fn stages_slides_with_crc_records_and_publishes_only_after_all_succeed() {
         JobProgress {
             completed: 3,
             total: Some(3),
+            bytes_per_second: None,
         }
     );
     assert_eq!(
@@ -255,11 +252,9 @@ async fn brief_sharing_violation_during_publication_succeeds_after_release() {
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -319,11 +314,9 @@ async fn brief_sharing_violation_during_slide_rename_retries_and_succeeds() {
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 0,
-                    total: Some(1),
-                }
+            && job.progress.completed == 0
+            && job.progress.total == Some(1)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -384,11 +377,9 @@ async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() 
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -448,6 +439,7 @@ async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() 
         JobProgress {
             completed: 2,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     drop(handle);
@@ -464,11 +456,9 @@ async fn rechooses_and_records_the_next_name_when_a_target_appears_before_the_mo
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -528,11 +518,9 @@ async fn final_size_recheck_clears_the_mismatched_record_and_fails_with_slide_de
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -591,6 +579,7 @@ async fn final_size_recheck_clears_the_mismatched_record_and_fails_with_slide_de
         JobProgress {
             completed: 1,
             total: Some(2),
+            bytes_per_second: None,
         }
     );
     harness.close().await;
@@ -793,11 +782,9 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);
@@ -845,6 +832,7 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
         JobProgress {
             completed: 1,
             total: Some(2),
+            bytes_per_second: None,
         },
         "메모리 진행률도 지운 기록에 맞춰야 한다"
     );
@@ -901,7 +889,12 @@ async fn a_slide_resized_during_publish_retry_fails_as_a_mismatch() {
     let expected = resized.clone();
     assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
         move |slide_two| {
-            std::fs::write(slide_two, resized).expect("resize staged Slide 2 during retry")
+            // 이동 재시도 직전의 크기 확인과 겹쳐 truncate 뒤 0바이트 중간 상태가
+            // 보이지 않도록, 바뀐 길이의 파일을 먼저 만든 뒤 원자적으로 바꿔 끼운다.
+            let replacement = slide_two.with_extension("webp.tmp");
+            std::fs::write(&replacement, resized).expect("write resized staged Slide 2");
+            std::fs::rename(&replacement, slide_two)
+                .expect("atomically replace staged Slide 2 during retry");
         },
         Some(expected),
     )
@@ -1016,11 +1009,9 @@ async fn shutdown_waits_for_an_in_progress_folder_move() {
     let submitted = submit_one_article(harness.engine(), &article_url(&harness, article_id)).await;
     wait_for_job(harness.engine(), &submitted.id, |job| {
         job.status == JobStatus::Downloading
-            && job.progress
-                == JobProgress {
-                    completed: 1,
-                    total: Some(2),
-                }
+            && job.progress.completed == 1
+            && job.progress.total == Some(2)
+        // Downloading 중 속도는 타이밍에 따라 Some/None이므로 여기서 단언하지 않는다.
     })
     .await;
     let staging = staging_folder(&harness.database_path(), &submitted.id);

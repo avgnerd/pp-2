@@ -9,6 +9,7 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 use crate::clearance::ClearanceCoordinator;
 use crate::clearance_state::ClearanceStatus;
 use crate::instance_lock::InstanceLock;
+use crate::output;
 
 pub struct AppState {
     pub engine: DownloaderEngine,
@@ -115,6 +116,19 @@ pub async fn delete_job_files(
 ) -> Result<EngineSnapshot, EngineError> {
     let engine = state.engine.clone();
     engine.delete_job_files(&job_id).await
+}
+
+/// 완료된 작업에 기록된 폴더나 `.cbz` 파일을 Windows 기본 프로그램으로 연다.
+/// 기록된 경로의 검증과 여는 동작은 엔진이 맡고, 화면은 작업 id만 지정한다.
+#[tauri::command]
+pub async fn open_job_output(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), EngineError> {
+    let engine = state.engine.clone();
+    engine
+        .open_job_output(&job_id, Arc::new(output::WindowsOutputOpener))
+        .await
 }
 
 #[tauri::command]

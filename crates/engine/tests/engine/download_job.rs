@@ -48,13 +48,13 @@ async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     article.slide_urls = slide_urls.clone();
     site.publish(&article);
 
-    let rx = harness.engine.subscribe();
     let submitted = submit_one_article(&harness.engine, &site.url("/articles/9000001")).await;
     assert_eq!(submitted.article_id, 9000001);
     assert_eq!(submitted.source_url.as_str(), site.url("/articles/9000001"));
 
     let mut released = 0usize;
-    let (job, seen) = collect_states_until_terminal_with(rx, &submitted.id, |job| {
+    // 모든 갱신을 화면 규칙으로 적용해 중간 진행률을 관찰한다.
+    let (job, seen) = collect_states_until_terminal_with(&harness.engine, &submitted.id, |job| {
         if job.status == JobStatus::Downloading && job.progress.total == Some(3) {
             let expected = match released {
                 0 => Some(0),
@@ -594,13 +594,12 @@ async fn fails_the_download_job_when_a_slide_response_fails() {
     article.slide_urls = vec![harness.site.url(&first), harness.site.url(&second)];
     harness.site.publish(&article);
 
-    let rx = harness.engine.subscribe();
     let submitted = submit_one_article(
         &harness.engine,
         &harness.site.url(&format!("/articles/{article_id}")),
     )
     .await;
-    let (job, seen) = collect_states_until_terminal(rx, &submitted.id).await;
+    let (job, seen) = collect_states_until_terminal(&harness.engine, &submitted.id).await;
     harness.engine.shutdown().await;
 
     assert_eq!(job.status, JobStatus::Failed);
@@ -1148,6 +1147,8 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
                 content_type: "image/webp".to_string(),
                 headers: Vec::new(),
                 body: VALID_WEBP[..12].to_vec(),
+                chunks: None,
+                gap: Duration::ZERO,
             },
             "206",
             vec!["001.webp".to_string()],

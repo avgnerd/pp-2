@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant};
 
 use rusqlite::Connection;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use url::Url;
@@ -17,10 +18,11 @@ use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, Transpo
 use crate::intake::{extract_intake, Listing};
 use crate::model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
-    DuplicateArticle, DuplicateReason, EngineSnapshot, JobProgress, JobStatus, OutputMode,
-    QueueHold, Settings, SubmissionResult,
+    DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
+    JobProgressUpdate, JobStatus, OutputMode, QueueHold, Settings, SubmissionResult,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
+use crate::output::{self, OutputOpener};
 use crate::replacement::{self, ReplacementBackups};
 use crate::session::SiteOrigin;
 use crate::sidecar;
@@ -29,11 +31,74 @@ use crate::staging::{
     SlideRecord, WrittenSlide,
 };
 use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
-use crate::transport::{SiteRequest, SiteResponse, SiteTransport};
+use crate::transport::{ResourceKind, SiteRequest, SiteResponse, SiteTransport};
 use crate::trash::{TrashBin, WindowsTrashBin};
 use crate::viewer::parse_slide_sequence;
 
 const MAX_ACTIVE_JOBS: usize = 2;
+
+/// 앱 전체에 하나뿐인 진행률·속도 발행 간격.
+///
+/// 125ms마다 한 번만 계산·발행하므로 초당 갱신은 약 8회이며 계약의 10회 상한과
+/// 4회 하한 사이에 여유가 있다. 상태 변경은 이 간격을 기다리지 않고 즉시
+/// 발행한다.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(125);
+
+/// 속도를 재는 최근 시간 창.
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
+
+/// 진행률을 포함한 모든 엔진 갱신을 구독자에게 전달하는 채널 용량.
+const UPDATE_CHANNEL_CAPACITY: usize = 256;
+
+/// 한 작업이 받는 중인 **Slide** 본문 바이트로 최근 [`SPEED_WINDOW`] 평균 속도를
+/// 계산한다.
+///
+/// 이미 받아 둔 **Slide**나 사이트 문서 요청은 여기에 들어오지 않는다. 받기
+/// 시작·재개 전이나 일시정지·보류·종료 뒤에는 호출자가 이 추적기를 비우므로
+/// 이전 속도가 남지 않는다.
+#[derive(Debug, Default)]
+struct SpeedTracker {
+    samples: VecDeque<(StdInstant, u64)>,
+    window_total: u64,
+    received_any: bool,
+}
+
+impl SpeedTracker {
+    /// 이번 다운로드 기간에 받은 바이트를 더한다.
+    fn record(&mut self, now: StdInstant, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.received_any = true;
+        self.samples.push_back((now, bytes));
+        self.window_total = self.window_total.saturating_add(bytes);
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: StdInstant) {
+        let Some(cutoff) = now.checked_sub(SPEED_WINDOW) else {
+            return;
+        };
+        while let Some(&(at, bytes)) = self.samples.front() {
+            if at > cutoff {
+                break;
+            }
+            self.samples.pop_front();
+            self.window_total = self.window_total.saturating_sub(bytes);
+        }
+    }
+
+    /// 최근 창의 평균 바이트/초. 아직 아무 바이트도 받지 않았으면 `None`이다.
+    fn bytes_per_second(&mut self, now: StdInstant) -> Option<u64> {
+        self.prune(now);
+        if !self.received_any {
+            return None;
+        }
+        let window_ms = SPEED_WINDOW.as_millis().max(1);
+        let per_second = u128::from(self.window_total) * 1000 / window_ms;
+        Some(u64::try_from(per_second).unwrap_or(u64::MAX))
+    }
+}
 
 /// 대기열 후보 하나. `running`은 이 작업의 이전 시도가 아직 완전히 멈추지 않았다는 뜻이다.
 #[derive(Debug, Clone, Copy)]
@@ -398,7 +463,11 @@ struct Inner {
     transport: Arc<dyn SiteTransport>,
     clearance: Arc<dyn ClearanceProvider>,
     state: Mutex<State>,
+    /// 상태 변경의 전체 스냅샷만 보내는 기존 구독 채널.
     snapshot_tx: watch::Sender<EngineSnapshot>,
+    /// 전체 스냅샷과 진행률 갱신을 발행 순서대로 보내는 채널. 구독자는
+    /// `snapshot()`으로 현재 상태를 먼저 읽고 이 채널의 갱신을 적용한다.
+    updates_tx: broadcast::Sender<EngineUpdate>,
     /// 보류가 바뀌거나 확인 차례 같은 내부 상태가 바뀔 때마다 새 값을 보낸다.
     /// 기다리는 작업은 이 신호로 보류가 풀렸는지, 확인 차례가 되었는지 안다.
     hold_tx: watch::Sender<Option<ActiveHold>>,
@@ -513,6 +582,11 @@ struct State {
     /// 완료 worker가 종료를 기록한 뒤 남은 백업과 staging을 정리하는 동안의
     /// 작업. 목록 정리 명령은 이 뒤처리가 끝난 뒤에 같은 파일을 지운다.
     post_processing: HashMap<String, watch::Sender<()>>,
+    /// 받는 중인 작업의 **Slide** 본문 수신 바이트 추적기.
+    speed: HashMap<String, SpeedTracker>,
+    /// 마지막으로 발행한 작업별 진행률. 진행률·속도만 바뀐 갱신에 넣을 작업을
+    /// 고르는 데 쓴다. 상태 변경 전체 스냅샷을 발행할 때 함께 맞춘다.
+    published_progress: HashMap<String, JobProgress>,
 }
 
 /// 완료 worker의 파일 뒤처리 동안 살아 있는 표시. drop되면 기다리던 쪽이
@@ -660,11 +734,18 @@ impl DownloaderEngine {
         let has_queued = loaded_jobs
             .iter()
             .any(|job| job.status == JobStatus::Queued);
-        let (snapshot_tx, _initial_receiver) = watch::channel(EngineSnapshot {
+        let initial_snapshot = EngineSnapshot {
             revision: 0,
             jobs: loaded_jobs.clone(),
             hold: None,
-        });
+        };
+        let published_progress = initial_snapshot
+            .jobs
+            .iter()
+            .map(|job| (job.id.clone(), job.progress))
+            .collect();
+        let (snapshot_tx, _initial_receiver) = watch::channel(initial_snapshot);
+        let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _initial_hold_receiver) = watch::channel(None);
         let inner = Arc::new(Inner {
             config,
@@ -683,8 +764,11 @@ impl DownloaderEngine {
                 succeeded_generation: 0,
                 deleting_outputs: HashSet::new(),
                 post_processing: HashMap::new(),
+                speed: HashMap::new(),
+                published_progress,
             }),
             snapshot_tx,
+            updates_tx,
             hold_tx,
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
@@ -698,6 +782,11 @@ impl DownloaderEngine {
             shutdown_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         });
+        {
+            let mut tasks = inner.tasks.lock().expect("engine tasks mutex poisoned");
+            tasks
+                .push(tokio::runtime::Handle::current().spawn(progress_ticker(Arc::clone(&inner))));
+        }
         if has_staging_cleanup {
             let scheduled = inner.spawn_staging_cleanup();
             debug_assert!(scheduled, "a fresh engine must not be shutting down");
@@ -711,13 +800,50 @@ impl DownloaderEngine {
 
     /// Latest complete view of all **Download Jobs**.
     pub fn snapshot(&self) -> EngineSnapshot {
-        self.inner.snapshot_tx.borrow().clone()
+        self.inner.snapshot()
     }
 
-    /// Subscribe to ordered snapshots. Every observed snapshot has a strictly
-    /// larger `revision` than the previous one.
+    /// 상태가 바뀐 전체 스냅샷만 순서대로 받는다. 진행률과 속도만 바뀐 갱신은
+    /// 오지 않으므로 그런 갱신까지 보려면 [`Self::subscribe_updates`]를 쓴다.
+    /// 관찰한 스냅샷의 `revision`은 이전 것보다 항상 크다.
     pub fn subscribe(&self) -> watch::Receiver<EngineSnapshot> {
         self.inner.snapshot_tx.subscribe()
+    }
+
+    /// 전체 스냅샷과 진행률 갱신을 발행 순서대로 받는다.
+    ///
+    /// 구독 시점 이후의 갱신만 오므로 먼저 구독한 뒤 [`Self::snapshot`]으로
+    /// 현재 상태를 읽어야 한다. 구독 뒤 읽은 스냅샷보다 오래된 갱신은 버리면
+    /// 된다. 수신자가 밀려 `Lagged`를 받으면 [`Self::snapshot`]으로 다시 맞춘다.
+    pub fn subscribe_updates(&self) -> broadcast::Receiver<EngineUpdate> {
+        self.inner.updates_tx.subscribe()
+    }
+
+    /// 작업에 기록된 결과물을 Windows 기본 방식으로 연다.
+    ///
+    /// 폴더 기록이 있으면 폴더를, 없으면 `.cbz` 파일을 연다. 없는 작업·기록
+    /// 없는 작업·기록된 자리에 없거나 종류가 다르거나 닿을 수 없는 경로는
+    /// `output_missing`, 여는 동작 자체의 실패는 `io_error`다. 경로 확인과
+    /// 여는 동작은 blocking pool에서 실행되며 작업과 **Completed History**는
+    /// 바꾸지 않는다. 여는 방법은 [`OutputOpener`] 경계로 주입한다.
+    pub async fn open_job_output(
+        &self,
+        job_id: &str,
+        opener: Arc<dyn OutputOpener>,
+    ) -> Result<(), EngineError> {
+        let job_id_owned = job_id.to_string();
+        let target = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            let job = state.jobs.iter().find(|job| job.id == job_id_owned);
+            output::recorded_output(job, &job_id_owned)?
+        };
+        self.inner
+            .run_file_op(move || output::open_recorded_output(&target, opener.as_ref()))
+            .await
     }
 
     /// Current Settings: the saved download root, or the configured default
@@ -1209,7 +1335,8 @@ impl DownloaderEngine {
 
 impl Inner {
     fn snapshot(&self) -> EngineSnapshot {
-        self.snapshot_tx.borrow().clone()
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        self.snapshot_locked(&mut state)
     }
 
     fn deleting_output_keys(&self) -> HashSet<String> {
@@ -2204,16 +2331,22 @@ impl Inner {
 
     /// 검증 기록이 커밋된 **Slide** 수로 진행률을 갱신한다.
     ///
-    /// 호출자는 DB 연결 잠금을 쥐고 있어야 한다. 진행률과 스냅샷을 같은
-    /// SQLite 트랜잭션 뒤에 적용해, 그 사이에 들어온 일시정지 전이가 뒤처진
-    /// 진행률을 저장하지 않게 한다.
+    /// 호출자는 DB 연결 잠금을 쥐고 있어야 한다. 진행률은 커밋된 검증 기록과
+    /// 같은 SQLite 트랜잭션 뒤에 메모리 상태에 적용해, 그 사이에 들어온
+    /// 일시정지 전이가 뒤처진 진행률을 저장하지 않게 한다. 받아 둔 **Slide**가
+    /// 없던 작업에 처음으로 **Slide**가 생기면 화면이 다음 진행률 간격을
+    /// 기다리지 않고 알 수 있도록 상태 변경과 같은 전체 Snapshot을 즉시
+    /// 발행한다. 그 뒤 증가는 단일 진행률 발행기가 간격을 지켜 발행한다.
     fn update_progress_locked(&self, job_id: &str, completed: u32) {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) else {
             return;
         };
+        let first_verified_slide = job.progress.completed == 0 && completed > 0;
         job.progress.completed = completed;
-        self.publish_locked(&mut state);
+        if first_verified_slide {
+            self.publish_locked(&mut state);
+        }
     }
 
     /// 복구한 작업이 이어서 내려받기 시작함을 표시한다.
@@ -2238,12 +2371,39 @@ impl Inner {
         job.progress = JobProgress {
             completed,
             total: Some(total),
+            bytes_per_second: None,
         };
         self.publish_locked(&mut state);
     }
 
-    fn next_snapshot(state: &mut State) -> EngineSnapshot {
-        state.revision += 1;
+    /// 받는 중인 작업의 속도만 다시 계산해 상태에 반영한다. 보류 중이거나 받는
+    /// 중이 아닌 작업의 속도는 지우고 추적기도 버린다.
+    fn refresh_speeds_locked(&self, state: &mut State, now: StdInstant) {
+        let hold_active = state.hold.is_some();
+        let State { jobs, speed, .. } = state;
+        for job in jobs.iter_mut() {
+            if hold_active || job.status != JobStatus::Downloading {
+                job.progress.bytes_per_second = None;
+            } else {
+                job.progress.bytes_per_second = speed
+                    .get_mut(job.id.as_str())
+                    .and_then(|tracker| tracker.bytes_per_second(now));
+            }
+        }
+        if hold_active {
+            speed.clear();
+        } else {
+            speed.retain(|id, _| {
+                jobs.iter()
+                    .any(|job| job.id == *id && job.status == JobStatus::Downloading)
+            });
+        }
+    }
+
+    /// 현재 상태의 완전한 스냅샷을 만든다. revision은 올리지 않으므로 발행하지
+    /// 않고 읽기만 하는 `snapshot()`과 명령 응답이 쓴다.
+    fn snapshot_locked(&self, state: &mut State) -> EngineSnapshot {
+        self.refresh_speeds_locked(state, StdInstant::now());
         EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
@@ -2251,20 +2411,107 @@ impl Inner {
         }
     }
 
-    /// The state mutex must remain held until `send_replace` returns so that
-    /// snapshots are published in revision order and the latest publication
-    /// always matches the mutated state. The queue is cloned once; callers
-    /// that need the snapshot use [`Self::publish_snapshot_locked`].
+    /// 상태 변경 전체 스냅샷을 즉시 발행한다. 상태 잠금을 쥔 채 호출해야 하며
+    /// 잠금은 발행이 끝날 때까지 유지해 revision 순서와 최신 상태 일치를
+    /// 보장한다.
+    fn publish_full_locked(&self, state: &mut State, now: StdInstant) -> EngineSnapshot {
+        self.refresh_speeds_locked(state, now);
+        state.revision += 1;
+        let snapshot = EngineSnapshot {
+            revision: state.revision,
+            jobs: state.jobs.clone(),
+            hold: state.hold.map(|hold| hold.kind),
+        };
+        state.published_progress = snapshot
+            .jobs
+            .iter()
+            .map(|job| (job.id.clone(), job.progress))
+            .collect();
+        let _ = self
+            .updates_tx
+            .send(EngineUpdate::Snapshot(snapshot.clone()));
+        self.snapshot_tx.send_replace(snapshot.clone());
+        snapshot
+    }
+
     fn publish_locked(&self, state: &mut State) {
-        self.snapshot_tx.send_replace(Self::next_snapshot(state));
+        let _ = self.publish_full_locked(state, StdInstant::now());
     }
 
     /// Publishes like [`Self::publish_locked`] and returns the snapshot to a
-    /// caller that needs it, cloning the queue once more for that caller.
+    /// caller that needs it.
     fn publish_snapshot_locked(&self, state: &mut State) -> EngineSnapshot {
-        let snapshot = Self::next_snapshot(state);
-        self.snapshot_tx.send_replace(snapshot.clone());
-        snapshot
+        self.publish_full_locked(state, StdInstant::now())
+    }
+
+    /// 진행률과 속도만 바뀐 작업이 있으면 다음 revision으로 진행률 갱신을
+    /// 발행한다. 상태 변경 전체 스냅샷은 이 간격을 기다리지 않고 따로 발행되므로
+    /// 이 갱신의 `base_revision` 뒤에는 진행률·속도 말고 다른 변경이 없다.
+    fn flush_progress_tick(&self, now: StdInstant) {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        self.refresh_speeds_locked(&mut state, now);
+        let changed = {
+            let State {
+                jobs,
+                published_progress,
+                ..
+            } = &mut *state;
+            let mut changed = Vec::new();
+            for job in jobs.iter() {
+                if published_progress.get(&job.id) != Some(&job.progress) {
+                    changed.push(JobProgressEntry {
+                        id: job.id.clone(),
+                        progress: job.progress,
+                    });
+                }
+            }
+            changed
+        };
+        if changed.is_empty() {
+            return;
+        }
+        state.revision += 1;
+        let revision = state.revision;
+        for entry in &changed {
+            state
+                .published_progress
+                .insert(entry.id.clone(), entry.progress);
+        }
+        let update = JobProgressUpdate {
+            base_revision: revision - 1,
+            revision,
+            jobs: changed,
+        };
+        let _ = self.updates_tx.send(EngineUpdate::Progress(update));
+    }
+
+    /// **Slide** 본문에서 실제로 받은 바이트를 그 작업의 현재 시도에 더한다.
+    ///
+    /// 일시정지·취소됐거나, 작업 상태가 받는 중이 아니거나 보류 중이면 버린다.
+    /// 문서 요청은 호출자가 이 함수를 부르지 않는다.
+    fn record_received_bytes(&self, attempt: &Arc<Attempt>, bytes: u64) {
+        if attempt.is_cancelled() {
+            return;
+        }
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if state.hold.is_some() {
+            return;
+        }
+        let downloading = state
+            .jobs
+            .iter()
+            .any(|job| job.id == attempt.job_id && job.status == JobStatus::Downloading);
+        if !downloading {
+            return;
+        }
+        state
+            .speed
+            .entry(attempt.job_id.clone())
+            .or_default()
+            .record(StdInstant::now(), bytes);
     }
 
     fn job(&self, job_id: &str) -> Option<DownloadJob> {
@@ -2289,6 +2536,8 @@ impl Inner {
     /// 보류가 바뀌면 스냅샷을 발행하고 기다리는 작업에 알린다.
     /// 호출자는 상태 잠금을 쥐고 있어야 한다.
     fn publish_hold_locked(&self, state: &mut State) {
+        // 보류가 걸리거나 풀릴 때 이전 다운로드 기간의 속도 추적을 버린다.
+        state.speed.clear();
         self.hold_tx.send_replace(state.hold);
         self.publish_locked(state);
     }
@@ -2511,6 +2760,23 @@ impl Inner {
         }
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         std::mem::take(&mut *tasks)
+    }
+}
+
+/// 앱 전체에 하나뿐인 진행률·속도 발행기.
+///
+/// 매번 깨어난 시각에서 [`PROGRESS_INTERVAL`] 뒤를 다음 시각으로 잡아 간격이
+/// 짧아지지 않게 한다(밀린 tick을 몰아서 보내지 않는다). 값이 바뀐 작업이 없으면
+/// 아무것도 발행하지 않는다.
+async fn progress_ticker(inner: Arc<Inner>) {
+    let mut next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+    loop {
+        tokio::time::sleep_until(next).await;
+        next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+        if inner.shutting_down.load(Ordering::SeqCst) {
+            break;
+        }
+        inner.flush_progress_tick(StdInstant::now());
     }
 }
 
@@ -4504,6 +4770,7 @@ async fn prepare_fresh_download(
     current.progress = JobProgress {
         completed: 0,
         total: Some(total),
+        bytes_per_second: None,
     };
     current.output_folder = None;
     current.output_archive = None;
@@ -5007,8 +5274,24 @@ async fn fetch_with_clearance(
     let mut response_retries = 0usize;
     loop {
         wait_for_hold_clear(inner, attempt, &request).await?;
-        let fetched =
-            wait_unless_cancelled(attempt, inner.transport.fetch(request.clone())).await?;
+        let fetched = wait_unless_cancelled(attempt, async {
+            match request.kind {
+                ResourceKind::Slide => {
+                    let inner_for_bytes = Arc::clone(inner);
+                    let attempt_for_bytes = Arc::clone(attempt);
+                    let on_body_bytes = move |bytes: u64| {
+                        inner_for_bytes.record_received_bytes(&attempt_for_bytes, bytes);
+                    };
+                    inner
+                        .transport
+                        .fetch_with_progress(request.clone(), &on_body_bytes)
+                        .await
+                }
+                // 사이트 문서 요청은 속도에 넣지 않는다.
+                ResourceKind::Document => inner.transport.fetch(request.clone()).await,
+            }
+        })
+        .await?;
         let generation = fetched.generation;
         match fetched.result {
             Ok(response) => {
@@ -5260,6 +5543,7 @@ mod tests {
             jobs: Vec::new(),
             hold: None,
         });
+        let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _hold_rx) = watch::channel(None);
         let inner = Arc::new(Inner {
             config,
@@ -5278,8 +5562,11 @@ mod tests {
                 succeeded_generation: 0,
                 deleting_outputs: HashSet::new(),
                 post_processing: HashMap::new(),
+                speed: HashMap::new(),
+                published_progress: HashMap::new(),
             }),
             snapshot_tx,
+            updates_tx,
             hold_tx,
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
@@ -5320,6 +5607,42 @@ mod tests {
         assert!(outcome.expect("returned").is_ok());
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(_blocker_finished);
+    }
+
+    #[test]
+    fn speed_tracker_drops_bytes_older_than_the_window_and_reports_zero_when_quiet() {
+        let start = StdInstant::now();
+        let mut tracker = SpeedTracker::default();
+        assert_eq!(
+            tracker.bytes_per_second(start),
+            None,
+            "아직 바이트를 받지 않았으면 속도가 없다"
+        );
+
+        tracker.record(start, 6000);
+        assert_eq!(
+            tracker.bytes_per_second(start),
+            Some(2000),
+            "3초 창의 평균은 6000바이트 / 3초다"
+        );
+
+        tracker.record(start + Duration::from_secs(2), 3000);
+        assert_eq!(
+            tracker.bytes_per_second(start + Duration::from_secs(2)),
+            Some(3000),
+            "창 안의 모든 바이트를 합쳐 평균낸다"
+        );
+
+        assert_eq!(
+            tracker.bytes_per_second(start + Duration::from_secs(4)),
+            Some(1000),
+            "3초보다 오래된 첫 표본은 평균에서 빠진다"
+        );
+        assert_eq!(
+            tracker.bytes_per_second(start + Duration::from_secs(6)),
+            Some(0),
+            "새 수신이 없으면 창이 비어 속도가 0으로 내려간다"
+        );
     }
 
     #[test]

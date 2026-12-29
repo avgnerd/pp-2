@@ -13,7 +13,9 @@ mod clearance;
 mod clearance_state;
 mod commands;
 mod config;
+mod events;
 mod instance_lock;
+mod output;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -23,18 +25,22 @@ use hentaipaw_engine::{
     database_path, ClearanceProvider, DownloaderEngine, EngineError, ReqwestSiteTransport,
     SiteOrigin, SiteTransport,
 };
-use tauri::{Emitter, EventTarget, Manager};
+use tauri::Manager;
+use tokio::sync::broadcast::error::RecvError;
 
 use clearance::ClearanceCoordinator;
 use commands::AppState;
 use config::{AppConfig, ConfigInputs};
+use events::{emit_to_main_window, JobsBridge};
 use instance_lock::{InstanceLock, InstanceLockError};
-use window::{build_main_window, MAIN_WINDOW_LABEL};
+use window::build_main_window;
 
 /// Exit code used when a second instance targets a data root that is already locked.
 pub const EXIT_ALREADY_RUNNING: i32 = 2;
 /// Download Job 스냅샷 이벤트. 메인 창에만 보낸다.
 pub(crate) const JOBS_CHANGED_EVENT: &str = "jobs-changed";
+/// 진행률·속도 갱신 이벤트. 메인 창에만 보낸다.
+pub(crate) const JOBS_PROGRESS_EVENT: &str = "jobs-progress";
 
 #[derive(Debug, thiserror::Error)]
 enum StartupError {
@@ -211,24 +217,33 @@ fn start() -> Result<(), StartupError> {
             // 이벤트 발행과 창 관리가 실행 중인 앱을 가리키도록 먼저 붙인다.
             clearance.attach_app(app.handle().clone());
             let app_handle = app.handle().clone();
-            // Subscribe synchronously: recovered jobs are already running, and
-            // subscribing only when the bridge task is first polled could miss
-            // a snapshot published after `list_jobs` read an older revision.
-            let mut receiver = app.state::<AppState>().engine.subscribe();
+            // 구독을 스냅샷보다 먼저 만들어야 그 사이 발행된 갱신이 버퍼에 남는다.
+            // 복구된 작업이 이미 실행 중이므로 구독은 비동기 브리지가 처음 폴링될
+            // 때가 아니라 여기서 동기적으로 만든다.
+            let mut updates = app.state::<AppState>().engine.subscribe_updates();
+            let engine = app.state::<AppState>().engine.clone();
+            let mut bridge = JobsBridge::new();
+            bridge.send_snapshot(
+                || engine.snapshot(),
+                |event| emit_to_main_window(&app_handle, event),
+            );
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let snapshot = receiver.borrow_and_update().clone();
-                    // jobs-changed와 clearance-changed는 모두 메인 창에만 보낸다.
-                    // 인증 창에는 이벤트를 들을 capability가 없다.
-                    if let Err(error) = app_handle.emit_to(
-                        EventTarget::labeled(MAIN_WINDOW_LABEL),
-                        JOBS_CHANGED_EVENT,
-                        &snapshot,
-                    ) {
-                        eprintln!("Failed to emit jobs-changed: {error}");
-                    }
-                    if receiver.changed().await.is_err() {
-                        break;
+                    match updates.recv().await {
+                        Ok(update) => {
+                            bridge.dispatch(
+                                update,
+                                || engine.snapshot(),
+                                |event| emit_to_main_window(&app_handle, event),
+                            );
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            bridge.send_snapshot(
+                                || engine.snapshot(),
+                                |event| emit_to_main_window(&app_handle, event),
+                            );
+                        }
+                        Err(RecvError::Closed) => break,
                     }
                 }
             });
@@ -252,6 +267,7 @@ fn start() -> Result<(), StartupError> {
             commands::clear_completed_jobs,
             commands::reset_completed_history,
             commands::delete_job_files,
+            commands::open_job_output,
             commands::get_settings,
             commands::update_settings,
             commands::preview_output_path,
