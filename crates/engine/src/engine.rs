@@ -2744,8 +2744,9 @@ fn rollback_replacement_for_job(
     staging::ensure_download_root_accessible(&download_root)?;
     let outcome = rollback_loaded_replacement(conn, db_path, job_id, &loaded, &download_root)?;
 
-    // 저장된 오류가 남은 백업을 가리키는 실패 작업이면 되돌리기 결과에 맞춰
-    // DB와 메모리·스냅샷의 오류를 한 번에 바꾼다.
+    // 되돌리기 결과에 맞춰 실패 작업의 오류를 DB와 메모리·스냅샷에 반영한다.
+    // 성공 시에는 남은 백업 오류를, 남은 백업 실패 시에는 저장된 오류 종류와
+    // 관계없이 새 결과를 쓴다.
     let refreshed = match &outcome {
         RollbackOutcome::Restored { .. } => {
             let Some(current) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
@@ -2769,13 +2770,7 @@ fn rollback_replacement_for_job(
             let Some(current) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
                 return Ok(outcome);
             };
-            if current.job.status == JobStatus::Failed
-                && current
-                    .job
-                    .error
-                    .as_ref()
-                    .is_some_and(|error| error.code == ErrorCode::ReplacementBackupRemaining)
-            {
+            if current.job.status == JobStatus::Failed {
                 storage::replace_failed_job_error(conn, db_path, job_id, error)?;
                 Some(error.clone())
             } else {
@@ -4271,12 +4266,17 @@ async fn roll_back_competing_replacements(
     Ok(())
 }
 
+/// 백업 기록이 사라진 상위 작업을 끝없이 기다리지 않기 위해 한 번에 기다리는
+/// 최대 시간.
+const BACKUP_ANCESTOR_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// 최종 폴더 후보 위에 폴더 백업이 남은 작업을 정리한다.
 ///
-/// 그 작업이 교체를 공개하는 중이면 끝날 때까지 기다리고, 실행 중이 아니면
-/// 먼저 되돌려 본다. 되돌리지 못하면 후보를 기록하지 않고 `io_error`(`path`는
-/// 그 작업의 최종 폴더)로 실패시킨다. 성공하면 호출자가 같은 후보로 확인과
-/// 기록을 다시 시도한다.
+/// 그 작업이 교체를 공개하는 중이면 한 번에 [`BACKUP_ANCESTOR_WAIT_SLICE`]만
+/// 기다리고 돌아가, 호출자가 DB의 백업 기록을 다시 확인하게 한다. 실행 중이
+/// 아니면 먼저 되돌려 본다. 되돌리지 못하면 후보를 기록하지 않고
+/// `io_error`(`path`는 그 작업의 최종 폴더)로 실패시킨다. 성공하면 호출자가
+/// 같은 후보로 확인과 기록을 다시 시도한다.
 async fn settle_backup_ancestors(
     inner: &Arc<Inner>,
     attempt: &Arc<Attempt>,
@@ -4294,7 +4294,14 @@ async fn settle_backup_ancestors(
     };
     if let Some(running) = running {
         // 기다리는 동안에도 이 작업의 일시정지·취소는 바로 받는다.
-        wait_unless_cancelled(attempt, running.wait_finished()).await?;
+        if let Ok(result) = tokio::time::timeout(
+            BACKUP_ANCESTOR_WAIT_SLICE,
+            wait_unless_cancelled(attempt, running.wait_finished()),
+        )
+        .await
+        {
+            result?;
+        }
         return Ok(());
     }
     match roll_back_replacement(inner, &blocker.job_id).await {
@@ -5172,7 +5179,148 @@ fn slide_extension(url: &Url) -> Option<String> {
 mod tests {
     use std::time::Duration;
 
+    use async_trait::async_trait;
+
     use super::*;
+
+    struct UnusedTransport;
+
+    #[async_trait]
+    impl SiteTransport for UnusedTransport {
+        async fn fetch(&self, _request: SiteRequest) -> crate::transport::FetchOutcome {
+            unreachable!("unit test does not fetch")
+        }
+
+        fn response_retry_delay(
+            &self,
+            _retry_index: usize,
+            _error: &TransportError,
+        ) -> Option<Duration> {
+            None
+        }
+
+        fn session_generation(&self) -> u64 {
+            0
+        }
+
+        fn session_changes(&self) -> watch::Receiver<u64> {
+            let (_sender, receiver) = watch::channel(0);
+            receiver
+        }
+
+        fn connection_probe_interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+
+        async fn probe(&self, _request: SiteRequest) -> bool {
+            false
+        }
+    }
+
+    struct UnusedClearance;
+
+    #[async_trait]
+    impl ClearanceProvider for UnusedClearance {
+        async fn challenge_received(self: Arc<Self>, _challenged_url: Url, _rejected: bool) {}
+    }
+
+    struct UnusedTrash;
+
+    impl TrashBin for UnusedTrash {
+        fn recycle(&self, _path: &Path) -> Result<(), EngineError> {
+            unreachable!("unit test does not recycle")
+        }
+    }
+
+    async fn test_inner_with_running(
+        running: HashMap<String, Arc<Attempt>>,
+    ) -> (Arc<Inner>, tempfile::TempDir) {
+        let temp = tempfile::tempdir().expect("create test temp dir");
+        let download_root = temp.path().join("downloads");
+        let data_root = temp.path().join("data");
+        let config = EngineConfig::new(
+            Url::parse("http://127.0.0.1:1").expect("parse test site URL"),
+            download_root.clone(),
+        )
+        .expect("create test engine config");
+        let site_origin =
+            SiteOrigin::from_url(config.site_base_url()).expect("create test site origin");
+        let database = tokio::task::spawn_blocking(move || Database::open(&data_root))
+            .await
+            .expect("join database open")
+            .expect("open test database");
+        let settings = Settings {
+            download_root,
+            metadata_sidecars: true,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            output_mode: OutputMode::Folder,
+        };
+        let (snapshot_tx, _snapshot_rx) = watch::channel(EngineSnapshot {
+            revision: 0,
+            jobs: Vec::new(),
+            hold: None,
+        });
+        let (hold_tx, _hold_rx) = watch::channel(None);
+        let inner = Arc::new(Inner {
+            config,
+            site_origin,
+            db: Arc::new(database),
+            transport: Arc::new(UnusedTransport),
+            clearance: Arc::new(UnusedClearance),
+            state: Mutex::new(State {
+                revision: 0,
+                jobs: Vec::new(),
+                job_settings: HashMap::new(),
+                settings,
+                running,
+                hold: None,
+                next_hold_serial: 0,
+                succeeded_generation: 0,
+                deleting_outputs: HashSet::new(),
+                post_processing: HashMap::new(),
+            }),
+            snapshot_tx,
+            hold_tx,
+            tasks: Mutex::new(Vec::new()),
+            lifecycle: Arc::new(tokio::sync::RwLock::new(())),
+            db_ops: ActiveDbOps::new(),
+            file_ops: ActiveDbOps::new(),
+            archive_turn: tokio::sync::Mutex::new(()),
+            cleanup_turn: tokio::sync::Mutex::new(()),
+            deletion_gate: tokio::sync::Mutex::new(()),
+            trash: Arc::new(UnusedTrash),
+            handles: AtomicUsize::new(1),
+            shutdown_requested: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+        });
+        (inner, temp)
+    }
+
+    #[tokio::test]
+    async fn settle_backup_ancestors_returns_so_the_caller_can_recheck_a_cleared_backup() {
+        let (blocker_attempt, _blocker_finished) = Attempt::new("job-a", false);
+        let mut running = HashMap::new();
+        running.insert("job-a".to_string(), blocker_attempt);
+        let (inner, _temp) = test_inner_with_running(running).await;
+        let (attempt, _attempt_done) = Attempt::new("job-b", false);
+        let blockers = [storage::BackupAncestor {
+            job_id: "job-a".to_string(),
+            final_folder: PathBuf::from("C:\\downloads\\job-a"),
+        }];
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            settle_backup_ancestors(&inner, &attempt, &blockers),
+        )
+        .await;
+        assert!(
+            outcome.is_ok(),
+            "a running ancestor whose backup is already gone must not be awaited forever"
+        );
+        assert!(outcome.expect("returned").is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(_blocker_finished);
+    }
 
     #[test]
     fn transport_engine_error_delegates_to_the_shared_mapping_and_adds_slide_index() {
