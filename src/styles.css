@@ -405,6 +405,11 @@
     border-bottom: 2px solid CanvasText;
     background: Canvas;
   }
+  .listing-hold-box,
+  .listing-redownload-notice {
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
   .confirm-bar {
     border: 2px solid CanvasText;
     background: Canvas;

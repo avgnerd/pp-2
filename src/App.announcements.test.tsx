@@ -165,7 +165,7 @@ describe('screen reader announcements', () => {
   })
 
   describe('after a submission summary', () => {
-    const none = '추가할 수 있는 작품 URL을 찾지 못했습니다.'
+    const none = '추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.'
     const added = '작품 1건을 추가했습니다.'
     async function submit(text: string) {
       const user = userEvent.setup()
@@ -320,7 +320,7 @@ describe('screen reader announcements', () => {
       await openSettings()
       await update(done)
       await settle(release)
-      expect(heard).toEqual(['추가할 수 있는 작품 URL을 찾지 못했습니다.'])
+      expect(heard).toEqual(['추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.'])
       expect(rootInput()).toHaveFocus()
 
       await user.keyboard('{Escape}')

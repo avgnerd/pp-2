@@ -24,15 +24,30 @@ export function tally(result: SubmissionResult): Tally {
   }
 }
 
+/** `tally`가 아직 답을 기다리는 것까지 셌는지. 사용자가 고른 뒤에야 결과를 알 수 있다. */
+export function needsAnswer({ downloaded, listings }: Tally): boolean {
+  return downloaded > 0 || listings > 0
+}
+
+/** `before`의 제출에서 고른 것을 더 추가한 뒤의 결과. */
+export function plus(before: Tally, { added, duplicates, downloaded }: Tally): Tally {
+  return {
+    added: before.added + added,
+    duplicates: before.duplicates + duplicates,
+    downloaded: before.downloaded + downloaded,
+    listings: before.listings,
+  }
+}
+
 /** What became of a submission, in one sentence. */
 export function summarize({ added, duplicates, downloaded, listings }: Tally): Summary {
   const skipped = duplicates + downloaded
-  if (listings > 0) return { text: withListings(added, skipped, listings), tone: 'warn' }
   if (added > 0 && skipped > 0) {
     return { text: text['intake.summary.addedAndDup'](added, skipped), tone: 'done' }
   }
   if (added > 0) return { text: text['intake.summary.added'](added), tone: 'done' }
   if (skipped > 0) return { text: onlySkipped(duplicates, downloaded), tone: 'neutral' }
+  if (listings > 0) return { text: text['intake.summary.listingNoneAdded'], tone: 'neutral' }
   return { text: text['intake.summary.none'], tone: 'warn' }
 }
 
@@ -42,16 +57,7 @@ function onlySkipped(duplicates: number, downloaded: number): string {
   return text['intake.summary.mixedDupOnly'](duplicates + downloaded)
 }
 
-function withListings(added: number, duplicates: number, listings: number): string {
-  if (added > 0 && duplicates > 0) {
-    return text['intake.summary.all'](added, duplicates, listings)
-  }
-  if (added > 0) return text['intake.summary.addedAndListings'](added, listings)
-  if (duplicates > 0) return text['intake.summary.dupAndListings'](duplicates, listings)
-  return text['intake.summary.listingsOnly'](listings)
-}
-
-/** Whether nothing in the text is left for the user to correct or keep. */
-export function isSettled({ added, duplicates, downloaded, listings }: Tally): boolean {
-  return added > 0 || (duplicates + downloaded > 0 && listings === 0)
+/** 제출한 글에서 작품이나 목록을 하나라도 찾았는지. */
+export function foundAnything({ added, duplicates, downloaded, listings }: Tally): boolean {
+  return added + duplicates + downloaded + listings > 0
 }

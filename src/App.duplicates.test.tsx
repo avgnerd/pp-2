@@ -19,7 +19,6 @@ import {
 import { dragOnto, linkDrag, send } from './test/drag'
 import { MemoryBackend, metadata } from './test/memoryBackend'
 
-const listing = 'https://hentaipaw.com/artists/example'
 const urls = (...ids: number[]) =>
   ids.map((id) => `https://hentaipaw.com/articles/${id}`).join('\n')
 const dialog = () => screen.queryByRole('dialog', { name: /^이미 받은 작품/ })
@@ -28,7 +27,7 @@ const locked: EngineError = { code: 'storage_error', message: 'database is locke
 
 /** `ids`를 이미 받은 백엔드. */
 function having(...ids: number[]) {
-  const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
+  const backend = new MemoryBackend()
   for (const id of ids) remember(backend, { articleId: id })
   return backend
 }
@@ -155,16 +154,6 @@ describe('중복 확인', () => {
   it.each([
     [[urls(5, 7)], '중복 2건은 건너뛰었습니다.', '작품 1건을 추가했습니다. 중복 1건은 건너뛰었습니다.'],
     [[urls(8, 7)], '작품 1건을 추가했습니다. 중복 1건은 건너뛰었습니다.', '작품 2건을 추가했습니다.'],
-    [
-      [urls(7), listing],
-      '중복 1건은 건너뛰었습니다. 목록 URL 1개는 아직 지원하지 않습니다.',
-      '작품 1건을 추가했습니다. 목록 URL 1개는 아직 지원하지 않습니다.',
-    ],
-    [
-      [urls(8, 5, 7), listing],
-      '작품 1건을 추가했습니다. 중복 2건은 건너뛰었고, 목록 URL 1개는 아직 지원하지 않습니다.',
-      '작품 2건을 추가했습니다. 중복 1건은 건너뛰었고, 목록 URL 1개는 아직 지원하지 않습니다.',
-    ],
   ])('%j: 고른 것에 따라 결과를 합쳐 알린다', async (lines, skipped, redownloaded) => {
     for (const [label, expected] of [
       ['건너뛰기', skipped],
@@ -178,13 +167,6 @@ describe('중복 확인', () => {
       expect(heard).toEqual([expected])
       cleanup()
     }
-  })
-
-  it('목록 URL만 남았으면 고칠 수 있게 입력을 남긴다', async () => {
-    const input = `${urls(7)}\n${listing}`
-    const { user } = await submit(having(7), input)
-    await click(user, skip())
-    expect(urlInput()).toHaveValue(input)
   })
 })
 

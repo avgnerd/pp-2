@@ -12,7 +12,7 @@ import type {
 import { describe } from './failure'
 import { jobTitle, outputKind, visibleHold } from './job'
 import { newer, withProgress } from './snapshot'
-import { summarize, tally } from './submission'
+import { needsAnswer, summarize, tally } from './submission'
 import { text } from './text'
 
 /** 사용자가 한 일의 결과나 보류 소식을 읽은 뒤 진행률을 읽지 않는 시간. */
@@ -239,12 +239,14 @@ export interface Downloader {
   announcement: Announcement
   reconnect(): void
   /**
-   * Settles like `BackendAdapter.submitText`. 이미 받은 것이 있으면 결과를 알리지
-   * 않으므로, 사용자가 고른 뒤에 알려야 한다.
+   * Settles like `BackendAdapter.submitText`. 이미 받은 것이나 **Listing**이 있으면 결과를
+   * 알리지 않으므로, 사용자가 고른 뒤에 알려야 한다.
    */
   submit(input: string): Promise<SubmissionResult>
   /** `BackendAdapter.forceRedownload`와 같이 끝난다. 결과는 알리지 않는다. */
   forceRedownload(articleIds: number[]): Promise<SubmissionResult>
+  /** `BackendAdapter.addListingSelection`과 같이 끝난다. 결과는 알리지 않는다. */
+  addListingSelection: BackendAdapter['addListingSelection']
   /** 완료된 작업을 목록에서 비우고 건수를 알린다. `controlJob`과 같이 거부된다. */
   clearCompleted(): Promise<void>
   /** `BackendAdapter.controlJob`과 같이 끝난다. 뜻대로 되었으면 결과를 알린다. */
@@ -332,7 +334,8 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const submit = useCallback(
     async (input: string) => {
       const result = await backend.submitText(input)
-      const message = result.alreadyDownloaded.length > 0 ? null : summarize(tally(result)).text
+      const counts = tally(result)
+      const message = needsAnswer(counts) ? null : summarize(counts).text
       dispatch({ type: 'submitted', result, message, now: performance.now() })
       return result
     },
@@ -342,6 +345,15 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const forceRedownload = useCallback(
     async (articleIds: number[]) => {
       const result = await backend.forceRedownload(articleIds)
+      dispatch({ type: 'submitted', result, message: null, now: performance.now() })
+      return result
+    },
+    [backend],
+  )
+
+  const addListingSelection = useCallback<BackendAdapter['addListingSelection']>(
+    async (articles) => {
+      const result = await backend.addListingSelection(articles)
       dispatch({ type: 'submitted', result, message: null, now: performance.now() })
       return result
     },
@@ -414,6 +426,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     reconnect,
     submit,
     forceRedownload,
+    addListingSelection,
     clearCompleted,
     control,
     openOutput,

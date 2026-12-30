@@ -1,8 +1,8 @@
 /**
  * 사용자가 보거나 듣는 모든 한국어 문구. 키는 `docs/ux/main-window.md` 7절,
  * `docs/ux/url-intake.md` 5절, `docs/ux/settings.md` 6절,
- * `docs/ux/clearance.md` 6절, `docs/ux/redownload.md` 8절, `docs/ux/queue.md` 7절을
- * 따른다.
+ * `docs/ux/clearance.md` 6절, `docs/ux/redownload.md` 8절, `docs/ux/queue.md` 7절,
+ * `docs/ux/listing.md` 9절을 따른다.
  *
  * 치환 값 뒤에는 앞 글자에 따라 달라지는 조사(은/는, 을/를 등)를 붙이지 않는다.
  * 고칠 때도 지킨다.
@@ -148,36 +148,92 @@ export const text = {
   'duplicate.forceMultiple': '모두 다시 받기',
   'duplicate.forcing': '추가 중...',
 
-  'input.sectionAriaLabel': '작품 URL 입력',
-  'input.label': '작품 URL',
+  'listing.title': '목록 선택',
+  'listing.titleProgress': (current: number, total: number) => `목록 선택 (${current} / ${total})`,
+  'listing.closeAria': '닫기',
+  'listing.kind.artist': '작가',
+  'listing.kind.tag': '태그',
+  'listing.kind.parody': '원작',
+  'listing.kind.group': '그룹',
+  'listing.kind.character': '캐릭터',
+  'listing.kind.category': '분류',
+  'listing.kind.search': '검색',
+  'listing.kind.rank': '순위',
+  'listing.kind.home': '홈',
+  'listing.listAriaLabel': '목록의 작품',
+  'listing.loading': '목록을 불러오는 중...',
+  'listing.selectionSummary': (total: number, selected: number) =>
+    `작품 ${total}개 중 ${selected}개 선택`,
+  /** 가운데 조각만 색이 다르다. */
+  'listing.selectionSummaryWithRedownload': (
+    total: number,
+    selected: number,
+    redownload: number,
+  ): [string, string, string] => [
+    `작품 ${total}개 중 ${selected}개 선택 (`,
+    `다시 받기 ${redownload}개`,
+    ')',
+  ],
+  'listing.selectNew': '새 작품 모두 선택',
+  'listing.selectNewTooltip':
+    '이미 받은 작품과 이미 다운로드 작업에 있는 작품은 제외하고 새 작품만 모두 선택합니다.',
+  'listing.deselectAll': '모두 해제',
+  'listing.deselectAllTooltip': '선택한 작품을 모두 해제합니다.',
+  'listing.badge.completed': '이미 받은 작품',
+  'listing.badge.completedTooltip':
+    '이미 받은 작품입니다. 선택하면 지금 설정으로 다시 받아 기존 파일과 바꿉니다.',
+  'listing.badge.inQueue': '다운로드 작업에 있음',
+  'listing.badge.inQueueTooltip': '이미 다운로드 작업에 있어 선택할 수 없습니다.',
+  'listing.redownloadNotice': (count: number) =>
+    `이미 받은 작품 ${count}개를 지금 설정으로 다시 받습니다. 새 파일을 모두 받아 확인한 뒤 같은 위치의 기존 파일과 바꾸며, 실패하거나 취소해도 기존 파일은 그대로 남습니다.`,
+  'listing.addEmpty': '선택한 작품 추가',
+  'listing.addCount': (count: number) => `작품 ${count}개 추가`,
+  'listing.adding': '추가 중...',
+  'listing.close': '닫기',
+  'listing.skipCurrent': '이 목록 건너뛰기',
+  'listing.closeAll': '남은 목록 모두 닫기',
+  'listing.retry': '다시 시도',
+  'listing.empty.title': '표시할 작품이 없습니다',
+  'listing.empty.body':
+    '이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.',
+  'listing.error.layoutHint':
+    '일시적인 응답 오류가 아니라면 앱 업데이트가 필요할 수 있습니다.',
+  'listing.hold.clearance.body':
+    '사이트에서 보안 인증을 요청해 목록을 불러오지 못하고 있습니다. 인증을 마치면 자동으로 이어서 불러옵니다.',
+  'listing.hold.clearanceVerifying.body':
+    '열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 목록을 자동으로 이어서 불러옵니다.',
+  'listing.hold.clearanceChecking.body':
+    '보안 인증 결과를 확인하는 중입니다. 통과하면 목록을 자동으로 이어서 불러옵니다.',
+  'listing.hold.clearanceFailed.body':
+    '보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요.',
+  'listing.hold.clearanceRejected.body':
+    '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 목록을 자동으로 이어서 불러옵니다.',
+  'listing.hold.network.body':
+    '서버 연결이 계속 실패해 목록을 불러오지 못하고 있습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어서 불러옵니다.',
+
+  'input.sectionAriaLabel': '작품·목록 URL 입력',
+  'input.label': '작품·목록 URL',
   'input.placeholder': 'https://hentaipaw.com/articles/123456',
   'input.helper':
-    '작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)',
+    '작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)',
   'input.submit': '다운로드',
   'input.submitting': '추가 중...',
 
   'intake.dismissAria': '결과 닫기',
-  'intake.summary.none': '추가할 수 있는 작품 URL을 찾지 못했습니다.',
+  'intake.summary.none': '추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.',
   'intake.summary.added': (added: number) => `작품 ${added}건을 추가했습니다.`,
   'intake.summary.dupOnly': (duplicates: number) =>
     `이미 대기·진행·일시정지 중인 작품 ${duplicates}건은 중복으로 건너뛰었습니다.`,
-  'intake.summary.listingsOnly': (listings: number) =>
-    `목록 URL ${listings}개는 아직 지원하지 않습니다.`,
   'intake.summary.addedAndDup': (added: number, duplicates: number) =>
     `작품 ${added}건을 추가했습니다. 중복 ${duplicates}건은 건너뛰었습니다.`,
-  'intake.summary.addedAndListings': (added: number, listings: number) =>
-    `작품 ${added}건을 추가했습니다. 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
-  'intake.summary.dupAndListings': (duplicates: number, listings: number) =>
-    `중복 ${duplicates}건은 건너뛰었습니다. 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
-  'intake.summary.all': (added: number, duplicates: number, listings: number) =>
-    `작품 ${added}건을 추가했습니다. 중복 ${duplicates}건은 건너뛰었고, 목록 URL ${listings}개는 아직 지원하지 않습니다.`,
   'intake.summary.completedSkippedOnly': (skipped: number) =>
     `이미 받은 작품 ${skipped}건은 건너뛰었습니다.`,
   'intake.summary.mixedDupOnly': (duplicates: number) =>
     `중복 ${duplicates}건은 건너뛰었습니다.`,
+  'intake.summary.listingNoneAdded': '목록에서 추가한 작품이 없습니다.',
 
   'drop.validTitle': '여기에 놓아 다운로드 작업 추가',
-  'drop.validBody': '브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.',
+  'drop.validBody': '브라우저 링크나 텍스트에서 작품이나 목록 URL을 자동으로 추출합니다.',
   'drop.unsupportedTitle': '파일이나 이미지는 지원하지 않습니다',
   'drop.unsupportedBody': '브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.',
   'drop.notice.empty': '끌어다 놓은 항목에 텍스트나 URL이 없습니다.',
@@ -190,7 +246,7 @@ export const text = {
 
   'empty.title': '다운로드 작업이 없습니다',
   'empty.body':
-    "위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.",
+    "위 입력란에 작품이나 목록 URL, 또는 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.",
 
   'queue.heading': '다운로드 작업',
   'queue.tabsAriaLabel': '다운로드 작업 상태',
@@ -373,6 +429,22 @@ export const text = {
     '서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.',
   'sr.holdClearanceCleared': '보안 인증이 완료되어 다운로드를 이어갑니다.',
   'sr.holdNetworkCleared': '서버에 다시 연결되어 다운로드를 이어갑니다.',
+  'sr.listingLoaded': (total: number, selected: number) =>
+    `목록을 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
+  'sr.listingEmpty': '표시할 작품이 없습니다.',
+  'sr.listingSelectionChanged': (total: number, selected: number) =>
+    `작품 ${total}개 중 ${selected}개 선택됨.`,
+  'sr.listingAddedAndNext': (added: number, current: number, total: number) =>
+    `작품 ${added}건을 추가했습니다. 다음 목록을 불러오는 중입니다. (${current} / ${total})`,
+  'sr.listingNext': (current: number, total: number) =>
+    `다음 목록을 불러오는 중입니다. (${current} / ${total})`,
+  'sr.listingHoldClearance':
+    '보안 인증이 필요해 목록 불러오기를 보류했습니다. 인증 창을 열어 주세요.',
+  'sr.listingHoldClearanceRejected':
+    '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요.',
+  'sr.listingHoldNetwork':
+    '서버 연결이 계속 실패해 목록 불러오기를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요.',
+  'sr.listingHoldCleared': '목록을 이어서 불러오는 중입니다.',
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
@@ -425,6 +497,18 @@ export const text = {
   'error.settings.previewUnknown': '알 수 없는 오류로 예시 경로를 만들지 못했습니다.',
   'error.clearance.checkUnknown': '알 수 없는 오류로 보안 인증을 확인하지 못했습니다.',
   'error.clearance.openUnknown': '인증 창을 열지 못했습니다.',
+  'error.listing.siteLayoutChanged':
+    '목록에서 작품 정보를 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.',
+  'error.listing.notFound': '목록을 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.',
+  'error.listing.rateLimited':
+    '서버 요청 제한으로 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.',
+  'error.listing.rateLimitedRetry': (retryAfterSeconds: number) =>
+    `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 시도해 주세요.`,
+  'error.listing.internal': '앱 내부 오류로 목록을 불러오지 못했습니다.',
+  'error.listing.loadUnknown': '알 수 없는 오류로 목록을 불러오지 못했습니다.',
+  'error.listing.addStorage':
+    '선택한 작품을 추가하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.listing.addUnknown': '알 수 없는 오류로 선택한 작품을 추가하지 못했습니다.',
   'error.ipc.unavailable': '다운로더 서비스가 응답하지 않습니다.',
 } as const
 
@@ -645,6 +729,31 @@ export function storageErrorText(
   error: EngineError,
 ): string {
   return text[`error.${about}.${error.code === 'storage_error' ? 'storage' : 'unknown'}`]
+}
+
+const listingLoadErrors: ErrorTexts = {
+  site_layout_changed: text['error.listing.siteLayoutChanged'],
+  not_found: text['error.listing.notFound'],
+  access_denied: errorTexts.access_denied,
+  rate_limited: ({ retryAfterSeconds }) =>
+    retryAfterSeconds
+      ? text['error.listing.rateLimitedRetry'](retryAfterSeconds)
+      : text['error.listing.rateLimited'],
+  http_error: errorTexts.http_error,
+  network_error: errorTexts.network_error,
+  unexpected_content: errorTexts.unexpected_content,
+  configuration_error: errorTexts.configuration_error,
+  internal_error: text['error.listing.internal'],
+}
+
+/** **Listing**을 읽지 못한 이유. */
+export function listingLoadErrorText(error: EngineError): string {
+  return lookUp(listingLoadErrors, error, text['error.listing.loadUnknown'])
+}
+
+/** 고른 작품을 추가하지 못한 이유. */
+export function listingAddErrorText(error: EngineError): string {
+  return text[`error.listing.${error.code === 'storage_error' ? 'addStorage' : 'addUnknown'}`]
 }
 
 const clearanceCheckErrors: ErrorTexts = {

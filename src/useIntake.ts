@@ -1,7 +1,15 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { DownloadedArticle, SubmissionResult } from './backend'
+import type { BackendAdapter, DownloadedArticle, ListingKind, SubmissionResult } from './backend'
 import { explain, type Failure } from './failure'
-import { isSettled, type Summary, summarize, type Tally, tally } from './submission'
+import {
+  foundAnything,
+  needsAnswer,
+  plus,
+  type Summary,
+  summarize,
+  type Tally,
+  tally,
+} from './submission'
 import { errorText, text } from './text'
 import type { Downloader } from './useDownloader'
 
@@ -28,6 +36,30 @@ export interface DuplicateQuestion {
   redownload(): Promise<void>
 }
 
+/** 제출한 **Listing** 가운데 지금 고를 차례인 것. */
+export interface ListingTurn {
+  kind: ListingKind
+  url: string
+  /** 1부터 센 차례. */
+  current: number
+  total: number
+  /** 고른 것을 추가하고 다음으로 넘어간다. 거부되면 이 차례에 머문다. */
+  add(...selection: Parameters<BackendAdapter['addListingSelection']>): Promise<void>
+  /** 추가하지 않고 다음으로 넘어간다. */
+  skip(): void
+  /** 남은 것까지 모두 그만둔다. */
+  closeAll(): void
+}
+
+/** 사용자가 마저 골라야 하는 제출. */
+interface Unfinished {
+  result: SubmissionResult
+  /** 지금까지의 결과. */
+  counts: Tally
+  /** 0이면 이미 받은 작품을 묻고, 그 뒤로는 몇 번째 **Listing**인지다. */
+  step: number
+}
+
 export interface Intake {
   /** The text in the input. */
   draft: string
@@ -39,13 +71,20 @@ export interface Intake {
   pending: boolean
   /** 답을 기다리는 물음. 답하면 `feedback`이 정해진다. */
   question: DuplicateQuestion | null
+  /** 고르기를 기다리는 **Listing**. `question`에 답한 뒤에 차례로 나온다. */
+  listing: ListingTurn | null
   feedback: Feedback | null
   dismissFeedback(): void
 }
 
 /** Takes text in, one submission at a time, and keeps track of what came of it. */
 export function useIntake(
-  { submit, forceRedownload, tell }: Pick<Downloader, 'submit' | 'forceRedownload' | 'tell'>,
+  {
+    submit,
+    forceRedownload,
+    addListingSelection,
+    tell,
+  }: Pick<Downloader, 'submit' | 'forceRedownload' | 'addListingSelection' | 'tell'>,
   {
     covered,
     onAsk,
@@ -53,15 +92,15 @@ export function useIntake(
   }: {
     /** A dialog is open, and an alert in the main window would go unheard. */
     covered: boolean
-    /** `question`이 생겼다. */
+    /** `question`이나 `listing`이 생겼다. */
     onAsk(): void
-    /** `question`에 답했고, 그 결과를 알렸다. */
+    /** 모두 답했고, 그 결과를 알렸다. */
     onAnswered(): void
   },
 ): Intake {
   const [draft, setDraft] = useState('')
   const [pending, setPending] = useState(false)
-  const [asked, setAsked] = useState<SubmissionResult | null>(null)
+  const [unfinished, setUnfinished] = useState<Unfinished | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const failureCount = useRef(0)
   // An answer has to know what is open when it arrives, not when it was asked for.
@@ -76,9 +115,9 @@ export function useIntake(
     try {
       const result = await submit(input)
       const counts = tally(result)
-      if (ofDraft && isSettled(counts)) setDraft('')
-      if (counts.downloaded > 0) {
-        setAsked(result)
+      if (ofDraft && foundAnything(counts)) setDraft('')
+      if (needsAnswer(counts)) {
+        setUnfinished({ result, counts, step: counts.downloaded > 0 ? 0 : 1 })
         onAsk()
       } else setFeedback({ kind: 'summary', ...summarize(counts) })
     } catch (reason) {
@@ -92,12 +131,54 @@ export function useIntake(
     }
   }
 
-  function answer(counts: Tally) {
+  /** `at`까지 답해 결과가 `counts`가 되었다. 남은 **Listing**이 있으면 이어서 고른다. */
+  function proceed(at: Unfinished, counts: Tally) {
+    const step = at.step + 1
+    const total = at.result.listings.length
+    if (step > total) return finish(counts)
+    setUnfinished({ result: at.result, counts, step })
+    if (at.step === 0) return
+    const added = counts.added - at.counts.added
+    tell(
+      added > 0
+        ? text['sr.listingAddedAndNext'](added, step, total)
+        : text['sr.listingNext'](step, total),
+    )
+  }
+
+  function finish(counts: Tally) {
     const summary = summarize(counts)
-    setAsked(null)
+    setUnfinished(null)
     setFeedback({ kind: 'summary', ...summary })
     tell(summary.text)
     onAnswered()
+  }
+
+  function questionOf(at: Unfinished): DuplicateQuestion {
+    const { alreadyDownloaded, added } = at.result
+    return {
+      articles: alreadyDownloaded,
+      added: added.length,
+      skip: () => proceed(at, at.counts),
+      async redownload() {
+        const forced = await forceRedownload(alreadyDownloaded.map(({ articleId }) => articleId))
+        proceed(at, plus({ ...at.counts, downloaded: 0 }, tally(forced)))
+      },
+    }
+  }
+
+  function turnOf(at: Unfinished): ListingTurn {
+    const { listings } = at.result
+    return {
+      ...listings[at.step - 1]!,
+      current: at.step,
+      total: listings.length,
+      async add(articles) {
+        proceed(at, plus(at.counts, tally(await addListingSelection(articles))))
+      },
+      skip: () => proceed(at, at.counts),
+      closeAll: () => finish(at.counts),
+    }
   }
 
   return {
@@ -118,23 +199,8 @@ export function useIntake(
       tell(notice)
     },
     pending,
-    question: asked && {
-      articles: asked.alreadyDownloaded,
-      added: asked.added.length,
-      skip: () => answer(tally(asked)),
-      async redownload() {
-        const forced = tally(
-          await forceRedownload(asked.alreadyDownloaded.map(({ articleId }) => articleId)),
-        )
-        const before = tally(asked)
-        answer({
-          added: before.added + forced.added,
-          duplicates: before.duplicates + forced.duplicates,
-          downloaded: 0,
-          listings: before.listings,
-        })
-      },
-    },
+    question: unfinished?.step === 0 ? questionOf(unfinished) : null,
+    listing: unfinished && unfinished.step > 0 ? turnOf(unfinished) : null,
     feedback,
     dismissFeedback: () => setFeedback(null),
   }
