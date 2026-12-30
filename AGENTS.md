@@ -33,9 +33,9 @@ Single-context layout (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/
 
 규칙 개정 배경과 측정 기준은 `docs/agents/committee-2026-12-27-review-rules.md`, 문서 SSOT 구조 합의는 `docs/agents/committee-2026-12-27-shared-skill-ssot.md`, 4티켓 중간 점검과 대형 PR·구조 수정 합의는 `docs/agents/committee-2026-12-29-midterm-large-pr.md`에 있다.
 
-## 시범 기준 (다음 위험 변경 3티켓)
+## 대형 PR 기준과 운영 기록
 
-이 저장소만의 시범 기준이며 위험 변경 3티켓 뒤 확정하거나 이 절을 지운다.
+이 저장소만의 기준이며 최상위 오케스트레이터가 맡는다.
 
 - **대형 PR 분할 재판단과 2+2**: 첫 구현 덩어리가 끝났을 때 첫 리뷰 예상 전체 변경이 `+10,000`줄(`git diff --shortstat` 기준) 이상이고 독립된 위험 영역이 남았으면 티켓 분할을 재판단한다. 나누지 못한 `+10,000`줄급 대형 PR은 Spec·Standards를 같은 계약 경계로 2명씩 나눈다.
 - **운영 기록 추가 항목**: 병합 시 PR의 `운영 기록:`에 첫 리뷰 변경량, 구조 수정 여부, 고위험 미확인 행 수, 리뷰어 최대 컨텍스트 비율(보관 전 조회)을 더한다. 병합 후 회귀 항목은 초기 `관찰 중`으로 두고 실제 회귀가 생기면 갱신한다.
