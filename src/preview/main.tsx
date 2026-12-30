@@ -18,7 +18,7 @@ import type {
   QueueHold,
 } from '../backend'
 import '../styles.css'
-import { type JobFields, MemoryBackend, metadata } from '../test/memoryBackend'
+import { exampleCover, type JobFields, MemoryBackend, metadata } from '../test/memoryBackend'
 
 const ja: Language = { kind: 'mapped', name: '日本語', code: 'ja' }
 const ko: Language = { kind: 'mapped', name: '한국어', code: 'ko' }
@@ -150,7 +150,36 @@ const everyState: JobFields[] = [
 function filled(jobs: JobFields[]): MemoryBackend {
   const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
+  backend.drawCover = (articleId) => {
+    // 받지 못한 표지, 가로로 긴 표지, 배경과 색이 같은 표지도 하나씩 섞는다.
+    if (articleId === 984079) throw { code: 'network_error', message: 'the connection was closed' }
+    if (articleId === 984080) return exampleCover(articleId, 480, 240)
+    if (articleId === 984081) return plainCover('#ffffff')
+    if (articleId === 984082) return plainCover('#000000')
+    return exampleCover(articleId)
+  }
   return backend
+}
+
+const plainCover = (color: string) =>
+  `data:image/svg+xml;base64,${btoa(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="340"><rect width="240" height="340" fill="${color}"/></svg>`,
+  )}`
+
+/** 실제 표지만큼 큰, 작품마다 다른 JPEG. */
+function heavyCover(articleId: number): string {
+  const canvas = document.createElement('canvas')
+  canvas.width = 480
+  canvas.height = 680
+  const context = canvas.getContext('2d')!
+  const picture = context.createImageData(canvas.width, canvas.height)
+  const pixels = new Uint32Array(picture.data.buffer)
+  const color = (articleId * 0x9e3779) & 0x7f7f7f
+  for (let at = 0; at < pixels.length; at++) {
+    pixels[at] = 0xff000000 + color + Math.floor(Math.random() * 64) * 0x010101
+  }
+  context.putImageData(picture, 0, 0)
+  return canvas.toDataURL('image/jpeg', 0.8)
 }
 
 const scenarios: Record<string, () => MemoryBackend> = {
@@ -172,6 +201,12 @@ const scenarios: Record<string, () => MemoryBackend> = {
     return backend
   },
   rows: () => filled(everyState),
+  /** 표지를 받는 중. */
+  'covers-pending'() {
+    const backend = filled(everyState)
+    backend.hold('getCover')
+    return backend
+  },
   /** Fifty jobs, the newest of them running. */
   many() {
     const backend = filled(
@@ -542,6 +577,7 @@ function crowded(): MemoryBackend {
       return { status: 'downloading', metadata: about, progress: { completed: 0, total: 5000 } }
     }),
   )
+  backend.drawCover = heavyCover
   const running = backend.snapshot().jobs.slice(-2)
   let count = 0
   setInterval(() => {

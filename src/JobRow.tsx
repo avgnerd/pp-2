@@ -1,5 +1,7 @@
 import { memo, type RefObject } from 'react'
 import type { ArticleMetadata, DownloadJob, JobCommand, JobStatus, Language } from './backend'
+import { Cover } from './Cover'
+import type { Covers } from './covers'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
 import { problemPath } from './failure'
 import { useFocusLoss } from './focus'
@@ -22,14 +24,15 @@ import {
 } from './useJobControl'
 
 /**
- * Download Job 하나: 작품, 상태, 할 수 있는 동작, 그리고 진행률이나 결과. 나중에
- * 썸네일이 옆에 놓일 수 있도록 글은 모두 flex 자식 하나에 담는다. 목록이 길어도
- * 바뀐 행만 다시 그리도록, 받는 함수는 모두 렌더마다 같아야 한다.
+ * Download Job 하나: 표지, 작품, 상태, 할 수 있는 동작, 그리고 진행률이나 결과.
+ * 목록이 길어도 바뀐 행만 다시 그리도록, 받는 함수와 `covers`는 모두 렌더마다 같아야
+ * 한다.
  */
 export const JobRow = memo(function JobRow({
   job,
   held,
   downloader,
+  covers,
   confirming,
   onConfirming,
   pending,
@@ -44,6 +47,7 @@ export const JobRow = memo(function JobRow({
   /** 대기열이 보류되어 기다린다. */
   held: boolean
   downloader: ControlSink
+  covers: Covers
   /** 이 작업에 실행해도 되는지 묻고 있는 명령. */
   confirming: JobCommand | null
   onConfirming(jobId: string, command: JobCommand | null): void
@@ -77,8 +81,14 @@ export const JobRow = memo(function JobRow({
       ref={control.row}
       role="listitem"
       tabIndex={-1}
-      className="job-row flex px-4 py-3 -outline-offset-2"
+      className="job-row flex items-start gap-3 px-4 py-3 -outline-offset-2"
     >
+      <Cover
+        covers={covers}
+        articleId={job.articleId}
+        known={metadata !== null}
+        faded={job.status === 'cancelled'}
+      />
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-3">
           <p

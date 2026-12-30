@@ -249,6 +249,12 @@ export interface BackendAdapter {
   /** 클립보드에 넣는다. 거부되는 값은 `EngineError`가 아니다. */
   copyText(text: string): Promise<void>
   /**
+   * 작품의 표지. `<img src>`에 그대로 쓰는 `data:` URL이다. 엔진이 저장해 두었으면
+   * 네트워크 없이 준다. 작품 정보를 아직 모르거나, 받지 못했거나, 받지 못한 지 1분이
+   * 지나지 않았으면 거부된다.
+   */
+  getCover(articleId: number): Promise<string>
+  /**
    * Resolves once listening. Snapshots published earlier are lost, so listen
    * before calling `listJobs`.
    */

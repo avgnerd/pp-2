@@ -244,6 +244,11 @@
   overflow-wrap: anywhere;
 }
 
+/* 기다리던 표지만 서서히 나타난다. 끝 값은 표지마다 다르다. */
+.job-cover > .awaited {
+  animation: appear var(--duration-fast) var(--easing-standard);
+}
+
 .dialog-backdrop {
   animation: appear var(--duration-fast) var(--easing-standard);
 }
@@ -419,6 +424,16 @@
   }
   .drop-card {
     border-color: CanvasText;
+  }
+  .job-cover {
+    border-color: CanvasText;
+    background: Canvas;
+  }
+  .job-cover > svg {
+    color: GrayText;
+  }
+  .job-cover > img {
+    opacity: 1;
   }
   .callout {
     padding-left: 10px;
