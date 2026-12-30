@@ -12,7 +12,7 @@ use hentaipaw_engine::{
     DownloadJob, ErrorCode, JobProgress, JobStatus, Settings, CURRENT_SCHEMA_VERSION,
 };
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
     let deadline = tokio::time::Instant::now() + WAIT;

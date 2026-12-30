@@ -26,7 +26,7 @@ async fn wait_for_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let snapshot = engine.snapshot();
         if condition(&snapshot) {

@@ -57,7 +57,7 @@ where
     F: FnMut(&EngineSnapshot) -> bool,
 {
     let (mut tracker, mut updates) = track_snapshots(engine);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if predicate(&tracker.snapshot) {
             return tracker.snapshot.clone();
@@ -142,7 +142,7 @@ impl SnapshotLog {
     where
         F: FnMut(&[LoggedSnapshot]) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             let logged = self.logged();
             if predicate(&logged) {

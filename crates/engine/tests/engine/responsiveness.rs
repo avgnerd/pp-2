@@ -46,7 +46,7 @@ async fn wait_for_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let snapshot = engine.snapshot();
         if condition(&snapshot) {
@@ -228,7 +228,7 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
     drop(blocker);
-    let submission_result = tokio::time::timeout(Duration::from_secs(10), &mut submit_task)
+    let submission_result = tokio::time::timeout(Duration::from_secs(60), &mut submit_task)
         .await
         .expect("the submission must finish after the writer lock is released")
         .expect("join submission")

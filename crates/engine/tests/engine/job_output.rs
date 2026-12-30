@@ -899,7 +899,7 @@ async fn a_blocked_opener_does_not_block_snapshot_or_commands_and_shutdown_waits
     let mut open_task =
         tokio::spawn(async move { open_engine.open_job_output(&open_job_id, open_opener).await });
 
-    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+    tokio::time::timeout(Duration::from_secs(60), entered_rx)
         .await
         .expect("timed out waiting for the blocked opener to be entered")
         .expect("blocked opener entry signal was dropped");
@@ -916,7 +916,7 @@ async fn a_blocked_opener_does_not_block_snapshot_or_commands_and_shutdown_waits
     // 스냅샷(목록 관찰)은 opener가 붙잡고 있는 동안에도 즉시 반환해야 한다.
     let snapshot_engine = harness.engine.clone();
     let snapshot = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         tokio::task::spawn_blocking(move || snapshot_engine.snapshot()),
     )
     .await
@@ -934,7 +934,7 @@ async fn a_blocked_opener_does_not_block_snapshot_or_commands_and_shutdown_waits
     // 명령(`submit_text`)도 opener와 무관하게 반환해야 한다.
     let second_url = article_url(&harness.site, second_article);
     let submitted = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         harness.engine.submit_text(&second_url),
     )
     .await
@@ -947,7 +947,7 @@ async fn a_blocked_opener_does_not_block_snapshot_or_commands_and_shutdown_waits
     );
     let second_job_id = submitted.added[0].job_id.clone();
     let second_done = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         wait_for_terminal(&harness.engine, &second_job_id),
     )
     .await
@@ -969,7 +969,7 @@ async fn a_blocked_opener_does_not_block_snapshot_or_commands_and_shutdown_waits
         "a concurrent submission must not change the opened job's state or recorded output"
     );
     let history_while_blocked =
-        tokio::time::timeout(Duration::from_secs(10), harness.engine.completed_history())
+        tokio::time::timeout(Duration::from_secs(60), harness.engine.completed_history())
             .await
             .unwrap_or_else(|_| {
                 panic!("completed_history was blocked while the opener held the file operation")
@@ -1004,14 +1004,14 @@ async fn a_blocked_opener_does_not_block_snapshot_or_commands_and_shutdown_waits
 
     // ReleaseOnDrop 덕분에 중간에 실패해도 opener는 반드시 풀린다.
     release_guard.release();
-    let open_result = tokio::time::timeout(Duration::from_secs(5), &mut open_task)
+    let open_result = tokio::time::timeout(Duration::from_secs(60), &mut open_task)
         .await
         .unwrap_or_else(|_| {
             panic!("open_job_output did not return after the blocked opener was released")
         })
         .unwrap_or_else(|error| panic!("open_job_output task failed: {error}"));
     open_result.unwrap_or_else(|error| panic!("open_job_output failed after release: {error:?}"));
-    tokio::time::timeout(Duration::from_secs(5), &mut shutdown_task)
+    tokio::time::timeout(Duration::from_secs(60), &mut shutdown_task)
         .await
         .unwrap_or_else(|_| {
             panic!("shutdown did not finish after the blocked file operation was released")

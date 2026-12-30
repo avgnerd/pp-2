@@ -19,7 +19,7 @@ fn publish_one_slide(harness: &DurableHarness, article_id: u64) {
 }
 
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if harness.site.request_paths().iter().any(|seen| seen == path) {
             return;

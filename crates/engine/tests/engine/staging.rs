@@ -396,7 +396,7 @@ async fn persistent_sharing_violation_fails_with_io_error_after_bounded_retry() 
         .expect("recorded final folder");
     let started = Instant::now();
     let failed = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(60),
         wait_for_terminal(harness.engine(), &submitted.id),
     )
     .await

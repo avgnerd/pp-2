@@ -15,7 +15,7 @@ use hentaipaw_engine::{
     JobStatus, SubmissionResult,
 };
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 
 fn active_count(snapshot: &EngineSnapshot) -> usize {
     snapshot

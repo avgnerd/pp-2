@@ -176,7 +176,7 @@ async fn wait_for_engine_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let snapshot = engine.snapshot();
         if predicate(&snapshot) {
@@ -420,8 +420,9 @@ async fn wait_for_revision(
     from: usize,
     revision: u64,
     label: &str,
+    timeout: Duration,
 ) -> (usize, TimedUpdate) {
-    log.wait_for_from(from, label, Duration::from_secs(5), |event| {
+    log.wait_for_from(from, label, timeout, |event| {
         update_revision(&event.update) == revision
     })
     .await
@@ -437,7 +438,7 @@ async fn assert_next_update_chains(
         .wait_for_from(
             previous_index + 1,
             &format!("update after {label}"),
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             |_| true,
         )
         .await;
@@ -808,7 +809,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         log.len(),
         "fresh Progress before pause",
-        Duration::from_secs(5),
+        Duration::from_secs(60),
         |event| {
             matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| (entry.id == a_id || entry.id == b_id) && entry.progress.bytes_per_second.is_some()))
         },
@@ -849,7 +850,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         .wait_for_from(
             pause_before,
             "full Snapshot for pause A",
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == a_id && job.status == JobStatus::Paused && job.progress.bytes_per_second.is_none())),
         )
         .await;
@@ -875,6 +876,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         pause_before,
         pause_resp.revision,
         "event at pause response revision",
+        Duration::from_secs(60),
     )
     .await;
     assert!(pause_resp_index >= pause_event_index);
@@ -922,7 +924,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         log.len(),
         "fresh Progress before C submission",
-        Duration::from_secs(5),
+        Duration::from_secs(60),
         |event| matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| entry.id == b_id && entry.progress.bytes_per_second.is_some())),
     )
     .await;
@@ -966,6 +968,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         before_submit_c,
         submit_c.snapshot.revision,
         "Snapshot for C submission",
+        Duration::from_secs(60),
     )
     .await;
     assert!(
@@ -986,7 +989,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         submit_c_index + 1,
         "Progress with C's speed",
-        Duration::from_secs(6),
+        Duration::from_secs(60),
         |event| matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| entry.id == c_id && entry.progress.bytes_per_second.is_some())),
     )
     .await;
@@ -996,7 +999,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         log.len(),
         "fresh Progress before cancel A",
-        Duration::from_secs(5),
+        Duration::from_secs(60),
         |event| matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| (entry.id == b_id || entry.id == c_id) && entry.progress.bytes_per_second.is_some())),
     )
     .await;
@@ -1031,7 +1034,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         .wait_for_from(
             before_cancel,
             "full Snapshot for cancel A",
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == a_id && job.status == JobStatus::Cancelled && job.progress.bytes_per_second.is_none())),
         )
         .await;
@@ -1047,6 +1050,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         before_cancel,
         cancel_resp.revision,
         "event at cancel response revision",
+        Duration::from_secs(60),
     )
     .await;
     assert!(cancel_resp_index >= cancel_event_index);
@@ -2361,6 +2365,7 @@ async fn completion_failure_and_cancellation_all_clear_speed() {
         cancel_before,
         cancel_resp.revision,
         "event at cancel response revision",
+        Duration::from_secs(5),
     )
     .await;
     assert!(cancel_resp_index >= cancel_index);

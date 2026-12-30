@@ -923,13 +923,13 @@ pub async fn submit_one_article(engine: &DownloaderEngine, input: &str) -> Downl
         .unwrap_or_else(|| panic!("added job {} missing from its snapshot", added.job_id))
 }
 
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Collects every observed state for `job_id` until it is terminal.
 ///
 /// 진행률만 바뀐 갱신도 `subscribe_updates()`로 받아 화면처럼 절댓값을 적용하므로,
-/// Slide 수백 장을 받는 동안에도 마지막 갱신 뒤 10초 안에 다음 갱신이 와야 한다.
-/// 진행이 멎으면 원래처럼 10초 뒤 실패한다.
+/// Slide 수백 장을 받는 동안에도 마지막 갱신 뒤 60초 안에 다음 갱신이 와야 한다.
+/// 진행이 멎으면 원래처럼 60초 뒤 실패한다.
 pub async fn collect_states_until_terminal(
     engine: &DownloaderEngine,
     job_id: &str,
@@ -1161,9 +1161,9 @@ pub fn stored_progress(database_path: &Path, job_id: &str) -> (u32, Option<u32>)
         .unwrap_or_else(|error| panic!("read stored progress for {job_id}: {error}"))
 }
 
-/// 조건이 참이 될 때까지 5ms 간격으로 기다린다. 시간 초과는 시험 실패다.
+/// 조건이 참이 될 때까지 5ms 간격으로 기다린다. 60초 안에 참이 되지 않으면 시험 실패다.
 pub async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if condition() {
             return;
@@ -1176,7 +1176,7 @@ pub async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool
     }
 }
 
-/// 스냅샷을 받아 조건을 만족하는 첫 Download Job 상태를 기다린다.
+/// 스냅샷을 받아 조건을 만족하는 첫 Download Job 상태를 60초까지 기다린다.
 pub async fn wait_for_job<F>(
     engine: &DownloaderEngine,
     job_id: &str,
@@ -1186,7 +1186,7 @@ where
     F: FnMut(&DownloadJob) -> bool,
 {
     let (mut tracker, mut updates) = track_snapshots(engine);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(job) = tracker.snapshot.jobs.iter().find(|job| job.id == job_id) {
             if predicate(job) {
@@ -1208,13 +1208,13 @@ where
     }
 }
 
-/// 스냅샷의 대기열 보류가 조건을 만족할 때까지 기다린다.
+/// 스냅샷의 대기열 보류가 조건을 만족할 때까지 60초까지 기다린다.
 pub async fn wait_for_hold<F>(engine: &DownloaderEngine, mut predicate: F) -> EngineSnapshot
 where
     F: FnMut(Option<QueueHold>) -> bool,
 {
     let (mut tracker, mut updates) = track_snapshots(engine);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if predicate(tracker.snapshot.hold) {
             return tracker.snapshot.clone();

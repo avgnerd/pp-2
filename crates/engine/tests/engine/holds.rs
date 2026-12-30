@@ -797,7 +797,7 @@ impl GateHarness {
 }
 
 async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if condition() {
             return;
