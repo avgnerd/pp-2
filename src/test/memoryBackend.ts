@@ -28,6 +28,7 @@ type Command =
   | 'controlJob'
   | 'openJobOutput'
   | 'copyText'
+  | 'getStoredCover'
   | 'getCover'
   | 'getSettings'
   | 'updateSettings'
@@ -74,6 +75,10 @@ export class MemoryBackend implements BackendAdapter {
   readonly opened: string[] = []
   /** 클립보드에 든 글. */
   clipboard = ''
+  /** 저장된 표지가 있는지 물어본 **Article**들. 거부된 호출도 센다. */
+  readonly storedCoverRequests: number[] = []
+  /** 표지가 저장된 **Article**. 표지를 받으면 저절로 쌓이고, 직접 넣을 수도 있다. */
+  readonly storedCovers = new Set<number>()
   /** 표지를 요청한 **Article**들. 거부된 호출도 센다. */
   readonly coverRequests: number[] = []
   /** 표지 그림을 만든다. 던지면 그 표지는 받지 못한 것이다. */
@@ -215,10 +220,21 @@ export class MemoryBackend implements BackendAdapter {
     })
   }
 
+  async getStoredCover(articleId: number): Promise<string | null> {
+    this.storedCoverRequests.push(articleId)
+    return this.#answer('getStoredCover', () =>
+      this.storedCovers.has(articleId) ? this.drawCover(articleId) : null,
+    )
+  }
+
   /** 동시 요청 수와 실패 뒤의 1분은 흉내 내지 않는다. */
   async getCover(articleId: number): Promise<string> {
     this.coverRequests.push(articleId)
-    return this.#answer('getCover', () => this.drawCover(articleId))
+    return this.#answer('getCover', () => {
+      const cover = this.drawCover(articleId)
+      this.storedCovers.add(articleId)
+      return cover
+    })
   }
 
   async getSettings(): Promise<Settings> {

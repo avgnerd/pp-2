@@ -59,6 +59,7 @@ export const Cover = memo(function Cover({
           height={68}
           decoding="async"
           draggable={false}
+          onError={() => covers.discard(articleId)}
           className={`h-full w-full object-cover object-center ${awaited ? 'awaited' : ''} ${
             faded ? 'opacity-60' : ''
           }`}

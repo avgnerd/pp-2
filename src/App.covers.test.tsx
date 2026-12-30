@@ -117,5 +117,54 @@ it('들고 있는 표지가 너무 많으면 오래전에 지나간 것부터 �
 
   await settle(() => scrollToRows(0, 0))
   expect(covered()[0]).toBe(true)
-  expect(backend.coverRequests.filter((id) => id === 0)).toHaveLength(2)
+  // 저장된 것을 다시 읽을 뿐, 다시 받지는 않는다.
+  expect(backend.storedCoverRequests.filter((id) => id === 0)).toHaveLength(2)
+  expect(backend.coverRequests.filter((id) => id === 0)).toHaveLength(1)
+})
+
+it('받는 중인 표지가 멈춰 있어도 저장된 표지는 바로 보여 준다', async () => {
+  const { backend } = listOf(8)
+  for (const id of [2, 5, 6]) backend.storedCovers.add(id)
+  backend.hold('getCover')
+  await start(backend)
+  await settle(() => scrollToRows(0, 2))
+  expect(backend.coverRequests).toEqual([0, 1])
+  expect(covered()[2]).toBe(true)
+  await settle(() => scrollToRows(5, 6))
+  expect(covered().slice(5, 7)).toEqual([true, true])
+  expect(backend.coverRequests).toEqual([0, 1])
+})
+
+it('저장된 표지를 읽는 요청도 빠르게 지나간 행의 것은 쌓지 않는다', async () => {
+  const { backend } = listOf(40)
+  const release = backend.hold('getStoredCover')
+  await start(backend)
+  for (let first = 0; first <= 30; first += 3) await settle(() => scrollToRows(first, first + 2))
+  expect(backend.storedCoverRequests).toEqual([0, 1, 2, 3])
+  await settle(release)
+  expect(backend.storedCoverRequests).toEqual([0, 1, 2, 3, 30, 31, 32, 29, 33])
+  expect(backend.coverRequests).toEqual([30, 31, 32, 29, 33])
+})
+
+it('저장된 표지를 읽지 못하면 새로 받는다', async () => {
+  const { backend } = listOf(1)
+  backend.failNext('getStoredCover', failure)
+  await start(backend)
+  await settle(() => scrollToRows(0, 0))
+  expect(backend.coverRequests).toEqual([0])
+  expect(covered()).toEqual([true])
+})
+
+it('그릴 수 없는 그림이면 대체 그림을 두고, 다시 나타날 때 다시 시도한다', async () => {
+  const { backend } = listOf(5)
+  await start(backend)
+  await settle(() => scrollToRows(0, 0))
+  await settle(() => void fireEvent.error(rows()[0]!.querySelector('img')!))
+  expect(covered()[0]).toBe(false)
+  expect(backend.storedCoverRequests).toEqual([0, 1])
+
+  await settle(() => scrollToRows(3, 3))
+  await settle(() => scrollToRows(0, 0))
+  expect(backend.storedCoverRequests.filter((id) => id === 0)).toHaveLength(2)
+  expect(covered()[0]).toBe(true)
 })
