@@ -89,9 +89,11 @@ install the app. CI runs the real `npm run tauri build`.
 
 ### Manual run against the local fixture server
 
-`scripts/fixture-server.mjs` serves two synthetic Articles (ids `9000001` and
-`9000002`), their viewer Flight documents and raw Slide bytes on loopback. It
-never contacts `hentaipaw.com`.
+`scripts/fixture-server.mjs` serves the two original smoke Articles (ids
+`9000001` and `9000002`) and 500 more for manual app checks (ids
+`9000003`..`9000502`), their viewer Flight documents, raw Slide bytes and
+48×68 GIF covers at `/covers/<Article id>.webp` on loopback. All 502 cover
+addresses are distinct. It never contacts `hentaipaw.com`.
 
 ```powershell
 node scripts/fixture-server.mjs --port 48777
@@ -206,6 +208,14 @@ locked data root.
 The engine is Tauri-independent; `src-tauri/src/commands.rs` exposes only:
 
 - `list_jobs()` → `EngineSnapshot` (infallible)
+- `get_cover({ articleId: number })` → 검증을 통과한 표지의 data URL
+  (`data:image/<jpeg|png|gif|webp|avif>;base64,...`). 화면은 작품 번호만 넘기고
+  주소나 저장 경로를 정하지 못한다. 저장된 파일이 있으면 네트워크 없이
+  돌려주고, 없으면 받아 데이터 루트 아래에 저장한 뒤 돌려준다. 실패는
+  `EngineError`로 거부하며 **Download Job**과 대기열 보류를 바꾸지 않는다.
+- `get_stored_cover({ articleId: number })` → 저장된 표지가 있으면 `get_cover`와
+  같은 data URL, 없거나 작품 정보가 아직 없거나 읽을 수 없으면 `null`.
+  네트워크와 표지 요청 자리를 쓰지 않고 받기 실패로 세지 않는다.
 - `submit_text({ input: string })` → `SubmissionResult`; rejects with an
   `EngineError` object only when the engine itself fails
 - `get_settings()` → `Settings` (infallible)
@@ -290,6 +300,12 @@ There is one record per Article id; a later completion updates it.
 - **Database**: `<data root>\hentaipaw.db` directly under the data root, using
   `rusqlite` 0.44 with bundled SQLite 3.55.0. Startup asserts SQLite is at least
   3.51.3.
+- **Covers**: 표지는 `<data root>\covers\<Article id>`에 임시 파일로 다 쓴 뒤
+  `sync`하고 이름을 바꾸는 원자적 쓰기로 저장한다. 저장 파일을 먼저 읽고 없을 때만
+  받으며, 받지 못한 표지는 1분 안에 다시 요청하지 않는다. 요청은 앱 전체에서
+  동시에 2개를 넘지 않고 같은 표지의 진행 중 요청은 하나로 합쳐지며, 표지
+  전용 연결 조정자는 Slide와 연결 차례·재시도 예산을 나누지 않는다. 표지
+  요청 실패는 Download Job·보류·인증 흐름을 바꾸지 않는다.
 - **Connection settings**: foreign keys ON, 5-second busy timeout, and one
   mutex-serialized SQLite connection for every read and write. Database and
   folder-probe work runs on blocking threads (`spawn_blocking`), never on Tokio

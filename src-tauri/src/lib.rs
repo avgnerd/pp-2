@@ -268,6 +268,8 @@ fn start() -> Result<(), StartupError> {
             commands::reset_completed_history,
             commands::delete_job_files,
             commands::open_job_output,
+            commands::get_cover,
+            commands::get_stored_cover,
             commands::get_settings,
             commands::update_settings,
             commands::preview_output_path,

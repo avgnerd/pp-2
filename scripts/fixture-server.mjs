@@ -1,21 +1,25 @@
 #!/usr/bin/env node
-// Local synthetic fixture server for HentaiPaw Downloader smoke and manual runs.
+// HentaiPaw Downloader smoke·수동 확인용 로컬 합성 fixture 서버.
 //
-// It never contacts hentaipaw.com. It serves two invented Articles, their
-// single-chunk viewer Flight documents and raw Slide bytes on 127.0.0.1, so the
-// built executable can be exercised through HENTAIPAW_SITE_BASE_URL.
+// hentaipaw.com에는 접속하지 않는다. 기존 smoke 작품 2개와 앱 확인용 작품
+// 500개(합계 502개)의 문서, 단일 청크 viewer Flight 문서, Slide 원본 바이트,
+// 48x68 GIF 표지를 127.0.0.1에서 제공한다.
 //
 // Usage:
 //   node scripts/fixture-server.mjs [--port 0] [--state-file <path>] [--requests-file <path>]
 //
 // After listening it writes JSON to --state-file:
-//   { "baseUrl", "port", "articleUrls": { "9000001": "...", "9000002": "..." }, "slides": [...] }
+//   { "baseUrl", "port", "articleUrls": { "9000001": "...", ... }, "slides": [...] }
 import { createServer } from 'node:http'
 import { readFileSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
 
 const HOST = '127.0.0.1'
-const ARTICLE_IDS = [9000001, 9000002]
+const EXISTING_ARTICLE_IDS = [9000001, 9000002]
+const ADDED_ARTICLE_IDS = Array.from({ length: 500 }, (_, index) => 9000003 + index)
+const ARTICLE_IDS = [...EXISTING_ARTICLE_IDS, ...ADDED_ARTICLE_IDS]
+const COVER_WIDTH = 48
+const COVER_HEIGHT = 68
 
 function parseOption(name, fallback) {
   const index = process.argv.indexOf(name)
@@ -66,10 +70,144 @@ const fixtures = new Map([
   ],
 ])
 
+const reusedSlideBytes = EXISTING_ARTICLE_IDS.flatMap((articleId) =>
+  [1, 2, 3].map((index) => slideBytes(articleId, index)),
+)
+
+for (const [articleIndex, articleId] of ADDED_ARTICLE_IDS.entries()) {
+  fixtures.set(articleId, {
+    title: `Smoke Fixture Article ${articleId}`,
+    language: articleIndex % 2 === 0 ? '中文' : '日本語',
+    groups: [[501, 'Smoke Group']],
+    characters: [[601, 'Smoke Character']],
+    slides: [1, 2, 3].map((index) => ({
+      path: `/cdn/${articleId}/${index}.webp`,
+      bytes: reusedSlideBytes[(articleIndex * 3 + index - 1) % reusedSlideBytes.length],
+    })),
+  })
+}
+
 function slideBytes(articleId, index) {
   return readFileSync(
     new URL(`./fixtures/slides/${articleId}-${index}.webp`, import.meta.url),
   )
+}
+
+// 표지는 작품마다 다른 48x68 GIF 로 만든다. 팔레트의 주 색이 모두 달라
+// 바이트와 화면 색이 겹치지 않고, 엔진이 바이트 서명으로 MIME 을 판별할 수 있다.
+function coverPalette(articleIndex) {
+  const r = 24 + (articleIndex % 26) * 8
+  const g = 24 + Math.floor(articleIndex / 26) * 10
+  const b = 24 + ((articleIndex * 67) % 200)
+  const main = [r, g, b]
+  return [
+    main,
+    main.map((channel) => channel + Math.round((255 - channel) * 0.65)),
+    main.map((channel) => Math.round(channel * 0.5)),
+    [246, 240, 230],
+  ]
+}
+
+function coverPixels() {
+  const pixels = new Uint8Array(COVER_WIDTH * COVER_HEIGHT)
+  for (let y = 0; y < COVER_HEIGHT; y++) {
+    for (let x = 0; x < COVER_WIDTH; x++) {
+      let color = 0
+      if (x === 0 || x === COVER_WIDTH - 1 || y === 0 || y === COVER_HEIGHT - 1) color = 3
+      else if (y < 16) color = 1
+      else if (y >= 56) color = 2
+      pixels[y * COVER_WIDTH + x] = color
+    }
+  }
+  return pixels
+}
+
+function encodeGifLzw(pixels, minCodeSize) {
+  const clearCode = 1 << minCodeSize
+  const endCode = clearCode + 1
+  const bytes = []
+  let bitBuffer = 0
+  let bitCount = 0
+  let codeSize = minCodeSize + 1
+  let nextCode = endCode + 1
+  let dictionary = new Map()
+
+  function writeCode(code) {
+    bitBuffer |= code << bitCount
+    bitCount += codeSize
+    while (bitCount >= 8) {
+      bytes.push(bitBuffer & 0xff)
+      bitBuffer >>>= 8
+      bitCount -= 8
+    }
+  }
+
+  writeCode(clearCode)
+  let prefix = pixels[0]
+  for (let i = 1; i < pixels.length; i++) {
+    const suffix = pixels[i]
+    const key = (prefix << 8) | suffix
+    const entry = dictionary.get(key)
+    if (entry !== undefined) {
+      prefix = entry
+      continue
+    }
+    writeCode(prefix)
+    if (nextCode === 4096) {
+      writeCode(clearCode)
+      dictionary = new Map()
+      nextCode = endCode + 1
+      codeSize = minCodeSize + 1
+    } else {
+      dictionary.set(key, nextCode)
+      nextCode++
+      if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++
+    }
+    prefix = suffix
+  }
+  writeCode(prefix)
+  writeCode(endCode)
+  if (bitCount > 0) bytes.push(bitBuffer & 0xff)
+  return Uint8Array.from(bytes)
+}
+
+function coverGif(articleIndex) {
+  const palette = coverPalette(articleIndex)
+  const lzw = encodeGifLzw(coverPixels(), 2)
+  const header = Buffer.from('GIF89a', 'ascii')
+  const screen = Buffer.alloc(7)
+  screen.writeUInt16LE(COVER_WIDTH, 0)
+  screen.writeUInt16LE(COVER_HEIGHT, 2)
+  screen[4] = 0x80 | 0x70 | 0x01
+  const globalColorTable = Buffer.from(palette.flat())
+  const descriptor = Buffer.alloc(10)
+  descriptor[0] = 0x2c
+  descriptor.writeUInt16LE(COVER_WIDTH, 5)
+  descriptor.writeUInt16LE(COVER_HEIGHT, 7)
+  const blocks = []
+  for (let offset = 0; offset < lzw.length; offset += 255) {
+    const chunk = lzw.subarray(offset, offset + 255)
+    blocks.push(Buffer.from([chunk.length]), Buffer.from(chunk))
+  }
+  blocks.push(Buffer.from([0]))
+  return Buffer.concat([
+    header,
+    screen,
+    globalColorTable,
+    descriptor,
+    Buffer.from([2]),
+    ...blocks,
+    Buffer.from([0x3b]),
+  ])
+}
+
+const covers = new Map(
+  ARTICLE_IDS.map((articleId, articleIndex) => [articleId, coverGif(articleIndex)]),
+)
+
+const slidesByPath = new Map()
+for (const fixture of fixtures.values()) {
+  for (const slide of fixture.slides) slidesByPath.set(slide.path, slide.bytes)
 }
 
 function escapeHtml(value) {
@@ -175,13 +313,21 @@ const server = createServer((req, res) => {
     return
   }
 
-  for (const [articleId, fixture] of fixtures) {
-    for (const slide of fixture.slides) {
-      if (url === slide.path) {
-        send(res, 200, 'image/webp', slide.bytes)
-        return
-      }
+  const coverMatch = /^\/covers\/(\d+)\.webp$/.exec(url)
+  if (coverMatch) {
+    const cover = covers.get(Number(coverMatch[1]))
+    if (cover !== undefined) {
+      send(res, 200, 'image/gif', cover)
+    } else {
+      send(res, 404, 'text/plain; charset=utf-8', 'not found')
     }
+    return
+  }
+
+  const slide = slidesByPath.get(url)
+  if (slide !== undefined) {
+    send(res, 200, 'image/webp', slide)
+    return
   }
 
   send(res, 404, 'text/plain; charset=utf-8', 'not found')

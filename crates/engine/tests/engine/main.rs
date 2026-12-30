@@ -8,6 +8,7 @@ mod article_metadata;
 mod cleanup;
 mod clearance;
 mod config;
+mod covers;
 mod crash_recovery;
 mod download_job;
 mod durable_queue;

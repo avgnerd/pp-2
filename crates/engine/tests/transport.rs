@@ -2526,3 +2526,311 @@ async fn probe_obeys_the_loopback_only_address_restriction() {
 fn transport_url(port: u16) -> Url {
     Url::parse(&format!("https://127.0.0.1:{port}/verify")).expect("valid URL")
 }
+
+const COVER_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 cover-image";
+
+fn cover_reply() -> HttpReply {
+    HttpReply::bytes(COVER_BYTES).with_header("content-type", "image/webp")
+}
+
+/// 표지 전용 경로도 loopback 전용 제한과 리다이렉트 홉마다의 주소 검사를
+/// 그대로 받는다(계약 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cover_fetch_obeys_loopback_only_and_per_hop_redirect_checks() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/covers/ok" => cover_reply(),
+        "/covers/redirect-outside" => {
+            let host = request.header("host").unwrap_or("127.0.0.1:1");
+            let port = host.rsplit_once(':').map(|(_, port)| port).unwrap_or("1");
+            HttpReply::redirect(&format!("http://localhost.:{port}/covers/outside"))
+        }
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport =
+        ReqwestSiteTransport::loopback_only(server.origin()).expect("loopback transport");
+
+    let ok = transport
+        .fetch_cover(SiteRequest::slide(server.url("/covers/ok")), 1024)
+        .await
+        .result
+        .expect("loopback cover succeeds");
+    assert_eq!(ok.bytes, COVER_BYTES);
+
+    let port = server.origin.port().expect("server port");
+    let outside = Url::parse(&format!("http://localhost.:{port}/covers/outside"))
+        .expect("outside loopback URL");
+    let refused = transport
+        .fetch_cover(SiteRequest::slide(outside), 1024)
+        .await
+        .result
+        .expect_err("a non-loopback cover URL is refused before connecting");
+    assert!(matches!(refused, TransportError::UnexpectedContent(_)));
+
+    let redirected = transport
+        .fetch_cover(
+            SiteRequest::slide(server.url("/covers/redirect-outside")),
+            1024,
+        )
+        .await
+        .result
+        .expect_err("a redirect hop outside loopback is refused");
+    assert!(
+        matches!(&redirected, TransportError::UnexpectedContent(detail) if detail.contains("redirect")),
+        "unexpected error: {redirected:?}"
+    );
+    let paths = server
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect::<Vec<_>>();
+    assert_eq!(paths, vec!["/covers/ok", "/covers/redirect-outside"]);
+    assert!(
+        !paths.iter().any(|path| path == "/covers/outside"),
+        "the refused redirect target must never be requested: {paths:?}"
+    );
+}
+
+/// 표지 요청도 사이트 출처와 정확히 같을 때만 쿠키를 보내고, 다른 출처로 가는
+/// 리다이렉트 홉과 돌아오는 홉을 홉마다 다시 판단한다(계약 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cover_fetch_sends_cookies_only_to_the_exact_site_origin_across_redirects() {
+    let site_url: Arc<OnceLock<Url>> = Arc::new(OnceLock::new());
+    let other_url: Arc<OnceLock<Url>> = Arc::new(OnceLock::new());
+    let other = {
+        let site_url = Arc::clone(&site_url);
+        TestServer::start(move |request| match request.path.as_str() {
+            "/covers/direct" => cover_reply(),
+            "/covers/to-site" => HttpReply::redirect(
+                site_url
+                    .get()
+                    .expect("site URL set")
+                    .join("covers/on-site")
+                    .unwrap()
+                    .as_str(),
+            ),
+            _ => HttpReply::text(404, "missing"),
+        })
+        .await
+    };
+    let site = {
+        let other_url = Arc::clone(&other_url);
+        TestServer::start(move |request| match request.path.as_str() {
+            "/verify" => {
+                if request
+                    .cookie()
+                    .is_some_and(|cookie| cookie.contains("cf_clearance=good"))
+                {
+                    HttpReply::html("verified")
+                } else {
+                    HttpReply::text(403, "no").with_header("cf-mitigated", "challenge")
+                }
+            }
+            "/covers/on-site" => cover_reply(),
+            "/covers/to-other" => HttpReply::redirect(
+                other_url
+                    .get()
+                    .expect("other URL set")
+                    .join("covers/direct")
+                    .unwrap()
+                    .as_str(),
+            ),
+            _ => HttpReply::text(404, "missing"),
+        })
+        .await
+    };
+    site_url.set(site.origin.clone()).unwrap();
+    other_url.set(other.origin.clone()).unwrap();
+
+    let transport = ReqwestSiteTransport::new(site.origin()).expect("build transport");
+    let candidate = session(&[("cf_clearance", "good")], WEBVIEW_UA);
+    let verified = transport
+        .verify_session(candidate, &site.url("/verify"))
+        .await
+        .expect("candidate verifies");
+    transport
+        .install_session(verified)
+        .expect("verified session installs");
+
+    let other_direct = transport
+        .fetch_cover(SiteRequest::slide(other.url("/covers/direct")), 1024)
+        .await
+        .result
+        .expect("other-origin cover");
+    assert_eq!(other_direct.bytes, COVER_BYTES);
+
+    let to_site = transport
+        .fetch_cover(SiteRequest::slide(other.url("/covers/to-site")), 1024)
+        .await
+        .result
+        .expect("other to site cover redirect");
+    assert_eq!(to_site.final_url, site.url("/covers/on-site"));
+    assert_eq!(to_site.bytes, COVER_BYTES);
+
+    let to_other = transport
+        .fetch_cover(SiteRequest::slide(site.url("/covers/to-other")), 1024)
+        .await
+        .result
+        .expect("site to other cover redirect");
+    assert_eq!(to_other.final_url, other.url("/covers/direct"));
+    assert_eq!(to_other.bytes, COVER_BYTES);
+
+    for request in site.requests() {
+        let expected = request.path == "/verify"
+            || request.path == "/covers/on-site"
+            || request.path == "/covers/to-other";
+        assert_eq!(
+            request.cookie().is_some(),
+            expected,
+            "site cover hop {} cookie policy",
+            request.path
+        );
+        if expected {
+            assert!(request
+                .cookie()
+                .expect("site cookie")
+                .contains("cf_clearance=good"));
+        }
+    }
+    for request in other.requests() {
+        assert_eq!(
+            request.cookie(),
+            None,
+            "other-origin cover hop {} must never receive site cookies",
+            request.path
+        );
+    }
+    assert!(!other.requests().is_empty(), "other origin was visited");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cover_fetch_enforces_the_byte_limit_and_reports_unexpected_content() {
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/covers/small" => cover_reply(),
+        "/covers/exact" => HttpReply::bytes(&COVER_BYTES[..16]),
+        _ => HttpReply::text(404, "missing"),
+    })
+    .await;
+    let transport = ReqwestSiteTransport::new(server.origin()).expect("build transport");
+
+    let rejected = transport
+        .fetch_cover(SiteRequest::slide(server.url("/covers/small")), 16)
+        .await
+        .result
+        .expect_err("a body over the limit is rejected");
+    assert!(
+        matches!(&rejected, TransportError::UnexpectedContent(detail) if detail.contains("limit")),
+        "unexpected error: {rejected:?}"
+    );
+    assert_eq!(server.requests_for("/covers/small").len(), 1);
+
+    let allowed = transport
+        .fetch_cover(SiteRequest::slide(server.url("/covers/small")), 64)
+        .await
+        .result
+        .expect("a body within the limit succeeds");
+    assert_eq!(allowed.bytes, COVER_BYTES);
+    let exact = transport
+        .fetch_cover(SiteRequest::slide(server.url("/covers/exact")), 16)
+        .await
+        .result
+        .expect("a body exactly at the limit succeeds");
+    assert_eq!(exact.bytes, &COVER_BYTES[..16]);
+}
+
+/// 표지 요청은 Slide와 같은 호스트라도 연결 재시도 예산을 다운로드와 나누지
+/// 않는다(계약 10).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cover_and_download_requests_use_separate_connection_budgets() {
+    let budget = Duration::from_millis(500);
+    let attempt = Duration::from_millis(150);
+    let interval = Duration::from_millis(40);
+    let read_timeout = Duration::from_millis(100);
+
+    // 표지를 먼저 시작하고 다운로드는 그 뒤에 시작한다. 다운로드가 표지의
+    // 예산에 합류하면 약 300ms 만에 끝나고, 자기 예산을 쓰면 약 500ms 걸린다.
+    let server = stalling_tcp_server().await;
+    let transport = Arc::new(https_transport_with_read_timeout(
+        server.port,
+        read_timeout,
+        budget,
+        interval,
+        attempt,
+    ));
+    let url = transport_url(server.port);
+    let cover = tokio::spawn({
+        let transport = Arc::clone(&transport);
+        let url = url.clone();
+        async move {
+            transport
+                .fetch_cover(SiteRequest::slide(url), 1024)
+                .await
+                .result
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let download_started = Instant::now();
+    let download = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.fetch(SiteRequest::document(url.clone())),
+    )
+    .await
+    .expect("download finishes within its own budget");
+    let download_elapsed = download_started.elapsed();
+    let cover = tokio::time::timeout(Duration::from_secs(3), cover)
+        .await
+        .expect("cover finishes")
+        .expect("join cover");
+    assert!(
+        matches!(cover, Err(TransportError::ConnectionResetExhausted)),
+        "cover must exhaust its own budget: {cover:?}"
+    );
+    assert!(
+        matches!(
+            download.result,
+            Err(TransportError::ConnectionResetExhausted)
+        ),
+        "download must exhaust its own budget: {download:?}"
+    );
+    assert!(
+        download_elapsed >= Duration::from_millis(400),
+        "download must not inherit the cover request's earlier budget deadline: {download_elapsed:?}"
+    );
+
+    // 반대 순서: 다운로드가 먼저 예산을 쓰고 있어도 표지는 새 예산을 쓴다.
+    let server = stalling_tcp_server().await;
+    let transport = Arc::new(https_transport_with_read_timeout(
+        server.port,
+        read_timeout,
+        budget,
+        interval,
+        attempt,
+    ));
+    let url = transport_url(server.port);
+    let download = tokio::spawn({
+        let transport = Arc::clone(&transport);
+        let url = url.clone();
+        async move { transport.fetch(SiteRequest::document(url)).await.result }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let cover_started = Instant::now();
+    let cover = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.fetch_cover(SiteRequest::slide(url.clone()), 1024),
+    )
+    .await
+    .expect("cover finishes within its own budget");
+    let cover_elapsed = cover_started.elapsed();
+    let _ = tokio::time::timeout(Duration::from_secs(3), download)
+        .await
+        .expect("download finishes")
+        .expect("join download");
+    assert!(
+        matches!(cover.result, Err(TransportError::ConnectionResetExhausted)),
+        "cover must exhaust its own budget: {cover:?}"
+    );
+    assert!(
+        cover_elapsed >= Duration::from_millis(400),
+        "cover must not inherit the download request's earlier budget deadline: {cover_elapsed:?}"
+    );
+}
