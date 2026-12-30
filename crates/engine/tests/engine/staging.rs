@@ -1007,31 +1007,6 @@ async fn run_slide_rename_retry_scenario() -> bool {
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("explicit io_error");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
-    let slide_target = staging.join("001.webp");
-    let junction_rejected = if error.path.as_deref() == Some(staging.to_string_lossy().as_ref()) {
-        // 연결 폴더가 놓인 뒤의 재시도가 staging 폴더 자체를 경로로 거부했다.
-        true
-    } else {
-        // 두 이름 바꾸기 사이에 staging 폴더가 없는 순간을 본 경우에는
-        // `.part` -> `001.webp` 이름 바꾸기가 폴더 없음으로 실패한다.
-        assert_eq!(
-            error.path.as_deref(),
-            Some(slide_target.to_string_lossy().as_ref()),
-            "연결 폴더 거부나 두 이름 바꾸기 사이의 폴더 없음이 아닌 다른 경로를 보고하면 안 된다: {error:?}"
-        );
-        assert!(
-            error.message.starts_with(&format!(
-                "Could not rename Slide 1 to {}: ",
-                slide_target.display()
-            )),
-            "폴더 없음 결과는 staging 안 Slide 이름 바꾸기 실패여야 한다: {error:?}"
-        );
-        assert!(
-            !error.message.contains("the target already exists"),
-            "폴더 없음 결과가 대상 충돌 때문에 이름 바꾸기에 실패하면 안 된다: {error:?}"
-        );
-        false
-    };
     assert!(failed.output_folder.is_none());
     assert_eq!(list_dir_sorted(&junction_target), vec!["keep.txt"]);
     assert_eq!(
@@ -1062,6 +1037,50 @@ async fn run_slide_rename_retry_scenario() -> bool {
         .default_download_root
         .join(article_id.to_string())
         .exists());
+    let slide_target = staging.join("001.webp");
+    let junction_rejected = if error.path.as_deref() == Some(staging.to_string_lossy().as_ref()) {
+        // 연결 폴더가 놓인 뒤의 재시도가 staging 폴더 자체를 경로로 거부했다.
+        assert_eq!(
+            error.message,
+            format!(
+                "The staging folder {} is a symbolic link or junction.",
+                staging.display()
+            ),
+            "staging 경로를 실은 오류는 연결 폴더 거부뿐이어야 한다: {error:?}"
+        );
+        assert_eq!(
+            error.slide_index, None,
+            "연결 폴더 거부는 Slide 이름 바꾸기 오류가 아니다: {error:?}"
+        );
+        true
+    } else {
+        // 두 이름 바꾸기 사이에 staging 폴더가 없는 순간을 본 경우에만
+        // 다시 만든다. 그 밖의 001.webp 오류는 즉시 실패한다.
+        assert_eq!(
+            error.path.as_deref(),
+            Some(slide_target.to_string_lossy().as_ref()),
+            "연결 폴더 거부나 두 이름 바꾸기 사이의 폴더 없음이 아닌 다른 경로를 보고하면 안 된다: {error:?}"
+        );
+        let detail = error
+            .message
+            .strip_prefix(&format!(
+                "Could not rename Slide 1 to {}: ",
+                slide_target.display()
+            ))
+            .unwrap_or_else(|| {
+                panic!("폴더 없음 결과는 staging 안 Slide 이름 바꾸기 실패여야 한다: {error:?}")
+            });
+        assert!(
+            detail.ends_with("(os error 3)"),
+            "두 이름 바꾸기 사이에 staging 폴더가 없어서 난 경로 없음 오류만 다시 만든다: {error:?}"
+        );
+        assert_eq!(
+            error.slide_index,
+            Some(1),
+            "폴더 없음 결과는 Slide 1 이름 바꾸기 실패여야 한다: {error:?}"
+        );
+        false
+    };
 
     std::fs::set_permissions(moved.join("001.webp"), original_permissions)
         .expect("restore the original permissions for cleanup");
