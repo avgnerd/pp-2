@@ -793,13 +793,14 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     let b_id = job_id_for(&submitted.snapshot, b_article);
     wait_for_engine_snapshot(
         &harness.engine,
-        "A and B downloading with speed and A's first Slide verified",
+        "A와 B가 첫 Slide를 검증하고 속도를 내며 내려받는 상태",
         |snapshot| {
             snapshot.jobs.len() == 2
                 && snapshot.jobs.iter().all(|job| {
                     job.status == JobStatus::Downloading && job.progress.bytes_per_second.is_some()
                 })
                 && job(snapshot, &a_id).progress.completed >= 1
+                && job(snapshot, &b_id).progress.completed >= 1
         },
     )
     .await;
@@ -880,7 +881,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     )
     .await;
     assert!(pause_resp_index >= pause_event_index);
-    let (_, after_pause) =
+    let (after_pause_index, after_pause) =
         assert_next_update_chains(&log, pause_resp_index, pause_resp.revision, "pause A").await;
     let after_pause_progress = match &after_pause.update {
         EngineUpdate::Progress(update) => update,
@@ -903,15 +904,22 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     );
 
     // pause 직후에도 B의 Progress는 이어지고 A의 속도는 null로 남는다.
-    let pause_quiet = log.len();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let after_pause_events = log.events();
-    assert!(
-        after_pause_events[pause_quiet..]
-            .iter()
-            .any(|event| matches!(&event.update, EngineUpdate::Progress(_))),
-        "pause 뒤에도 B의 Progress가 이어져야 한다"
-    );
+    // 250ms 같은 절대 시간에 기대지 않고, pause 뒤 첫 Progress 다음에도 B의
+    // Progress가 도착하는지 조건으로 확인한다.
+    log.wait_for_from(
+        after_pause_index + 1,
+        "pause 뒤 다음 B Progress",
+        Duration::from_secs(60),
+        |event| {
+            matches!(
+                &event.update,
+                EngineUpdate::Progress(update)
+                    if update.jobs.iter().all(|entry| entry.id != a_id)
+                        && update.jobs.iter().any(|entry| entry.id == b_id)
+            )
+        },
+    )
+    .await;
     assert_eq!(
         job(&harness.engine.snapshot(), &a_id)
             .progress
