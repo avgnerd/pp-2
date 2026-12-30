@@ -239,50 +239,6 @@ fn open_job_output_is_allowed_from_main_and_rejected_from_the_clearance_window()
     shutdown_engine_mock_app(app, engine, temp);
 }
 
-/// 표지 명령은 메인 창에서만 허용되고, 인증 창에서는 Tauri ACL이 거부한다.
-/// `get_stored_cover`는 저장된 표지가 없으면 네트워크 없이 `null`을 돌려준다.
-#[test]
-fn cover_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
-    let (app, main_window, clearance_window, engine, temp) = build_engine_mock_app();
-    let cover_request = || {
-        let mut request = invoke_request("get_cover");
-        request.body = InvokeBody::Json(serde_json::json!({ "articleId": 9_000_001u64 }));
-        request
-    };
-    let stored_request = || {
-        let mut request = invoke_request("get_stored_cover");
-        request.body = InvokeBody::Json(serde_json::json!({ "articleId": 9_000_001u64 }));
-        request
-    };
-
-    let error = get_ipc_response(&main_window, cover_request())
-        .expect_err("an Article without metadata has no cover");
-    let engine_error: EngineError =
-        serde_json::from_value(error).expect("get_cover rejects with EngineError");
-    assert_eq!(engine_error.code, ErrorCode::NotFound);
-
-    let response = get_ipc_response(&main_window, stored_request())
-        .expect("the main window may call get_stored_cover");
-    let stored: Option<String> = response
-        .deserialize()
-        .expect("get_stored_cover returns string or null");
-    assert!(stored.is_none());
-
-    for (command, request) in [
-        ("get_cover", cover_request()),
-        ("get_stored_cover", stored_request()),
-    ] {
-        let error = get_ipc_response(&clearance_window, request)
-            .expect_err("the clearance window must not call cover commands");
-        let message = error.to_string();
-        assert!(
-            message.contains("not allowed") || message.contains("ACL"),
-            "expected an ACL rejection for {command}, got: {message}"
-        );
-    }
-    shutdown_engine_mock_app(app, engine, temp);
-}
-
 const SHELL_COVER_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 shell-cover-bytes";
 const SHELL_SLIDE_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 shell-slide-bytes";
 const SHELL_COVER_URL: &str = "https://cdn.example.invalid/9000001/thumbnails/cover.webp";
@@ -461,12 +417,39 @@ fn build_shell_cover_app() -> (
     )
 }
 
-/// `get_cover`와 `get_stored_cover`는 화면이 준 `coverUrl`·`path`를 무시하고
-/// 저장된 작업 메타데이터의 표지만 읽거나 받는다(4번, 12번).
+/// `get_cover`와 `get_stored_cover`는 메인 창에서만 허용되고, 인증 창에서는
+/// Tauri ACL이 거부한다. 화면이 준 `coverUrl`·`path`를 무시하고 저장된 작업
+/// 메타데이터의 표지만 읽거나 받는다(4번, 12번).
 #[test]
-fn cover_commands_use_only_stored_job_metadata_and_ignore_client_url_or_path() {
+fn cover_commands_are_main_only_and_use_stored_job_metadata() {
     let (app, main_window, clearance_window, engine, transport, temp) = build_shell_cover_app();
     let article_id = 9_000_001u64;
+    let cover_request = || {
+        let mut request = invoke_request("get_cover");
+        request.body = InvokeBody::Json(serde_json::json!({ "articleId": article_id }));
+        request
+    };
+    let stored_request = || {
+        let mut request = invoke_request("get_stored_cover");
+        request.body = InvokeBody::Json(serde_json::json!({ "articleId": article_id }));
+        request
+    };
+    let error = get_ipc_response(&main_window, cover_request())
+        .expect_err("an Article without metadata has no cover");
+    let engine_error: EngineError =
+        serde_json::from_value(error).expect("get_cover rejects with EngineError");
+    assert_eq!(engine_error.code, ErrorCode::NotFound);
+    let response = get_ipc_response(&main_window, stored_request())
+        .expect("the main window may call get_stored_cover");
+    let stored: Option<String> = response
+        .deserialize()
+        .expect("get_stored_cover returns string or null");
+    assert!(stored.is_none());
+    assert!(
+        transport.cover_requests().is_empty(),
+        "cover commands must not use the network without metadata"
+    );
+
     let submitted = tauri::async_runtime::block_on(
         engine.submit_text("https://hentaipaw.com/articles/9000001"),
     )
@@ -489,11 +472,6 @@ fn cover_commands_use_only_stored_job_metadata_and_ignore_client_url_or_path() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let stored_request = || {
-        let mut request = invoke_request("get_stored_cover");
-        request.body = InvokeBody::Json(serde_json::json!({ "articleId": article_id }));
-        request
-    };
     let response = get_ipc_response(&main_window, stored_request())
         .expect("get_stored_cover is allowed from main");
     let before: Option<String> = response
@@ -508,14 +486,14 @@ fn cover_commands_use_only_stored_job_metadata_and_ignore_client_url_or_path() {
         "get_stored_cover must not use the network"
     );
 
-    let mut cover_request = invoke_request("get_cover");
-    cover_request.body = InvokeBody::Json(serde_json::json!({
+    let mut extra_fields_request = invoke_request("get_cover");
+    extra_fields_request.body = InvokeBody::Json(serde_json::json!({
         "articleId": article_id,
         "coverUrl": "https://attacker.invalid/evil.webp",
         "path": "C:\\attacker\\evil.webp",
         "url": "https://attacker.invalid/other.webp"
     }));
-    let response = get_ipc_response(&main_window, cover_request)
+    let response = get_ipc_response(&main_window, extra_fields_request)
         .expect("get_cover uses stored metadata and ignores extra fields");
     let data_url: String = response.deserialize().expect("data URL string");
     assert!(
@@ -547,9 +525,10 @@ fn cover_commands_use_only_stored_job_metadata_and_ignore_client_url_or_path() {
         "saved covers must not be fetched again"
     );
 
-    for command in ["get_cover", "get_stored_cover"] {
-        let mut request = invoke_request(command);
-        request.body = InvokeBody::Json(serde_json::json!({ "articleId": article_id }));
+    for (command, request) in [
+        ("get_cover", cover_request()),
+        ("get_stored_cover", stored_request()),
+    ] {
         let error = get_ipc_response(&clearance_window, request)
             .expect_err("the clearance window must not read covers");
         let message = error.to_string();

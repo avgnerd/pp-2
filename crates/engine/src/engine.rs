@@ -14,7 +14,7 @@ use url::Url;
 use crate::archive::{self, ArchiveEntry, ArchiveError, ArchiveMatch};
 use crate::article::parse_article_metadata;
 use crate::clearance::ClearanceProvider;
-use crate::cover::{CoverImage, CoverService, COVER_FAILURE_RETRY_DELAY};
+use crate::cover::{CoverImage, CoverService};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
 use crate::intake::{extract_intake, Listing};
 use crate::model::{
@@ -504,13 +504,13 @@ struct Inner {
     shutting_down: AtomicBool,
 }
 
-struct ActiveDbOps {
+pub(crate) struct ActiveDbOps {
     count: Mutex<usize>,
     changed: watch::Sender<usize>,
 }
 
 impl ActiveDbOps {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let (changed, _receiver) = watch::channel(0);
         Arc::new(Self {
             count: Mutex::new(0),
@@ -518,7 +518,7 @@ impl ActiveDbOps {
         })
     }
 
-    fn enter(self: &Arc<Self>) -> ActiveDbOpGuard {
+    pub(crate) fn enter(self: &Arc<Self>) -> ActiveDbOpGuard {
         let mut count = self
             .count
             .lock()
@@ -549,7 +549,7 @@ impl ActiveDbOps {
     }
 }
 
-struct ActiveDbOpGuard {
+pub(crate) struct ActiveDbOpGuard {
     active: Arc<ActiveDbOps>,
 }
 
@@ -692,49 +692,7 @@ impl DownloaderEngine {
         clearance: Arc<dyn ClearanceProvider>,
         trash: Arc<dyn TrashBin>,
     ) -> Result<Self, EngineError> {
-        Self::open_inner(
-            config,
-            data_root.into(),
-            transport,
-            clearance,
-            trash,
-            COVER_FAILURE_RETRY_DELAY,
-        )
-        .await
-    }
-
-    /// [`Self::open`]과 같지만 표지 실패 뒤 재시도 지연을 바꿔 연다.
-    ///
-    /// 시험이 1분을 실제로 기다리지 않고 재시도 규칙을 확인할 때만 쓴다.
-    /// 제품 셸은 [`Self::open`]을 쓴다.
-    #[doc(hidden)]
-    pub async fn open_with_cover_retry_delay(
-        config: EngineConfig,
-        data_root: impl Into<PathBuf>,
-        transport: Arc<dyn SiteTransport>,
-        clearance: Arc<dyn ClearanceProvider>,
-        cover_retry_delay: Duration,
-    ) -> Result<Self, EngineError> {
         let data_root = data_root.into();
-        Self::open_inner(
-            config,
-            data_root.clone(),
-            transport,
-            clearance,
-            Arc::new(WindowsTrashBin::new(data_root)),
-            cover_retry_delay,
-        )
-        .await
-    }
-
-    async fn open_inner(
-        config: EngineConfig,
-        data_root: PathBuf,
-        transport: Arc<dyn SiteTransport>,
-        clearance: Arc<dyn ClearanceProvider>,
-        trash: Arc<dyn TrashBin>,
-        cover_retry_delay: Duration,
-    ) -> Result<Self, EngineError> {
         let site_origin = SiteOrigin::from_url(config.site_base_url()).map_err(|error| {
             configuration_error(format!(
                 "Could not determine the site origin from the configured site base URL: {error}"
@@ -791,7 +749,8 @@ impl DownloaderEngine {
         let (snapshot_tx, _initial_receiver) = watch::channel(initial_snapshot);
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _initial_hold_receiver) = watch::channel(None);
-        let covers = CoverService::new(&data_root, cover_retry_delay, Arc::clone(&transport));
+        let file_ops = ActiveDbOps::new();
+        let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -819,7 +778,7 @@ impl DownloaderEngine {
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
-            file_ops: ActiveDbOps::new(),
+            file_ops,
             archive_turn: tokio::sync::Mutex::new(()),
             cleanup_turn: tokio::sync::Mutex::new(()),
             deletion_gate: tokio::sync::Mutex::new(()),
@@ -1416,8 +1375,8 @@ impl DownloaderEngine {
         // under the lifecycle read gate; shutdown then aborts those workers.
         self.inner.shutdown_requested.store(true, Ordering::SeqCst);
         // 표지 요청은 수명주기 읽기 잠금을 쥐지 않으므로 여기서 바로 끊는다.
-        // 느린 네트워크 요청을 기다리지 않고, 이미 시작한 파일 쓰기만 아래에서
-        // 끝나기를 기다린다.
+        // 느린 네트워크 요청을 기다리지 않고, 이미 시작한 파일 쓰기만 아래의
+        // `file_ops.wait_idle()`이 끝나기를 기다린다.
         self.inner.covers.begin_shutdown();
         // Wait for an in-flight submission to finish creating and registering
         // its worker, and reject later submissions.
@@ -1436,7 +1395,6 @@ impl DownloaderEngine {
         // 파일 작업도 같은 방식으로 기다린다. abort된 worker가 이미 시작했거나
         // blocking pool에서 기다리던 쓰기·이름 바꾸기가 다음 open과 겹치면 안 된다.
         self.inner.file_ops.wait_idle().await;
-        self.inner.covers.wait_for_writes().await;
     }
 }
 
@@ -5654,6 +5612,7 @@ mod tests {
         });
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _hold_rx) = watch::channel(None);
+        let file_ops = ActiveDbOps::new();
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -5662,7 +5621,7 @@ mod tests {
             clearance: Arc::new(UnusedClearance),
             covers: CoverService::new(
                 &cover_root,
-                COVER_FAILURE_RETRY_DELAY,
+                Arc::clone(&file_ops),
                 Arc::new(UnusedTransport),
             ),
             state: Mutex::new(State {
@@ -5685,7 +5644,7 @@ mod tests {
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
-            file_ops: ActiveDbOps::new(),
+            file_ops,
             archive_turn: tokio::sync::Mutex::new(()),
             cleanup_turn: tokio::sync::Mutex::new(()),
             deletion_gate: tokio::sync::Mutex::new(()),

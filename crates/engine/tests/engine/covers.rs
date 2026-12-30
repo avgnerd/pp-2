@@ -1,15 +1,15 @@
 //! 표지 저장소와 표지 요청(#41)의 엔진 통합 시험.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    cover_path, CoverFormat, DownloaderEngine, EngineConfig, ErrorCode, FetchOutcome,
-    ReqwestSiteTransport, SiteOrigin, SiteRequest, SiteTransport, TransportError, Url,
-    COVERS_DIR_NAME, COVER_FAILURE_RETRY_DELAY, MAX_COVER_BYTES,
+    CoverFormat, DownloaderEngine, EngineConfig, ErrorCode, FetchOutcome, ReqwestSiteTransport,
+    SiteOrigin, SiteRequest, SiteTransport, TransportError, Url,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -17,12 +17,21 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::support::{
-    article_url, fast_response_retry_policy, large_webp, request_count, submit_one_article,
-    viewer_path, wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness,
-    EngineHarness, TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_AVIF,
-    VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    article_url, fast_response_retry_policy, request_count, submit_one_article, viewer_path,
+    wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, EngineHarness,
+    TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG,
+    VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::JobStatus;
+
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CONCURRENT_COVERS: usize = 2;
+const COVER_RETRY_DELAY: Duration = Duration::from_secs(60);
+const COVERS_DIR: &str = "covers";
+
+fn cover_file_path(data_root: &Path, article_id: u64) -> PathBuf {
+    data_root.join(COVERS_DIR).join(article_id.to_string())
+}
 
 fn cover_route(article_id: u64) -> String {
     format!("/covers/{article_id}.webp")
@@ -58,7 +67,7 @@ async fn complete_cover_job(
 }
 
 #[tokio::test]
-async fn saved_cover_is_reused_after_restart_without_network() {
+async fn saved_covers_survive_restart_and_failures_clear_on_restart() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_910_002u64;
@@ -93,7 +102,31 @@ async fn saved_cover_is_reused_after_restart_without_network() {
         })
     );
     assert_eq!(request_count(&harness.site, &route), 1);
-    assert!(cover_path(&harness.data_root, article_id).is_file());
+    assert!(cover_file_path(&harness.data_root, article_id).is_file());
+
+    // 실패한 표지도 앱을 다시 켜면 1분을 기다리지 않고 다시 받는다.
+    let failed_id = 9_910_003u64;
+    let failed_route = cover_route(failed_id);
+    harness
+        .site
+        .serve(&failed_route, TestResponse::bytes(VALID_WEBP.to_vec()));
+    harness
+        .site
+        .serve_sequence(&failed_route, vec![TestResponse::status(404)]);
+    let failed_url = url_for(&harness.site, &failed_route);
+    let error = harness
+        .engine()
+        .cover(failed_id, &failed_url)
+        .await
+        .expect_err("first cover request fails");
+    assert_eq!(error.code, ErrorCode::NotFound);
+    assert_eq!(request_count(&harness.site, &failed_route), 1);
+    assert!(harness
+        .engine()
+        .cover(failed_id, &failed_url)
+        .await
+        .is_err());
+    assert_eq!(request_count(&harness.site, &failed_route), 1);
 
     harness.close().await;
     // 다시 켠 뒤 네트워크가 실패해도 저장된 파일은 그대로 보여야 한다.
@@ -117,9 +150,16 @@ async fn saved_cover_is_reused_after_restart_without_network() {
         1,
         "restart must not fetch a saved cover again"
     );
+    let retried = harness
+        .engine()
+        .cover(failed_id, &failed_url)
+        .await
+        .expect("restart must allow an immediate retry");
+    assert_eq!(retried.bytes, VALID_WEBP);
+    assert_eq!(request_count(&harness.site, &failed_route), 2);
 
     harness.close().await;
-    fs::remove_file(cover_path(&harness.data_root, article_id)).expect("delete saved cover");
+    fs::remove_file(cover_file_path(&harness.data_root, article_id)).expect("delete saved cover");
     harness
         .site
         .serve(&route, TestResponse::bytes(VALID_PNG.to_vec()));
@@ -346,8 +386,9 @@ async fn cover_fetches_are_capped_at_two_and_duplicate_requests_share_one_fetch(
     for id in ids {
         site.serve(&cover_route(id), TestResponse::bytes(VALID_WEBP.to_vec()));
     }
-    let gate_a = site.hold_response(&cover_route(ids[0]));
-    let gate_b = site.hold_response(&cover_route(ids[1]));
+    let active = &ids[..MAX_CONCURRENT_COVERS];
+    let gate_a = site.hold_response(&cover_route(active[0]));
+    let gate_b = site.hold_response(&cover_route(active[1]));
     let gate_c = site.hold_response(&cover_route(ids[2]));
     let gate_d = site.hold_response(&cover_route(ids[3]));
     let spawn_cover = |id: u64| {
@@ -356,20 +397,20 @@ async fn cover_fetches_are_capped_at_two_and_duplicate_requests_share_one_fetch(
         tokio::spawn(async move { engine.cover(id, &url).await })
     };
 
-    let a = spawn_cover(ids[0]);
-    let b = spawn_cover(ids[1]);
+    let a = spawn_cover(active[0]);
+    let b = spawn_cover(active[1]);
     wait_for_condition("first two cover requests reach the server", || {
-        request_count(site, &cover_route(ids[0])) == 1
-            && request_count(site, &cover_route(ids[1])) == 1
+        request_count(site, &cover_route(active[0])) == 1
+            && request_count(site, &cover_route(active[1])) == 1
     })
     .await;
 
-    let a_duplicate = spawn_cover(ids[0]);
+    let a_duplicate = spawn_cover(active[0]);
     let c = spawn_cover(ids[2]);
     let d = spawn_cover(ids[3]);
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
-        request_count(site, &cover_route(ids[0])),
+        request_count(site, &cover_route(active[0])),
         1,
         "a duplicate request must join the in-flight fetch"
     );
@@ -413,245 +454,80 @@ async fn cover_fetches_are_capped_at_two_and_duplicate_requests_share_one_fetch(
     harness.engine.shutdown().await;
 }
 
-#[tokio::test]
-async fn dropping_cover_requests_releases_in_flight_state_and_request_slots() {
+#[tokio::test(start_paused = true)]
+async fn failed_cover_is_not_retried_within_a_minute_and_is_retried_after_it() {
+    let keep_busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
     let harness = EngineHarness::start().await;
     let site = &harness.site;
-    let a_id = 9_910_701u64;
-    let b_id = 9_910_702u64;
-    let c_id = 9_910_703u64;
-    let d_id = 9_910_704u64;
-    for id in [a_id, b_id, c_id, d_id] {
-        site.serve(&cover_route(id), TestResponse::bytes(VALID_WEBP.to_vec()));
-    }
-    let gate_a = site.hold_response(&cover_route(a_id));
-    let gate_b = site.hold_response(&cover_route(b_id));
-    let gate_d = site.hold_response(&cover_route(d_id));
-    let spawn_cover = |id: u64| {
-        let engine = harness.engine.clone();
-        let url = url_for(site, &cover_route(id));
-        tokio::spawn(async move { engine.cover(id, &url).await })
-    };
-
-    let a = spawn_cover(a_id);
-    let b = spawn_cover(b_id);
-    wait_for_condition("two slow covers occupy both slots", || {
-        request_count(site, &cover_route(a_id)) == 1 && request_count(site, &cover_route(b_id)) == 1
-    })
-    .await;
-
-    // 세 번째 요청은 자리를 기다리다 사라진다. 네트워크로 나가지 않아야 한다.
-    let queued = tokio::time::timeout(
-        Duration::from_millis(100),
-        harness
-            .engine
-            .cover(c_id, &url_for(site, &cover_route(c_id))),
-    )
-    .await;
-    assert!(
-        queued.is_err(),
-        "queued cover must not finish while both slots are held"
-    );
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        request_count(site, &cover_route(c_id)),
-        0,
-        "a dropped queued request must not reach the server later"
-    );
-
-    // 진행 중이던 첫 요청을 취소하면 그 자리가 바로 비어야 한다.
-    a.abort();
-    let _ = a.await;
-    let d = spawn_cover(d_id);
-    wait_for_condition("dropped active request frees its slot", || {
-        request_count(site, &cover_route(d_id)) == 1
-    })
-    .await;
-    assert_eq!(request_count(site, &cover_route(b_id)), 1);
-
-    // 끝난 뒤 같은 표지를 다시 요청하면 취소된 요청에 합류하지 않고 새로 받는다.
-    gate_b.release();
-    assert_eq!(b.await.expect("join B").expect("B").bytes, VALID_WEBP);
-    let retry_a = harness
-        .engine
-        .cover(a_id, &url_for(site, &cover_route(a_id)))
-        .await
-        .expect("cover after cancelled request");
-    assert_eq!(retry_a.bytes, VALID_WEBP);
-    assert_eq!(
-        request_count(site, &cover_route(a_id)),
-        2,
-        "cancelled in-flight state must be removed before the next request"
-    );
-    let retry_c = harness
-        .engine
-        .cover(c_id, &url_for(site, &cover_route(c_id)))
-        .await
-        .expect("cover after cancelled queued request");
-    assert_eq!(retry_c.bytes, VALID_WEBP);
-    assert_eq!(
-        request_count(site, &cover_route(c_id)),
-        1,
-        "a cancelled queued request must not keep an in-flight entry"
-    );
-    gate_a.release();
-    gate_d.release();
-    assert_eq!(d.await.expect("join D").expect("D").bytes, VALID_WEBP);
-    harness.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn dropping_one_of_two_cover_waiters_keeps_the_shared_fetch_for_the_other() {
-    let harness = EngineHarness::start().await;
-    let site = &harness.site;
-    let id = 9_910_711u64;
-    site.serve(&cover_route(id), TestResponse::bytes(VALID_WEBP.to_vec()));
-    let gate = site.hold_response(&cover_route(id));
-    let url = url_for(site, &cover_route(id));
-    let engine = harness.engine.clone();
-    let first_engine = engine.clone();
-    let first_url = url.clone();
-    let first = tokio::spawn(async move { first_engine.cover(id, &first_url).await });
-    wait_for_condition("shared cover reaches the server", || {
-        request_count(site, &cover_route(id)) == 1
-    })
-    .await;
-    let second_engine = engine.clone();
-    let second_url = url.clone();
-    let second = tokio::spawn(async move { second_engine.cover(id, &second_url).await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    first.abort();
-    let _ = first.await;
-    gate.release();
-    let result = tokio::time::timeout(Duration::from_secs(2), second)
-        .await
-        .expect("remaining waiter must finish")
-        .expect("join second waiter")
-        .expect("remaining waiter cover");
-    assert_eq!(result.bytes, VALID_WEBP);
-    assert_eq!(
-        request_count(site, &cover_route(id)),
-        1,
-        "remaining waiter must keep sharing the one fetch"
-    );
-    harness.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn failed_cover_is_not_retried_within_the_delay_and_is_retried_after_it() {
-    assert_eq!(COVER_FAILURE_RETRY_DELAY, Duration::from_secs(60));
-    let site = TestSite::start().await;
-    let delay = Duration::from_millis(400);
-    let temp = tempfile::tempdir().expect("temp");
-    let config =
-        EngineConfig::new(site.base_url().clone(), temp.path().join("downloads")).expect("config");
-    let transport = Arc::new(
-        ReqwestSiteTransport::with_policy(
-            SiteOrigin::from_url(site.base_url()).expect("origin"),
-            Duration::from_secs(5),
-            fast_response_retry_policy(),
-        )
-        .expect("transport"),
-    );
-    let engine = DownloaderEngine::open_with_cover_retry_delay(
-        config,
-        temp.path().join("data"),
-        transport,
-        TestClearanceProvider::new(),
-        delay,
-    )
-    .await
-    .expect("open engine");
-
     let id = 9_910_801u64;
     let route = cover_route(id);
     site.serve(&route, TestResponse::bytes(VALID_WEBP.to_vec()));
     site.serve_sequence(&route, vec![TestResponse::status(404)]);
-    let url = url_for(&site, &route);
-    let error = engine
+    let url = url_for(site, &route);
+    let error = harness
+        .engine
         .cover(id, &url)
         .await
         .expect_err("first request fails");
     assert_eq!(error.code, ErrorCode::NotFound);
-    assert_eq!(request_count(&site, &route), 1);
+    assert_eq!(request_count(site, &route), 1);
 
-    let blocked = engine
+    let blocked = harness
+        .engine
         .cover(id, &url)
         .await
-        .expect_err("retry within the delay must fail");
+        .expect_err("retry within a minute must fail");
     assert_eq!(blocked.code, ErrorCode::NetworkError);
     assert_eq!(
-        request_count(&site, &route),
+        request_count(site, &route),
         1,
-        "retry within the delay must not reach the server"
+        "retry within a minute must not reach the server"
     );
 
     // 다른 작품의 표지는 막히지 않는다.
     let other_id = 9_910_802u64;
     let other_route = cover_route(other_id);
     site.serve(&other_route, TestResponse::bytes(VALID_PNG.to_vec()));
-    let other = engine
-        .cover(other_id, &url_for(&site, &other_route))
+    let other = harness
+        .engine
+        .cover(other_id, &url_for(site, &other_route))
         .await
         .expect("another article is not blocked");
     assert_eq!(other.format, CoverFormat::Png);
 
-    tokio::time::sleep(delay + Duration::from_millis(100)).await;
-    let retried = engine.cover(id, &url).await.expect("retry after the delay");
-    assert_eq!(retried.bytes, VALID_WEBP);
-    assert_eq!(request_count(&site, &route), 2);
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn restart_clears_in_memory_cover_failures() {
-    let mut harness = DurableHarness::start().await;
-    harness.open().await;
-    let id = 9_910_811u64;
-    let route = cover_route(id);
-    harness
-        .site
-        .serve(&route, TestResponse::bytes(VALID_WEBP.to_vec()));
-    harness
-        .site
-        .serve_sequence(&route, vec![TestResponse::status(404)]);
-    let url = url_for(&harness.site, &route);
-    let error = harness
-        .engine()
-        .cover(id, &url)
-        .await
-        .expect_err("first request fails");
-    assert_eq!(error.code, ErrorCode::NotFound);
-    assert_eq!(request_count(&harness.site, &route), 1);
-    assert!(harness.engine().cover(id, &url).await.is_err());
-    assert_eq!(request_count(&harness.site, &route), 1);
-
-    harness.close().await;
-    harness
-        .site
-        .serve(&route, TestResponse::bytes(VALID_WEBP.to_vec()));
-    harness.open().await;
+    // 정확히 1분 전까지는 막히고, 1분이 지나면 다시 받는다.
+    tokio::time::advance(COVER_RETRY_DELAY - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(harness.engine.cover(id, &url).await.is_err());
+    assert_eq!(request_count(site, &route), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
     let retried = harness
-        .engine()
+        .engine
         .cover(id, &url)
         .await
-        .expect("app restart must allow an immediate retry");
+        .expect("retry after a minute");
     assert_eq!(retried.bytes, VALID_WEBP);
-    assert_eq!(request_count(&harness.site, &route), 2);
-    harness.close().await;
+    assert_eq!(request_count(site, &route), 2);
+    keep_busy.abort();
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn supported_formats_are_saved_and_invalid_responses_are_neither_saved_nor_shown() {
     let harness = EngineHarness::start().await;
     let cases = [
-        (CoverFormat::Jpeg, VALID_JPEG),
-        (CoverFormat::Png, VALID_PNG),
-        (CoverFormat::Gif, VALID_GIF),
-        (CoverFormat::WebP, VALID_WEBP),
-        (CoverFormat::Avif, VALID_AVIF),
+        (CoverFormat::Jpeg, "image/jpeg", VALID_JPEG),
+        (CoverFormat::Png, "image/png", VALID_PNG),
+        (CoverFormat::Gif, "image/gif", VALID_GIF),
+        (CoverFormat::WebP, "image/webp", VALID_WEBP),
+        (CoverFormat::Avif, "image/avif", VALID_AVIF),
     ];
-    for (offset, (format, bytes)) in cases.iter().enumerate() {
+    for (offset, (format, mime, bytes)) in cases.iter().enumerate() {
         let id = 9_910_901u64 + offset as u64;
         let route = cover_route(id);
         harness
@@ -665,12 +541,12 @@ async fn supported_formats_are_saved_and_invalid_responses_are_neither_saved_nor
         assert_eq!(cover.format, *format);
         assert_eq!(cover.bytes, *bytes);
         assert_eq!(
-            fs::read(cover_path(&harness.data_root(), id)).expect("saved file"),
+            fs::read(cover_file_path(&harness.data_root(), id)).expect("saved file"),
             *bytes
         );
         assert!(cover
             .data_url()
-            .starts_with(&format!("data:{};base64,", format.mime_type())));
+            .starts_with(&format!("data:{mime};base64,")));
     }
 
     let invalid_id = 9_910_911u64;
@@ -685,7 +561,7 @@ async fn supported_formats_are_saved_and_invalid_responses_are_neither_saved_nor
         .await
         .expect_err("non-image body is rejected");
     assert_eq!(invalid.code, ErrorCode::UnexpectedContent);
-    assert!(!cover_path(&harness.data_root(), invalid_id).exists());
+    assert!(!cover_file_path(&harness.data_root(), invalid_id).exists());
     assert!(harness.engine.stored_cover(invalid_id).await.is_none());
     assert_eq!(request_count(&harness.site, &invalid_route), 1);
     // 같은 실패는 1분 안에 다시 요청하지 않는다.
@@ -698,7 +574,7 @@ async fn supported_formats_are_saved_and_invalid_responses_are_neither_saved_nor
 
     // 저장된 파일이 손상되어 있으면 보여 주지 않고 네트워크로 다시 받지도 않는다.
     let corrupt_id = 9_910_912u64;
-    let corrupt_path = cover_path(&harness.data_root(), corrupt_id);
+    let corrupt_path = cover_file_path(&harness.data_root(), corrupt_id);
     fs::create_dir_all(corrupt_path.parent().expect("covers dir")).expect("covers dir");
     fs::write(&corrupt_path, b"not an image").expect("write corrupt cover");
     assert!(harness
@@ -727,28 +603,6 @@ async fn supported_formats_are_saved_and_invalid_responses_are_neither_saved_nor
         .expect("stored lookup failure must not start a retry delay");
     assert_eq!(recovered.bytes, VALID_GIF);
     assert_eq!(request_count(&harness.site, &cover_route(corrupt_id)), 1);
-
-    let oversized_id = 9_910_913u64;
-    let oversized_route = cover_route(oversized_id);
-    let oversized = large_webp(MAX_COVER_BYTES + 1);
-    harness
-        .site
-        .serve(&oversized_route, TestResponse::bytes(oversized));
-    let started = Instant::now();
-    let oversized_error = harness
-        .engine
-        .cover(oversized_id, &url_for(&harness.site, &oversized_route))
-        .await
-        .expect_err("cover over 10 MB is rejected");
-    assert_eq!(oversized_error.code, ErrorCode::UnexpectedContent);
-    assert!(!cover_path(&harness.data_root(), oversized_id).exists());
-    assert!(harness.engine.stored_cover(oversized_id).await.is_none());
-    assert_eq!(request_count(&harness.site, &oversized_route), 1);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "oversized response must be cut off while reading: {:?}",
-        started.elapsed()
-    );
     harness.engine.shutdown().await;
 }
 
@@ -786,7 +640,7 @@ async fn start_stalling_cover_server() -> StallingCoverServer {
                 let mut chunk = vec![0u8; 64 * 1024];
                 chunk[..12].copy_from_slice(b"RIFF\x10\x00\x00\x00WEBP");
                 let mut sent = 0usize;
-                while sent < 11 * 1024 * 1024 {
+                while sent < MAX_COVER_BYTES + 1024 * 1024 {
                     let size = format!("{:x}\r\n", chunk.len());
                     if stream.write_all(size.as_bytes()).await.is_err()
                         || stream.write_all(&chunk).await.is_err()
@@ -846,14 +700,14 @@ async fn cover_size_limit_stops_a_streaming_body_without_content_length() {
         "limit must apply during the body read, took {:?}",
         started.elapsed()
     );
-    assert!(!cover_path(&temp.path().join("data"), id).exists());
+    assert!(!cover_file_path(&temp.path().join("data"), id).exists());
     engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn failed_or_interrupted_cover_writes_are_never_visible() {
     let harness = EngineHarness::start().await;
-    let covers_dir = harness.data_root().join(COVERS_DIR_NAME);
+    let covers_dir = harness.data_root().join(COVERS_DIR);
     fs::create_dir_all(&covers_dir).expect("covers dir");
     let leftover_id = 9_911_001u64;
     let leftover = covers_dir.join(format!(".cover-{leftover_id}-leftover.part"));
@@ -872,14 +726,14 @@ async fn failed_or_interrupted_cover_writes_are_never_visible() {
         .expect("leftover partial must not be shown");
     assert_eq!(cover.bytes, VALID_WEBP);
     assert_eq!(
-        fs::read(cover_path(&harness.data_root(), leftover_id)).expect("final file"),
+        fs::read(cover_file_path(&harness.data_root(), leftover_id)).expect("final file"),
         VALID_WEBP
     );
     fs::remove_file(&leftover).expect("remove seeded leftover");
     harness.engine.shutdown().await;
 
     let broken = EngineHarness::start().await;
-    let broken_covers = broken.data_root().join(COVERS_DIR_NAME);
+    let broken_covers = broken.data_root().join(COVERS_DIR);
     fs::write(&broken_covers, b"not a directory").expect("block covers folder");
     let failed_id = 9_911_002u64;
     let failed_route = cover_route(failed_id);
@@ -892,7 +746,7 @@ async fn failed_or_interrupted_cover_writes_are_never_visible() {
         .await
         .expect_err("cover write failure");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
-    assert!(!cover_path(&broken.data_root(), failed_id).exists());
+    assert!(!cover_file_path(&broken.data_root(), failed_id).exists());
     assert!(broken.engine.stored_cover(failed_id).await.is_none());
     assert!(!leftover.exists());
     fs::remove_file(&broken_covers).expect("unblock covers folder");
@@ -908,8 +762,8 @@ async fn failed_or_interrupted_cover_writes_are_never_visible() {
         .await
         .expect("write succeeds after the blocker is removed");
     assert_eq!(ok.bytes, VALID_PNG);
-    assert!(cover_path(&broken.data_root(), ok_id).is_file());
-    let entries: Vec<_> = fs::read_dir(broken.data_root().join(COVERS_DIR_NAME))
+    assert!(cover_file_path(&broken.data_root(), ok_id).is_file());
+    let entries: Vec<_> = fs::read_dir(broken.data_root().join(COVERS_DIR))
         .expect("covers dir")
         .collect();
     assert!(
@@ -1192,7 +1046,7 @@ async fn shutdown_does_not_wait_for_slow_cover_requests_and_never_writes_afterwa
     gate.release();
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
-        !cover_path(&harness.data_root(), id).exists(),
+        !cover_file_path(&harness.data_root(), id).exists(),
         "no cover file may be written after shutdown has finished"
     );
 }

@@ -33,10 +33,7 @@ mod trash_journal;
 mod viewer;
 
 pub use clearance::ClearanceProvider;
-pub use cover::{
-    cover_path, CoverFormat, CoverImage, COVERS_DIR_NAME, COVER_FAILURE_RETRY_DELAY,
-    MAX_CONCURRENT_COVER_FETCHES, MAX_COVER_BYTES,
-};
+pub use cover::{CoverFormat, CoverImage};
 pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
 pub use intake::{Listing, ListingKind};
