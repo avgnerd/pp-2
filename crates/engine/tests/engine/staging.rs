@@ -771,7 +771,7 @@ async fn a_slide_write_refuses_a_staging_folder_replaced_by_a_junction() {
 /// 이동 재시도가 공유 위반으로 막힌 동안 Slide 2를 `damage`로 바꾼 뒤,
 /// 다음 이동 시도가 불일치로 실패하는지 확인한다.
 async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
-    damage: impl FnOnce(&Path),
+    damage: impl FnOnce(&Path, &Path),
     expected_slide_two: Option<Vec<u8>>,
 ) {
     let mut harness = DurableHarness::start().await;
@@ -803,7 +803,11 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
     // Slide 2를 바꾼다.
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!recorded_final.exists());
-    damage(&staging.join("002.webp"));
+    let test_root = harness
+        .default_download_root
+        .parent()
+        .expect("download root has a test temp parent");
+    damage(&staging.join("002.webp"), test_root);
 
     let failed = tokio::time::timeout(
         Duration::from_secs(15),
@@ -877,7 +881,12 @@ async fn assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
 #[tokio::test]
 async fn a_slide_removed_during_publish_retry_fails_as_a_mismatch() {
     assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
-        |slide_two| std::fs::remove_file(slide_two).expect("remove staged Slide 2 during retry"),
+        |slide_two, test_root| {
+            // 지우는 도중 엔진의 크기 확인이 Windows 접근 거부(os error 5)를 보지 않도록,
+            // staging과 .hentaipaw-staging 밖의 시험 임시 폴더로 옮긴다.
+            let moved = test_root.join("removed-slide-during-publish-retry.webp");
+            std::fs::rename(slide_two, moved).expect("move staged Slide 2 out during retry");
+        },
         None,
     )
     .await;
@@ -888,7 +897,7 @@ async fn a_slide_resized_during_publish_retry_fails_as_a_mismatch() {
     let resized = VALID_WEBP[..10].to_vec();
     let expected = resized.clone();
     assert_damaged_slide_during_publish_retry_fails_as_a_mismatch(
-        move |slide_two| {
+        move |slide_two, _| {
             // 이동 재시도 직전의 크기 확인과 겹쳐 truncate 뒤 0바이트 중간 상태가
             // 보이지 않도록, 바뀐 길이의 파일을 먼저 만든 뒤 원자적으로 바꿔 끼운다.
             let replacement = slide_two.with_extension("webp.tmp");
