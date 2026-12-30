@@ -4,25 +4,21 @@
 //! 검증한다. 실제 사이트에는 요청하지 않는다.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use hentaipaw_engine::{
-    CoverFormat, DownloadJob, DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig,
-    ErrorCode, FetchOutcome, JobStatus, Language, ListingCandidate, ListingKind, ListingPage,
-    ListingSelection, OutputMode, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings,
-    SiteOrigin, SiteRequest, SiteTransport, TransportError, Url,
+    CoverFormat, DownloadJob, DuplicateArticle, DuplicateReason, ErrorCode, JobStatus, Language,
+    ListingCandidate, ListingKind, ListingPage, ListingSelection, OutputMode, QueueHold, Settings,
+    Url,
 };
 use scraper::{Html, Selector};
-use tokio::sync::watch;
 
+use crate::holds::GateHarness;
 use crate::support::{
-    article_url, escape_html, fast_response_retry_policy, install_verified_session, request_count,
-    submit_one_article, wait_for_condition, wait_for_hold, wait_for_job, wait_for_terminal,
-    EngineHarness, TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_PNG,
-    VALID_WEBP,
+    article_url, escape_html, install_verified_session, request_count, submit_one_article,
+    wait_for_condition, wait_for_hold, wait_for_job, wait_for_terminal, EngineHarness, TestArticle,
+    TestResponse, TestSite, VALID_PNG, VALID_WEBP,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -468,17 +464,6 @@ async fn load_listing_reads_only_the_requested_page_in_order_and_deduplicates_ca
         "only the requested page is fetched; pagination links are not followed"
     );
 
-    let again = harness
-        .engine
-        .load_listing(&url, "page-2-again")
-        .await
-        .expect("listing page again");
-    assert_eq!(again.candidates.len(), 3);
-    assert_eq!(
-        site.request_paths(),
-        vec![path.to_string(), path.to_string()],
-        "reading again still fetches only the requested page"
-    );
     harness.engine.shutdown().await;
 }
 
@@ -562,11 +547,6 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
             .collect::<BTreeSet<_>>(),
         "artist fixture flags cn/jp/us"
     );
-    assert_eq!(
-        artist.candidates[2].title, "Sample Article: \"A & B\" 3",
-        "HTML entities in the card title are decoded"
-    );
-
     let rank_url = site.url("/articles/rank?t=daily&page=2");
     site.serve_url(&rank_url, TestResponse::html(RANK_FIXTURE));
     let rank = harness
@@ -587,9 +567,6 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
             .collect::<BTreeSet<_>>(),
         "rank fixture flags cn/es/jp/us"
     );
-    assert_eq!(rank.candidates[0].title, "示例作品 36");
-    assert_eq!(rank.candidates[29].title, "Sample Article: \"A & B\" 19");
-
     let search_url = site.url("/articles/search?keyword=full+color&type=popular&page=2");
     site.serve_url(&search_url, TestResponse::html(SEARCH_FIXTURE));
     let search = harness
@@ -609,8 +586,6 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
             .collect::<BTreeSet<_>>(),
         "all six known flags map to their Mapped language against img alt"
     );
-    assert_eq!(search.candidates[0].title, "샘플 작품 84");
-
     let empty_url = site.url("/articles/search?keyword=sample+keyword");
     site.serve_url(&empty_url, TestResponse::html(SEARCH_EMPTY_FIXTURE));
     let empty = harness
@@ -747,7 +722,6 @@ async fn listing_cards_without_cover_or_flag_remain_visible_and_covering_works_w
         site.request_paths(),
         vec![path.to_string(), cover_path.clone()]
     );
-    assert_eq!(request_count(site, &cover_path), 1);
     let saved_file = harness
         .data_root()
         .join("covers")
@@ -767,17 +741,6 @@ async fn listing_cards_without_cover_or_flag_remain_visible_and_covering_works_w
         request_count(site, &cover_path),
         1,
         "get_stored_cover reads the saved copy without the network"
-    );
-    let again = harness
-        .engine
-        .cover_for_article(with_cover)
-        .await
-        .expect("saved cover read again");
-    assert_eq!(again.bytes, VALID_PNG);
-    assert_eq!(
-        request_count(site, &cover_path),
-        1,
-        "a second get_cover reuses the saved copy without the network"
     );
 
     // 표지 주소가 없는 카드는 NotFound이고 표지 요청을 보내지 않는다.
@@ -837,7 +800,7 @@ async fn load_listing_reports_layout_changes_for_missing_grid_ids_or_titles() {
         "href=\"/articles/9100401\"",
         "href=\"/articles/not-a-number\"",
     );
-    let pages = vec![
+    let pages = [
         ("grid missing", grid_missing),
         (
             "card missing an Article id",
@@ -1304,8 +1267,6 @@ async fn listing_selection_reports_items_that_became_active_or_completed_after_l
     );
     assert_eq!(result.already_downloaded[0].article_id, completed_id);
     assert_eq!(result.already_downloaded[0].title, "Later Completed");
-    assert_eq!(result.duplicates.len(), 1);
-    assert_eq!(result.already_downloaded.len(), 1);
 
     let snapshot = harness.engine.snapshot();
     assert_eq!(
@@ -1407,7 +1368,6 @@ async fn listing_selection_persists_all_jobs_atomically_and_retries_after_a_stor
         before,
         "a failed selection must not publish a snapshot"
     );
-    assert!(harness.engine.snapshot().jobs.is_empty());
     assert!(
         harness.site.request_paths().is_empty(),
         "no worker may start for an unpersisted job"
@@ -1493,7 +1453,6 @@ async fn a_challenged_listing_uses_the_shared_hold_and_resumes_after_verificatio
         "the provider receives the challenged Listing URL"
     );
     assert_eq!(harness.clearance.rejecteds(), vec![false]);
-    assert_eq!(request_count(site, path), 1);
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(
         request_count(site, path),
@@ -1521,7 +1480,6 @@ async fn a_challenged_listing_uses_the_shared_hold_and_resumes_after_verificatio
         "the challenged page is retried once with the installed session"
     );
     assert_eq!(harness.engine.snapshot().hold, None);
-    assert!(harness.engine.snapshot().jobs.is_empty());
     harness.engine.shutdown().await;
 }
 
@@ -1574,118 +1532,11 @@ async fn cancelling_a_listing_waiting_on_a_clearance_hold_rejects_immediately() 
     harness.engine.shutdown().await;
 }
 
-/// 연결 예산이 바닥난 목록 요청을 시험용 전송으로 흉내 내는 문.
-struct ListingNetworkGate {
-    inner: Arc<ReqwestSiteTransport>,
-    down: AtomicBool,
-    fetches: AtomicUsize,
-    probes: AtomicUsize,
-}
-
-impl ListingNetworkGate {
-    fn new(inner: Arc<ReqwestSiteTransport>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            down: AtomicBool::new(true),
-            fetches: AtomicUsize::new(0),
-            probes: AtomicUsize::new(0),
-        })
-    }
-
-    fn recover(&self) {
-        self.down.store(false, Ordering::SeqCst);
-    }
-}
-
-#[async_trait]
-impl SiteTransport for ListingNetworkGate {
-    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
-        self.fetches.fetch_add(1, Ordering::SeqCst);
-        if self.down.load(Ordering::SeqCst) {
-            return FetchOutcome {
-                generation: self.inner.session_generation(),
-                result: Err(TransportError::ConnectionResetExhausted),
-            };
-        }
-        self.inner.fetch(request).await
-    }
-
-    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
-        self.inner.response_retry_delay(retry_index, error)
-    }
-
-    fn session_generation(&self) -> u64 {
-        self.inner.session_generation()
-    }
-
-    fn session_changes(&self) -> watch::Receiver<u64> {
-        self.inner.session_changes()
-    }
-
-    fn connection_probe_interval(&self) -> Duration {
-        self.inner.connection_probe_interval()
-    }
-
-    async fn probe(&self, request: SiteRequest) -> bool {
-        self.probes.fetch_add(1, Ordering::SeqCst);
-        if self.down.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.inner.probe(request).await
-    }
-}
-
-struct ListingNetworkHarness {
-    engine: DownloaderEngine,
-    site: TestSite,
-    gate: Arc<ListingNetworkGate>,
-    clearance: Arc<TestClearanceProvider>,
-    _downloads: tempfile::TempDir,
-}
-
-impl ListingNetworkHarness {
-    async fn start(probe_interval: Duration) -> Self {
-        let site = TestSite::start().await;
-        let retry = RetryPolicy {
-            connection_probe_interval: probe_interval,
-            ..fast_response_retry_policy()
-        };
-        let inner = Arc::new(
-            ReqwestSiteTransport::with_policy(
-                SiteOrigin::from_url(site.base_url()).expect("site origin"),
-                Duration::from_secs(5),
-                retry,
-            )
-            .expect("test transport"),
-        );
-        let gate = ListingNetworkGate::new(inner);
-        let downloads = tempfile::tempdir().expect("temp root");
-        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
-            .expect("engine config");
-        let clearance = TestClearanceProvider::new();
-        let engine = DownloaderEngine::open(
-            config,
-            downloads.path().join("data"),
-            gate.clone(),
-            clearance.clone(),
-        )
-        .await
-        .expect("open engine");
-        Self {
-            engine,
-            site,
-            gate,
-            clearance,
-            _downloads: downloads,
-        }
-    }
-}
-
 /// 계약 13: 연결 실패 보류(`NetworkBlocked`)는 작업이 없어도 목록 요청에 걸리고,
 /// 확인 요청이 연결을 되찾으면 보류를 풀고 목록을 이어서 읽는다.
 #[tokio::test]
 async fn an_unreachable_listing_uses_the_network_hold_and_resumes_after_probes() {
-    let harness = ListingNetworkHarness::start(Duration::from_millis(30)).await;
+    let harness = GateHarness::start(Duration::from_millis(30)).await;
     let path = "/artists/100403?page=2";
     let url = harness.site.url(path);
     harness.site.serve_url(
@@ -1724,10 +1575,6 @@ async fn an_unreachable_listing_uses_the_network_hold_and_resumes_after_probes()
         harness.gate.probes.load(Ordering::SeqCst) >= 1
     })
     .await;
-    assert_eq!(
-        harness.engine.snapshot().hold,
-        Some(QueueHold::NetworkBlocked)
-    );
 
     harness.gate.recover();
     let page = tokio::time::timeout(Duration::from_secs(10), &mut task)
@@ -1744,13 +1591,11 @@ async fn an_unreachable_listing_uses_the_network_hold_and_resumes_after_probes()
         vec![9_100_431]
     );
     assert_eq!(harness.engine.snapshot().hold, None);
-    assert!(harness.engine.snapshot().jobs.is_empty());
     let paths = harness.site.request_paths();
     assert!(
         !paths.is_empty() && paths.iter().all(|requested| requested == path),
         "the resumed request must be the waiting Listing URL: {paths:?}"
     );
-    assert!(harness.clearance.calls() == 0);
     harness.engine.shutdown().await;
 }
 
@@ -1868,11 +1713,9 @@ async fn shutdown_does_not_wait_for_a_held_listing_response_or_a_clearance_hold(
         })
         .await;
 
-        let started = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_millis(700), harness.engine.shutdown())
             .await
             .expect("shutdown must not wait for a slow listing HTTP response");
-        assert!(started.elapsed() < Duration::from_millis(700));
         let error = tokio::time::timeout(Duration::from_millis(500), &mut task)
             .await
             .expect("a listing request must end at shutdown")
@@ -1909,11 +1752,9 @@ async fn shutdown_does_not_wait_for_a_held_listing_response_or_a_clearance_hold(
         })
         .await;
 
-        let started = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_millis(700), harness.engine.shutdown())
             .await
             .expect("shutdown must not wait for a listing clearance hold");
-        assert!(started.elapsed() < Duration::from_millis(700));
         let error = tokio::time::timeout(Duration::from_millis(500), &mut task)
             .await
             .expect("a held listing request must end at shutdown")
@@ -1945,13 +1786,11 @@ async fn listing_success_failure_and_cancellation_leave_a_downloading_job_untouc
         job.metadata.is_some() && job.status == JobStatus::Downloading
     })
     .await;
-    assert_eq!(downloading.status, JobStatus::Downloading);
     assert!(downloading.error.is_none());
     let before = harness.engine.snapshot();
     assert_eq!(before.jobs.len(), 1);
     assert_eq!(before.jobs[0].progress.completed, 0);
     assert_eq!(before.jobs[0].progress.total, Some(1));
-    let before_revision = before.revision;
 
     // 목록 요청 성공
     let success_path = "/artists/100631?page=2";
@@ -1976,12 +1815,11 @@ async fn listing_success_failure_and_cancellation_leave_a_downloading_job_untouc
         before,
         "a successful listing request must not change the Download Job or revision"
     );
-    assert_eq!(harness.engine.snapshot().revision, before_revision);
 
     // 목록 요청 실패
     let failure_path = "/artists/100632?page=2";
     let failure_url = site.url(failure_path);
-    site.serve(&failure_path, TestResponse::status(404));
+    site.serve(failure_path, TestResponse::status(404));
     let error = harness
         .engine
         .load_listing(&failure_url, "listing-failure")

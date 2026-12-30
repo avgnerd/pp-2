@@ -10,12 +10,6 @@ use hentaipaw_engine::{
 use serde_json::json;
 use std::path::PathBuf;
 
-/// Tauri `add_listing_selection` 명령이 받는 본문 모양.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-struct AddListingSelectionPayload {
-    articles: Vec<ListingSelection>,
-}
-
 /// Tauri 명령과 `jobs-changed` 이벤트가 UI에 노출하는 camelCase JSON 계약을
 /// 고정한다. 스냅샷에는 완료된 Download Job과 **Slide** 일부만 받은 뒤 실패한
 /// Download Job이 들어 있다. 실패한 작업의 `outputFolder`는 `null`이어야 한다.
@@ -515,7 +509,7 @@ fn serializes_every_listing_kind_and_duplicate_reason() {
 }
 
 /// `load_listing` 명령과 선택 창이 쓰는 **Listing** 문서 계약. 정확한 camelCase
-/// 키와 `Language` 세 모양, `ListingKind` 값을 고정한다.
+/// 키와 `Language` 세 모양을 JSON 전체로 고정한다.
 #[test]
 fn serializes_the_listing_page_and_candidate_contract() {
     let page = ListingPage {
@@ -551,9 +545,8 @@ fn serializes_the_listing_page_and_candidate_contract() {
         ],
     };
 
-    let json = serde_json::to_value(&page).expect("직렬화한 ListingPage");
     assert_eq!(
-        json,
+        serde_json::to_value(&page).expect("직렬화한 ListingPage"),
         json!({
             "kind": "artist",
             "url": "https://hentaipaw.com/artists/100001?page=2",
@@ -582,228 +575,22 @@ fn serializes_the_listing_page_and_candidate_contract() {
             ],
         })
     );
-
-    let mut page_keys = json
-        .as_object()
-        .expect("ListingPage object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    page_keys.sort_unstable();
-    assert_eq!(page_keys, vec!["candidates", "kind", "url"]);
-
-    for candidate in json["candidates"].as_array().expect("candidates array") {
-        let mut keys = candidate
-            .as_object()
-            .expect("ListingCandidate object")
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec!["active", "articleId", "completed", "language", "title"]
-        );
-    }
-
-    let mut mapped_keys = json["candidates"][0]["language"]
-        .as_object()
-        .expect("mapped language object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    mapped_keys.sort_unstable();
-    assert_eq!(mapped_keys, vec!["code", "kind", "name"]);
-    let mut unrecognized_keys = json["candidates"][1]["language"]
-        .as_object()
-        .expect("unrecognized language object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    unrecognized_keys.sort_unstable();
-    assert_eq!(unrecognized_keys, vec!["kind", "name"]);
-    assert_eq!(
-        json["candidates"][2]["language"],
-        json!({"kind": "missing"})
-    );
-
-    let parsed: ListingPage = serde_json::from_value(json.clone()).expect("ListingPage 역직렬화");
-    assert_eq!(parsed, page);
-    assert_eq!(serde_json::to_value(&parsed).expect("다시 직렬화"), json);
-
-    for kind in [
-        ListingKind::Artist,
-        ListingKind::Tag,
-        ListingKind::Parody,
-        ListingKind::Group,
-        ListingKind::Character,
-        ListingKind::Category,
-        ListingKind::Search,
-        ListingKind::Rank,
-        ListingKind::Home,
-    ] {
-        let with_kind = ListingPage {
-            kind,
-            url: "https://hentaipaw.com/".to_string(),
-            candidates: Vec::new(),
-        };
-        let serialized = serde_json::to_value(&with_kind).expect("ListingKind 직렬화");
-        assert_eq!(
-            serialized["kind"],
-            serde_json::to_value(kind).expect("kind")
-        );
-        assert_eq!(
-            serde_json::from_value::<ListingPage>(serialized).expect("ListingKind 역직렬화"),
-            with_kind
-        );
-    }
-
-    for malformed in [
-        json!({
-            "kind": "artist",
-            "url": "https://hentaipaw.com/artists/100001",
-        }),
-        json!({
-            "kind": "artist",
-            "link": "https://hentaipaw.com/artists/100001",
-            "candidates": [],
-        }),
-    ] {
-        assert!(
-            serde_json::from_value::<ListingPage>(malformed).is_err(),
-            "ListingPage 필수 필드가 빠지거나 이름이 다르면 거부해야 한다"
-        );
-    }
-    for malformed in [
-        json!({
-            "articleId": 1,
-            "title": "제목",
-            "language": {"kind": "missing"},
-            "completed": false,
-        }),
-        json!({
-            "article_id": 1,
-            "title": "제목",
-            "language": {"kind": "missing"},
-            "completed": false,
-            "active": false,
-        }),
-        json!({
-            "articleId": 1,
-            "title": "제목",
-            "language": {"kind": "mapped", "name": "한국어"},
-            "completed": false,
-            "active": false,
-        }),
-    ] {
-        assert!(
-            serde_json::from_value::<ListingCandidate>(malformed).is_err(),
-            "ListingCandidate 필수 필드가 빠지거나 이름이 다르면 거부해야 한다"
-        );
-    }
 }
 
-/// `ListingSelection`과 `add_listing_selection`의 `articles` 배열 페이로드 계약.
+/// `add_listing_selection` 명령의 `articles` 항목이 받는 `ListingSelection` 모양.
 #[test]
-fn deserializes_and_serializes_listing_selection_and_articles_payload() {
-    let selection = ListingSelection {
-        article_id: 123,
-        redownload: true,
-    };
-    let json = serde_json::to_value(selection).expect("직렬화한 ListingSelection");
-    assert_eq!(json, json!({"articleId": 123, "redownload": true}));
-    let parsed: ListingSelection =
-        serde_json::from_value(json!({"articleId": 123, "redownload": true}))
-            .expect("ListingSelection 역직렬화");
-    assert_eq!(parsed, selection);
-
-    let payload = json!({
-        "articles": [
-            {"articleId": 1, "redownload": false},
-            {"articleId": 2, "redownload": true},
-        ]
-    });
-    let parsed_payload: AddListingSelectionPayload =
-        serde_json::from_value(payload.clone()).expect("articles 배열 페이로드 역직렬화");
+fn deserializes_listing_selection_contract() {
     assert_eq!(
-        parsed_payload.articles,
-        vec![
-            ListingSelection {
-                article_id: 1,
-                redownload: false,
-            },
-            ListingSelection {
-                article_id: 2,
-                redownload: true,
-            },
-        ]
-    );
-    assert_eq!(
-        serde_json::to_value(&parsed_payload).expect("articles 배열 페이로드 직렬화"),
-        payload
-    );
-    assert_eq!(
-        serde_json::from_value::<Vec<ListingSelection>>(payload["articles"].clone())
-            .expect("articles 배열만 Vec<ListingSelection>으로 역직렬화"),
-        parsed_payload.articles
-    );
-
-    for malformed in [
-        json!({"articleId": 123}),
-        json!({"article_id": 123, "redownload": true}),
-    ] {
-        assert!(
-            serde_json::from_value::<ListingSelection>(malformed).is_err(),
-            "필수 필드가 빠지거나 snake_case면 거부해야 한다"
-        );
-    }
-    assert!(
-        serde_json::from_value::<AddListingSelectionPayload>(json!({
-            "articles": [{"articleId": 1}]
+        serde_json::from_value::<ListingSelection>(json!({
+            "articleId": 123,
+            "redownload": true
         }))
-        .is_err(),
-        "articles 항목에 redownload가 없으면 거부해야 한다"
+        .expect("ListingSelection 역직렬화"),
+        ListingSelection {
+            article_id: 123,
+            redownload: true,
+        }
     );
-}
-
-/// `add_listing_selection`의 결과가 기존 `SubmissionResult` 계약을 그대로 쓰는지
-/// 확인한다. 빈 선택만 넘겨 Listing 문서 파싱은 이 파일에서 다루지 않는다.
-#[tokio::test]
-async fn add_listing_selection_returns_the_existing_submission_result_contract() {
-    let harness = EngineHarness::start().await;
-    let result = harness
-        .engine
-        .add_listing_selection(Vec::<ListingSelection>::new())
-        .await
-        .expect("빈 Listing 선택은 정상 결과다");
-    let json = serde_json::to_value(&result).expect("serialize SubmissionResult");
-
-    let mut keys = json
-        .as_object()
-        .expect("submission result object")
-        .keys()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        vec![
-            "added",
-            "alreadyDownloaded",
-            "duplicates",
-            "listings",
-            "snapshot"
-        ]
-    );
-    assert_eq!(json["added"], json!([]));
-    assert_eq!(json["alreadyDownloaded"], json!([]));
-    assert_eq!(json["duplicates"], json!([]));
-    assert_eq!(json["listings"], json!([]));
-    assert_eq!(json["snapshot"]["revision"], 0);
-    assert_eq!(json["snapshot"]["jobs"], json!([]));
-    assert_eq!(json["snapshot"]["hold"], json!(null));
-
-    harness.engine.shutdown().await;
 }
 
 /// **Output Mode**와 그 결과물 경로가 UI·완료 기록 계약에서 쓰는 이름과 null

@@ -666,11 +666,11 @@ async fn shutdown_is_immediate_during_a_clearance_hold() {
 // 네트워크 보류: 실제 전송을 감싸 예산 소진과 확인 결과를 주입한다.
 // ---------------------------------------------------------------------------
 
-struct NetworkGate {
+pub(crate) struct NetworkGate {
     inner: Arc<ReqwestSiteTransport>,
     down: AtomicBool,
-    fetches: AtomicUsize,
-    probes: AtomicUsize,
+    pub(crate) fetches: AtomicUsize,
+    pub(crate) probes: AtomicUsize,
     probe_paths: Mutex<Vec<String>>,
     probe_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
@@ -687,7 +687,7 @@ impl NetworkGate {
         })
     }
 
-    fn recover(&self) {
+    pub(crate) fn recover(&self) {
         self.down.store(false, Ordering::SeqCst);
     }
 
@@ -750,16 +750,16 @@ impl SiteTransport for NetworkGate {
     }
 }
 
-struct GateHarness {
-    engine: DownloaderEngine,
-    site: TestSite,
-    gate: Arc<NetworkGate>,
-    clearance: Arc<TestClearanceProvider>,
+pub(crate) struct GateHarness {
+    pub(crate) engine: DownloaderEngine,
+    pub(crate) site: TestSite,
+    pub(crate) gate: Arc<NetworkGate>,
+    pub(crate) clearance: Arc<TestClearanceProvider>,
     _downloads: tempfile::TempDir,
 }
 
 impl GateHarness {
-    async fn start(probe_interval: Duration) -> Self {
+    pub(crate) async fn start(probe_interval: Duration) -> Self {
         let site = TestSite::start().await;
         let inner = Arc::new(
             ReqwestSiteTransport::with_policy(
