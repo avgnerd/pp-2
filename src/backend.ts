@@ -183,6 +183,8 @@ export interface Listing {
   url: string
   /** 사이트에 나온 순서이며 작품마다 하나다. 결과가 없으면 비어 있다. */
   candidates: ListingCandidate[]
+  /** `completed`와 `active`를 정한 때의 상태. */
+  snapshot: EngineSnapshot
 }
 
 /** 새 Download Job이 만드는 결과물. */

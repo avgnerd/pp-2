@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react'
-import type { DownloadJob, ListingCandidate } from './backend'
+import type { DownloadJob, Listing, ListingCandidate } from './backend'
 import { isUnfinished } from './job'
 
 /** 지금 화면에 보여 줄 작품. `active`와 `completed`는 창이 열린 사이에도 바뀐다. */
 export interface Item extends ListingCandidate {
-  /** 추가할 작품이다. `active`이면 언제나 거짓이다. */
+  /** 골랐다. 그 뒤에 `active`가 되어도 참이다. */
+  chosen: boolean
+  /** 골랐고 지금 추가할 수 있다. `active`이면 언제나 거짓이다. */
   selected: boolean
   /** 이미 받은 작품임을 보고 골랐다. */
   redownload: boolean
@@ -17,34 +19,37 @@ interface Choice {
   redownload: boolean
 }
 
-/** **Listing**에서 고른 작품들. */
-export function useListingSelection(candidates: ListingCandidate[], jobs: DownloadJob[]) {
+/** **Listing**에서 고른 작품들. 아직 읽지 못했으면 `listing`이 `null`이다. */
+export function useListingSelection(listing: Listing | null, jobs: DownloadJob[]) {
   const [choices, setChoices] = useState<ReadonlyMap<number, Choice>>(new Map())
   const [reached, reach] = useState<number | null>(null)
-  // 목록을 읽기 전에 완료된 것은 `ListingCandidate.completed`가 안다. 기록을 지웠을 수도 있다.
-  const [completedBefore] = useState(() => new Set(jobs.filter(isCompleted).map(({ id }) => id)))
 
   const items = useMemo(() => {
+    if (!listing) return []
+    // 그때 이미 완료된 것은 `ListingCandidate.completed`가 안다. 기록을 지웠을 수도 있다.
+    const completedBefore = new Set(listing.snapshot.jobs.filter(isCompleted).map(({ id }) => id))
     const active = new Set(jobs.filter(isUnfinished).map(({ articleId }) => articleId))
     const completed = new Set(
       jobs
         .filter((job) => isCompleted(job) && !completedBefore.has(job.id))
         .map(({ articleId }) => articleId),
     )
-    return candidates.map((candidate): Item => {
+    return listing.candidates.map((candidate): Item => {
       const { articleId } = candidate
       const choice = choices.get(articleId)
       const isActive = active.has(articleId)
-      const selected = !isActive && (choice?.checked ?? (!candidate.completed && !candidate.active))
+      const chosen = choice?.checked ?? (!candidate.completed && !candidate.active)
+      const selected = chosen && !isActive
       return {
         ...candidate,
         active: isActive,
         completed: candidate.completed || completed.has(articleId),
+        chosen,
         selected,
         redownload: selected && (choice?.redownload ?? false),
       }
     })
-  }, [candidates, jobs, completedBefore, choices])
+  }, [listing, jobs, choices])
 
   const selected = items.filter((item) => item.selected)
   const unselectedNew = items.filter((item) => !item.active && !item.completed && !item.selected)

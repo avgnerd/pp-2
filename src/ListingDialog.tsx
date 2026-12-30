@@ -10,8 +10,9 @@ import {
 } from 'react'
 import {
   type BackendAdapter,
+  type DownloadJob,
   isEngineError,
-  type ListingCandidate,
+  type Listing,
   type QueueHold,
 } from './backend'
 import { primaryButton, rowButton, secondaryButton } from './buttons'
@@ -34,7 +35,7 @@ interface Props {
   backend: BackendAdapter
   covers: Covers
   turn: ListingTurn
-  downloader: Pick<Downloader, 'jobs' | 'hold' | 'tell'>
+  downloader: Pick<Downloader, 'jobs' | 'hold' | 'tell' | 'applySnapshot'>
   clearance: Clearance
   /** 목록의 답을 기다리는지가 바뀌었다. */
   onReading(reading: boolean): void
@@ -42,8 +43,10 @@ interface Props {
 
 /** **Listing** 하나를 읽어, 추가할 작품을 고르게 한다. */
 export function ListingDialog(props: Props) {
-  const { turn } = props
-  const [adding, setAdding] = useState(false)
+  const { turn, downloader } = props
+  /** 추가를 누른 때의 작업들. 답이 올 때까지 이것으로 그려, 고른 모습을 그대로 둔다. */
+  const [jobsAtAdd, setJobsAtAdd] = useState<DownloadJob[] | null>(null)
+  const adding = jobsAtAdd !== null
   return (
     <Dialog
       id="listing-dialog"
@@ -73,14 +76,20 @@ export function ListingDialog(props: Props) {
       }}
     >
       {/* 다음 목록으로 넘어가면 선택과 스크롤과 오류가 모두 처음으로 돌아간다. */}
-      <Contents key={turn.current} {...props} adding={adding} onAdding={setAdding} />
+      <Contents
+        key={turn.current}
+        {...props}
+        jobs={jobsAtAdd ?? downloader.jobs}
+        adding={adding}
+        onAdding={(adding) => setJobsAtAdd(adding ? downloader.jobs : null)}
+      />
     </Dialog>
   )
 }
 
 type Page =
   | { phase: 'loading' }
-  | { phase: 'loaded'; candidates: ListingCandidate[] }
+  | { phase: 'loaded'; listing: Listing }
   | { phase: 'failed'; failure: Failure; layoutChanged: boolean }
 
 function Contents({
@@ -90,16 +99,19 @@ function Contents({
   downloader,
   clearance,
   onReading,
+  jobs,
   adding,
   onAdding,
-}: Props & { adding: boolean; onAdding(adding: boolean): void }) {
+}: Props & { jobs: DownloadJob[]; adding: boolean; onAdding(adding: boolean): void }) {
   const { url } = turn
   const { hold, tell } = downloader
   const [page, setPage] = useState<Page>({ phase: 'loading' })
   const [attempt, setAttempt] = useState(0)
 
-  const receive = useEffectEvent((candidates: ListingCandidate[]) => {
-    setPage({ phase: 'loaded', candidates })
+  const receive = useEffectEvent((listing: Listing) => {
+    const { candidates, snapshot } = listing
+    downloader.applySnapshot(snapshot)
+    setPage({ phase: 'loaded', listing })
     const selected = candidates.filter(({ completed, active }) => !completed && !active).length
     tell(
       candidates.length > 0
@@ -115,7 +127,7 @@ function Contents({
       waiting = false
     }
     backend.loadListing(url, requestId).then(
-      ({ candidates }) => settle(() => receive(candidates)),
+      (listing) => settle(() => receive(listing)),
       (reason) =>
         settle(() =>
           setPage({
@@ -140,8 +152,7 @@ function Contents({
   }, [reading])
   useHoldNews(reading, hold, tell)
 
-  const candidates = page.phase === 'loaded' ? page.candidates : []
-  const selection = useListingSelection(candidates, downloader.jobs)
+  const selection = useListingSelection(page.phase === 'loaded' ? page.listing : null, jobs)
   const { items, selected } = selection
   const redownloads = selected.filter(({ redownload }) => redownload).length
   const choosing = items.length > 0
@@ -153,7 +164,9 @@ function Contents({
     onAdding(true)
     setAddFailure(null)
     try {
-      await turn.add(selected.map(({ articleId, redownload }) => ({ articleId, redownload })))
+      // 그사이 대기열에 들어간 것도 보내, 엔진이 중복으로 세게 한다.
+      const chosen = items.filter((item) => item.chosen)
+      await turn.add(chosen.map(({ articleId, redownload }) => ({ articleId, redownload })))
     } catch (reason) {
       addFailureCount.current += 1
       setAddFailure(explain(reason, listingAddErrorText))

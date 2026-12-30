@@ -192,7 +192,7 @@ export class MemoryBackend implements BackendAdapter {
         active: active.has(article.articleId),
       }))
       const { kind } = this.#listings.find((listing) => listing.url === url)!
-      return { kind, url, candidates }
+      return { kind, url, candidates, snapshot: this.snapshot() }
     })
   }
 
@@ -517,7 +517,9 @@ export class MemoryBackend implements BackendAdapter {
         .filter((id) => /^\d+$/.test(id))
         .map(Number)
         .filter((id) => id > 0 && Number.isSafeInteger(id)),
-      listings: this.#listings.filter(({ url }) => words.includes(url)),
+      listings: [...new Set(words)].flatMap((word) =>
+        this.#listings.filter(({ url }) => url === word),
+      ),
     }
   }
 
