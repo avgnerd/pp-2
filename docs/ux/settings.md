@@ -474,7 +474,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         |                                                        |         |
 |         | 저장 폴더                                              |         |
 |         | +------------------------------------+ +-------------+ |         |
-|         | | C:\Users\choi\Downloads\HentaiPaw  | | 찾아보기... | |         |
+|         | | C:\Users\user\Downloads\HentaiPaw  | | 찾아보기... | |         |
 |         | +------------------------------------+ +-------------+ |         |
 |         |                                                        |         |
 |         | 저장 경로 이름 규칙                기본값으로 되돌리기 |         |
@@ -488,7 +488,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         | [{language} 언어] [{category} 분류]                    |         |
 |         | +----------------------------------------------------+ |         |
 |         | | 예시 작품 저장 경로                                | |         |
-|         | | C:\Users\choi\Downloads\HentaiPaw\[Sample Artist]  | |         |
+|         | | C:\Users\user\Downloads\HentaiPaw\[Sample Artist]  | |         |
 |         | | Sample Title (123456)                              | |         |
 |         | +----------------------------------------------------+ |         |
 |         |                                                        |         |
@@ -518,7 +518,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 ```text
 +----------------------------------------------------+  +----------------------------------------------------+
 | 예시 작품 저장 경로                                |  | 예시 작품 저장 경로                                |
-| C:\Users\choi\Downloads\HentaiPaw\[Sample Artist]  |  | C:\Users\choi\Downloads\HentaiPaw\[Sample Artist]  |
+| C:\Users\user\Downloads\HentaiPaw\[Sample Artist]  |  | C:\Users\user\Downloads\HentaiPaw\[Sample Artist]  |
 | Sample Title (123456).cbz                          |  | Sample Title (123456)                              |
 +----------------------------------------------------+  | 같은 위치에 같은 이름의 .cbz 파일도 함께           |
                                                         | 저장됩니다.                                        |
@@ -602,7 +602,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |                                                        |
 | 저장 폴더                                              |
 | +------------------------------------+ +-------------+ |
-| | C:\Users\choi\Downloads\HentaiPaw  | | 찾아보기... | |
+| | C:\Users\user\Downloads\HentaiPaw  | | 찾아보기... | |
 | +------------------------------------+ +-------------+ |
 |                                                        |
 | 저장 경로 이름 규칙                기본값으로 되돌리기 |

@@ -983,7 +983,7 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +------------------------------------------------------------+
 | Autumn Sketchbook                                 [ 완료 ] |
 | Artist C · [영어] · #984103                                |
-| 저장 위치: [C:\Users\choi\Downloads\HentaiPaw\[Artist C]   |
+| 저장 위치: [C:\Users\user\Downloads\HentaiPaw\[Artist C]   |
 | Autumn Sketchbook (984103)] (+ .cbz)            이미지 18장 |
 +------------------------------------------------------------+
 ```
