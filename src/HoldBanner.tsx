@@ -30,6 +30,12 @@ function lookOf(hold: QueueHold, state: ClearanceState): keyof typeof looks {
   return state === 'failed' ? 'clearanceFailed' : 'clearance'
 }
 
+/** 보류를 보여 주는 모양. `look`은 문구의 키에 들어간다. */
+export function holdNotice(hold: QueueHold, state: ClearanceState) {
+  const look = lookOf(hold, state)
+  return { look, ...looks[look] }
+}
+
 /**
  * 작업들이 왜 기다리는지와, 사용자가 할 수 있는 일. 걸리고 풀리는 것은 공유 알림
  * 영역이 읽는다. 종류가 바뀌면 `key`를 바꿔 새로 그려야 버튼의 초점이 옮겨진다.
@@ -47,8 +53,7 @@ export function HoldBanner({
   const banner = useRef<HTMLElement>(null)
   const action = useRef<HTMLButtonElement>(null)
   useFocusLoss(banner, onFocusLost)
-  const look = lookOf(hold, clearance.status.state)
-  const { icon, tone } = looks[look]
+  const { look, icon, tone } = holdNotice(hold, clearance.status.state)
   const refusal = clearance.refusal?.from === 'banner' ? clearance.refusal : null
 
   return (
