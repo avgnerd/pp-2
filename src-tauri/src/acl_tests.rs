@@ -720,6 +720,12 @@ fn listing_commands_are_allowed_from_main_and_rejected_from_the_clearance_window
     let page: ListingPage = response.deserialize().expect("ListingPage payload");
     assert_eq!(page.kind, ListingKind::Artist);
     assert_eq!(page.url, SHELL_LISTING_URL);
+    assert_eq!(
+        page.snapshot,
+        engine.snapshot(),
+        "the Listing response carries the same-point engine snapshot"
+    );
+    assert_eq!(page.snapshot.revision, 0);
     assert_eq!(page.candidates.len(), 2);
     assert_eq!(page.candidates[0].article_id, SHELL_LISTING_ARTICLE_1);
     assert_eq!(page.candidates[1].article_id, SHELL_LISTING_ARTICLE_2);
@@ -748,6 +754,38 @@ fn listing_commands_are_allowed_from_main_and_rejected_from_the_clearance_window
         .expect("add_listing_selection returns a SubmissionResult");
     assert!(result.added.is_empty());
 
+    shutdown_engine_mock_app(app, engine, temp);
+}
+
+/// 계약 6번: 메인 창도 설정된 사이트의 **Listing** 주소만 요청할 수 있다.
+/// 다른 출처의 주소는 핸들러가 거부하고 문서 요청을 보내지 않는다.
+#[test]
+fn main_window_cannot_load_a_listing_from_another_origin() {
+    let (app, main_window, _clearance_window, engine, transport, temp) = build_shell_cover_app();
+    let mut request = invoke_request("load_listing");
+    request.body = InvokeBody::Json(serde_json::json!({
+        "url": "https://other.example/artists/100001?page=2",
+        "requestId": "other-origin-listing",
+    }));
+
+    let error = get_ipc_response(&main_window, request)
+        .expect_err("the main window must not load another origin's Listing");
+    let engine_error: EngineError =
+        serde_json::from_value(error).expect("load_listing rejects with EngineError");
+    assert_eq!(engine_error.code, ErrorCode::InternalError);
+    assert!(
+        engine_error.message.contains("Listing URL"),
+        "unexpected rejection: {}",
+        engine_error.message
+    );
+    assert!(
+        transport.document_requests().is_empty(),
+        "a rejected Listing URL must not send a document request"
+    );
+    assert!(transport.cover_requests().is_empty());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.revision, 0);
+    assert!(snapshot.jobs.is_empty());
     shutdown_engine_mock_app(app, engine, temp);
 }
 
