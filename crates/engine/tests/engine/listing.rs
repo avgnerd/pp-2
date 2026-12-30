@@ -481,6 +481,8 @@ async fn home_listing_first_page_skips_daily_ranking_and_a_beyond_page_is_empty(
         .load_listing(&first_url, "home-first")
         .await
         .expect("home first page");
+    assert_eq!(page.snapshot, harness.engine.snapshot());
+    assert_eq!(page.snapshot.revision, 0);
     assert_eq!(page.kind, ListingKind::Home);
     assert_eq!(page.url, first_url);
     assert_eq!(
@@ -505,6 +507,11 @@ async fn home_listing_first_page_skips_daily_ranking_and_a_beyond_page_is_empty(
         .load_listing(&beyond_url, "home-beyond")
         .await
         .expect("a page beyond the range is a normal empty result");
+    assert_eq!(
+        beyond.snapshot,
+        harness.engine.snapshot(),
+        "an empty listing also reports the same-point snapshot"
+    );
     assert_eq!(beyond.kind, ListingKind::Home);
     assert_eq!(beyond.url, beyond_url);
     assert!(
@@ -847,6 +854,153 @@ async fn load_listing_reports_layout_changes_for_missing_grid_ids_or_titles() {
         before,
         "layout failures must not publish a snapshot"
     );
+    harness.engine.shutdown().await;
+}
+
+/// 계약 2·4: `No results found` 제목은 카드 격자가 없는 문서에서만 빈 결과다.
+/// 카드 격자가 있는 목록은 제목이 무엇이든 카드를 읽는다.
+#[tokio::test]
+async fn no_results_heading_is_empty_only_without_a_card_grid() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let path = "/articles/search?keyword=no+results+title";
+    let url = site.url(path);
+    let article_id = 9_100_701u64;
+    let html = page_with_cards_and_nav(&[card(article_id, "Titled Card", Some("us"), None)], "")
+        .replacen("Sample Listing", "No results found 'sample keyword'", 1);
+    site.serve_url(&url, TestResponse::html(html));
+
+    let page = harness
+        .engine
+        .load_listing(&url, "no-results-with-cards")
+        .await
+        .expect("a card grid must be read even with a No results found heading");
+    assert_eq!(page.kind, ListingKind::Search);
+    assert_eq!(
+        page.candidates
+            .iter()
+            .map(|candidate| candidate.article_id)
+            .collect::<Vec<_>>(),
+        vec![article_id],
+        "cards must win over the no-results heading"
+    );
+    assert_eq!(page.candidates[0].title, "Titled Card");
+    harness.engine.shutdown().await;
+}
+
+/// 계약 4: 제목은 제목 요소에서만 읽는다. 다른 요소의 `title` 속성은 제목이
+/// 아니므로, 제목 요소에 제목이 없으면 구조가 바뀐 것으로 거부한다.
+#[tokio::test]
+async fn card_title_is_read_only_from_the_title_element() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let path = "/artists/100451?page=2";
+    let url = site.url(path);
+    let good_id = 9_100_711u64;
+    let untitled_id = 9_100_712u64;
+    let untitled_card = format!(
+        concat!(
+            "<a class=\"group\" href=\"/articles/{id}\" title=\"링크 제목\">",
+            "<div class=\"relative\"><img alt=\"\" title=\"이미지 제목\" loading=\"lazy\"/></div>",
+            "<div class=\"flex gap-2\"><div class=\"w-fit\"><span class=\"fi fi-us\"></span></div><div>",
+            "<div class=\"line-clamp-2 h-10 text-sm\"></div>",
+            "<div><p class=\"line-clamp-1 text-xs text-muted-foreground\"></p></div>",
+            "</div></div></a>"
+        ),
+        id = untitled_id,
+    );
+    site.serve_url(
+        &url,
+        TestResponse::html(page_with_cards(&[
+            card(good_id, "Good Card", Some("us"), None),
+            untitled_card,
+        ])),
+    );
+
+    let error = match harness
+        .engine
+        .load_listing(&url, "title-on-other-element")
+        .await
+    {
+        Ok(page) => {
+            panic!("another element's title attribute must not become the card title: {page:?}")
+        }
+        Err(error) => error,
+    };
+    assert_eq!(error.code, ErrorCode::SiteLayoutChanged);
+    harness.engine.shutdown().await;
+}
+
+/// 계약 2·4: 카드 링크는 경로 전체가 작품 번호로 확정될 때만 받아들인다.
+/// `/articles/{id}` 뒤에 다른 경로·쿼리·프래그먼트·문자가 붙은 링크는 구조가
+/// 바뀐 것으로 거부한다.
+#[tokio::test]
+async fn card_links_must_be_exactly_an_article_path() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let path = "/artists/100452?page=2";
+    let url = site.url(path);
+    let good_id = 9_100_721u64;
+
+    site.serve_url(
+        &url,
+        TestResponse::html(page_with_cards(&[card(
+            good_id,
+            "Exact Card",
+            Some("us"),
+            None,
+        )])),
+    );
+    let page = harness
+        .engine
+        .load_listing(&url, "exact-article-path")
+        .await
+        .expect("an exact /articles/{id} card link is accepted");
+    assert_eq!(
+        page.candidates
+            .iter()
+            .map(|candidate| candidate.article_id)
+            .collect::<Vec<_>>(),
+        vec![good_id]
+    );
+
+    let bad_hrefs = [
+        ("extra path segment", "/articles/9100722/extra"),
+        ("query after the id", "/articles/9100722?page=2"),
+        ("fragment after the id", "/articles/9100722#top"),
+        ("slug suffix after the id", "/articles/9100722-other"),
+    ];
+    let pages = bad_hrefs
+        .iter()
+        .enumerate()
+        .map(|(index, (_, href))| {
+            let bad_id = 9_100_722 + index as u64;
+            let bad_card = card(bad_id, "Bad Link Card", Some("us"), None).replace(
+                &format!("href=\"/articles/{bad_id}\""),
+                &format!("href=\"{href}\""),
+            );
+            TestResponse::html(page_with_cards(&[
+                card(good_id, "Exact Card", Some("us"), None),
+                bad_card,
+            ]))
+        })
+        .collect();
+    site.serve_sequence(path, pages);
+    for (index, (label, href)) in bad_hrefs.iter().enumerate() {
+        let error = match harness
+            .engine
+            .load_listing(&url, &format!("bad-article-path-{index}"))
+            .await
+        {
+            Ok(page) => panic!("{label} ({href}) must be rejected, got {page:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.code,
+            ErrorCode::SiteLayoutChanged,
+            "{label} ({href}) must be a layout change"
+        );
+    }
     harness.engine.shutdown().await;
 }
 
@@ -1200,11 +1354,21 @@ async fn listing_selection_reports_items_that_became_active_or_completed_after_l
     publish_single_slide_article(site, new_id, "Still New");
 
     // 다시 읽으면 후보의 active/completed 표시가 현재 상태와 맞는다.
+    let before_refresh = harness.engine.snapshot();
     let refreshed = harness
         .engine
         .load_listing(&url, "after-changes")
         .await
         .expect("refreshed listing");
+    assert_eq!(
+        refreshed.snapshot, before_refresh,
+        "the listing snapshot is the state at the same point as completed and active"
+    );
+    assert_eq!(
+        harness.engine.snapshot(),
+        before_refresh,
+        "load_listing must not publish a snapshot or bump the revision"
+    );
     let candidate = |id: u64| {
         refreshed
             .candidates
@@ -1491,6 +1655,7 @@ async fn cancelling_a_listing_waiting_on_a_clearance_hold_rejects_immediately() 
     let site = &harness.site;
     let path = "/tags/100402?keyword=cat&type=popular";
     let url = site.url(path);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
     site.serve_url(
         &url,
         TestResponse::html(page_with_cards(&[card(
@@ -1522,13 +1687,75 @@ async fn cancelling_a_listing_waiting_on_a_clearance_hold_rejects_immediately() 
         "cancelled message: {}",
         error.message
     );
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    install_verified_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
+    wait_for_hold(&harness.engine, |hold| hold.is_none()).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         request_count(site, path),
         1,
-        "a cancelled listing must not be retried after the hold"
+        "a cancelled listing must not be retried after the hold is released"
     );
+    assert_eq!(harness.engine.snapshot().hold, None);
     assert!(harness.engine.snapshot().jobs.is_empty());
+    harness.engine.shutdown().await;
+}
+
+/// 계약 13~14: 등록보다 먼저 온 취소는 사라지지 않는다. 서버가 챌린지로 답할
+/// 목록이어도 요청을 보내지 않고, 보류나 표지 기록을 남기지 않는다.
+#[tokio::test]
+async fn cancelling_a_listing_before_registration_rejects_without_request_or_hold() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let path = "/artists/100407?page=2";
+    let url = site.url(path);
+    let article_id = 9_100_521u64;
+    let cover_path = format!("/covers/{article_id}.webp");
+    let cover_url = site.url(&cover_path);
+    site.serve(&cover_path, TestResponse::bytes(VALID_PNG.to_vec()));
+    site.serve_url(
+        &url,
+        TestResponse::html(page_with_cards(&[card(
+            article_id,
+            "Cancelled First Card",
+            Some("us"),
+            Some(&cover_url),
+        )])),
+    );
+    site.challenge_path_next(path, 1);
+
+    harness.engine.cancel_listing("cancel-before-register");
+    let result = tokio::time::timeout(
+        Duration::from_millis(500),
+        harness.engine.load_listing(&url, "cancel-before-register"),
+    )
+    .await
+    .expect("a cancellation received before registration must reject immediately");
+    let error = result.expect_err("a cancelled request must be rejected");
+    assert_eq!(error.code, ErrorCode::InternalError);
+    assert!(
+        error.message.to_lowercase().contains("cancel"),
+        "cancelled message: {}",
+        error.message
+    );
+    assert_eq!(
+        request_count(site, path),
+        0,
+        "a request cancelled before registration must not reach the site"
+    );
+    assert_eq!(request_count(site, &cover_path), 0);
+    let snapshot = harness.engine.snapshot();
+    assert_eq!(
+        snapshot.hold, None,
+        "the cancelled request must not leave a hold"
+    );
+    assert!(snapshot.jobs.is_empty());
+    assert_eq!(snapshot.revision, 0);
+    let cover_error = harness
+        .engine
+        .cover_for_article(article_id)
+        .await
+        .expect_err("the cancelled card must not be remembered as a cover");
+    assert_eq!(cover_error.code, ErrorCode::NotFound);
     harness.engine.shutdown().await;
 }
 
@@ -1674,6 +1901,12 @@ async fn cancelling_a_held_listing_response_rejects_immediately_and_ignores_the_
         0,
         "a cancelled listing must not request its card cover"
     );
+    let cover_error = harness
+        .engine
+        .cover_for_article(late_id)
+        .await
+        .expect_err("a cancelled listing must not leave its card cover address");
+    assert_eq!(cover_error.code, ErrorCode::NotFound);
     assert!(!harness
         .data_root()
         .join("covers")
@@ -1810,6 +2043,10 @@ async fn listing_success_failure_and_cancellation_leave_a_downloading_job_untouc
         .await
         .expect("listing success");
     assert_eq!(page.candidates.len(), 1);
+    assert_eq!(
+        page.snapshot, before,
+        "a successful listing carries the same-point snapshot without publishing"
+    );
     assert_eq!(
         harness.engine.snapshot(),
         before,

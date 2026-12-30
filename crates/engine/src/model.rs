@@ -291,11 +291,16 @@ pub struct ListingCandidate {
     pub active: bool,
 }
 
-/// `load_listing` 결과: 한 쪽 **Listing**의 후보 목록.
+/// `load_listing` 결과: 한 쪽 **Listing**의 후보 목록과 후보를 판정한 시점의
+/// 엔진 스냅샷.
+///
+/// `snapshot`은 `completed`·`active`를 정한 바로 그 시점의 상태이며, 이 결과를
+/// 만들기 위해 새 스냅샷을 발행하거나 `revision`을 올리지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingPage {
     pub kind: ListingKind,
     pub url: String,
     pub candidates: Vec<ListingCandidate>,
+    pub snapshot: EngineSnapshot,
 }

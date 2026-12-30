@@ -4,10 +4,10 @@
 //! `a[href^="/articles/"]`다. 홈 첫 쪽의 `Daily Ranking`은 `h1`과 감싸는 구조가
 //! 다르고 쪽 이동이 없으므로, 홈에서는 쪽 이동이 붙은 격자만 읽는다.
 //!
-//! 결과 없는 검색은 `No results found`로 시작하는 `h1`만 있고 격자와 쪽 이동이
-//! 없다. 범위를 넘은 쪽은 빈 격자와 쪽 이동이 남는다. 이 둘은 오류가 아니라 빈
-//! 후보이며, 그 밖에 격자나 카드의 작품 번호·제목을 읽지 못하면 구조가 바뀐
-//! 것이다.
+//! 결과 없는 검색은 `No results found`로 시작하는 `h1`만 있고 카드 격자가 없다.
+//! 이 제목은 실제로 카드 격자가 없는 문서에서만 빈 결과로 본다. 범위를 넘은 쪽은
+//! 빈 격자와 쪽 이동이 남는다. 격자가 있으면 제목이 무엇이든 카드를 읽고, 격자나
+//! 카드의 작품 번호·제목을 읽지 못하면 구조가 바뀐 것이다.
 
 use std::collections::HashSet;
 
@@ -37,12 +37,13 @@ pub(crate) fn parse_listing(
     kind: ListingKind,
 ) -> Result<Vec<ParsedCandidate>, SiteLayoutError> {
     let document = Html::parse_document(html);
-    if has_no_results_heading(&document) {
+    let all_grids = document.select(&selector("div.grid")).collect::<Vec<_>>();
+    if all_grids.is_empty() && has_no_results_heading(&document) {
         return Ok(Vec::new());
     }
 
-    let grids = document
-        .select(&selector("div.grid"))
+    let grids = all_grids
+        .into_iter()
         .filter(|grid| has_sibling_h1(*grid))
         .collect::<Vec<_>>();
     let grid = select_grid(&grids, kind)?;
@@ -140,13 +141,6 @@ fn select_grid<'a>(
 /// 쪽 이동 표시가 이 격자와 같은 목록 묶음에 붙어 있는지 본다.
 fn has_pagination_near(grid: ElementRef<'_>) -> bool {
     let pagination = selector(r#"nav[aria-label="pagination"]"#);
-    if grid
-        .next_siblings()
-        .filter_map(ElementRef::wrap)
-        .any(|sibling| is_pagination_nav(sibling))
-    {
-        return true;
-    }
     let Some(container) = grid.parent().and_then(ElementRef::wrap) else {
         return false;
     };
@@ -170,12 +164,6 @@ fn card_title(card: ElementRef<'_>) -> Option<String> {
             return Some(text);
         }
         let attr = collapse_whitespace(title.value().attr("title").unwrap_or_default());
-        if !attr.is_empty() {
-            return Some(attr);
-        }
-    }
-    for element in card.select(&selector("[title]")) {
-        let attr = collapse_whitespace(element.value().attr("title").unwrap_or_default());
         if !attr.is_empty() {
             return Some(attr);
         }

@@ -3,9 +3,9 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    CompletedHistoryRecord, DuplicateReason, EngineError, ErrorCode, JobProgress, JobProgressEntry,
-    JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingKind, ListingPage,
-    ListingSelection, OutputMode, Settings, Url,
+    CompletedHistoryRecord, DuplicateReason, EngineError, EngineSnapshot, ErrorCode, JobProgress,
+    JobProgressEntry, JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingKind,
+    ListingPage, ListingSelection, OutputMode, Settings, Url,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -543,6 +543,11 @@ fn serializes_the_listing_page_and_candidate_contract() {
                 active: false,
             },
         ],
+        snapshot: EngineSnapshot {
+            revision: 7,
+            jobs: Vec::new(),
+            hold: None,
+        },
     };
 
     assert_eq!(
@@ -573,6 +578,11 @@ fn serializes_the_listing_page_and_candidate_contract() {
                     "active": false,
                 },
             ],
+            "snapshot": {
+                "revision": 7,
+                "jobs": [],
+                "hold": null,
+            },
         })
     );
 }
