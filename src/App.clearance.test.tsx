@@ -301,6 +301,11 @@ describe('보안 인증 팝오버', () => {
     ],
     [
       'rate_limited',
+      { retryAfterSeconds: 3600 },
+      '서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 1시간 후 다시 시도해 주세요.',
+    ],
+    [
+      'rate_limited',
       { retryAfterSeconds: 0 },
       '서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.',
     ],

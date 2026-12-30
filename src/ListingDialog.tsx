@@ -13,7 +13,6 @@ import {
   type DownloadJob,
   isEngineError,
   type Listing,
-  type QueueHold,
 } from './backend'
 import { primaryButton, rowButton, secondaryButton } from './buttons'
 import { ClearanceIcon, explainCheck, OpenWindowButton } from './ClearanceBadge'
@@ -22,9 +21,11 @@ import type { Covers } from './covers'
 import { Dialog } from './Dialog'
 import { DismissButton, FailureCallout } from './ErrorDetails'
 import { explain, type Failure } from './failure'
-import { holdNotice } from './HoldBanner'
+import { describeNotice } from './HoldBanner'
+import type { Notice } from './job'
 import { isComposing } from './keyboard'
 import { LanguagePill } from './LanguagePill'
+import { earliestResume, remainingText, useShownWait } from './rateLimit'
 import { listingAddErrorText, listingLoadErrorText, text } from './text'
 import type { Clearance } from './useClearance'
 import type { Downloader } from './useDownloader'
@@ -35,7 +36,7 @@ interface Props {
   backend: BackendAdapter
   covers: Covers
   turn: ListingTurn
-  downloader: Pick<Downloader, 'jobs' | 'hold' | 'tell' | 'applySnapshot'>
+  downloader: Pick<Downloader, 'jobs' | 'hold' | 'rateLimit' | 'tell' | 'applySnapshot'>
   clearance: Clearance
   /** 목록의 답을 기다리는지가 바뀌었다. */
   onReading(reading: boolean): void
@@ -104,9 +105,11 @@ function Contents({
   onAdding,
 }: Props & { jobs: DownloadJob[]; adding: boolean; onAdding(adding: boolean): void }) {
   const { url } = turn
-  const { hold, tell } = downloader
+  const { hold, rateLimit, tell } = downloader
   const [page, setPage] = useState<Page>({ phase: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  /** 마지막으로 보낸 읽기 요청. */
+  const [request, setRequest] = useState<string | null>(null)
 
   const receive = useEffectEvent((listing: Listing) => {
     const { candidates, snapshot } = listing
@@ -121,6 +124,7 @@ function Contents({
   })
   useEffect(() => {
     const requestId = crypto.randomUUID()
+    setRequest(requestId)
     let waiting = true
     function settle(show: () => void) {
       if (waiting) show()
@@ -150,7 +154,13 @@ function Contents({
     reportReading(reading)
     return () => reportReading(false)
   }, [reading])
-  useHoldNews(reading, hold, tell)
+  const waits = rateLimit?.listings.filter(({ requestId }) => requestId === request) ?? []
+  // 보류에 가려진 동안에는 보이지 않는 것이므로, 풀리면 보여 줄지 다시 따진다.
+  const resumeAt = useShownWait(reading && !hold ? earliestResume(waits) : null)
+  const notice: Notice | null = !reading
+    ? null
+    : (hold ?? (resumeAt === null ? null : { kind: 'rateLimit', resumeAt }))
+  useNoticeNews(reading, notice, tell)
 
   const selection = useListingSelection(page.phase === 'loaded' ? page.listing : null, jobs)
   const { items, selected } = selection
@@ -194,7 +204,7 @@ function Contents({
   const focusItems = () => (stop ? checkboxOf(stop.articleId) : closeButton.current)?.focus()
 
   const view =
-    page.phase === 'loaded' ? (choosing ? 'ready' : 'empty') : reading && hold ? hold.kind : page.phase
+    page.phase === 'loaded' ? (choosing ? 'ready' : 'empty') : (notice?.kind ?? page.phase)
   const focusFirst = useEffectEvent(() => {
     if (view === 'ready') focusItems()
     else if (view === 'empty') closeButton.current!.focus()
@@ -277,8 +287,8 @@ function Contents({
             <p className="text-row-title">{text['listing.empty.title']}</p>
             <p className="mt-1 text-balance text-secondary">{text['listing.empty.body']}</p>
           </div>
-        ) : hold ? (
-          <HoldBox hold={hold} clearance={clearance} action={action} />
+        ) : notice ? (
+          <HoldBox notice={notice} clearance={clearance} action={action} />
         ) : (
           <p
             aria-busy="true"
@@ -360,38 +370,42 @@ function Contents({
   )
 }
 
-/** 읽는 동안 보류가 걸리고 풀리는 것을 알린다. */
-function useHoldNews(reading: boolean, hold: QueueHold | null, tell: (message: string) => void) {
-  const news =
-    !reading || !hold
-      ? null
-      : hold.kind === 'networkBlocked'
-        ? 'sr.listingHoldNetwork'
-        : hold.rejected
-          ? 'sr.listingHoldClearanceRejected'
-          : 'sr.listingHoldClearance'
+/** 읽는 동안 기다리는 이유가 생기고 바뀌고 없어지는 것을 알린다. 남은 시간은 처음에만 읽는다. */
+function useNoticeNews(reading: boolean, notice: Notice | null, tell: (message: string) => void) {
+  const news = notice && newsOf(notice)
   const told = useRef<typeof news>(null)
   const report = useEffectEvent(() => {
     if (news === told.current) return
-    // 읽기까지 끝났으면 그 결과가 대신 알린다.
-    if (news || reading) tell(text[news ?? 'sr.listingHoldCleared'])
+    if (notice?.kind === 'rateLimit') {
+      const remaining = remainingText(notice.resumeAt, Date.now())
+      if (remaining) tell(text['sr.listingHoldRateLimit'](remaining))
+    } else if (news !== 'rateLimit' && (news || reading)) {
+      // 읽기까지 끝났으면 그 결과가 대신 알린다.
+      tell(text[news ?? 'sr.listingHoldCleared'])
+    }
     told.current = news
   })
   useEffect(() => report(), [news])
 }
 
+function newsOf(notice: Notice) {
+  if (notice.kind === 'rateLimit') return 'rateLimit'
+  if (notice.kind === 'networkBlocked') return 'sr.listingHoldNetwork'
+  return notice.rejected ? 'sr.listingHoldClearanceRejected' : 'sr.listingHoldClearance'
+}
+
 /** 목록을 읽지 못하고 기다리는 이유. 배너는 가려져 있으므로 할 수 있는 일도 여기에 둔다. */
 function HoldBox({
-  hold,
+  notice,
   clearance,
   action,
 }: {
-  hold: QueueHold
+  notice: Notice
   clearance: Clearance
   action: RefObject<HTMLButtonElement | null>
 }) {
   const { status, refusal } = clearance
-  const { look, icon, tone } = holdNotice(hold, status.state)
+  const { look, title, body, icon, tone } = describeNotice(notice, status.state, 'listing.hold')
   return (
     <div className="p-4">
       <div
@@ -402,8 +416,8 @@ function HoldBox({
             <ClearanceIcon name={icon} />
           </span>
           <div className="min-w-0 flex-1">
-            <h3 className={`font-semibold ${tone.title}`}>{text[`hold.${look}.title`]}</h3>
-            <p className="text-secondary">{text[`listing.hold.${look}.body`]}</p>
+            <h3 className={`font-semibold ${tone.title}`}>{title}</h3>
+            <p className="text-secondary">{body}</p>
           </div>
         </div>
         {look === 'clearanceFailed' && (
@@ -412,13 +426,13 @@ function HoldBox({
             <FailureCallout failure={explainCheck(status.error)} />
           </div>
         )}
-        {hold.kind === 'clearanceRequired' && (
+        {notice.kind === 'clearanceRequired' && (
           <div className="mt-3 flex justify-end">
             <OpenWindowButton
               ref={action}
               clearance={clearance}
               from="banner"
-              rejected={hold.rejected}
+              rejected={notice.rejected}
             />
           </div>
         )}

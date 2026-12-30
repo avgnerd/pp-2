@@ -243,6 +243,10 @@ describe('a failed Download Job', () => {
       retryAfterSeconds: 30,
     })
     expect(row).toHaveTextContent('약 30초 후 다시 시도해 주세요.')
+    await update({ error: { code: 'rate_limited', message: 'slow down', retryAfterSeconds: 125 } })
+    expect(row).toHaveTextContent(
+      '서버 요청 제한으로 다운로드하지 못했습니다. 약 2분 5초 후 다시 시도해 주세요.',
+    )
 
     await update({ error: { code: 'http_error', message: 'bad gateway', status: 502 } })
     expect(row).toHaveTextContent('서버가 오류로 응답했습니다. (HTTP 502)')

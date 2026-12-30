@@ -67,6 +67,15 @@ export const text = {
   'hold.network.title': '서버에 연결할 수 없음',
   'hold.network.body':
     '서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.',
+  'hold.rateLimit.title': '서버 요청 제한으로 대기 중',
+  'hold.rateLimit.body': (remaining: string) =>
+    `약 ${remaining} 후 다운로드가 자동으로 이어집니다.`,
+  'hold.rateLimit.bodySoon': '곧 다운로드가 자동으로 이어집니다.',
+  'duration.seconds': (seconds: number) => `${seconds}초`,
+  'duration.minutes': (minutes: number) => `${minutes}분`,
+  'duration.minutesSeconds': (minutes: number, seconds: number) => `${minutes}분 ${seconds}초`,
+  'duration.hours': (hours: number) => `${hours}시간`,
+  'duration.hoursMinutes': (hours: number, minutes: number) => `${hours}시간 ${minutes}분`,
 
   'settings.title': '설정',
   'settings.closeAria': '닫기',
@@ -210,6 +219,9 @@ export const text = {
     '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 목록을 자동으로 이어서 불러옵니다.',
   'listing.hold.network.body':
     '서버 연결이 계속 실패해 목록을 불러오지 못하고 있습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어서 불러옵니다.',
+  'listing.hold.rateLimit.body': (remaining: string) =>
+    `약 ${remaining} 후 목록을 자동으로 이어서 불러옵니다.`,
+  'listing.hold.rateLimit.bodySoon': '곧 목록을 자동으로 이어서 불러옵니다.',
 
   'input.sectionAriaLabel': '작품·목록 URL 입력',
   'input.label': '작품·목록 URL',
@@ -429,6 +441,9 @@ export const text = {
     '서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.',
   'sr.holdClearanceCleared': '보안 인증이 완료되어 다운로드를 이어갑니다.',
   'sr.holdNetworkCleared': '서버에 다시 연결되어 다운로드를 이어갑니다.',
+  'sr.holdRateLimit': (remaining: string) =>
+    `서버 요청 제한으로 대기 중입니다. 약 ${remaining} 후 다운로드가 자동으로 이어집니다.`,
+  'sr.holdRateLimitCleared': '서버 요청 제한이 풀려 다운로드를 이어갑니다.',
   'sr.listingLoaded': (total: number, selected: number) =>
     `목록을 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
   'sr.listingEmpty': '표시할 작품이 없습니다.',
@@ -444,6 +459,8 @@ export const text = {
     '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요.',
   'sr.listingHoldNetwork':
     '서버 연결이 계속 실패해 목록 불러오기를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요.',
+  'sr.listingHoldRateLimit': (remaining: string) =>
+    `서버 요청 제한으로 대기 중입니다. 약 ${remaining} 후 목록을 자동으로 이어서 불러옵니다.`,
   'sr.listingHoldCleared': '목록을 이어서 불러오는 중입니다.',
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
@@ -502,8 +519,8 @@ export const text = {
   'error.listing.notFound': '목록을 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.',
   'error.listing.rateLimited':
     '서버 요청 제한으로 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.',
-  'error.listing.rateLimitedRetry': (retryAfterSeconds: number) =>
-    `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 시도해 주세요.`,
+  'error.listing.rateLimitedRetry': (duration: string) =>
+    `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 ${duration} 후 다시 시도해 주세요.`,
   'error.listing.internal': '앱 내부 오류로 목록을 불러오지 못했습니다.',
   'error.listing.loadUnknown': '알 수 없는 오류로 목록을 불러오지 못했습니다.',
   'error.listing.addStorage':
@@ -572,6 +589,24 @@ export function languageText(code: string, siteName: string): string {
   }
 }
 
+/** 0보다 큰 초를 읽기 쉽게 적은 것. 1시간부터는 초를 올려 분까지만 적는다. */
+export function durationText(totalSeconds: number): string {
+  if (totalSeconds < 60) return text['duration.seconds'](totalSeconds)
+  if (totalSeconds < 3_600) {
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return seconds > 0
+      ? text['duration.minutesSeconds'](minutes, seconds)
+      : text['duration.minutes'](minutes)
+  }
+  const totalMinutes = Math.ceil(totalSeconds / 60)
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return minutes > 0
+    ? text['duration.hoursMinutes'](hours, minutes)
+    : text['duration.hours'](hours)
+}
+
 type ErrorTexts = Partial<Record<ErrorCode, string | ((error: EngineError) => string)>>
 
 /** Leaving out a known code is a type error. */
@@ -580,7 +615,7 @@ const errorTexts: Required<ErrorTexts> = {
   access_denied: '사이트에서 접근을 거부했습니다.',
   rate_limited: ({ retryAfterSeconds }) =>
     retryAfterSeconds
-      ? `서버 요청 제한으로 다운로드하지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 시도해 주세요.`
+      ? `서버 요청 제한으로 다운로드하지 못했습니다. 약 ${durationText(retryAfterSeconds)} 후 다시 시도해 주세요.`
       : '서버 요청 제한으로 다운로드하지 못했습니다. 잠시 후 다시 시도해 주세요.',
   http_error: ({ status }) =>
     status
@@ -737,7 +772,7 @@ const listingLoadErrors: ErrorTexts = {
   access_denied: errorTexts.access_denied,
   rate_limited: ({ retryAfterSeconds }) =>
     retryAfterSeconds
-      ? text['error.listing.rateLimitedRetry'](retryAfterSeconds)
+      ? text['error.listing.rateLimitedRetry'](durationText(retryAfterSeconds))
       : text['error.listing.rateLimited'],
   http_error: errorTexts.http_error,
   network_error: errorTexts.network_error,
@@ -766,7 +801,7 @@ const clearanceCheckErrors: ErrorTexts = {
   network_error: '네트워크 연결 문제나 시간 초과로 보안 인증을 확인하지 못했습니다.',
   rate_limited: ({ retryAfterSeconds }) =>
     retryAfterSeconds
-      ? `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 ${retryAfterSeconds}초 후 다시 시도해 주세요.`
+      ? `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 ${durationText(retryAfterSeconds)} 후 다시 시도해 주세요.`
       : '서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.',
   http_error: ({ status }) =>
     status
