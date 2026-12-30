@@ -15,6 +15,7 @@ import {
   type OutputMode,
   type ProgressUpdate,
   type QueueHold,
+  type RateLimitState,
   type Settings,
   type SubmissionResult,
   defaultOutputTemplate,
@@ -41,6 +42,11 @@ type Command =
   | 'getClearanceStatus'
   | 'openClearanceWindow'
   | 'onClearanceChanged'
+
+interface RateLimitWaits {
+  jobs: RateLimitState['jobs']
+  listings: string | null
+}
 
 /** 작업에서 정할 값들. 속도를 빼면 재지 않은 것이다. */
 export type JobFields = Partial<Omit<DownloadJob, 'progress'>> & {
@@ -106,7 +112,9 @@ export class MemoryBackend implements BackendAdapter {
   /** 작업을 추가할 때의 저장 형식. 나중에 설정을 바꿔도 그대로다. */
   #outputModes = new Map<string, OutputMode>()
   #queueHold: QueueHold | null = null
-  /** 보류가 풀리기를 기다리는 **Listing** 요청들. */
+  /** 작업들과, 모든 **Listing** 요청이 요청 제한을 기다리는 때. */
+  #rateLimit: RateLimitWaits = { jobs: [], listings: null }
+  /** 보류나 요청 제한이 풀리기를 기다리는 **Listing** 요청들. */
   #heldListings = new Map<string, { resume(): void; refuse(reason: EngineError): void }>()
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
@@ -129,7 +137,17 @@ export class MemoryBackend implements BackendAdapter {
       revision: this.#revision,
       jobs: this.#jobs,
       hold: this.#queueHold,
+      rateLimit: this.#rateLimitState(),
     })
+  }
+
+  #rateLimitState(): RateLimitState | null {
+    const { jobs, listings: resumeAt } = this.#rateLimit
+    const listings =
+      resumeAt === null
+        ? []
+        : [...this.#heldListings.keys()].map((requestId) => ({ requestId, resumeAt }))
+    return jobs.length > 0 || listings.length > 0 ? { jobs, listings } : null
   }
 
   async listJobs(): Promise<EngineSnapshot> {
@@ -176,13 +194,14 @@ export class MemoryBackend implements BackendAdapter {
     })
   }
 
-  /** 보류를 기다리는 동안에만 취소된다. `hold`로 붙잡은 답은 취소해도 늦게 도착한다. */
+  /** 보류나 요청 제한을 기다리는 동안에만 취소된다. `hold`로 붙잡은 답은 취소해도 늦게 도착한다. */
   async loadListing(url: string, requestId: string): Promise<Listing> {
     this.listingRequests.push({ url, requestId })
-    if (this.#queueHold) {
-      await new Promise<void>((resume, refuse) =>
-        this.#heldListings.set(requestId, { resume, refuse }),
-      )
+    if (this.#queueHold || this.#rateLimit.listings) {
+      await new Promise<void>((resume, refuse) => {
+        this.#heldListings.set(requestId, { resume, refuse })
+        if (this.#rateLimit.listings) this.#publish()
+      })
     }
     return this.#answer('loadListing', () => {
       const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
@@ -201,7 +220,7 @@ export class MemoryBackend implements BackendAdapter {
     this.#heldListings
       .get(requestId)
       ?.refuse({ code: 'internal_error', message: 'the request was cancelled' })
-    this.#heldListings.delete(requestId)
+    if (this.#heldListings.delete(requestId) && this.#rateLimit.listings) this.#publish()
   }
 
   async addListingSelection(
@@ -445,7 +464,22 @@ export class MemoryBackend implements BackendAdapter {
   setQueueHold(hold: QueueHold | null): void {
     this.#queueHold = hold
     this.#publish()
-    if (hold) return
+    this.#resumeListings()
+  }
+
+  /**
+   * 요청 제한을 기다리게 한다. `jobs`는 기다리는 작업들이고, `listings`는 읽는 중이거나
+   * 새로 읽을 모든 **Listing**이 이어질 때다. 빠진 것은 기다리지 않는다. 엔진처럼 작업이
+   * 멈춰도 `jobs`에서 저절로 빠지지는 않으며, 때가 되어도 저절로 풀리지 않는다.
+   */
+  setRateLimit({ jobs = [], listings = null }: Partial<RateLimitWaits> = {}): void {
+    this.#rateLimit = { jobs, listings }
+    this.#publish()
+    this.#resumeListings()
+  }
+
+  #resumeListings(): void {
+    if (this.#queueHold || this.#rateLimit.listings) return
     this.#heldListings.forEach(({ resume }) => resume())
     this.#heldListings.clear()
   }

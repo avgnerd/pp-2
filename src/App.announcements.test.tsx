@@ -1,5 +1,6 @@
-import { screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   button,
@@ -13,6 +14,7 @@ import {
 } from './test/app'
 import { dragOf, dragOnto, send } from './test/drag'
 import { type JobFields, MemoryBackend, metadata } from './test/memoryBackend'
+import { useDownloader } from './useDownloader'
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['performance'] })
@@ -41,6 +43,42 @@ async function listenTo(progress: NonNullable<JobFields['progress']>) {
 }
 
 describe('screen reader announcements', () => {
+  it('앞의 알림을 넘기는 렌더에 겹쳐 들어와도 빠짐없이 순서대로 한 번씩 나온다', async () => {
+    const backend = new MemoryBackend()
+    const heard: string[] = []
+    let tell!: (message: string) => void
+    function Probe() {
+      const downloader = useDownloader(backend)
+      const { announcement } = downloader
+      tell = downloader.tell
+      const overlapped = useRef(false)
+      // `하나`를 받은 렌더에서, 훅이 그것을 넘긴 바로 뒤에 실행된다.
+      useEffect(() => {
+        if (!told || overlapped.current) return
+        overlapped.current = true
+        tell('둘')
+      })
+      useEffect(() => {
+        if (announcement.id > 0) heard.push(announcement.text)
+      }, [announcement])
+      return null
+    }
+    let told = false
+    render(<Probe />)
+    await settle(() => {})
+    await settle(() => {
+      told = true
+      tell('하나')
+    })
+    expect(heard).toEqual(['하나', '둘'])
+    await settle(() => tell('셋'))
+    await act(async () => {
+      tell('넷')
+      tell('다섯')
+    })
+    expect(heard).toEqual(['하나', '둘', '셋', '넷 다섯'])
+  })
+
   it('stays silent about jobs that ended before the window opened', async () => {
     const backend = new MemoryBackend()
     const id = backend.addJob({ status: 'completed', progress: { completed: 3, total: 3 } })

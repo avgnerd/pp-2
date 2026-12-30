@@ -6,7 +6,6 @@ import { createCovers } from './covers'
 import { DropOverlay } from './DropOverlay'
 import { DuplicateDialog } from './DuplicateDialog'
 import { HoldBanner } from './HoldBanner'
-import { visibleHold } from './job'
 import { bar, column } from './layout'
 import { ListingDialog } from './ListingDialog'
 import { Queue } from './Queue'
@@ -37,7 +36,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
         ? 'listing'
         : null
   const covered = dialog !== null
-  const hold = ready ? visibleHold(downloader) : null
+  const notice = ready ? downloader.notice : null
   const required = downloader.hold?.kind === 'clearanceRequired'
   // 작업이 없어 배너가 보이지 않아도, 읽던 목록이 인증을 기다릴 수 있다.
   const [readingListing, setReadingListing] = useState(false)
@@ -45,7 +44,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
   const clearance = useClearance(backend, {
     connected: ready,
     required,
-    held: hold?.kind === 'clearanceRequired' || heldInDialog,
+    held: notice?.kind === 'clearanceRequired' || heldInDialog,
     heldInDialog,
     tell: downloader.tell,
   })
@@ -136,10 +135,10 @@ export function App({ backend }: { backend: BackendAdapter }) {
               <SubmitForm input={input} disabled={!ready} covered={covered} intake={intake} />
             </div>
           </section>
-          {hold && (
+          {notice && (
             <HoldBanner
-              key={hold.kind}
-              hold={hold}
+              key={notice.kind}
+              notice={notice}
               clearance={clearance}
               onFocusLost={() => queue.current?.focus()}
             />
@@ -149,7 +148,8 @@ export function App({ backend }: { backend: BackendAdapter }) {
               covers={covers}
               downloader={downloader}
               scroller={queue}
-              held={hold !== null}
+              held={notice !== null && notice.kind !== 'rateLimit'}
+              underBanner={notice !== null}
               covered={covered}
               popoverOpen={clearance.popover !== 'closed'}
               onEmptied={() => input.current?.focus()}

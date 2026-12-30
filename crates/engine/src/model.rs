@@ -133,6 +133,39 @@ pub enum QueueHold {
     NetworkBlocked,
 }
 
+/// 요청 제한 때문에 기다리는 **Download Job** 하나와 다시 시작하는 때.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitJobWait {
+    pub job_id: String,
+    /// 이 작업이 다시 요청을 보낼 수 있는 때(UTC, RFC 3339).
+    #[serde(with = "time::serde::rfc3339")]
+    pub resume_at: OffsetDateTime,
+}
+
+/// 요청 제한 때문에 기다리는 **Listing** 읽기 하나와 다시 시작하는 때.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitListingWait {
+    pub request_id: String,
+    /// 이 읽기가 다시 요청을 보낼 수 있는 때(UTC, RFC 3339).
+    #[serde(with = "time::serde::rfc3339")]
+    pub resume_at: OffsetDateTime,
+}
+
+/// 요청 제한으로 기다리는 **Download Job**과 **Listing** 읽기.
+///
+/// 표지만 요청 제한을 기다리면 스냅샷의 `rateLimit`은 `null`이다. 대기 중인
+/// 요청이 없어지거나 대기가 끝나면 `null`이 된다. 남은 시간은 줄어드는 중에도
+/// 값이 바뀌지 않으며, 대기 시작·종료·재개 시각 변경 때만 스냅샷 `revision`이
+/// 커진다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitState {
+    pub jobs: Vec<RateLimitJobWait>,
+    pub listings: Vec<RateLimitListingWait>,
+}
+
 /// A complete, ordered view of the engine's **Download Jobs** and queue hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +174,8 @@ pub struct EngineSnapshot {
     pub jobs: Vec<DownloadJob>,
     /// 대기열 보류. 없으면 `null`이다.
     pub hold: Option<QueueHold>,
+    /// 요청 제한으로 기다리는 작업·**Listing** 읽기. 없으면 `null`이다.
+    pub rate_limit: Option<RateLimitState>,
 }
 
 /// 진행률 갱신에 실린 **Download Job** 하나의 현재 값.

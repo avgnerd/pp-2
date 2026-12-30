@@ -42,7 +42,8 @@ pub use model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
     DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
     JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingPage, ListingSelection,
-    OutputMode, QueueHold, Settings, SubmissionResult, TagRef,
+    OutputMode, QueueHold, RateLimitJobWait, RateLimitListingWait, RateLimitState, Settings,
+    SubmissionResult, TagRef,
 };
 pub use output::OutputOpener;
 pub use session::{ClearanceSession, SiteOrigin};
@@ -50,8 +51,8 @@ pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,
 };
 pub use transport::{
-    is_loopback_host, FetchOutcome, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteRequest,
-    SiteResponse, SiteTransport, VerifiedSession,
+    is_loopback_host, FetchOutcome, RateLimitWaitSnapshot, RateLimitWaiter, ReqwestSiteTransport,
+    ResourceKind, RetryPolicy, SiteRequest, SiteResponse, SiteTransport, VerifiedSession,
 };
 pub use trash::{TrashBin, WindowsTrashBin};
 pub use trash_journal::{trash_journal_path, TRASH_JOURNAL_FILE_NAME};

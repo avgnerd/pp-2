@@ -82,7 +82,7 @@
 
 ### `failed` 상태의 오류 코드별 확정 한국어 문구
 
-`ClearanceStatus.state === 'failed'`일 때는 `ClearanceStatus.error`의 `code`를 기준으로 아래 표에서 한국어 문구를 찾는다. `error`가 없거나 알 수 없는 코드면 `error.clearance.checkUnknown`을 쓴다. `retryAfterSeconds`는 `rate_limited`에서 양수일 때만 넣고, `status`는 `http_error`에서만 `(HTTP {status})`로 덧붙인다. `error.path`가 있으면 `문제 경로:` 줄을 `.callout` 안에 표시한다. **주의:** `failed` 상태 자체는 공유 `role="status"`로 한 번 알리므로 팝오버 안 `failed` `.callout`에는 `role="alert"`를 붙이지 않는다(4절 참조).
+`ClearanceStatus.state === 'failed'`일 때는 `ClearanceStatus.error`의 `code`를 기준으로 아래 표에서 한국어 문구를 찾는다. `error`가 없거나 알 수 없는 코드면 `error.clearance.checkUnknown`을 쓴다. `retryAfterSeconds`는 `rate_limited`에서 양수일 때만 [main-window.md 3-2절](./main-window.md#요청-제한-대기-배너와-보류-우선순위-issue-46)의 공통 대기 시간 표기(`{duration}`, 1분 미만은 기존 `{seconds}초`와 동일)로 넣고(이슈 #46 계약 7에 따라 요청 제한 대기 때문에 확인을 마치지 못해도 기존 요청 제한 문구를 그대로 쓴다), `status`는 `http_error`에서만 `(HTTP {status})`로 덧붙인다. `error.path`가 있으면 `문제 경로:` 줄을 `.callout` 안에 표시한다. **주의:** `failed` 상태 자체는 공유 `role="status"`로 한 번 알리므로 팝오버 안 `failed` `.callout`에는 `role="alert"`를 붙이지 않는다(4절 참조).
 
 | `error.code` | 확정 한국어 문구 |
 | --- | --- |
@@ -90,7 +90,7 @@
 | `access_denied` | `사이트에서 접근을 거부했습니다. 보안 인증 문제가 아닌 접근 차단일 수 있습니다.` |
 | `connection_reset_exhausted` | `보안 인증을 확인하는 동안 서버 연결이 계속 끊어졌습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요.` |
 | `network_error` | `네트워크 연결 문제나 시간 초과로 보안 인증을 확인하지 못했습니다.` |
-| `rate_limited` (`retryAfterSeconds > 0`) | `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 {retryAfterSeconds}초 후 다시 시도해 주세요.` |
+| `rate_limited` (`retryAfterSeconds > 0`) *(#46 갱신)* | `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 {duration} 후 다시 시도해 주세요.` |
 | `rate_limited` (`retryAfterSeconds` 없음 또는 `0`) | `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.` |
 | `http_error` (`status` 있음) | `보안 인증을 확인하는 중 서버가 오류로 응답했습니다. (HTTP {status})` |
 | `http_error` (`status` 없음) | `보안 인증을 확인하는 중 서버가 오류로 응답했습니다.` |
@@ -324,7 +324,7 @@ WCAG 2.5.3(이름에 레이블 포함)을 지키기 위해 모든 상태에서 �
 | `access_denied` | `사이트에서 접근을 거부했습니다. 보안 인증 문제가 아닌 접근 차단일 수 있습니다.` |
 | `connection_reset_exhausted` | `보안 인증을 확인하는 동안 서버 연결이 계속 끊어졌습니다. 네트워크 상태를 확인한 뒤 다시 시도해 주세요.` |
 | `network_error` | `네트워크 연결 문제나 시간 초과로 보안 인증을 확인하지 못했습니다.` |
-| `rate_limited` (`retryAfterSeconds > 0`) | `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 {retryAfterSeconds}초 후 다시 시도해 주세요.` |
+| `rate_limited` (`retryAfterSeconds > 0`) *(#46 갱신)* | `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 약 {duration} 후 다시 시도해 주세요.` |
 | `rate_limited` (`retryAfterSeconds` 없음 또는 `0`) | `서버 요청 제한으로 보안 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.` |
 | `http_error` (`status` 있음) | `보안 인증을 확인하는 중 서버가 오류로 응답했습니다. (HTTP {status})` |
 | `http_error` (`status` 없음) | `보안 인증을 확인하는 중 서버가 오류로 응답했습니다.` |

@@ -1,9 +1,11 @@
-import { useRef } from 'react'
+import { type ReactNode, useRef } from 'react'
 import type { ClearanceState, QueueHold } from './backend'
 import { ClearanceIcon, OpenWindowButton } from './ClearanceBadge'
 import { DismissButton, FailureCallout } from './ErrorDetails'
 import { useFocusLoss } from './focus'
+import type { Notice } from './job'
 import { bar, column } from './layout'
+import { useRemaining } from './rateLimit'
 import { text } from './text'
 import type { Clearance } from './useClearance'
 
@@ -20,9 +22,10 @@ const looks = {
   clearanceFailed: { icon: 'failed', tone: tones.failed },
   clearanceRejected: { icon: 'failed', tone: tones.failed },
   network: { icon: 'networkBlocked', tone: tones.warn },
+  rateLimit: { icon: 'rateLimited', tone: tones.warn },
 } as const
 
-function lookOf(hold: QueueHold, state: ClearanceState): keyof typeof looks {
+function lookOf(hold: QueueHold, state: ClearanceState): Exclude<keyof typeof looks, 'rateLimit'> {
   if (hold.kind === 'networkBlocked') return 'network'
   if (state === 'verifying') return 'clearanceVerifying'
   if (state === 'checking') return 'clearanceChecking'
@@ -30,10 +33,29 @@ function lookOf(hold: QueueHold, state: ClearanceState): keyof typeof looks {
   return state === 'failed' ? 'clearanceFailed' : 'clearance'
 }
 
-/** 보류를 보여 주는 모양. `look`은 문구의 키에 들어간다. */
-export function holdNotice(hold: QueueHold, state: ClearanceState) {
-  const look = lookOf(hold, state)
-  return { look, ...looks[look] }
+/** 기다리는 이유를 보여 주는 모양과 글. `place`는 메인 창의 배너인지 목록 선택 창인지다. */
+export function describeNotice(
+  notice: Notice,
+  state: ClearanceState,
+  place: 'hold' | 'listing.hold',
+) {
+  let look: keyof typeof looks
+  let body: ReactNode
+  if (notice.kind === 'rateLimit') {
+    look = 'rateLimit'
+    body = <Countdown resumeAt={notice.resumeAt} place={place} />
+  } else {
+    look = lookOf(notice, state)
+    body = text[`${place}.${look}.body`]
+  }
+  return { look, title: text[`hold.${look}.title`], body, ...looks[look] }
+}
+
+function Countdown({ resumeAt, place }: { resumeAt: number; place: 'hold' | 'listing.hold' }) {
+  const remaining = useRemaining(resumeAt)
+  return remaining
+    ? text[`${place}.rateLimit.body`](remaining)
+    : text[`${place}.rateLimit.bodySoon`]
 }
 
 /**
@@ -41,11 +63,11 @@ export function holdNotice(hold: QueueHold, state: ClearanceState) {
  * 영역이 읽는다. 종류가 바뀌면 `key`를 바꿔 새로 그려야 버튼의 초점이 옮겨진다.
  */
 export function HoldBanner({
-  hold,
+  notice,
   clearance,
   onFocusLost,
 }: {
-  hold: QueueHold
+  notice: Notice
   clearance: Clearance
   /** 초점을 안에 둔 채 사라진다. */
   onFocusLost(): void
@@ -53,7 +75,7 @@ export function HoldBanner({
   const banner = useRef<HTMLElement>(null)
   const action = useRef<HTMLButtonElement>(null)
   useFocusLoss(banner, onFocusLost)
-  const { look, icon, tone } = holdNotice(hold, clearance.status.state)
+  const { title, body, icon, tone } = describeNotice(notice, clearance.status.state, 'hold')
   const refusal = clearance.refusal?.from === 'banner' ? clearance.refusal : null
 
   return (
@@ -72,18 +94,18 @@ export function HoldBanner({
             </span>
             <div className="min-w-0 flex-1 text-meta">
               <h2 id="queue-hold-title" className={`font-semibold ${tone.title}`}>
-                {text[`hold.${look}.title`]}
+                {title}
               </h2>
-              <p className="text-secondary">{text[`hold.${look}.body`]}</p>
+              <p className="text-secondary">{body}</p>
             </div>
           </div>
-          {hold.kind === 'clearanceRequired' && (
+          {notice.kind === 'clearanceRequired' && (
             <div className="ml-auto shrink-0">
               <OpenWindowButton
                 ref={action}
                 clearance={clearance}
                 from="banner"
-                rejected={hold.rejected}
+                rejected={notice.rejected}
               />
             </div>
           )}

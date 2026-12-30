@@ -1,6 +1,6 @@
 # 목록 선택 창 UX 명세
 
-- **대상 티켓:** Issue #16 (**Listing** 단일 페이지 선택 창)
+- **대상 티켓:** Issue #16 (**Listing** 단일 페이지 선택 창), **Issue #46 (목록 읽기 중 서버 요청 제한 대기 표시)**
 - **상위 명세:** Issue #1
 - **기준 문서:** [main-window.md](./main-window.md) — 창 외형(`860 × 620` 기본, `560 × 440` 최소), 타이포그래피, 간격, 모서리 반경, 모션, CJK 규칙, 기존 색 토큰, 확정 한국어 표시 용어 표, 오류 상자(`.callout`), 공유 `role="status"` 규칙을 그대로 따른다. 모달·초점 가두기·`inert` 규칙은 [settings.md](./settings.md), 제출·드래그 앤 드롭 규칙은 [url-intake.md](./url-intake.md), 중복 확인과 다시 받기 안내·교체 작업 규칙은 [redownload.md](./redownload.md), 작업 행 표지 이미지 규칙은 [queue.md 10절](./queue.md#10-작업-행-표지-이미지), 보안 인증 상태·창 열기 규칙은 [clearance.md](./clearance.md)를 그대로 잇는다.
 - **구현 계약 기준:** Issue #16 "구현 계약 (#16)" 댓글(2026-12-30)을 보장 범위의 기준으로 삼는다.
@@ -162,7 +162,7 @@
 
 ## 5. 상태별 화면
 
-모달 본문은 아래 여덟 가지 상태 중 하나를 표시한다. `loading`, `hold_clearance`, `hold_network`, `empty`, `error` 상태에서는 고정 도구 줄과 바닥글 추가 버튼을 숨긴다.
+모달 본문은 아래 아홉 가지 상태 중 하나를 표시한다. `loading`, `hold_clearance`, `hold_network`, `hold_rate_limit`, `empty`, `error` 상태에서는 고정 도구 줄과 바닥글 추가 버튼을 숨긴다.
 
 ### 상태 요약표
 
@@ -171,11 +171,12 @@
 | **1. 읽는 중** (`loading`) | 가운데 정렬 `.spinner` + `목록을 불러오는 중...` (`aria-busy="true"`) | `닫기` *(또는 `이 목록 건너뛰기`)*, 다건 시 왼쪽 `남은 목록 모두 닫기` | 즉시 닫힘(목록 요청 취소, 늦은 응답 무시 — 계약 14) |
 | **2. 보안 인증 보류** (`hold_clearance`) | 가운데 정렬 보류 안내 상자(아래 5종 상세) + `인증 창 열기` 등 버튼 + 필요 시 오류 `.callout` | 위와 같음 | 즉시 닫힘(목록 요청 취소 — 계약 14) |
 | **3. 연결 보류** (`hold_network`) | 가운데 정렬 경고 상자(끊어진 연결 아이콘 + `서버에 연결할 수 없음` + 안내 문구, 수동 버튼 없음) | 위와 같음 | 즉시 닫힘(목록 요청 취소 — 계약 14) |
-| **4. 결과 없음** (`empty`) | 가운데 정렬 중립 안내(`표시할 작품이 없습니다` + `이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.`) | 위와 같음 | 즉시 닫힘 |
-| **5. 사이트 구조 바뀜** (`error`, `site_layout_changed`) | 표준 `.callout`(`role="alert"`, `목록에서 작품 정보를 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` + `{code} · {message}`) + 보조 안내 + **`다시 시도`** 버튼 | 위와 같음 | 즉시 닫힘 |
-| **6. 그 밖의 실패** (`error`) | 표준 `.callout`(`role="alert"`, 아래 `listingLoadErrorText` 매핑 + 선택 `문제 경로:` + 영문 상세) + **`다시 시도`** 버튼 | 위와 같음 | 즉시 닫힘 |
-| **7. 추가하는 중** (`submitting`) | 도구 줄 비활성 + 후보 목록(체크 상태 유지, 체크박스 `disabled`) | 닫기·건너뛰기·모두 닫기 `disabled`, 추가 버튼 `추가 중...` (`aria-disabled="true"`) | 무시(응답 끝날 때까지 대기) |
-| **8. 추가 실패** (`ready` + `addFailure`) | 도구 줄 + 후보 목록(사용자 선택 100% 유지 — 계약 12) | 버튼 행 바로 위에 닫기(`×`) 있는 `.callout`(`role="alert"`) + 닫기/건너뛰기 + `작품 {count}개 추가` 활성 | 즉시 닫힘 |
+| **4. 요청 제한 대기** (`hold_rate_limit`, #46) | 가운데 정렬 경고 상자(시계 아이콘 + `서버 요청 제한으로 대기 중` + 남은 시간 안내 문구, 수동 버튼 없음) | 위와 같음 | 즉시 닫힘(목록 요청 취소 — #46 계약 8) |
+| **5. 결과 없음** (`empty`) | 가운데 정렬 중립 안내(`표시할 작품이 없습니다` + `이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.`) | 위와 같음 | 즉시 닫힘 |
+| **6. 사이트 구조 바뀜** (`error`, `site_layout_changed`) | 표준 `.callout`(`role="alert"`, `목록에서 작품 정보를 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` + `{code} · {message}`) + 보조 안내 + **`다시 시도`** 버튼 | 위와 같음 | 즉시 닫힘 |
+| **7. 그 밖의 실패** (`error`) | 표준 `.callout`(`role="alert"`, 아래 `listingLoadErrorText` 매핑 + 선택 `문제 경로:` + 영문 상세) + **`다시 시도`** 버튼 | 위와 같음 | 즉시 닫힘 |
+| **8. 추가하는 중** (`submitting`) | 도구 줄 비활성 + 후보 목록(체크 상태 유지, 체크박스 `disabled`) | 닫기·건너뛰기·모두 닫기 `disabled`, 추가 버튼 `추가 중...` (`aria-disabled="true"`) | 무시(응답 끝날 때까지 대기) |
+| **9. 추가 실패** (`ready` + `addFailure`) | 도구 줄 + 후보 목록(사용자 선택 100% 유지 — 계약 12) | 버튼 행 바로 위에 닫기(`×`) 있는 `.callout`(`role="alert"`) + 닫기/건너뛰기 + `작품 {count}개 추가` 활성 | 즉시 닫힘 |
 
 ### 2) 보안 인증 보류 (`hold_clearance`) 세부 상태와 인증 창 열기 (계약 13)
 
@@ -198,7 +199,21 @@
 
 목록을 읽는 중 `EngineSnapshot.hold?.kind === 'networkBlocked'`를 만나면 가운데 정렬 경고 상자(`.listing-hold-box`, `--status-warn-bg`, `1px solid var(--status-warn-border)`)에 끊어진 연결 아이콘(`--status-warn-text`), 제목 `서버에 연결할 수 없음`, 본문 `서버 연결이 계속 실패해 목록을 불러오지 못하고 있습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어서 불러옵니다.`를 표시한다. [main-window.md 3-2절](./main-window.md#3-2-대기열-보류-배너와-보류-중인-작업-표시-issue-8)과 마찬가지로 수동 재확인 버튼, 프록시 설정 변경 안내, 차단 원인 단정, 재확인 간격 표기는 넣지 않는다. 연결이 회복되어 보류가 풀리면 저절로 이어서 읽는다.
 
-### 5·6) 목록 읽기 실패 오류 코드 매핑 (`listingLoadErrorText`)
+### 4) 요청 제한 대기 (`hold_rate_limit`, Issue #46)
+
+목록을 읽는 중(`loading`) 서버 요청 제한으로 기다리게 되면, 메인 대기열이 비어 있어도 선택 창 본문에 가운데 정렬 경고 상자(`.listing-hold-box`, `--status-warn-bg`, `1px solid var(--status-warn-border)`)로 이유와 남은 시간을 표시한다.
+
+- **모양과 문구:** 시계 아이콘(`14 × 14px`, `--status-warn-text`, `aria-hidden="true"`), 제목 **`서버 요청 제한으로 대기 중`**(`hold.rateLimit.title` 재사용), 본문(`--text-secondary`):
+  - 남은 시간 `> 0`: `약 {remaining} 후 목록을 자동으로 이어서 불러옵니다.` (`listing.hold.rateLimit.body`)
+  - `0초` 도달 후 아직 이어지지 않은 짧은 순간: `곧 목록을 자동으로 이어서 불러옵니다.` (`listing.hold.rateLimit.bodySoon`)
+- **동작 버튼 없음:** 바로 다시 시도 버튼을 두지 않는다. 바닥글의 `닫기`·`이 목록 건너뛰기`·`남은 목록 모두 닫기`와 `×`·`Escape`·배경 클릭은 즉시 동작해 대기 중인 목록 요청을 취소한다.
+- **최소 대기 시간, 시간 표기, 우선순위:** [main-window.md 3-2절](./main-window.md#요청-제한-대기-배너와-보류-우선순위-issue-46)과 같은 규칙을 따른다.
+  - 상자가 아직 보이지 않을 때 남은 시간이 **`3초`를 넘을 때**만 표시를 시작한다(`3초` 이하의 짧은 대기는 기존 `목록을 불러오는 중...` 스피너를 유지). 한 번 표시되었으면 대기가 끝나거나 읽기가 끝날 때까지 유지한다.
+  - 남은 시간 표기(`{seconds}초`, `{minutes}분 {seconds}초`/`{minutes}분`, `{hours}시간 {minutes}분`/`{hours}시간`)와 갱신 간격(1시간 미만 `1초`, 1시간 이상 분 변경 시)도 메인 창과 같다.
+  - 우선순위는 **`hold_clearance` > `hold_network` > `hold_rate_limit`**이다. 보류와 겹치면 보류 상자를 우선 보여 주고, 보류가 풀린 뒤에도 `3초`를 넘는 요청 제한 대기가 남아 있으면 `hold_rate_limit`로 전환한다.
+  - 이미 목록을 다 읽어 작품 선택 화면(`ready`)에 들어온 뒤에는 메인 대기열이나 표지의 요청 제한 때문에 작품 목록을 가리지 않는다.
+
+### 6·7) 목록 읽기 실패 오류 코드 매핑 (`listingLoadErrorText`)
 
 모든 오류는 `EngineError.code`로 매핑하며 영어 `message`를 파싱하지 않는다. 사이트의 챌린지와 연결 실패는 계약 13에 따라 오류가 아니라 보류(`hold_clearance`·`hold_network`)가 되므로, `connection_reset_exhausted`·`challenge_required`·`clearance_rejected`·`clearance_unavailable`처럼 별도 매핑하지 않은 코드나 알 수 없는 미래 `ErrorCode`가 오면 `error.listing.loadUnknown`과 영문 상세(`{code} · {message}`)로 보여 준다.
 
@@ -207,7 +222,7 @@
 | `site_layout_changed` | `목록에서 작품 정보를 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` *(아래 보조 안내: `일시적인 응답 오류가 아니라면 앱 업데이트가 필요할 수 있습니다.`)* |
 | `not_found` | `목록을 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.` |
 | `access_denied` | `사이트에서 접근을 거부했습니다.` *(기존 재사용)* |
-| `rate_limited` (`retryAfterSeconds > 0`) | `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 {retryAfterSeconds}초 후 다시 시도해 주세요.` |
+| `rate_limited` (`retryAfterSeconds > 0`) *(Issue #46에서 60초 이상 표기 일반화)* | `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 {duration} 후 다시 시도해 주세요.` |
 | `rate_limited` (`retryAfterSeconds` 없음 또는 `0`) | `서버 요청 제한으로 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.` |
 | `http_error` (`status` 있음 / 없음) | `서버가 오류로 응답했습니다. (HTTP {status})` / `서버가 오류로 응답했습니다.` *(기존 재사용)* |
 | `network_error` | `네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.` *(기존 재사용)* |
@@ -217,7 +232,7 @@
 | 그 밖의 코드 및 알 수 없는 미래 `ErrorCode` (`error.listing.loadUnknown`) | `알 수 없는 오류로 목록을 불러오지 못했습니다.` |
 | 프런트엔드 IPC 실패 (`error.ipc.unavailable`) | `다운로더 서비스가 응답하지 않습니다.` *(기존 재사용)* |
 
-### 8) 추가 실패 (`#listing-add-error`)
+### 9) 추가 실패 (`#listing-add-error`)
 
 추가 트랜잭션이 거부되면 창과 사용자 선택 상태를 모두 유지하고(계약 12), 바닥글 버튼 행 바로 위에 닫기(`×`, `aria-label="오류 닫기"`)가 있는 표준 `.callout`(`id="listing-add-error"`, `role="alert"`)을 표시한다.
 
@@ -306,6 +321,7 @@
 | **`ready`** *(모든 작품이 이미 대기열에 있어 선택 불가)* | 바닥글 **`닫기`** *(또는 **`이 목록 건너뛰기`**)* | 활성 체크박스가 없으므로 바로 닫거나 다음 목록으로 넘길 수 있게 한다. |
 | **`hold_clearance`** | 본문 보안 인증 동작 버튼 (`인증 창 열기` 등) | 바로 `Enter`로 인증 창을 열거나 앞으로 가져올 수 있다. |
 | **`hold_network`** | 모달 컨테이너 (`role="dialog"`, `tabIndex={-1}`) | 본문에 동작 버튼이 없으며, 실수 `Enter`로 닫히지 않게 한다. |
+| **`hold_rate_limit`** *(#46)* | 모달 컨테이너 (`role="dialog"`, `tabIndex={-1}`) | 본문에 동작 버튼이 없으며, 실수 `Enter`로 닫히지 않게 한다. 남은 시간이 줄어들 때 초점을 다시 옮기지 않는다. |
 | **`empty`** | 바닥글 **`닫기`** *(또는 **`이 목록 건너뛰기`**)* | 추가할 작품이 없으므로 바로 닫거나 다음 목록으로 넘긴다. |
 | **`error`** *(`site_layout_changed` 포함)* | 본문 **`다시 시도`** 버튼 | 오류를 들은 뒤 바로 재시도할 수 있다. |
 | **`submitting` / 추가 실패** | 바닥글 추가 버튼 유지 (`aria-disabled="true"`) | 대기 중 초점 유실을 막고, 실패 시 바로 재시도할 수 있다. 오류 `×` 클릭 시에도 추가 버튼으로 복귀. |
@@ -338,7 +354,10 @@
   - 여러 목록에서 다음 목록으로 이동:
     - 앞선 목록 추가 후 이동 → `작품 {added}건을 추가했습니다. 다음 목록을 불러오는 중입니다. ({current} / {total})`
     - 앞선 목록 건너뛰기 후 이동 → `다음 목록을 불러오는 중입니다. ({current} / {total})`
-  - 모달 안 보류 발생·해제 → `sr.listingHoldClearance`, `sr.listingHoldClearanceRejected`, `sr.listingHoldNetwork`, `sr.listingHoldCleared`.
+  - 모달 안 보류 · 요청 제한 대기 발생·해제 → `sr.listingHoldClearance`, `sr.listingHoldClearanceRejected`, `sr.listingHoldNetwork`, `sr.listingHoldRateLimit`, `sr.listingHoldCleared`.
+    - 요청 제한 대기 상자 본체와 남은 시간 문단에는 `aria-live`를 붙이지 않는다. 상자가 새로 나타날 때(`3초` 초과) 시작 시점의 남은 시간과 함께 `sr.listingHoldRateLimit`을 1회만 읽고, 남은 시간이 줄거나 `곧 ...`으로 바뀌거나 대기가 늘어나도 다시 읽지 않는다.
+    - 대기가 끝나고 아직 목록을 읽는 중이면 기존 `sr.listingHoldCleared`(`목록을 이어서 불러오는 중입니다.`)를 1회 읽는다. 대기가 끝남과 동시에 읽기가 완료·실패하면 결과 알림(`sr.listingLoaded`·`sr.listingEmpty`·`role="alert"`)이 대신 알리고, 사용자가 창을 닫거나 건너뛴 경우에는 읽지 않는다.
+    - `hold_clearance`·`hold_network`와 겹칠 때는 화면에 실제로 보이는 상자 전환만 알린다(`hold_rate_limit` → 보류는 새 보류 알림만, 보류 → `hold_rate_limit`는 `sr.listingHoldRateLimit`만 1회, 보류 중 가려진 요청 제한 변화는 읽지 않음).
   - 모달 안 보안 인증 확인 실패(`ClearanceStatus.state === 'failed'`) → 기존 `sr.clearanceFailed` (`보안 인증 확인 실패: {message}`).
 - **`role="alert"` 전용 대상(공유 `role="status"`와 중복 금지):** 목록 읽기 실패(`.callout`, `site_layout_changed` 포함), 선택 창 안 `open_clearance_window` 거부 오류(`.callout`), 작품 추가 실패(`.callout`).
 - **모달이 완전히 닫힐 때:** **최종 통합 제출 요약 문구 → 지연된 보안 인증 알림 → 지연된 보류 알림 → 지연된 작업 알림** 순으로 `' '`로 이어 한 번에 읽고 `3초` 진행률 정숙 구간(`QUIET_WINDOW`)을 시작한다.
@@ -403,11 +422,13 @@
 | `listing.hold.clearanceFailed.body` | `보안 인증을 확인하지 못했습니다. 인증 창을 다시 열어 주세요.` | 모달 안 보안 인증 보류(`failed`) 본문 |
 | `listing.hold.clearanceRejected.body` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 목록을 자동으로 이어서 불러옵니다.` | 모달 안 보안 인증 보류(`rejected: true`) 본문 |
 | `listing.hold.network.body` | `서버 연결이 계속 실패해 목록을 불러오지 못하고 있습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어서 불러옵니다.` | 모달 안 연결 보류(`networkBlocked`) 본문 |
+| `listing.hold.rateLimit.body` *(#46)* | `약 {remaining} 후 목록을 자동으로 이어서 불러옵니다.` | 모달 안 요청 제한 대기(`hold_rate_limit`, 남은 시간 `> 0`) 본문 |
+| `listing.hold.rateLimit.bodySoon` *(#46)* | `곧 목록을 자동으로 이어서 불러옵니다.` | 모달 안 요청 제한 대기(`hold_rate_limit`, `0초` 도달 후 아직 이어지지 않은 짧은 순간) 본문 |
 | `intake.summary.listingNoneAdded` | `목록에서 추가한 작품이 없습니다.` | 목록을 열었으나 추가·중복 건너뜀 모두 0건일 때 최종 제출 요약 |
 | `error.listing.siteLayoutChanged` | `목록에서 작품 정보를 읽을 수 없습니다. 사이트 구조가 바뀌었을 수 있습니다.` | 목록 읽기 `site_layout_changed` 오류 |
 | `error.listing.notFound` | `목록을 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.` | 목록 읽기 `not_found` 오류 |
 | `error.listing.rateLimited` | `서버 요청 제한으로 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.` | 목록 읽기 `rate_limited` (`retryAfterSeconds` 없음) |
-| `error.listing.rateLimitedRetry` | `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 {retryAfterSeconds}초 후 다시 시도해 주세요.` | 목록 읽기 `rate_limited` (`retryAfterSeconds > 0`) |
+| `error.listing.rateLimitedRetry` *(#46 갱신)* | `서버 요청 제한으로 목록을 불러오지 못했습니다. 약 {duration} 후 다시 시도해 주세요.` | 목록 읽기 `rate_limited` (`retryAfterSeconds > 0`, [main-window.md 3-2절](./main-window.md#요청-제한-대기-배너와-보류-우선순위-issue-46) 공통 시간 표기) |
 | `error.listing.internal` | `앱 내부 오류로 목록을 불러오지 못했습니다.` | 목록 읽기 `internal_error` 오류 |
 | `error.listing.loadUnknown` | `알 수 없는 오류로 목록을 불러오지 못했습니다.` | 목록 읽기 미매핑 코드 및 알 수 없는 미래 `ErrorCode` |
 | `error.listing.addStorage` | `선택한 작품을 추가하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | 목록에서 작품 추가 `storage_error` |
@@ -420,7 +441,8 @@
 | `sr.listingHoldClearance` | `보안 인증이 필요해 목록 불러오기를 보류했습니다. 인증 창을 열어 주세요.` | 모달 안 보안 인증 보류 진입 시 공유 `role="status"` |
 | `sr.listingHoldClearanceRejected` | `보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요.` | 모달 안 보안 인증 재거절 보류 진입 시 공유 `role="status"` |
 | `sr.listingHoldNetwork` | `서버 연결이 계속 실패해 목록 불러오기를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요.` | 모달 안 연결 보류 진입 시 공유 `role="status"` |
-| `sr.listingHoldCleared` | `목록을 이어서 불러오는 중입니다.` | 모달 안 보류 해제 시 공유 `role="status"` |
+| `sr.listingHoldRateLimit` *(#46)* | `서버 요청 제한으로 대기 중입니다. 약 {remaining} 후 목록을 자동으로 이어서 불러옵니다.` | 모달 안 요청 제한 대기 상자가 새로 표시될 때 공유 `role="status"` 1회 |
+| `sr.listingHoldCleared` | `목록을 이어서 불러오는 중입니다.` | 모달 안 보류 · 요청 제한 대기 해제 후 계속 읽는 중일 때 공유 `role="status"` |
 
 *(기존 키 재사용: `row.replaceBadge` `다시 받기`, `row.languageMissing` `알 수 없음`, `row.languageMissingAria` `언어: 알 수 없음`, `hold.*.title`, `clearance.action.*`, `action.errorDismissAria`, `sr.clearanceFailed`, `error.ipc.unavailable`, `failed.pathLabel`.)*
 
@@ -568,7 +590,8 @@
 - [ ] `새 작품 모두 선택`은 `이미 받은 작품`을 자동 선택하지 않고 새 작품만 선택하며, 사용자가 직접 체크한 `이미 받은 작품`은 유지한다. `모두 해제`는 선택된 모든 작품을 해제한다.
 - [ ] `이미 받은 작품`을 1개 이상 체크하면 해당 행에 `다시 받기` 배지가 추가되고, 도구 줄에 `(다시 받기 {count}개)`, 바닥글에 #12와 일치하는 교체 안내 줄(`listing.redownloadNotice`)이 표시된다.
 - [ ] 표지가 늦게 도착하거나 실시간 스냅샷으로 배지가 바뀌거나 추가에 실패해도 사용자가 직접 바꾼 선택 상태가 유지된다.
-- [ ] 여덟 가지 상태(읽는 중, 보안 인증 보류 5종 + 인증 창 열기·재거절·거부 오류, 연결 보류, 결과 없음, 사이트 구조 바뀜, 그 밖의 실패 + 다시 시도, 추가 중, 추가 실패)를 각각 정확히 표시한다. 대기열에 작업이 없어도 모달 안에서 보안 인증 창을 열 수 있고, 보류가 풀리면 저절로 이어서 읽는다.
+- [ ] 아홉 가지 상태(읽는 중, 보안 인증 보류 5종 + 인증 창 열기·재거절·거부 오류, 연결 보류, 요청 제한 대기, 결과 없음, 사이트 구조 바뀜, 그 밖의 실패 + 다시 시도, 추가 중, 추가 실패)를 각각 정확히 표시한다. 대기열에 작업이 없어도 모달 안에서 보안 인증 창을 열거나 요청 제한 대기의 남은 시간을 볼 수 있고, 보류·대기가 풀리면 저절로 이어서 읽는다.
+- [ ] 목록 읽기 중 요청 제한 대기가 `3초`를 넘으면 시계 아이콘과 `서버 요청 제한으로 대기 중`·남은 시간을 표시하고(`3초` 이하는 `목록을 불러오는 중...` 유지), `hold_clearance`·`hold_network`와 겹치면 보류를 우선 표시한다. 대기가 새로 보일 때 `sr.listingHoldRateLimit`을, 풀려 이어서 읽을 때 `sr.listingHoldCleared`를 1회씩만 읽으며 남은 시간이 줄 때마다 읽지 않는다.
 - [ ] 읽는 중·보류 대기 중에도 `×`·`닫기`·`Escape`·배경 클릭으로 즉시 닫히며, 늦게 온 목록 응답은 화면을 바꾸지 않는다.
 - [ ] 여러 **Listing**을 한 번에 제출하면 새 작품은 즉시 추가하고 #12 중복 확인을 먼저 끝낸 뒤 `목록 선택 (1 / N)`부터 차례로 연다. `이 목록 건너뛰기`(`×`·`Escape`·배경)는 현재 목록만 넘기고, `남은 목록 모두 닫기`는 남은 목록을 모두 닫는다.
 - [ ] 닫기·추가 뒤 7절 표의 모든 조합에서 정확한 통합 요약 문구를 표시·낭독하고, 인식된 항목이 1개 이상인 입력란 제출은 `submit_text` 응답 직후 입력란을 비운다(드롭 초안은 유지).

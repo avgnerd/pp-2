@@ -50,6 +50,7 @@ pub fn large_webp(size: usize) -> Vec<u8> {
 pub fn fast_response_retry_policy() -> RetryPolicy {
     RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(2),
+        rate_limit_retry_initial_delay: Duration::from_millis(2),
         attempt_timeout: Duration::from_secs(2),
         ..RetryPolicy::default()
     }
@@ -1370,6 +1371,24 @@ pub fn request_count(site: &TestSite, path: &str) -> usize {
         .iter()
         .filter(|requested| requested.as_str() == path)
         .count()
+}
+
+/// 로컬 시험 서버가 그 경로에 대해 받은 요청의 도착 시각.
+pub fn request_arrivals(site: &TestSite, path: &str) -> Vec<OffsetDateTime> {
+    site.requests()
+        .into_iter()
+        .filter(|request| request.path == path)
+        .map(|request| request.arrived_at)
+        .collect()
+}
+
+/// 스냅샷에서 지정한 **Download Job**을 찾는다.
+pub fn snapshot_job<'a>(snapshot: &'a EngineSnapshot, job_id: &str) -> &'a DownloadJob {
+    snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .unwrap_or_else(|| panic!("Download Job {job_id} is missing from the snapshot"))
 }
 
 /// 이 파일 핸들이 열려 있는 동안 폴더 이름 바꾸기를 막는다.

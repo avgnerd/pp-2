@@ -26,6 +26,10 @@ pub enum TransportError {
     /// Connection establishment was reset repeatedly.
     #[error("connection establishment was reset repeatedly")]
     ConnectionResetExhausted,
+    /// 내부용: 대기열 보류 때문에 새 요청을 보내지 않았다. 엔진이 보류를
+    /// 기다린 뒤 같은 요청을 다시 보낸다.
+    #[error("the new request was blocked by a queue hold")]
+    HoldBlocked,
     /// The site answered HTTP 429.
     #[error("the site rate-limited the request (HTTP 429)")]
     RateLimited { retry_after: Option<Duration> },
@@ -52,6 +56,7 @@ impl fmt::Debug for TransportError {
             Self::ChallengeRequired(_) => f.write_str("ChallengeRequired(<URL redacted>)"),
             Self::AccessDenied => f.write_str("AccessDenied"),
             Self::ConnectionResetExhausted => f.write_str("ConnectionResetExhausted"),
+            Self::HoldBlocked => f.write_str("HoldBlocked"),
             Self::RateLimited { retry_after } => write!(f, "RateLimited({retry_after:?})"),
             Self::NotFound => f.write_str("NotFound"),
             Self::UnexpectedContent(detail) => write!(f, "UnexpectedContent({detail:?})"),
@@ -235,6 +240,12 @@ impl TransportError {
                 ErrorCode::ConnectionResetExhausted,
                 format!(
                     "The connection was reset repeatedly while fetching the {subject}. Check your network or proxy and try again."
+                ),
+            ),
+            TransportError::HoldBlocked => EngineError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "A new request for the {subject} was deferred until the queue hold clears."
                 ),
             ),
             TransportError::RateLimited { retry_after } => {

@@ -113,6 +113,17 @@ export type QueueHold =
   | { kind: 'clearanceRequired'; rejected: boolean }
   | { kind: 'networkBlocked' }
 
+/**
+ * 서버의 요청 제한이 풀리기를 기다리는 요청들. `resumeAt`은 다시 시작할 때이며
+ * RFC 3339 형식이다. 줄어드는 시간은 알려 오지 않으므로 화면이 계산한다.
+ */
+export interface RateLimitState {
+  /** 방금 멈춘 작업이 잠시 남아 있을 수 있다. */
+  jobs: { jobId: string; resumeAt: string }[]
+  /** `requestId`는 `loadListing`에 준 것이다. */
+  listings: { requestId: string; resumeAt: string }[]
+}
+
 export interface EngineSnapshot {
   /** Grows with every change; numbers may be skipped. */
   revision: number
@@ -120,6 +131,8 @@ export interface EngineSnapshot {
   jobs: DownloadJob[]
   /** 앱 전체에 하나뿐이다. 이어 갈 작업이 없어도 남아 있을 수 있다. */
   hold: QueueHold | null
+  /** 표지만 기다리면 `null`이다. */
+  rateLimit: RateLimitState | null
 }
 
 /** 진행률만 바뀌었을 때의 갱신. */

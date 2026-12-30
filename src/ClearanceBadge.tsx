@@ -68,9 +68,13 @@ const icons = {
   ready: `${shield}M4.8 6.9l1.6 1.6 2.9-3.1`,
   failed: 'M12.5 7a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0zM5 5l4 4M9 5 5 9',
   networkBlocked: 'M6 4 7.6 2.4a2.8 2.8 0 0 1 4 4L10 8M8 10l-1.6 1.6a2.8 2.8 0 0 1-4-4L4 6M2 2l10 10',
-} satisfies Record<Exclude<ClearanceState, 'checking'> | 'networkBlocked', string>
+  rateLimited: 'M12.5 7a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0zM7 4v3l2 1.2',
+} satisfies Record<
+  Exclude<ClearanceState, 'checking'> | 'networkBlocked' | 'rateLimited',
+  string
+>
 
-/** 인증 상태나 네트워크 차단을 나타내는 아이콘. 색은 둘레의 글을 따른다. */
+/** 인증 상태나, 요청들이 기다리는 이유를 나타내는 아이콘. 색은 둘레의 글을 따른다. */
 export function ClearanceIcon({ name }: { name: keyof typeof icons | 'checking' }) {
   if (name === 'checking') return <span aria-hidden="true" className="spinner block" />
   return (

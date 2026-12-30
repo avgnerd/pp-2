@@ -7,6 +7,7 @@ import type {
   QueueHold,
   TagRef,
 } from './backend'
+import { earliestResume, isWorthShowing } from './rateLimit'
 import { text } from './text'
 
 /** 차례를 기다리거나 받는 중이다. 멈춰 둔 작업은 들어가지 않는다. */
@@ -14,9 +15,31 @@ export function isActive(status: JobStatus): boolean {
   return status === 'queued' || status === 'resolving' || status === 'downloading'
 }
 
-/** 사용자에게 보여 줄 보류. 기다리는 작업이 없으면 알릴 것도 없다. */
-export function visibleHold({ jobs, hold }: Omit<EngineSnapshot, 'revision'>): QueueHold | null {
-  return jobs.some((job) => isActive(job.status)) ? hold : null
+/** 요청들이 기다리는 이유. `rateLimit`의 `resumeAt`은 Unix 밀리초다. */
+export type Notice = QueueHold | { kind: 'rateLimit'; resumeAt: number }
+
+/** 작업들이 기다리는 이유. `jobIds`는 요청 제한을 기다리는 작업들이다. */
+export type JobNotice = QueueHold | (Extract<Notice, { kind: 'rateLimit' }> & { jobIds: string[] })
+
+/**
+ * 작업들이 왜 기다리는지 메인 창에 보여 줄 것. `before`는 지금 보이는 것이고, `now`는
+ * Unix 밀리초다. 기다리는 작업이 없으면 알릴 것도 없다. 사용자가 할 일이 있는 보류가
+ * 요청 제한보다 먼저다.
+ */
+export function visibleNotice(
+  { jobs, hold, rateLimit }: EngineSnapshot,
+  before: JobNotice | null,
+  now: number,
+): JobNotice | null {
+  const active = new Set(jobs.filter(({ status }) => isActive(status)).map(({ id }) => id))
+  if (active.size === 0) return null
+  if (hold) return hold
+  const waits = rateLimit?.jobs.filter(({ jobId }) => active.has(jobId)) ?? []
+  const resumeAt = earliestResume(waits)
+  if (resumeAt === null) return null
+  const shown = before?.kind === 'rateLimit'
+  if (!isWorthShowing(resumeAt, shown, now)) return null
+  return { kind: 'rateLimit', resumeAt, jobIds: waits.map(({ jobId }) => jobId) }
 }
 
 /** 완료·실패·취소 가운데 하나로 끝나지 않았다. */

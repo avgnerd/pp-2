@@ -714,9 +714,14 @@ async fn fails_explicitly_when_the_viewer_has_no_slide_sequence() {
 #[tokio::test]
 async fn reports_rate_limits_with_status_and_retry_after_fields() {
     let harness = EngineHarness::start().await;
-    harness.site.serve(
+    harness.site.serve_sequence(
         "/articles/9999997",
-        TestResponse::status(429).with_header("retry-after", "61"),
+        vec![
+            TestResponse::status(429),
+            TestResponse::status(429),
+            TestResponse::status(429),
+            TestResponse::status(429).with_header("retry-after", "61"),
+        ],
     );
     let submitted =
         submit_one_article(&harness.engine, &harness.site.url("/articles/9999997")).await;
@@ -740,10 +745,11 @@ async fn reports_rate_limits_with_status_and_retry_after_fields() {
         }),
         "HTTP details must be structured fields, not only message text"
     );
+    let paths = harness.site.request_paths();
     assert_eq!(
-        harness.site.request_paths(),
-        vec!["/articles/9999997".to_string()],
-        "60초를 넘는 Retry-After는 기다리지 않고 rate_limited로 끝낸다"
+        paths,
+        vec!["/articles/9999997".to_string(); 4],
+        "처음 1번과 재시도 3번이 모두 429면 마지막 응답의 Retry-After를 실어 실패한다"
     );
     harness.engine.shutdown().await;
 }

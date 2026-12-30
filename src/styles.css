@@ -276,16 +276,16 @@
   background: var(--status-failed-border);
 }
 
-/* 보류 배너까지 있는 짧은 창에는 도구 모음을 고정하면 행 하나도 다 보이지 않는다.
+/* 배너까지 있는 짧은 창에는 도구 모음을 고정하면 행 하나도 다 보이지 않는다.
    목록과 함께 스크롤한다. */
 @media (max-height: 540px) {
-  .queue.held {
+  .queue.under-banner {
     display: block;
     overflow-y: auto;
     scrollbar-gutter: stable;
   }
-  .queue.held > .queue-toolbar,
-  .queue.held > .queue-list {
+  .queue.under-banner > .queue-toolbar,
+  .queue.under-banner > .queue-list {
     overflow: visible;
     scrollbar-gutter: auto;
   }

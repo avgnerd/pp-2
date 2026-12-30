@@ -371,6 +371,13 @@ const scenarios: Record<string, () => MemoryBackend> = {
     passSoon(backend)
     return backend
   },
+  /** 끝나면 저절로 이어서 읽는다. */
+  'listing-rate-limit'() {
+    const backend = heldListing(null)
+    backend.setRateLimit({ listings: after(75) })
+    setTimeout(() => backend.setRateLimit(), 76_000)
+    return backend
+  },
   'listing-adding'() {
     const backend = choosing(3)
     backend.hold('addListingSelection')
@@ -587,6 +594,17 @@ const scenarios: Record<string, () => MemoryBackend> = {
     passSoon(backend)
     return backend
   },
+  // 서버 요청 제한. 끝나면 `곧`을 잠깐 보여 준 뒤 저절로 풀린다.
+  'rate-limit': () => rateLimited(75),
+  'rate-limit-hours': () => rateLimited(3_900),
+  /** 인증 창을 열어 보류가 풀리면 요청 제한 대기가 이어서 보인다. */
+  'rate-limit-under-hold'() {
+    const backend = rateLimited(125)
+    backend.setQueueHold(needsClearance)
+    backend.setClearance('required')
+    passSoon(backend)
+    return backend
+  },
   /** 인증 창을 열면 몇 초 뒤 통과한다. */
   'clearance-live'() {
     const backend = filled(everyState)
@@ -602,6 +620,20 @@ function held(hold: QueueHold, state?: ClearanceState): MemoryBackend {
   const backend = filled(everyState)
   backend.setQueueHold(hold)
   if (state) backend.setClearance(state)
+  return backend
+}
+
+/** 지금부터 `seconds`초 뒤. */
+const after = (seconds: number) => new Date(Date.now() + seconds * 1_000).toISOString()
+
+function rateLimited(seconds: number): MemoryBackend {
+  const backend = filled(everyState)
+  const resumeAt = after(seconds)
+  const active = backend
+    .snapshot()
+    .jobs.filter(({ status }) => status === 'resolving' || status === 'downloading')
+  backend.setRateLimit({ jobs: active.map(({ id }) => ({ jobId: id, resumeAt })) })
+  setTimeout(() => backend.setRateLimit(), (seconds + 1) * 1_000)
   return backend
 }
 
@@ -729,7 +761,7 @@ function unreadable(error: EngineError): MemoryBackend {
 }
 
 /** 대기열이 빈 채로, 읽던 목록이 보류되었다. */
-function heldListing(hold: QueueHold, state?: ClearanceState, error?: EngineError): MemoryBackend {
+function heldListing(hold: QueueHold | null, state?: ClearanceState, error?: EngineError): MemoryBackend {
   const backend = new MemoryBackend({ listings })
   listItems(backend)
   backend.setQueueHold(hold)
