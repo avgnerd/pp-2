@@ -250,8 +250,9 @@ struct GateDeadline {
 struct RateLimitGateState {
     /// 서버(스킴·호스트·포트)마다 다시 요청을 보낼 수 있는 때.
     deadlines: HashMap<String, GateDeadline>,
-    /// 지금 요청 제한 대기 때문에 막혀 있는 작업·Listing.
-    waiters: HashMap<RateLimitWaiter, GateDeadline>,
+    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing과 그 요청이 갈 서버.
+    /// 재개 시각은 여기 저장하지 않고 `waits()`가 그 시점의 `deadlines`에서 읽는다.
+    waiters: HashMap<RateLimitWaiter, String>,
     next_serial: u64,
 }
 
@@ -340,14 +341,16 @@ impl RateLimitGate {
         }
     }
 
-    fn set_waiter(&self, waiter: &RateLimitWaiter, entry: Option<GateDeadline>) {
+    /// 이 요청이 아직 나가지 못했고 갈 서버가 `origin`임을 기록한다. 같은
+    /// 요청이 다른 서버로 바뀌면 출처를 갱신한다.
+    fn set_waiter_origin(&self, waiter: &RateLimitWaiter, origin: Option<String>) {
         let mut state = self.lock_state();
-        let changed = match entry {
-            Some(entry) => {
-                if state.waiters.get(waiter) == Some(&entry) {
+        let changed = match origin {
+            Some(origin) => {
+                if state.waiters.get(waiter) == Some(&origin) {
                     false
                 } else {
-                    state.waiters.insert(waiter.clone(), entry);
+                    state.waiters.insert(waiter.clone(), origin);
                     true
                 }
             }
@@ -360,19 +363,22 @@ impl RateLimitGate {
 
     fn waits(&self) -> Vec<RateLimitWaitSnapshot> {
         let now = Instant::now();
-        self.lock_state()
+        let state = self.lock_state();
+        state
             .waiters
             .iter()
-            .filter(|(_, entry)| entry.instant > now)
-            .map(|(waiter, entry)| RateLimitWaitSnapshot {
-                waiter: waiter.clone(),
-                resume_at: entry.resume_at,
+            .filter_map(|(waiter, origin)| {
+                let deadline = state.deadlines.get(origin)?;
+                (deadline.instant > now).then(|| RateLimitWaitSnapshot {
+                    waiter: waiter.clone(),
+                    resume_at: deadline.resume_at,
+                })
             })
             .collect()
     }
 }
 
-/// 대기 중인 요청이 사라지면(취소·종료) 표시 목록에서도 즉시 지운다.
+/// 대기하던 요청이 중간에 사라지면(취소·종료) 표시 목록에서도 즉시 지운다.
 struct WaiterRegistration<'a> {
     gate: &'a RateLimitGate,
     waiter: Option<RateLimitWaiter>,
@@ -381,7 +387,7 @@ struct WaiterRegistration<'a> {
 impl Drop for WaiterRegistration<'_> {
     fn drop(&mut self) {
         if let Some(waiter) = &self.waiter {
-            self.gate.set_waiter(waiter, None);
+            self.gate.set_waiter_origin(waiter, None);
         }
     }
 }
@@ -454,6 +460,15 @@ pub trait SiteTransport: Send + Sync {
     fn rate_limit_waits(&self) -> Vec<RateLimitWaitSnapshot> {
         Vec::new()
     }
+
+    /// 아직 보내지 못한 작업·Listing 요청의 대기 표시를 그 요청이 갈 서버의
+    /// 주소 `url`과 함께 등록한다. 이미 등록돼 있으면 서버를 갱신한다.
+    /// 기본 구현은 대기 상태를 제공하지 않는 전송이므로 아무것도 하지 않는다.
+    fn register_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _url: &Url) {}
+
+    /// 그 작업·Listing 요청이 더 이상 보내지 못하고 기다리지 않음을 표시한다.
+    /// 기본 구현은 아무것도 하지 않는다.
+    fn unregister_rate_limit_waiter(&self, _waiter: &RateLimitWaiter) {}
 
     /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.
     ///
@@ -1053,7 +1068,7 @@ impl ReqwestSiteTransport {
     ) -> Result<(), TransportError> {
         let origin = origin_key(url);
         let waiter = tracking.waiter.as_ref();
-        let _registration = WaiterRegistration {
+        let mut registration = WaiterRegistration {
             gate: &self.rate_limit_gate,
             waiter: waiter.cloned(),
         };
@@ -1071,6 +1086,9 @@ impl ReqwestSiteTransport {
                 *budget
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                // 요청이 아직 나가지 않았으므로 등록은 남긴다. 엔진의 요청
+                // 흐름이 보류를 다시 기다리거나 끝날 때 지운다.
+                registration.waiter = None;
                 return Err(TransportError::HoldBlocked);
             }
             let active = self
@@ -1085,7 +1103,8 @@ impl ReqwestSiteTransport {
                     waited.store(true, Ordering::SeqCst);
                 }
                 if let Some(waiter) = waiter {
-                    self.rate_limit_gate.set_waiter(waiter, Some(deadline));
+                    self.rate_limit_gate
+                        .set_waiter_origin(waiter, Some(origin.clone()));
                 }
                 tokio::select! {
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.instant)) => {}
@@ -1102,9 +1121,6 @@ impl ReqwestSiteTransport {
                     }
                 }
                 continue;
-            }
-            if let Some(waiter) = waiter {
-                self.rate_limit_gate.set_waiter(waiter, None);
             }
             return Ok(());
         }
@@ -1645,6 +1661,15 @@ impl SiteTransport for ReqwestSiteTransport {
 
     fn rate_limit_waits(&self) -> Vec<RateLimitWaitSnapshot> {
         self.rate_limit_gate.waits()
+    }
+
+    fn register_rate_limit_waiter(&self, waiter: &RateLimitWaiter, url: &Url) {
+        self.rate_limit_gate
+            .set_waiter_origin(waiter, Some(origin_key(url)));
+    }
+
+    fn unregister_rate_limit_waiter(&self, waiter: &RateLimitWaiter) {
+        self.rate_limit_gate.set_waiter_origin(waiter, None);
     }
 
     async fn probe(&self, request: SiteRequest) -> bool {

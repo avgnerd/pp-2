@@ -5643,7 +5643,6 @@ async fn wait_for_hold_clear(
     inner: &Arc<Inner>,
     attempt: &Arc<Attempt>,
     request: &SiteRequest,
-    waiter: &RateLimitWaiter,
 ) -> Result<(), JobError> {
     enum Turn {
         Cleared,
@@ -5688,7 +5687,9 @@ async fn wait_for_hold_clear(
                     abandoned: false,
                 };
                 let probe_tracking = RequestTracking {
-                    waiter: Some(waiter.clone()),
+                    // 요청 자체의 대기 등록은 fetch_with_clearance가 쥐고 있다.
+                    // 연결 확인은 그 등록을 지우거나 다른 서버로 바꾸지 않는다.
+                    waiter: None,
                     hold_gated: false,
                     rate_limit_response_index: 0,
                     response_retry_index: 0,
@@ -5724,6 +5725,20 @@ async fn wait_for_hold_clear(
                 }
             }
         }
+    }
+}
+
+/// 이 요청 흐름이 끝날 때(취소·종료 포함) 아직 남아 있는 요청 제한 대기
+/// 표시를 지운다. 요청이 실제로 나갈 때는 전송 계층의 `wait_for_gate`가
+/// 먼저 지운다.
+struct RateLimitWaitRegistration<'a> {
+    transport: &'a dyn SiteTransport,
+    waiter: RateLimitWaiter,
+}
+
+impl Drop for RateLimitWaitRegistration<'_> {
+    fn drop(&mut self) {
+        self.transport.unregister_rate_limit_waiter(&self.waiter);
     }
 }
 
@@ -5764,8 +5779,15 @@ async fn fetch_with_clearance(
     // 이 요청이 받은 429 응답 횟수. `Retry-After`가 없는 429의 10·20·40초
     // 대기 단계에 쓴다.
     let mut rate_limit_responses = 0u32;
+    let _rate_limit_wait = RateLimitWaitRegistration {
+        transport: inner.transport.as_ref(),
+        waiter: waiter.clone(),
+    };
     loop {
-        wait_for_hold_clear(inner, attempt, &request, &waiter).await?;
+        inner
+            .transport
+            .register_rate_limit_waiter(&waiter, &request.url);
+        wait_for_hold_clear(inner, attempt, &request).await?;
         let tracking = RequestTracking {
             waiter: Some(waiter.clone()),
             hold_gated: true,
@@ -5809,6 +5831,9 @@ async fn fetch_with_clearance(
                     )
                     .into());
                 }
+                inner
+                    .transport
+                    .register_rate_limit_waiter(&waiter, &request.url);
                 let current = inner.transport.session_generation();
                 if generation < current {
                     // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 지금 세션으로
@@ -5826,6 +5851,9 @@ async fn fetch_with_clearance(
             }
             Err(TransportError::ConnectionResetExhausted) => {
                 // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
+                inner
+                    .transport
+                    .register_rate_limit_waiter(&waiter, &request.url);
                 inner.report_connection_exhausted(attempt)?;
                 continue;
             }

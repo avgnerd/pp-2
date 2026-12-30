@@ -1,10 +1,11 @@
 //! 요청 제한(`429`)의 서버별 대기와 화면 상태(#46)의 엔진 통합 시험.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hentaipaw_engine::{
-    ClearanceSession, CoverFormat, DownloaderEngine, EngineSnapshot, ErrorCode, JobStatus,
-    QueueHold, RetryPolicy, SiteRequest, SiteTransport, TransportError, Url,
+    ClearanceSession, CoverFormat, DownloaderEngine, EngineSnapshot, EngineUpdate, ErrorCode,
+    JobStatus, QueueHold, RetryPolicy, SiteRequest, SiteTransport, TransportError, Url,
 };
 use time::OffsetDateTime;
 
@@ -73,6 +74,189 @@ where
         assert!(
             advanced,
             "engine update channel closed while waiting for {label}"
+        );
+    }
+}
+
+/// `subscribe_updates()`로 실제 발행된 전체 스냅샷과 받은 시각을 발행 순서대로 기록한다.
+#[derive(Clone, Debug)]
+struct LoggedSnapshot {
+    snapshot: EngineSnapshot,
+    received_at: OffsetDateTime,
+}
+
+struct SnapshotLogState {
+    snapshots: Vec<LoggedSnapshot>,
+    lagged: bool,
+}
+
+struct SnapshotLog {
+    state: Arc<Mutex<SnapshotLogState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SnapshotLog {
+    fn start(engine: &DownloaderEngine) -> Self {
+        let mut updates = engine.subscribe_updates();
+        let state = Arc::new(Mutex::new(SnapshotLogState {
+            snapshots: Vec::new(),
+            lagged: false,
+        }));
+        let collected = Arc::clone(&state);
+        let task =
+            tokio::spawn(async move {
+                loop {
+                    match updates.recv().await {
+                        Ok(EngineUpdate::Snapshot(snapshot)) => {
+                            let mut state = collected.lock().expect("snapshot log lock");
+                            if state.snapshots.last().is_none_or(|previous| {
+                                snapshot.revision > previous.snapshot.revision
+                            }) {
+                                state.snapshots.push(LoggedSnapshot {
+                                    snapshot,
+                                    received_at: OffsetDateTime::now_utc(),
+                                });
+                            }
+                        }
+                        Ok(EngineUpdate::Progress(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            collected.lock().expect("snapshot log lock").lagged = true;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        Self { state, task }
+    }
+
+    fn logged(&self) -> Vec<LoggedSnapshot> {
+        let state = self.state.lock().expect("snapshot log lock");
+        assert!(
+            !state.lagged,
+            "스냅샷 기록이 발행된 갱신을 놓쳤다(Lagged). 빈틈을 확인할 수 없으므로 시험을 실패한다."
+        );
+        state.snapshots.clone()
+    }
+
+    async fn wait_for<F>(&self, label: &str, mut predicate: F) -> Vec<LoggedSnapshot>
+    where
+        F: FnMut(&[LoggedSnapshot]) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let logged = self.logged();
+            if predicate(&logged) {
+                return logged;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {label}; recorded snapshots: {:?}",
+                logged
+                    .iter()
+                    .map(|entry| &entry.snapshot)
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_until_hold_clears(&self, hold: QueueHold) -> Vec<LoggedSnapshot> {
+        self.wait_for(&format!("hold {hold:?} to appear and clear"), |logged| {
+            logged.iter().any(|entry| entry.snapshot.hold == Some(hold))
+                && logged
+                    .iter()
+                    .skip_while(|entry| entry.snapshot.hold != Some(hold))
+                    .any(|entry| entry.snapshot.hold.is_none())
+        })
+        .await
+    }
+
+    async fn wait_for_last<F>(&self, label: &str, mut predicate: F) -> EngineSnapshot
+    where
+        F: FnMut(&EngineSnapshot) -> bool,
+    {
+        let logged = self
+            .wait_for(label, |logged| {
+                logged
+                    .last()
+                    .is_some_and(|entry| predicate(&entry.snapshot))
+            })
+            .await;
+        logged
+            .last()
+            .expect("wait_for returns after recording a snapshot")
+            .snapshot
+            .clone()
+    }
+}
+
+impl Drop for SnapshotLog {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn first_snapshot_after_hold(
+    snapshots: &[LoggedSnapshot],
+    hold: QueueHold,
+) -> (usize, &LoggedSnapshot) {
+    let hold_index = snapshots
+        .iter()
+        .position(|logged| logged.snapshot.hold == Some(hold))
+        .unwrap_or_else(|| panic!("no snapshot with hold {hold:?}: {snapshots:?}"));
+    let offset = snapshots[hold_index + 1..]
+        .iter()
+        .position(|logged| logged.snapshot.hold.is_none())
+        .unwrap_or_else(|| panic!("hold {hold:?} never cleared: {snapshots:?}"));
+    let index = hold_index + 1 + offset;
+    (index, &snapshots[index])
+}
+
+/// 보류가 풀린 첫 스냅샷부터 재개 시각 전까지 발행된 모든 스냅샷에 작업의
+/// 대기가 남아 있는지 확인한다. 재개 뒤나 작업을 멈춘 뒤의 스냅샷은 부르는
+/// 쪽이 잘라서 넘긴다.
+fn assert_job_wait_kept_until(
+    snapshots: &[LoggedSnapshot],
+    clear_index: usize,
+    job_id: &str,
+    resume_at: OffsetDateTime,
+) {
+    for logged in &snapshots[clear_index..] {
+        if logged.received_at >= resume_at {
+            break;
+        }
+        let Some(job) = logged.snapshot.jobs.iter().find(|job| job.id == job_id) else {
+            continue;
+        };
+        if !matches!(
+            job.status,
+            JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
+        ) {
+            continue;
+        }
+        assert!(
+            job_resume_at(&logged.snapshot, job_id).is_some(),
+            "재개 시각 {resume_at} 전에 발행된 스냅샷에서 작업 {job_id}의 요청 제한 대기가 빠졌다: {:?}",
+            logged.snapshot
+        );
+    }
+}
+
+fn assert_listing_wait_kept_until(
+    snapshots: &[LoggedSnapshot],
+    clear_index: usize,
+    request_id: &str,
+    resume_at: OffsetDateTime,
+) {
+    for logged in &snapshots[clear_index..] {
+        if logged.received_at >= resume_at {
+            break;
+        }
+        assert!(
+            listing_resume_at(&logged.snapshot, request_id).is_some(),
+            "재개 시각 {resume_at} 전에 발행된 스냅샷에서 Listing {request_id}의 요청 제한 대기가 빠졌다: {:?}",
+            logged.snapshot
         );
     }
 }
@@ -842,6 +1026,7 @@ async fn probe_429_clears_network_hold_and_starts_the_server_wait() {
             TestResponse::status(429).with_header("retry-after", "1"),
         ],
     );
+    let log = SnapshotLog::start(&harness.engine);
     let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
     wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::NetworkBlocked)
@@ -851,6 +1036,7 @@ async fn probe_429_clears_network_hold_and_starts_the_server_wait() {
         request_count(&site, &article_path) >= 2
     })
     .await;
+    let _ = log.wait_until_hold_clears(QueueHold::NetworkBlocked).await;
     let waiting = wait_for_snapshot(
         &harness.engine,
         "the job wait after the probe 429",
@@ -884,6 +1070,18 @@ async fn probe_429_clears_network_hold_and_starts_the_server_wait() {
         "the probe 429 starts the server wait: {:?}",
         arrivals[2] - arrivals[1]
     );
+    let logged = log.logged();
+    let (clear_index, first_clear) = first_snapshot_after_hold(&logged, QueueHold::NetworkBlocked);
+    assert!(
+        job_resume_at(&first_clear.snapshot, &submitted.id).is_some(),
+        "NetworkBlocked가 풀린 첫 스냅샷에 작업의 요청 제한 대기가 이미 있어야 한다: {:?}",
+        first_clear.snapshot
+    );
+    assert_eq!(
+        job_resume_at(&first_clear.snapshot, &submitted.id),
+        Some(resume_at)
+    );
+    assert_job_wait_kept_until(&logged, clear_index, &submitted.id, resume_at);
     harness.engine.shutdown().await;
 }
 
@@ -1624,4 +1822,387 @@ async fn retry_after_wait_uses_the_session_installed_during_the_wait() {
         arrivals[1].arrived_at - arrivals[0].arrived_at
     );
     harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn challenge_with_429_hold_clears_on_a_new_session_with_rate_limit_in_the_first_published_snapshot(
+) {
+    let harness = EngineHarness::start_with_policy(
+        Duration::from_secs(2),
+        rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10)),
+    )
+    .await;
+    harness.use_id_template().await;
+    let site = harness.site.clone();
+    let first_id = 9_861_001u64;
+    let second_id = 9_861_002u64;
+    publish_article(&site, first_id, 1);
+    publish_article(&site, second_id, 1);
+    let first_path = format!("/articles/{first_id}");
+    let second_path = format!("/articles/{second_id}");
+    let listing_path = "/artists/100001";
+    let listing_request_id = "listing-hold-limit-clear";
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    site.serve_sequence(
+        &first_path,
+        vec![TestResponse::status(429)
+            .with_header("cf-mitigated", "challenge")
+            .with_header("retry-after", "61")],
+    );
+    site.serve(listing_path, TestResponse::html(ARTIST_FIXTURE));
+    let prepared =
+        verified_test_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
+    let log = SnapshotLog::start(&harness.engine);
+    let first = submit_one_article(&harness.engine, &article_url(&site, first_id)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    wait_for_condition("the first challenge request arrived", || {
+        request_count(&site, &first_path) == 1
+    })
+    .await;
+
+    let second = submit_one_article(&harness.engine, &article_url(&site, second_id)).await;
+    let engine = harness.engine.clone();
+    let listing_url = site.url(listing_path);
+    let listing_task =
+        tokio::spawn(async move { engine.load_listing(&listing_url, listing_request_id).await });
+    let during_hold = log
+        .wait_for_last(
+            "the second job and Listing to register against the hold's server wait",
+            |snapshot| {
+                snapshot.hold == Some(QueueHold::ClearanceRequired { rejected: false })
+                    && job_resume_at(snapshot, &first.id).is_some()
+                    && job_resume_at(snapshot, &second.id).is_some()
+                    && listing_resume_at(snapshot, listing_request_id).is_some()
+            },
+        )
+        .await;
+    let expected_resume = job_resume_at(&during_hold, &first.id).expect("server wait");
+
+    harness
+        .transport
+        .install_session(prepared)
+        .expect("prepared session installs");
+    let logged = log
+        .wait_until_hold_clears(QueueHold::ClearanceRequired { rejected: false })
+        .await;
+    let (clear_index, first_clear) =
+        first_snapshot_after_hold(&logged, QueueHold::ClearanceRequired { rejected: false });
+    let snapshot = &first_clear.snapshot;
+    assert_eq!(
+        job_resume_at(snapshot, &first.id),
+        Some(expected_resume),
+        "ClearanceRequired가 풀린 첫 스냅샷에 챌린지와 함께 온 429의 대기가 이미 있어야 한다: {snapshot:?}"
+    );
+    assert_eq!(
+        job_resume_at(snapshot, &second.id),
+        Some(expected_resume),
+        "보류 중에 등록한 두 번째 작업의 대기도 첫 스냅샷에 있어야 한다: {snapshot:?}"
+    );
+    assert_eq!(
+        listing_resume_at(snapshot, listing_request_id),
+        Some(expected_resume),
+        "보류 중에 등록한 Listing의 대기도 첫 스냅샷에 있어야 한다: {snapshot:?}"
+    );
+    for job in [&first, &second] {
+        let current = snapshot_job(snapshot, &job.id);
+        assert_eq!(current.status, JobStatus::Resolving);
+        assert!(current.error.is_none());
+    }
+    assert_eq!(request_count(&site, &first_path), 1);
+    assert_eq!(request_count(&site, &second_path), 0);
+    assert_eq!(request_count(&site, listing_path), 0);
+
+    for job_id in [&first.id, &second.id] {
+        let cancelled = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.cancel_job(job_id))
+            .await
+            .expect("cancelling a waiting job is immediate")
+            .expect("cancel accepted");
+        assert!(job_resume_at(&cancelled, job_id).is_none());
+    }
+    let logged_while_listing_active = log.logged();
+    for job_id in [&first.id, &second.id] {
+        assert_job_wait_kept_until(
+            &logged_while_listing_active,
+            clear_index,
+            job_id,
+            expected_resume,
+        );
+    }
+    assert_listing_wait_kept_until(
+        &logged_while_listing_active,
+        clear_index,
+        listing_request_id,
+        expected_resume,
+    );
+    harness.engine.cancel_listing(listing_request_id);
+    let listing_error = tokio::time::timeout(IMMEDIATE_TIMEOUT, listing_task)
+        .await
+        .expect("cancelling the listing is immediate")
+        .expect("join listing")
+        .expect_err("listing cancelled");
+    assert_eq!(listing_error.code, ErrorCode::InternalError);
+    assert_eq!(request_count(&site, listing_path), 0);
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn hold_clear_does_not_mark_a_wait_for_an_unlimited_server() {
+    let harness = EngineHarness::start_with_policy(
+        Duration::from_secs(2),
+        rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10)),
+    )
+    .await;
+    harness.use_id_template().await;
+    let site = harness.site.clone();
+    let other = TestSite::start().await;
+    other.serve(
+        "/limited",
+        TestResponse::status(429).with_header("retry-after", "61"),
+    );
+    let article_id = 9_862_001u64;
+    publish_article(&site, article_id, 1);
+    let article_path = format!("/articles/{article_id}");
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    site.serve_sequence(&article_path, vec![TestResponse::challenge()]);
+    let prepared =
+        verified_test_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
+    let log = SnapshotLog::start(&harness.engine);
+    let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    let other_outcome = harness
+        .transport
+        .fetch(SiteRequest::document(
+            Url::parse(&other.url("/limited")).expect("other URL"),
+        ))
+        .await;
+    assert!(matches!(
+        other_outcome.result,
+        Err(TransportError::RateLimited { .. })
+    ));
+    harness
+        .transport
+        .install_session(prepared)
+        .expect("prepared session installs");
+    let _ = log
+        .wait_until_hold_clears(QueueHold::ClearanceRequired { rejected: false })
+        .await;
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    let logged = log.logged();
+    assert!(
+        logged
+            .iter()
+            .any(|entry| entry.snapshot.hold
+                == Some(QueueHold::ClearanceRequired { rejected: false }))
+    );
+    for entry in &logged {
+        assert!(
+            job_resume_at(&entry.snapshot, &submitted.id).is_none(),
+            "다른 서버의 대기 때문에 제한되지 않은 서버로 가는 작업을 표시하면 안 된다: {:?}",
+            entry.snapshot
+        );
+    }
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_in_flight_request_is_not_marked_when_another_request_starts_the_server_wait() {
+    let harness = EngineHarness::start_with_policy(
+        Duration::from_secs(2),
+        rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10)),
+    )
+    .await;
+    harness.use_id_template().await;
+    let site = harness.site.clone();
+    let in_flight_id = 9_862_101u64;
+    let second_id = 9_862_102u64;
+    publish_article(&site, in_flight_id, 1);
+    publish_article(&site, second_id, 1);
+    let first_path = format!("/articles/{in_flight_id}");
+    let cover_path = "/cover-429-while-in-flight";
+    site.serve(
+        cover_path,
+        TestResponse::status(429).with_header("retry-after", "61"),
+    );
+    let cover_url = Url::parse(&site.url(cover_path)).expect("cover URL");
+    let first_gate = site.hold_response(&first_path);
+    let log = SnapshotLog::start(&harness.engine);
+    let first = submit_one_article(&harness.engine, &article_url(&site, in_flight_id)).await;
+    wait_for_condition("the first job's article request is in flight", || {
+        request_count(&site, &first_path) == 1
+    })
+    .await;
+    let cover_error = harness
+        .engine
+        .cover(9_862_999, &cover_url)
+        .await
+        .expect_err("cover is rate-limited");
+    assert_eq!(cover_error.code, ErrorCode::RateLimited);
+    let second = submit_one_article(&harness.engine, &article_url(&site, second_id)).await;
+    let snapshot = log
+        .wait_for_last(
+            "the second job's wait snapshot while the first request is in flight",
+            |snapshot| job_resume_at(snapshot, &second.id).is_some(),
+        )
+        .await;
+    assert_eq!(
+        request_count(&site, &first_path),
+        1,
+        "the first request must still be waiting for its response"
+    );
+    assert!(
+        job_resume_at(&snapshot, &first.id).is_none(),
+        "이미 보낸 요청은 다른 요청이 건 서버 대기 중에도 대기로 표시하면 안 된다: {snapshot:?}"
+    );
+    let cancelled = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.cancel_job(&first.id))
+        .await
+        .expect("cancelling an in-flight job is immediate")
+        .expect("cancel accepted");
+    assert!(job_resume_at(&cancelled, &first.id).is_none());
+    first_gate.release();
+    let cancelled = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.cancel_job(&second.id))
+        .await
+        .expect("cancelling the second job is immediate")
+        .expect("cancel accepted");
+    assert!(job_resume_at(&cancelled, &second.id).is_none());
+    let _ = log.logged();
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopping_a_job_listing_or_shutdown_during_a_hold_clears_its_registered_wait_immediately() {
+    let harness = EngineHarness::start_with_policy(
+        Duration::from_secs(2),
+        rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10)),
+    )
+    .await;
+    harness.use_id_template().await;
+    let site = harness.site.clone();
+    let trigger_id = 9_863_001u64;
+    let paused_id = 9_863_002u64;
+    publish_article(&site, trigger_id, 1);
+    publish_article(&site, paused_id, 1);
+    let trigger_path = format!("/articles/{trigger_id}");
+    let paused_path = format!("/articles/{paused_id}");
+    let listing_path = "/artists/100001";
+    let listing_request_id = "listing-during-hold-stop";
+    site.serve_sequence(&trigger_path, vec![TestResponse::challenge()]);
+    site.serve(listing_path, TestResponse::html(ARTIST_FIXTURE));
+    let cover_path = "/cover-429-while-hold-stops";
+    site.serve(
+        cover_path,
+        TestResponse::status(429).with_header("retry-after", "61"),
+    );
+    let cover_url = Url::parse(&site.url(cover_path)).expect("cover URL");
+    let log = SnapshotLog::start(&harness.engine);
+    let trigger = submit_one_article(&harness.engine, &article_url(&site, trigger_id)).await;
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    let cover_error = harness
+        .engine
+        .cover(9_863_999, &cover_url)
+        .await
+        .expect_err("cover is rate-limited");
+    assert_eq!(cover_error.code, ErrorCode::RateLimited);
+    let _ = log
+        .wait_for_last(
+            "the waiting trigger job to show the cover's server wait during the hold",
+            |snapshot| {
+                snapshot.hold == Some(QueueHold::ClearanceRequired { rejected: false })
+                    && job_resume_at(snapshot, &trigger.id).is_some()
+            },
+        )
+        .await;
+
+    let paused = submit_one_article(&harness.engine, &article_url(&site, paused_id)).await;
+    let _ = log
+        .wait_for_last(
+            "the paused job to register against the cover's server wait during the hold",
+            |snapshot| {
+                snapshot.hold == Some(QueueHold::ClearanceRequired { rejected: false })
+                    && job_resume_at(snapshot, &paused.id).is_some()
+            },
+        )
+        .await;
+    let paused_snapshot =
+        tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.pause_job(&paused.id))
+            .await
+            .expect("pausing a job registered during a hold is immediate")
+            .expect("pause accepted");
+    assert_eq!(
+        snapshot_job(&paused_snapshot, &paused.id).status,
+        JobStatus::Paused
+    );
+    assert!(
+        job_resume_at(&paused_snapshot, &paused.id).is_none(),
+        "일시정지한 작업은 보류 중에 등록한 대기 표시에서 바로 빠져야 한다: {paused_snapshot:?}"
+    );
+    assert!(
+        job_resume_at(&paused_snapshot, &trigger.id).is_some(),
+        "남아 있는 작업의 대기는 그대로여야 한다: {paused_snapshot:?}"
+    );
+    let _ = log
+        .wait_for_last("the paused job to leave the published wait", |snapshot| {
+            snapshot.hold == Some(QueueHold::ClearanceRequired { rejected: false })
+                && job_resume_at(snapshot, &trigger.id).is_some()
+                && job_resume_at(snapshot, &paused.id).is_none()
+        })
+        .await;
+
+    let engine = harness.engine.clone();
+    let listing_url = site.url(listing_path);
+    let listing_task =
+        tokio::spawn(async move { engine.load_listing(&listing_url, listing_request_id).await });
+    let _ = log
+        .wait_for_last(
+            "the listing to register against the cover's server wait during the hold",
+            |snapshot| {
+                snapshot.hold == Some(QueueHold::ClearanceRequired { rejected: false })
+                    && listing_resume_at(snapshot, listing_request_id).is_some()
+            },
+        )
+        .await;
+    harness.engine.cancel_listing(listing_request_id);
+    let listing_error = tokio::time::timeout(IMMEDIATE_TIMEOUT, listing_task)
+        .await
+        .expect("cancelling a listing during a hold is immediate")
+        .expect("join listing")
+        .expect_err("listing cancelled");
+    assert_eq!(listing_error.code, ErrorCode::InternalError);
+    let _ = log
+        .wait_for_last(
+            "the cancelled listing to leave the published wait",
+            |snapshot| {
+                snapshot.hold == Some(QueueHold::ClearanceRequired { rejected: false })
+                    && job_resume_at(snapshot, &trigger.id).is_some()
+                    && listing_resume_at(snapshot, listing_request_id).is_none()
+            },
+        )
+        .await;
+    assert_eq!(request_count(&site, &paused_path), 0);
+    assert_eq!(request_count(&site, listing_path), 0);
+    assert_eq!(request_count(&site, &trigger_path), 1);
+
+    tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.shutdown())
+        .await
+        .expect("shutdown during a hold is immediate");
+    let final_snapshot = harness.engine.snapshot();
+    assert!(
+        final_snapshot.rate_limit.is_none(),
+        "종료하면 보류 중에 등록한 대기 표시가 바로 사라져야 한다: {final_snapshot:?}"
+    );
+    let _ = log.logged();
 }
