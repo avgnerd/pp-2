@@ -946,7 +946,8 @@ fn is_transient_rename_conflict(error: &std::io::Error) -> bool {
 /// 이름 바꾸기 재시도 중 staging 폴더를 연결 폴더로 바꿔치기하는 한 번의
 /// 시나리오. 연결 폴더가 놓인 뒤의 재시도가 staging 폴더 자체를 경로로
 /// 거부했으면 `true`, 두 이름 바꾸기 사이에 폴더가 없던 순간을 본 이름
-/// 바꾸기 실패면 `false`를 돌려준다. 그 밖의 결과는 즉시 단언 실패한다.
+/// 바꾸기 실패이거나 바꿔치기가 늦어 연결 폴더를 보기 전에 공유 위반 재시도
+/// 예산을 다 쓴 실패면 `false`를 돌려준다. 그 밖의 결과는 즉시 단언 실패한다.
 async fn run_slide_rename_retry_scenario() -> bool {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
@@ -1054,32 +1055,43 @@ async fn run_slide_rename_retry_scenario() -> bool {
         );
         true
     } else {
-        // 두 이름 바꾸기 사이에 staging 폴더가 없는 순간을 본 경우에만
-        // 다시 만든다. 그 밖의 001.webp 오류는 즉시 실패한다.
+        // 두 이름 바꾸기 사이에 staging 폴더가 없는 순간을 본 경우나
+        // 바꿔치기가 늦어 연결 폴더를 보기 전에 공유 위반 재시도 예산을
+        // 다 쓴 경우에만 다시 만든다. 그 밖의 001.webp 오류는 즉시 실패한다.
         assert_eq!(
             error.path.as_deref(),
             Some(slide_target.to_string_lossy().as_ref()),
             "연결 폴더 거부나 두 이름 바꾸기 사이의 폴더 없음이 아닌 다른 경로를 보고하면 안 된다: {error:?}"
         );
-        let detail = error
-            .message
-            .strip_prefix(&format!(
-                "Could not rename Slide 1 to {}: ",
+        let rename_prefix = format!("Could not rename Slide 1 to {}: ", slide_target.display());
+        if let Some(detail) = error.message.strip_prefix(&rename_prefix) {
+            assert!(
+                detail.ends_with("(os error 3)"),
+                "두 이름 바꾸기 사이에 staging 폴더가 없어서 난 경로 없음 오류만 다시 만든다: {error:?}"
+            );
+            assert_eq!(
+                error.slide_index,
+                Some(1),
+                "폴더 없음 결과는 Slide 1 이름 바꾸기 실패여야 한다: {error:?}"
+            );
+            false
+        } else {
+            let sharing_prefix = format!(
+                "Could not rename Slide 1 to {} after retrying Windows sharing violations for 3 seconds: ",
                 slide_target.display()
-            ))
-            .unwrap_or_else(|| {
-                panic!("폴더 없음 결과는 staging 안 Slide 이름 바꾸기 실패여야 한다: {error:?}")
-            });
-        assert!(
-            detail.ends_with("(os error 3)"),
-            "두 이름 바꾸기 사이에 staging 폴더가 없어서 난 경로 없음 오류만 다시 만든다: {error:?}"
-        );
-        assert_eq!(
-            error.slide_index,
-            Some(1),
-            "폴더 없음 결과는 Slide 1 이름 바꾸기 실패여야 한다: {error:?}"
-        );
-        false
+            );
+            assert!(
+                error.message.starts_with(&sharing_prefix)
+                    && error.message.ends_with("(os error 5)"),
+                "두 이름 바꾸기 사이의 폴더 없음이나 연결 폴더를 보기 전 공유 위반 재시도 예산 소진만 다시 만든다: {error:?}"
+            );
+            assert_eq!(
+                error.slide_index,
+                Some(1),
+                "재시도 예산 소진 결과는 Slide 1 이름 바꾸기 실패여야 한다: {error:?}"
+            );
+            false
+        }
     };
 
     std::fs::set_permissions(moved.join("001.webp"), original_permissions)
