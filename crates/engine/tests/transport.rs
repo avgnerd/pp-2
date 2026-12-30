@@ -2534,7 +2534,7 @@ fn cover_reply() -> HttpReply {
 }
 
 /// 표지 전용 경로도 loopback 전용 제한과 리다이렉트 홉마다의 주소 검사를
-/// 그대로 받는다(계약 3).
+/// 그대로 받는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cover_fetch_obeys_loopback_only_and_per_hop_redirect_checks() {
     let server = TestServer::start(|request| match request.path.as_str() {
@@ -2592,7 +2592,7 @@ async fn cover_fetch_obeys_loopback_only_and_per_hop_redirect_checks() {
 }
 
 /// 표지 요청도 사이트 출처와 정확히 같을 때만 쿠키를 보내고, 다른 출처로 가는
-/// 리다이렉트 홉과 돌아오는 홉을 홉마다 다시 판단한다(계약 3).
+/// 리다이렉트 홉과 돌아오는 홉을 홉마다 다시 판단한다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cover_fetch_sends_cookies_only_to_the_exact_site_origin_across_redirects() {
     let site_url: Arc<OnceLock<Url>> = Arc::new(OnceLock::new());

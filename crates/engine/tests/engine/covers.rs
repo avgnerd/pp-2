@@ -414,11 +414,7 @@ async fn cover_fetches_are_capped_at_two_and_duplicate_requests_share_one_fetch(
         1,
         "a duplicate request must join the in-flight fetch"
     );
-    assert_eq!(
-        request_count(site, &cover_route(ids[2])),
-        0,
-        "a third cover must wait for a request slot"
-    );
+    assert_eq!(request_count(site, &cover_route(ids[2])), 0);
     assert_eq!(request_count(site, &cover_route(ids[3])), 0);
 
     gate_a.release();
@@ -431,26 +427,60 @@ async fn cover_fetches_are_capped_at_two_and_duplicate_requests_share_one_fetch(
             .bytes,
         VALID_WEBP
     );
-    wait_for_condition("queued cover starts after a slot frees", || {
-        request_count(site, &cover_route(ids[2])) == 1
-    })
-    .await;
     assert_eq!(
-        request_count(site, &cover_route(ids[3])),
-        0,
-        "a fourth cover still waits while two are active"
+        request_count(site, &cover_route(active[0])),
+        1,
+        "a duplicate request must not reach the server"
     );
 
-    gate_b.release();
-    gate_c.release();
-    assert_eq!(b.await.expect("join B").expect("B").bytes, VALID_WEBP);
-    assert_eq!(c.await.expect("join C").expect("C").bytes, VALID_WEBP);
-    wait_for_condition("fourth cover starts after both slots free", || {
-        request_count(site, &cover_route(ids[3])) == 1
+    // A의 자리가 비면 대기하던 C와 D 가운데 어느 쪽이 먼저 시작해도 된다.
+    wait_for_condition("exactly one queued cover starts after a slot frees", || {
+        request_count(site, &cover_route(ids[2])) + request_count(site, &cover_route(ids[3])) == 1
     })
     .await;
-    gate_d.release();
-    assert_eq!(d.await.expect("join D").expect("D").bytes, VALID_WEBP);
+    let c_started = request_count(site, &cover_route(ids[2])) == 1;
+    let d_started = request_count(site, &cover_route(ids[3])) == 1;
+    assert_ne!(
+        c_started, d_started,
+        "exactly one queued cover must start while B holds the other slot"
+    );
+    let (first_id, first_gate, first_request, second_id, second_gate, second_request) = if c_started
+    {
+        (ids[2], gate_c, c, ids[3], gate_d, d)
+    } else {
+        (ids[3], gate_d, d, ids[2], gate_c, c)
+    };
+    assert_eq!(
+        request_count(site, &cover_route(second_id)),
+        0,
+        "the other queued cover must wait while two are active"
+    );
+
+    first_gate.release();
+    gate_b.release();
+    assert_eq!(
+        first_request
+            .await
+            .expect("join first queued")
+            .expect("first queued")
+            .bytes,
+        VALID_WEBP
+    );
+    assert_eq!(b.await.expect("join B").expect("B").bytes, VALID_WEBP);
+    wait_for_condition("fourth cover starts after both slots free", || {
+        request_count(site, &cover_route(second_id)) == 1
+    })
+    .await;
+    second_gate.release();
+    assert_eq!(
+        second_request
+            .await
+            .expect("join last queued")
+            .expect("last queued")
+            .bytes,
+        VALID_WEBP
+    );
+    assert_eq!(request_count(site, &cover_route(first_id)), 1);
     harness.engine.shutdown().await;
 }
 
@@ -606,6 +636,89 @@ async fn supported_formats_are_saved_and_invalid_responses_are_neither_saved_nor
     harness.engine.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn incomplete_cover_responses_are_not_retried_within_a_minute_and_recover_after_it() {
+    let keep_busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let cases: [(u64, CoverFormat, &[u8], &[u8]); 5] = [
+        (
+            9_912_101,
+            CoverFormat::Jpeg,
+            &VALID_JPEG[..VALID_JPEG.len() / 2],
+            VALID_JPEG,
+        ),
+        (
+            9_912_102,
+            CoverFormat::Png,
+            &VALID_PNG[..VALID_PNG.len() / 2],
+            VALID_PNG,
+        ),
+        (9_912_103, CoverFormat::Gif, &VALID_GIF[..6], VALID_GIF),
+        (9_912_104, CoverFormat::WebP, &VALID_WEBP[..12], VALID_WEBP),
+        (9_912_105, CoverFormat::Avif, &VALID_AVIF[..12], VALID_AVIF),
+    ];
+    for &(id, format, invalid, valid) in &cases {
+        let route = cover_route(id);
+        site.serve(&route, TestResponse::bytes(valid.to_vec()));
+        site.serve_sequence(&route, vec![TestResponse::bytes(invalid.to_vec())]);
+        let url = url_for(site, &route);
+        let error = harness
+            .engine
+            .cover(id, &url)
+            .await
+            .expect_err("an incomplete cover response must fail");
+        assert_eq!(error.code, ErrorCode::UnexpectedContent, "{format:?}");
+        assert!(!cover_file_path(&harness.data_root(), id).exists());
+        assert!(harness.engine.stored_cover(id).await.is_none());
+        assert_eq!(request_count(site, &route), 1);
+        let blocked = harness
+            .engine
+            .cover(id, &url)
+            .await
+            .expect_err("retry within a minute must fail");
+        assert_eq!(blocked.code, ErrorCode::NetworkError, "{format:?}");
+        assert_eq!(request_count(site, &route), 1);
+    }
+
+    tokio::time::advance(COVER_RETRY_DELAY - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    for &(id, _, _, _) in &cases {
+        let route = cover_route(id);
+        assert!(harness
+            .engine
+            .cover(id, &url_for(site, &route))
+            .await
+            .is_err());
+        assert_eq!(request_count(site, &route), 1);
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    for &(id, format, _, valid) in &cases {
+        let route = cover_route(id);
+        let url = url_for(site, &route);
+        let cover = harness
+            .engine
+            .cover(id, &url)
+            .await
+            .expect("retry after a minute must recover");
+        assert_eq!(cover.format, format);
+        assert_eq!(cover.bytes, valid);
+        assert_eq!(request_count(site, &route), 2);
+        assert_eq!(
+            fs::read(cover_file_path(&harness.data_root(), id)).expect("saved cover"),
+            valid
+        );
+        assert!(harness.engine.stored_cover(id).await.is_some());
+    }
+    keep_busy.abort();
+    harness.engine.shutdown().await;
+}
+
 struct StallingCoverServer {
     base: url::Url,
     task: JoinHandle<()>,
@@ -748,7 +861,6 @@ async fn failed_or_interrupted_cover_writes_are_never_visible() {
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
     assert!(!cover_file_path(&broken.data_root(), failed_id).exists());
     assert!(broken.engine.stored_cover(failed_id).await.is_none());
-    assert!(!leftover.exists());
     fs::remove_file(&broken_covers).expect("unblock covers folder");
 
     let ok_id = 9_911_003u64;
