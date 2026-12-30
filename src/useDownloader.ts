@@ -444,10 +444,12 @@ export function useDownloader(backend: BackendAdapter): Downloader {
 
   // Several changes can land in one render; they are spoken together so that
   // none of them replaces another unheard.
-  const hasUnspoken = state.unspoken.length > 0
+  const { unspoken } = state
   useEffect(() => {
-    if (hasUnspoken) dispatch({ type: 'speak' })
-  }, [hasUnspoken])
+    // 넘기는 것과 한 렌더에 또 쌓이면 비었던 적이 없는 것처럼 보이므로, 배열이 바뀔
+    // 때마다 본다.
+    if (unspoken.length > 0) dispatch({ type: 'speak' })
+  }, [unspoken])
 
   return {
     phase: state.phase,
