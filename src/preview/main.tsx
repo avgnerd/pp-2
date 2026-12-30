@@ -14,6 +14,7 @@ import type {
   EngineError,
   ErrorCode,
   Language,
+  ListingKind,
   OutputMode,
   QueueHold,
 } from '../backend'
@@ -148,7 +149,7 @@ const everyState: JobFields[] = [
 ]
 
 function filled(jobs: JobFields[]): MemoryBackend {
-  const backend = new MemoryBackend({ listings: [{ kind: 'artist', url: listing }] })
+  const backend = new MemoryBackend({ listings })
   jobs.forEach((job, index) => backend.addJob({ articleId: 984077 + index, ...job }))
   backend.drawCover = (articleId) => {
     // 받지 못한 표지, 가로로 긴 표지, 배경과 색이 같은 표지도 하나씩 섞는다.
@@ -316,15 +317,90 @@ const scenarios: Record<string, () => MemoryBackend> = {
     whenShown('#duplicate-dialog-desc', () => press('다시 받기'))
     return backend
   },
+  // 목록 선택 창. 상태마다 하나씩 둔다.
+  'listing-ready': () => choosing(1),
+  /** 여러 목록의 첫째에서 이미 받은 작품까지 골랐다. */
+  'listing-redownload'() {
+    const backend = choosing(3)
+    whenShown('#listing-item-2', (checkbox) => flushSync(() => checkbox.click()))
+    return backend
+  },
+  /** 이미 받은 작품을 먼저 묻고, 목록 세 개를 차례로 연다. */
+  'listing-after-duplicates'() {
+    const backend = duplicating(2, ...listings.map(({ url }) => url))
+    listItems(backend)
+    return backend
+  },
+  'listing-loading'() {
+    const backend = choosing(3)
+    backend.hold('loadListing')
+    return backend
+  },
+  'listing-empty'() {
+    const backend = choosing(1)
+    backend.pages.clear()
+    return backend
+  },
+  'listing-layout-error': () =>
+    unreadable({ code: 'site_layout_changed', message: 'missing title' }),
+  'listing-error': () =>
+    unreadable({ code: 'rate_limited', message: 'the site returned HTTP 429', retryAfterSeconds: 30 }),
+  'listing-hold-clearance': () => heldListing(needsClearance, 'required'),
+  'listing-hold-verifying': () => heldListing(needsClearance, 'verifying'),
+  'listing-hold-checking': () => heldListing(needsClearance, 'checking'),
+  'listing-hold-failed': () =>
+    heldListing(needsClearance, 'failed', {
+      code: 'connection_reset_exhausted',
+      message: 'the connection was reset 12 times',
+    }),
+  'listing-hold-rejected': () =>
+    heldListing({ kind: 'clearanceRequired', rejected: true }, 'required'),
+  'listing-hold-network': () => heldListing({ kind: 'networkBlocked' }),
+  'listing-hold-refused'() {
+    const backend = heldListing(needsClearance, 'required')
+    backend.failNext('openClearanceWindow', {
+      code: 'clearance_unavailable',
+      message: 'clearance window is unavailable',
+    })
+    whenShown('.listing-hold-box button', (action) => flushSync(() => action.click()))
+    return backend
+  },
+  /** 인증 창을 열면 몇 초 뒤 통과하고, 목록을 이어서 읽는다. */
+  'listing-hold-live'() {
+    const backend = heldListing(needsClearance, 'required')
+    passSoon(backend)
+    return backend
+  },
+  'listing-adding'() {
+    const backend = choosing(3)
+    backend.hold('addListingSelection')
+    backend.holdEvents()
+    whenShown('#listing-item-1', () => press('작품 34개 추가'))
+    return backend
+  },
+  'listing-add-error'() {
+    const backend = choosing(3)
+    backend.failNext('addListingSelection', {
+      code: 'storage_error',
+      message: 'database is locked',
+      path: 'C:\\Users\\sample\\AppData\\Local\\hentaipaw-downloader\\state.sqlite',
+    })
+    whenShown('#listing-item-2', (checkbox) => {
+      flushSync(() => checkbox.click())
+      press('작품 35개 추가')
+    })
+    return backend
+  },
+  'summary-listing-none'() {
+    const backend = choosing(1)
+    whenShown('#listing-item-1', () => press('닫기'))
+    return backend
+  },
   // One state per summary sentence, reached by dropping a text on the window.
   'summary-none': () => dropping('nothing to see here'),
   'summary-added': () => dropping(article(1), article(2)),
   'summary-duplicates': () => dropping(running),
-  'summary-listings': () => dropping(listing),
   'summary-added-duplicates': () => dropping(article(1), article(1), running),
-  'summary-added-listings': () => dropping(article(1), listing),
-  'summary-duplicates-listings': () => dropping(running, listing),
-  'summary-all': () => dropping(...Array.from({ length: 120 }, (_, id) => article(id + 1)), running, listing),
   'summary-empty-drop': () => dropping(' '),
   'submit-error'() {
     const backend = dropping(article(1))
@@ -612,6 +688,56 @@ function duplicating(count: number, ...lines: string[]): MemoryBackend {
   return backend
 }
 
+/** 작품 40개가 나오는 목록 `count`개를 창에 놓는다. 여섯 개는 이미 받았거나 작업이 있다. */
+function choosing(count: number): MemoryBackend {
+  const backend = dropping(...listings.slice(0, count).map(({ url }) => url))
+  listItems(backend)
+  for (const articleId of [2, 3, 9, 15]) {
+    backend.history.set(articleId, {
+      articleId,
+      title: '',
+      completedAt: '2026-12-28T12:30:00Z',
+      outputFolder: null,
+      outputArchive: null,
+    })
+  }
+  for (const articleId of [4, 20]) backend.addJob({ articleId, status: 'paused' })
+  return backend
+}
+
+function listItems(backend: MemoryBackend) {
+  const titles = [longKorean, longJapanese, 'Quiet Harbor Sketches', rainy, longChinese]
+  const languages: Language[] = [ko, ja, en, { kind: 'missing' }, zh]
+  for (const { url } of listings) {
+    backend.pages.set(
+      url,
+      Array.from({ length: 40 }, (_, index) => ({
+        articleId: index + 1,
+        title: titles[index % titles.length]!,
+        language: languages[index % languages.length]!,
+      })),
+    )
+  }
+}
+
+/** 처음에는 읽지 못한다. */
+function unreadable(error: EngineError): MemoryBackend {
+  const backend = choosing(3)
+  // StrictMode에서는 두 번 읽는다.
+  for (let count = 0; count < 2; count++) backend.failNext('loadListing', error)
+  return backend
+}
+
+/** 대기열이 빈 채로, 읽던 목록이 보류되었다. */
+function heldListing(hold: QueueHold, state?: ClearanceState, error?: EngineError): MemoryBackend {
+  const backend = new MemoryBackend({ listings })
+  listItems(backend)
+  backend.setQueueHold(hold)
+  if (state) backend.setClearance(state, error)
+  whenReady(() => dispatchDrag('drop', listings[0]!.url))
+  return backend
+}
+
 /** 버튼을 차례로 누르고, 완료 기록 묶음이 보이게 내린다. */
 function showHistory(...labels: string[]) {
   labels.forEach(press)
@@ -696,7 +822,14 @@ function press(label: string) {
 }
 
 const article = (id: number) => `https://hentaipaw.com/articles/${id}`
-const listing = 'https://hentaipaw.com/artists/example?page=2'
+const listings: { kind: ListingKind; url: string }[] = [
+  { kind: 'artist', url: 'https://hentaipaw.com/artists/1234?page=2' },
+  {
+    kind: 'search',
+    url: 'https://hentaipaw.com/articles/search?keyword=a%20very%20long%20placeholder%20keyword%20that%20does%20not%20fit%20on%20one%20line&type=title&page=3',
+  },
+  { kind: 'rank', url: 'https://hentaipaw.com/rank?t=week' },
+]
 /** Already waiting in every filled queue: the newest job of `everyState`. */
 const running = article(984077 + everyState.length - 1)
 
