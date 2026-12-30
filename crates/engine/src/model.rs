@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::error::EngineError;
-use crate::intake::Listing;
+use crate::intake::{Listing, ListingKind};
 
 /// Lifecycle of one **Download Job**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,4 +264,38 @@ pub struct SubmissionResult {
     /// 제출한 **Article** 중 완료 기록에 있고 진행 중인 작업이 없어 작업을
     /// 만들지 않은 항목.
     pub already_downloaded: Vec<AlreadyDownloadedArticle>,
+}
+
+/// 사용자가 **Listing** 선택 창에서 추가하기로 고른 **Listing Candidate** 하나.
+///
+/// `redownload`가 `true`면 완료 배지를 보고 다시 선택한 작품이라
+/// `Force Re-download`로 추가한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingSelection {
+    pub article_id: u64,
+    pub redownload: bool,
+}
+
+/// 한 쪽 **Listing**에서 읽은 **Listing Candidate**.
+///
+/// `completed`는 **Completed History**에 남아 있는지, `active`는 끝나지 않은
+/// **Download Job**이 있는지를 나타낸다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingCandidate {
+    pub article_id: u64,
+    pub title: String,
+    pub language: Language,
+    pub completed: bool,
+    pub active: bool,
+}
+
+/// `load_listing` 결과: 한 쪽 **Listing**의 후보 목록.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListingPage {
+    pub kind: ListingKind,
+    pub url: String,
+    pub candidates: Vec<ListingCandidate>,
 }
