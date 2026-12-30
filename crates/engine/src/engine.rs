@@ -1264,8 +1264,8 @@ impl DownloaderEngine {
 
     /// 진행 중이거나 보류를 기다리는 **Listing** 요청을 바로 그만둔다.
     ///
-    /// 없는 `request_id`면 아무 일도 하지 않는다. 취소된 `load_listing`은
-    /// 거부된다.
+    /// 아직 등록되지 않은 요청의 취소도 기억해 두었다가 뒤에 온 같은
+    /// `request_id`의 `load_listing`을 거부한다.
     pub fn cancel_listing(&self, request_id: &str) {
         self.inner
             .listing_requests

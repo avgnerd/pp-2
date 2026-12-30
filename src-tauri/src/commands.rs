@@ -51,8 +51,9 @@ pub async fn load_listing(
     engine.load_listing(&url, &request_id).await
 }
 
-/// 진행 중이거나 보류를 기다리는 **Listing** 요청을 그만둔다. 없는 요청이면
-/// 아무것도 하지 않고 성공한다.
+/// 진행 중이거나 보류를 기다리는 **Listing** 요청을 그만둔다. 아직 등록되지
+/// 않은 요청의 취소도 기억해 두었다가 뒤에 온 같은 `request_id`의
+/// `load_listing`을 거부한다.
 #[tauri::command]
 pub async fn cancel_listing(
     state: State<'_, AppState>,
