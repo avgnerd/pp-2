@@ -1,6 +1,6 @@
 # Main window UX specification
 
-- **대상 티켓:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**, **Issue #11 (저장 형식과 완료 작업의 저장 위치 표시)**
+- **대상 티켓:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**, **Issue #11 (저장 형식과 완료 작업의 저장 위치 표시)**, **Issue #46 (서버 요청 제한 대기 표시)**
 - **Parent spec:** Issue #1
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다. 제목 표시줄과 헤더의 앱 이름 `HentaiPaw Downloader`는 번역하지 않는다.
@@ -62,8 +62,8 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 2. **Input bar (auto height, non-scrolling).**
    - Background: `--bg-window`. Padding: `12px 16px`. Bottom border: `1px solid var(--border-subtle)`. Reserve `scrollbar-gutter: stable` to align with the Main queue region.
    - Contains the **Article** URL `<form>` with visible label `작품·목록 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
-3. **대기열 보류 배너 (조건부, 비스크롤, Issue #8).**
-   - Input bar와 Main queue region 사이의 비스크롤 형제 영역(`shrink-0`, `scrollbar-gutter: stable`). 대기·진행 중인 **Download Job**이 1건 이상이고 `EngineSnapshot.hold !== null`일 때만 한 개의 보류 배너를 표시한다(3-2절 참조). 보류가 없거나 대기·진행 중인 작업이 없으면 DOM에서 생략한다.
+3. **대기열 보류 · 요청 제한 대기 배너 (조건부, 비스크롤, Issue #8 · #46).**
+   - Input bar와 Main queue region 사이의 비스크롤 형제 영역(`shrink-0`, `scrollbar-gutter: stable`). 대기·진행 중인 **Download Job**이 1건 이상이고 대기열 보류(`EngineSnapshot.hold !== null`) 또는 최소 대기 시간을 넘는 요청 제한 대기가 있을 때 단일 배너 1개만 표시한다(3-2절 참조). 보류와 대기가 없거나 기다리는 작업이 없으면 DOM에서 생략한다.
 4. **Main queue region (`flex: 1`, `min-height: 0`, vertically scrollable).**
    - Background: `--bg-window`. Scroll settings: `overflow-y: auto` and `scrollbar-gutter: stable`. Padding: `16px`.
    - Renders exactly one of four window states: initial loading, startup error, empty queue, or the **Download Job** list.
@@ -259,6 +259,43 @@ Every startup and runtime window state is mutually exclusive inside the Main que
    - **`downloading` (전체 수량 미정, `completed === 0`):** 빈 `0%` 트랙 + 오른쪽 **`보류 중`**(`progress.held`, `--text-muted`), `aria-valuetext="보류 중"`.
 5. **보류에 영향받지 않는 행:** `paused`(주황색 `일시정지`, 주황 정지 막대, `재개`·`취소`), `completed`, `failed`, `cancelled` 행은 보류 중에도 모양과 동작이 전혀 바뀌지 않는다. `queued` 행도 `대기 중` 배지와 `일시정지`·`취소`를 그대로 유지한다.
 
+#### 요청 제한 대기 배너와 보류 우선순위 (Issue #46)
+
+서버가 요청을 제한하면 엔진은 해당 서버로 새 요청을 보내지 않고 기다렸다가 사용자 조작 없이 이어 간다. 이때 작업은 실패하지 않으며 받은 **Slide**와 진행률을 잃지 않는다.
+
+- **위치와 모양 (기존 보류 배너 슬롯 재사용):**
+  - Input bar와 Main queue 사이의 기존 보류 배너 자리(`#queue-hold-banner`, `role="region"`, `aria-labelledby="queue-hold-title"`)와 레이아웃·높이 구조를 그대로 재사용한다. 두 배너를 겹쳐 띄우지 않고 항상 최대 하나만 표시한다.
+  - **색 톤:** 경고 톤(`--status-warn-bg`, 제목 `--status-warn-text`, 하단 테두리 `--status-warn-border`, 본문 `--text-secondary`)을 재사용한다. 새 색 토큰은 추가하지 않는다.
+  - **아이콘:** `14 × 14px` 정적 시계 아이콘(`--status-warn-text`, `aria-hidden="true"`, 기존 `ClearanceIcon`과 같은 선형 스타일). 느낌표 삼각형(`clearanceRequired`), `×` 원(`rejected`·`failed`), 끊어진 연결(`networkBlocked`)과 고대비 환경에서도 즉시 구분된다.
+  - **제목 (`#queue-hold-title`):** `서버 요청 제한으로 대기 중` (`hold.rateLimit.title`).
+  - **본문 (`--text-secondary`):**
+    - 남은 시간이 `0`보다 클 때: `약 {remaining} 후 다운로드가 자동으로 이어집니다.` (`hold.rateLimit.body`)
+    - 남은 시간이 `0`이 되었지만 아직 이어지지 않은 짧은 순간: `곧 다운로드가 자동으로 이어집니다.` (`hold.rateLimit.bodySoon`)
+  - **오른쪽 동작 버튼 없음:** `networkBlocked` 배너와 마찬가지로 동작 자리를 렌더링하지 않으며 `Tab` 정류장을 만들지 않는다(바로 다시 시도 버튼 금지).
+  - **`560 × 440` 최소 창 보장:** 버튼이 없는 경고 톤 배너이므로 `networkBlocked` 배너와 같은 내부 가용 폭(`487px`)과 높이(`53–72px`)를 유지한다. 배너가 표시 중일 때는 짧은 창(`max-height: 540px`)에서 [queue.md 1절](./queue.md#도구-모음-고정과-860--620--560--440-배치높이-계산)의 도구 모음 고정 해제 규칙을 함께 적용한다.
+- **표시 조건과 최소 대기 시간 (`3초`):**
+  - 메인 창이 `ready`이고, **요청 제한으로 기다리고 있는 활성 Download Job 요청이 있을 때**만 표시한다. 표지 요청만 제한을 받아 작업이 멈춘 것이 아니거나, 대기열이 비어 있거나, 사용자가 마지막 활성 작업을 일시정지·취소해 기다리는 작업 요청이 없어지면 표시하지 않으며 즉시 숨긴다.
+  - **깜빡임 방지 문턱값 (`3초`):** 배너가 아직 보이지 않은 상태에서 요청 제한 대기가 시작(또는 연장)되었을 때 **남은 시간이 `3초`를 넘을 때(`remainingMs > 3_000`, 표기 `4초` 이상)**만 배너를 표시한다. `3초` 이내에 끝나는 짧은 대기는 배너를 띄우지 않는다.
+  - **표시 유지:** 한 번 배너가 나타났으면 남은 시간이 `3초` 이하(`3초`, `2초`, `1초`, `곧 ...`)로 내려가도 대기가 끝나거나 기다리는 요청이 없어질 때까지 계속 유지한다.
+- **남은 시간 표기와 갱신 간격:**
+  - `totalSeconds = Math.ceil(remainingMs / 1000)`으로 올림 계산해 `0.x초` 남았을 때 `0초`로 먼저 떨어지지 않게 한다. 전역 `font-variant-numeric: tabular-nums`로 숫자 폭 흔들림을 막는다.
+
+| 남은 시간 구간 | 표기 규칙 | 예시 | 화면 갱신 간격 |
+| --- | --- | --- | --- |
+| **`remainingMs <= 0`** *(0초 도달, 재개 직전)* | 전용 문구 (`곧 ...`) | `곧 다운로드가 자동으로 이어집니다.` | 대기가 끝나 배너가 사라질 때까지 유지 |
+| **1분 미만** (`1 <= totalSeconds < 60`) | `{seconds}초` | `45초`, `9초`, `1초` | **`1초`**마다 갱신 |
+| **1분 이상 ~ 1시간 미만** (`60 <= totalSeconds < 3600`) | 초가 `0`보다 크면 `{minutes}분 {seconds}초`, 초가 `0`이면 `{minutes}분` | `2분 15초`, `2분` | **`1초`**마다 갱신 |
+| **1시간 이상** (`totalSeconds >= 3600`) | `totalMinutes = Math.ceil(totalSeconds / 60)` 기준, 분이 `0`보다 크면 `{hours}시간 {minutes}분`, 분이 `0`이면 `{hours}시간` | `1시간 5분`, `2시간` | **분이 바뀔 때마다** 갱신 *(표시 문자열이 바뀔 때만 리렌더; 1시간 경계 아래로 내려갈 때 `59분 59초`로 즉시 이어짐)* |
+
+  - 비정상적으로 큰 대기 시간이 오더라도 `Number.isFinite`로 방어하고, JavaScript 타이머(`setTimeout`·`setInterval`)는 항상 짧은 간격(최대 `15초` 또는 `1초` 폴링)을 써서 32비트 타이머 오버플로로 멈추거나 즉시 반복되지 않게 한다.
+- **대기열 보류와 겹칠 때 우선순위 (계약 11):**
+  - 메인 창 배너의 우선순위는 **`clearanceRequired` > `networkBlocked` > `요청 제한 대기`**다.
+  - 사용자가 할 일이 있는 `clearanceRequired`나 `networkBlocked` 보류가 걸려 있으면 요청 제한 대기가 겹치더라도 기존 대기열 보류 배너를 보여 준다.
+  - 대기열 보류가 풀린 시점에 요청 제한 대기가 아직 남아 있고 남은 시간이 `3초`를 넘으면 곧바로 요청 제한 대기 배너로 전환해 남은 시간을 보여 준다(`3초` 이하면 깜빡임 방지를 위해 띄우지 않는다).
+  - 반대로 요청 제한 대기 배너가 보이다가 `clearanceRequired`나 `networkBlocked` 보류가 걸리면 즉시 해당 보류 배너로 바뀐다.
+- **작업 행(`JobRow`) 표시는 바꾸지 않음:**
+  - 요청 제한은 서버별로 걸려 다른 서버 요청이나 이미 보낸 요청은 계속 진행될 수 있고(계약 1·3), `일시정지`·`취소`도 평소와 똑같이 통한다(계약 8). 상단 배너가 이유와 남은 시간을 이미 명확히 보여 주므로, 대기열 보류(`clearanceRequired`·`networkBlocked`)가 아닌 요청 제한 대기만 있을 때는 작업 행의 배지·메타데이터·진행 막대·동작 버튼을 바꾸지 않는다(진행률 바이트가 멈추면 속도만 자연스럽게 숨겨진다).
+
 ---
 
 ### 4. Content edge cases and CJK handling
@@ -311,7 +348,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 - **보류 배너가 사라질 때의 초점 복구 (Issue #8):**
   - 보류 배너(`#queue-hold-banner`)가 새로 나타나거나 상태가 바뀔 때, 배너 바깥(예: `#article-url-input`, 헤더 버튼, 작업 행)에 있는 초점은 **절대 뺏지 않는다.**
   - 배너 버튼은 `opening`·`checking` 동안 `aria-disabled="true"`를 유지하므로, `인증 창 열기` → `창 여는 중...` → `인증 창 앞으로 가져오기` → `확인 중...` 전 과정에서 초점이 떨어지지 않는다.
-  - 보류가 풀려 배너가 DOM에서 사라지거나, 버튼이 있는 `clearanceRequired`에서 버튼이 없는 `networkBlocked`로 바뀔 때, **설정 모달이 닫혀 있고 초점이 `#queue-hold-banner` 안에 있었으면** 바로 아래 형제인 **메인 작업 목록 스크롤 영역**(`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`)으로 초점을 옮긴다(목록이 `populated`가 아닌 예외 폴백은 `#article-url-input`).
+  - 보류가 풀려 배너가 DOM에서 사라지거나, 버튼이 있는 `clearanceRequired`에서 버튼이 없는 `networkBlocked` 또는 요청 제한 대기 배너로 바뀔 때, **설정 모달이 닫혀 있고 초점이 `#queue-hold-banner` 안에 있었으면** 바로 아래 형제인 **메인 작업 목록 스크롤 영역**(`role="group"`, `tabIndex={0}`, `aria-label="다운로드 작업 영역"`)으로 초점을 옮긴다(목록이 `populated`가 아닌 예외 폴백은 `#article-url-input`).
   - 배너 안 거부 오류의 `오류 닫기`(`×`) 클릭 시에는 같은 배너의 동작 버튼으로 초점을 되돌린다.
   - 보류 배너는 엔진의 활성 보류 상태를 표시하므로 `Escape`로 닫히지 않는다.
 - **최소 키보드 규칙 (Issue #7):**
@@ -344,13 +381,16 @@ Every startup and runtime window state is mutually exclusive inside the Main que
      - 기존대로 **작업 완료**(`sr.completedCount` / `sr.completedNoCount`), **작업 실패**(`sr.failed`, 한국어 오류 문구만 낭독 — `article_changed` 문구 포함, 영문 기술 상세 제외), 그리고 **억제된 `downloading` 진행률**(수량 있음: `25%`/`50%`/`75%` 통과 + 직전 발화 후 `>= 10초`; 수량 미정: `completed` 증가 + `>= 15초`; 사용자 동작·보류 알림 뒤 `3초` 억제)을 읽는다.
      - `announceChanges`는 `paused`, `cancelled`, `queued`, `resolving` 전환을 읽지 않으므로 사용자 동작 알림과 겹치지 않는다.
      - 작업이 `paused`, `cancelled`, `completed`, `failed`에 들어가거나 `start_over_job`으로 진행이 `0`으로 초기화되면 해당 작업의 진행률 기록(`progressLog`)을 비워, 재개·처음부터 다시 받기 뒤 `25%`/`50%`/`75%` 알림이 정상 발화되게 한다.
-     - **대기열 보류 걸림·풀림 알림 (Issue #8, `visibleHold` 기준):** 보류 배너 본체(`#queue-hold-banner`)에는 `role="status"`나 `role="alert"`를 붙이지 않고, 아래 전환만 단일 공유 `role="status"`로 1회 알리며 `3초` 진행률 정숙 구간(`QUIET_WINDOW`)을 활성화한다:
-       - `null` 또는 `networkBlocked` → `clearanceRequired (rejected: false)`: `sr.holdClearance` (`보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.`)
+     - **대기열 보류 · 요청 제한 대기 걸림·풀림 알림 (Issue #8 · #46, 화면에 실제로 보이는 단일 배너 기준):** 보류 배너 본체(`#queue-hold-banner`)와 남은 시간 문단에는 `role="status"`, `aria-live`, `role="alert"`를 절대 붙이지 않는다(남은 시간이 1초마다 줄거나 `곧 ...`으로 바뀌어도 화면 낭독기가 반복해서 읽지 않는다). 아래 전환만 단일 공유 `role="status"`로 1회 알리며 `3초` 진행률 정숙 구간(`QUIET_WINDOW`)을 활성화한다:
+       - `null` · `networkBlocked` · `rateLimit` → `clearanceRequired (rejected: false)`: `sr.holdClearance` (`보안 인증이 필요해 다운로드를 보류했습니다. 인증을 마치면 자동으로 이어집니다.`)
        - 그 밖의 상태 → `clearanceRequired (rejected: true)`: `sr.holdClearanceRejected` (`보안 인증을 마쳤지만 사이트에서 다시 인증을 요청해 다운로드를 보류했습니다. 인증 창을 다시 열어 주세요.`)
-       - `null` 또는 `clearanceRequired` → `networkBlocked`: `sr.holdNetworkBlocked` (`서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`)
-       - `clearanceRequired` → `null` (**실제 보류 해제**: `after.hold === null`이고 `hasActiveJobs`가 참): `sr.holdClearanceCleared` (`보안 인증이 완료되어 다운로드를 이어갑니다.`)
-       - `networkBlocked` → `null` (**실제 보류 해제**: `after.hold === null`이고 `hasActiveJobs`가 참): `sr.holdNetworkCleared` (`서버에 다시 연결되어 다운로드를 이어갑니다.`)
-       - **활성 작업이 0건이 되어 배너가 사라진 경우(`!hasActiveJobs`):** 이어갈 작업이 없으므로 해제 알림(`sr.holdClearanceCleared`·`sr.holdNetworkCleared`)을 읽지 않는다(사용자의 일시정지·취소 알림이나 작업 완료 알림으로 충분하다).
+       - `null` · `clearanceRequired` · `rateLimit` → `networkBlocked`: `sr.holdNetworkBlocked` (`서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어집니다.`)
+       - `null` · `clearanceRequired` · `networkBlocked` → `rateLimit` (최소 대기 시간 `3초` 초과로 배너가 새로 나타날 때): `sr.holdRateLimit` (`서버 요청 제한으로 대기 중입니다. 약 {remaining} 후 다운로드가 자동으로 이어집니다.`) — 시작 시점의 남은 시간을 1회만 읽어 주고, 이후 시간이 줄거나 대기가 늘어나도 다시 읽지 않는다. `3초` 이하로 배너가 표시되지 않은 짧은 대기는 읽지 않는다.
+       - `clearanceRequired` → `null` (**실제 보류 해제**: 보류·대기 모두 없고 `hasActiveJobs`가 참): `sr.holdClearanceCleared` (`보안 인증이 완료되어 다운로드를 이어갑니다.`)
+       - `networkBlocked` → `null` (**실제 보류 해제**: 보류·대기 모두 없고 `hasActiveJobs`가 참): `sr.holdNetworkCleared` (`서버에 다시 연결되어 다운로드를 이어갑니다.`)
+       - `rateLimit` → `null` (**실제 대기 해제**: 보류·대기 모두 없고 `hasActiveJobs`가 참): `sr.holdRateLimitCleared` (`서버 요청 제한이 풀려 다운로드를 이어갑니다.`)
+       - **보류와 겹칠 때의 알림 규칙:** 우선순위가 높은 보류(`clearanceRequired`·`networkBlocked`)가 화면을 차지하는 동안 요청 제한 대기가 생기거나 먼저 끝나도 배너가 바뀌지 않으므로 요청 제한 알림을 내지 않는다. `rateLimit` → `clearanceRequired`/`networkBlocked` 전환에서는 새 보류 알림만 1회 읽고 `sr.holdRateLimitCleared`는 생략한다. 반대로 `clearanceRequired`/`networkBlocked` → `rateLimit` 전환에서는 아직 다운로드가 이어지지 못하므로 이전 보류 해제 알림을 생략하고 `sr.holdRateLimit`만 1회 읽는다.
+       - **활성 작업이 0건이 되어 배너가 사라진 경우(`!hasActiveJobs`):** 이어갈 작업이 없으므로 해제 알림(`sr.holdClearanceCleared`·`sr.holdNetworkCleared`·`sr.holdRateLimitCleared`)을 읽지 않는다(사용자의 일시정지·취소 알림이나 작업 완료 알림으로 충분하다).
      - **기존 보안 인증 알림(`clearance.md`)과의 중복 낭독 방지 규칙:**
        1. **보류 시작 시:** `clearance-changed`의 `idle`·`ready`·`failed` → `required`와 `*` → `verifying`은 읽지 않으므로 `sr.holdClearance` / `sr.holdClearanceRejected`만 1회 읽힌다.
        2. **보류 유지 중 창 닫기·확인 실패:** `visibleHold`가 변하지 않으므로 보류 알림은 나가지 않고 `clearance.md`의 `sr.clearanceIncomplete` / `sr.clearanceFailed`만 1회 읽힌다.
@@ -363,7 +403,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 #### High contrast and reduced motion
 
-- **색 외 구분 수단:** 모든 7개 상태는 명시적 한국어 배지(`대기 중`, `확인 중`, `다운로드 중`, `일시정지`, `완료`, `실패`, `취소`)를 쓰고, 보류 중인 `resolving`·`downloading` 행은 `보류 중` 배지와 정지된 진행 막대로 구분한다. 세 가지 대기열 보류 배너는 서로 다른 아이콘(느낌표 삼각형·`×` 원·끊어진 연결 아이콘 / 진행 중 외부 창·스피너), 명시적 제목, 버튼 유무로 구분한다. `failed`는 왼쪽 `3px` 강조선과 오류 상자, `completed`는 저장 위치 문구, `cancelled`는 취소 안내 문구를 함께 둔다.
+- **색 외 구분 수단:** 모든 7개 상태는 명시적 한국어 배지(`대기 중`, `확인 중`, `다운로드 중`, `일시정지`, `완료`, `실패`, `취소`)를 쓰고, 보류 중인 `resolving`·`downloading` 행은 `보류 중` 배지와 정지된 진행 막대로 구분한다. 대기열 보류·요청 제한 대기 배너는 서로 다른 아이콘(느낌표 삼각형·`×` 원·끊어진 연결 아이콘·시계 아이콘 / 진행 중 외부 창·스피너), 명시적 제목, 버튼 유무로 구분한다. `failed`는 왼쪽 `3px` 강조선과 오류 상자, `completed`는 저장 위치 문구, `cancelled`는 취소 안내 문구를 함께 둔다.
 - **Windows 고대비 (`@media (forced-colors: active)`):**
   - 입력란, 버튼, 배지(`.pill`), 진행 막대 트랙(`.progress`)에 `1px solid ButtonText`를 유지하고 `:focus-visible` 외곽선과 진행 중 채움(`downloading`·`resolving`)은 `Highlight`로 그린다.
   - **`paused`·보류 중(`.progress.held`) 진행 막대:** 채움을 `ButtonText`(`forced-color-adjust: none`, 트랙 `Canvas`)로 그려 활성 `Highlight` 채움과 구분하고, 미확정 정지 막대(`.striped`)는 `ButtonText`와 `Canvas`의 정지된 `45deg` 대각선 줄무늬를 쓴다.
@@ -374,7 +414,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 - **모션 감소 (`@media (prefers-reduced-motion: reduce)`):**
   - `--duration-fast: 0ms`, `--duration-normal: 0ms`.
   - `추가 중...`, 행 동작 대기 버튼, 보류 배너의 `checking`·`opening` `.spinner` 회전을 멈춘다(문구는 그대로 표시).
-  - 미확정 진행 막대 애니메이션을 정지된 `45deg` 대각선 줄무늬로 바꾼다(`paused`와 보류 중 막대는 평소에도 애니메이션이 없다).
+  - 미확정 진행 막대 애니메이션을 정지된 `45deg` 대각선 줄무늬로 바꾼다(`paused`와 보류 중 막대는 평소에도 애니메이션이 없다). 요청 제한 대기 배너의 남은 시간 숫자 갱신은 상태 정보이므로 모션 감소 설정에서도 정상 갱신한다.
 
 ---
 
@@ -603,6 +643,23 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `sr.holdClearanceCleared` | `보안 인증이 완료되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`clearanceRequired` 보류가 풀리고 활성 작업이 남아 있을 때) |
 | `sr.holdNetworkCleared` | `서버에 다시 연결되어 다운로드를 이어갑니다.` | 공유 `role="status"` (`networkBlocked` 보류가 풀리고 활성 작업이 남아 있을 때) |
 
+#### 요청 제한 대기 문구 (Issue #46)
+
+*(대기 시간 조각 `{remaining}`·`{duration}`은 3-2절 규칙대로 1분 미만 `{seconds}초`, 1분 이상 1시간 미만 `{minutes}분 {seconds}초`(초 0이면 `{minutes}분`), 1시간 이상 `{hours}시간 {minutes}분`(분 0이면 `{hours}시간`)을 쓴다.)*
+
+| Key | Korean text | 나오는 때 |
+| --- | --- | --- |
+| `hold.rateLimit.title` | `서버 요청 제한으로 대기 중` | 메인 창 요청 제한 대기 배너 및 목록 선택 창 요청 제한 대기 상자 제목 |
+| `hold.rateLimit.body` | `약 {remaining} 후 다운로드가 자동으로 이어집니다.` | 메인 창 요청 제한 대기 배너 본문(남은 시간 `> 0`) |
+| `hold.rateLimit.bodySoon` | `곧 다운로드가 자동으로 이어집니다.` | 메인 창 요청 제한 대기 배너 본문(`0초` 도달 후 아직 이어지지 않은 짧은 순간) |
+| `duration.seconds` | `{seconds}초` | 남은 시간 · `retryAfterSeconds` 표기(1분 미만) |
+| `duration.minutes` | `{minutes}분` | 남은 시간 · `retryAfterSeconds` 표기(1분 이상 1시간 미만, 초 `0`) |
+| `duration.minutesSeconds` | `{minutes}분 {seconds}초` | 남은 시간 · `retryAfterSeconds` 표기(1분 이상 1시간 미만, 초 `> 0`) |
+| `duration.hours` | `{hours}시간` | 남은 시간 · `retryAfterSeconds` 표기(1시간 이상, 분 `0`) |
+| `duration.hoursMinutes` | `{hours}시간 {minutes}분` | 남은 시간 · `retryAfterSeconds` 표기(1시간 이상, 분 `> 0`) |
+| `sr.holdRateLimit` | `서버 요청 제한으로 대기 중입니다. 약 {remaining} 후 다운로드가 자동으로 이어집니다.` | 공유 `role="status"` (메인 창 요청 제한 대기 배너가 새로 표시될 때 1회) |
+| `sr.holdRateLimitCleared` | `서버 요청 제한이 풀려 다운로드를 이어갑니다.` | 공유 `role="status"` (메인 창 요청 제한 대기가 풀리고 활성 작업이 남아 있을 때 1회) |
+
 #### 저장 형식·완료 저장 위치 문구 (Issue #11, 2026-12-28 확정)
 
 *(기존 `sr.completedCount`, `sr.completedNoCount`, `io_error`, `failed.stoppedKnown`·`failed.stoppedUnknown`은 폴더만 가정하지 않으므로 검토 후 그대로 유지한다. 설정 모달의 `저장 형식` 문구와 `settings.metadataSidecars.help`, `output_template_invalid_path` 갱신은 [settings.md 6절](./settings.md#6-centralized-interface-wording-table)에 둔다.)*
@@ -622,7 +679,7 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 | `not_found` | `작품이나 이미지를 찾을 수 없습니다. 삭제되었거나 잘못된 주소일 수 있습니다.` | Article or Slide not found (HTTP 404) |
 | `access_denied` | `사이트에서 접근을 거부했습니다.` | Site denied access (HTTP 403 without challenge) |
 | `rate_limited` (without `retryAfterSeconds` or `0`) | `서버 요청 제한으로 다운로드하지 못했습니다. 잠시 후 다시 시도해 주세요.` | Server rate limit reached; try again later |
-| `rate_limited` (with `retryAfterSeconds > 0`) | `서버 요청 제한으로 다운로드하지 못했습니다. 약 {retryAfterSeconds}초 후 다시 시도해 주세요.` | Server rate limit reached; try again after N seconds |
+| `rate_limited` (with `retryAfterSeconds > 0`) *(Issue #46에서 60초 이상 표기 일반화)* | `서버 요청 제한으로 다운로드하지 못했습니다. 약 {duration} 후 다시 시도해 주세요.` | Server rate limit reached; try again after formatted duration (1분 미만은 기존 `약 {seconds}초 후`와 동일) |
 | `http_error` (without `status`) | `서버가 오류로 응답했습니다.` | Server returned an error HTTP response |
 | `http_error` (with `status`) | `서버가 오류로 응답했습니다. (HTTP {status})` | Server returned HTTP error response with status code |
 | `network_error` | `네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.` | Request failed before HTTP status (connection, timeout, body read) |
@@ -642,7 +699,7 @@ Translate exclusively from `EngineError.code` (serialized `snake_case`), never b
 
 #### Displaying optional `EngineError` fields
 
-- **`retryAfterSeconds` (`rate_limited`):** Insert directly into the primary Korean message when `retryAfterSeconds > 0`. Omit when absent or `0`.
+- **`retryAfterSeconds` (`rate_limited`):** `retryAfterSeconds > 0`일 때 3-2절의 대기 시간 표기 규칙(`{duration}`: 1분 미만 `{seconds}초`, 몇 분 `{minutes}분 {seconds}초`/`{minutes}분`, 1시간 이상 `{hours}시간 {minutes}분`/`{hours}시간`)으로 바꿔 주 한국어 문구에 넣는다. 없거나 `0`이면 생략한다. (이슈 #46 계약 5·7에 따라 작업·목록·보안 인증 확인 실패의 `rate_limited` 본뜻은 그대로 유지하며, 60초를 넘는 값도 읽기 쉽게 같은 표기 규칙을 적용한다.)
 - **`status` (`http_error`, `not_found`, `access_denied`, `rate_limited`):** Append `(HTTP {status})` to the primary Korean message on `http_error` so the specific status code is visible. On `not_found`, `access_denied`, and `rate_limited`, do not repeat the status number in the primary Korean text; it already appears in the secondary `{code} · {message}` line.
 - **`slideIndex` (1-based position in the **Slide Sequence**):** Render `오류 위치: 이미지 #{slideIndex}` (`failed.slideContext`) in `--text-secondary` below the primary Korean message. When `progress.completed > 0`, join them on one line with ` · ` (for example, `오류 위치: 이미지 #13 · 이미지 45장 중 12장 저장 후 중단됨`).
 - **`path` (`io_error`, `storage_error`, `download_root_*`):** Render a separate context line below the primary message with `문제 경로:` (`failed.pathLabel`, `--text-secondary`) followed by `<code>` (`--font-mono`, `user-select: all`, `word-break: break-all`, `overflow-wrap: anywhere`) containing `error.path` verbatim.
@@ -864,6 +921,11 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 |      서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나 프록시 연결을|
 |      확인해 주세요. 연결되면 자동으로 이어집니다.                          |
 +----------------------------------------------------------------------------+
+
++----------------------------------------------------------------------------+
+| (◷) 서버 요청 제한으로 대기 중                                             |
+|     약 1분 15초 후 다운로드가 자동으로 이어집니다.                        |
++----------------------------------------------------------------------------+
 ```
 
 **최소 창(`560 × 440`) — 네트워크 보류 배너 위·아래로 입력란과 목록이 모두 유지됨:**
@@ -1038,6 +1100,14 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] 보류가 걸리고 풀릴 때 단일 공유 `role="status"`로 정확한 한국어 문구(`sr.holdClearance`, `sr.holdClearanceRejected`, `sr.holdNetworkBlocked`, `sr.holdClearanceCleared`, `sr.holdNetworkCleared`)를 1회씩 알리고 3초간 진행률 알림을 억제한다. 초기 `list_jobs`에 이미 있던 보류나, 마지막 활성 작업을 일시정지·취소해 활성 작업이 0건이 된 경우에는 보류 해제 알림을 읽지 않는다.
 - [ ] `clearanceRequired` 보류가 풀릴 때 `clearance-changed(ready)`와 `jobs-changed(hold: null)`가 어느 순서로 도착하든 `보안 인증이 완료되어 다운로드를 이어갑니다.`만 1회 읽고 `sr.clearanceReady`를 중복 낭독하지 않으며, 팝오버를 자동으로 열지 않는다. 보류가 걸린 동안 창을 통과하지 않고 닫거나 확인에 실패하면 `sr.clearanceIncomplete`·`sr.clearanceFailed`만 1회 읽는다.
 - [ ] 설정 대화상자가 열린 동안 발생한 보류 전환은 모달 닫힘 시점의 최종 상태와 열기 전 상태를 비교해 유효한 최신 1건만 `설정이 저장되었습니다.`·지연된 보안 인증 알림 뒤로 이어 1회 읽는다.
+
+#### 요청 제한 대기 (Issue #46)
+- [ ] 요청 제한으로 기다리는 활성 작업이 있고 남은 시간이 `3초`를 넘으면 기존 보류 배너 자리에 경고 톤 배너(`#queue-hold-banner`, 시계 아이콘, `서버 요청 제한으로 대기 중`, `약 {remaining} 후 다운로드가 자동으로 이어집니다.`, 버튼 없음)를 표시한다. `3초` 이하의 짧은 대기, 표지 요청만의 제한, 활성 작업이 없는 대기열에서는 배너를 띄우지 않는다.
+- [ ] 한 번 표시된 배너는 남은 시간이 1분 미만(`45초`), 몇 분(`2분 15초`·`2분`), 1시간 이상(`1시간 5분`·`2시간`) 규칙으로 갱신되며(1시간 미만 `1초`마다, 1시간 이상 분 변경 시), `3초` 이하에서도 유지되다가 `0초` 도달 후 아직 이어지지 않은 짧은 순간에는 `곧 다운로드가 자동으로 이어집니다.`로 바뀐다.
+- [ ] `clearanceRequired`나 `networkBlocked` 보류와 겹치면 대기열 보류 배너를 우선 표시하고 두 배너를 겹쳐 띄우지 않는다. 대기열 보류가 풀린 뒤에도 `3초`를 넘는 요청 제한 대기가 남아 있으면 즉시 요청 제한 대기 배너로 전환된다. 대기가 끝나거나 기다리는 작업이 없어지면 배너가 사라진다.
+- [ ] 요청 제한 대기만 있을 때는 작업 행(`JobRow`)의 배지·진행 막대·동작 버튼을 바꾸지 않으며, 짧은 창(`max-height: 540px`)에서는 도구 모음 고정을 풀어 작업 행을 가리지 않는다.
+- [ ] 대기가 새로 표시될 때 `sr.holdRateLimit`을, 대기가 끝나 활성 작업이 이어질 때 `sr.holdRateLimitCleared`를 공유 `role="status"`로 1회씩만 읽는다. 남은 시간이 줄어들거나 `곧 ...`으로 바뀔 때, 대기가 연장될 때, `3초` 이하로 숨겨진 대기, 보류에 가려진 대기, 마지막 활성 작업을 일시정지·취소해 배너가 사라진 경우에는 읽지 않는다.
+- [ ] `rate_limited` 실패 행에서 `retryAfterSeconds`가 60초를 넘으면(`예: 125` → `2분 5초`, `3600` → `1시간`) 공통 대기 시간 표기로 보여 준다.
 
 ---
 
