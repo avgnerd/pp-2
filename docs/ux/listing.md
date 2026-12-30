@@ -555,8 +555,8 @@
   - 응답에는 표지가 있는지 알려 주는 값이 없다. 표지는 작품 번호(`articleId`)만 지정해 #41의 `getStoredCover`·`getCover`로 받으며(화면이 표지 주소를 정하지 못함), 표지를 받지 못하면 정적 대체 그림이 남는다.
   - 읽는 중이나 보류를 기다리는 중 창을 닫거나 다음 목록으로 건너뛰면 `cancel_listing({ requestId })`를 호출해 진행 중인 목록 요청을 취소하고, 늦게 온 응답은 무시한다. 목록 요청이 성공·실패·취소돼도 진행 중인 **Download Job**의 상태와 진행률은 바뀌지 않는다(공유 보류 제외).
 - **선택한 작품 추가 (`add_listing_selection({ articles: [{ articleId, redownload }] })`) (계약 10~12):**
-  - 사용자가 선택한 작품들을 화면에 나온 순서대로 `articles: [{ articleId, redownload }]`에 담아 전달한다. 선택한 뒤 대기열에 들어가 화면의 선택에서 빠진 작품도 `redownload: false`로 함께 보내, 엔진이 돌려주는 중복 건수에 나타나게 한다. 응답을 기다리는 동안에는 작업 소식이 먼저 와도 누를 때의 선택을 그대로 보여 준다. 완료 배지가 보인 상태에서 사용자가 직접 다시 선택한 작품은 `redownload: true`로, 그 외는 `redownload: false`로 보내므로 모달이 열린 사이 완료되어 완료 배지를 보지 못한 작품은 다시 받지 않고 건너뛴다(계약 11).
-  - 응답은 기존 `SubmissionResult`와 같다. 7절 통합 요약에서 `activeDup`은 `duplicates.length`, `completedSkipped`는 `alreadyDownloaded.length`의 건수로 합산한다.
+  - 사용자가 선택한 작품들을 화면에 나온 순서대로 `articles: [{ articleId, redownload }]`에 담아 전달한다. 선택한 뒤 대기열에 들어가 화면의 선택에서 빠진 작품은 보내지 않으므로, 그사이 그 작업이 끝났더라도 새 작업이 생기지 않는다. 그 작품은 추가를 누른 때의 화면을 기준으로 화면이 세어 중복 건수에 더한다. 응답을 기다리는 동안에는 작업 소식이 먼저 와도 누를 때의 선택을 그대로 보여 준다. 완료 배지가 보인 상태에서 사용자가 직접 다시 선택한 작품은 `redownload: true`로, 그 외는 `redownload: false`로 보내므로 모달이 열린 사이 완료되어 완료 배지를 보지 못한 작품은 다시 받지 않고 건너뛴다(계약 11).
+  - 응답은 기존 `SubmissionResult`와 같다. 7절 통합 요약에서 `activeDup`은 `duplicates.length`와 보내지 않은 위 작품 수의 합, `completedSkipped`는 `alreadyDownloaded.length`의 건수로 합산한다.
   - 한 번의 추가는 모두 저장되거나 하나도 저장되지 않으며, 실패 시 `EngineError`로 거부한다(계약 12).
 - **인증 창 격리 (계약 17):** 인증 창 웹 페이지는 이 티켓의 새 명령(`load_listing`, `cancel_listing`, `add_listing_selection`)을 호출할 수 없다.
 

@@ -43,8 +43,14 @@ export interface ListingTurn {
   /** 1부터 센 차례. */
   current: number
   total: number
-  /** 고른 것을 추가하고 다음으로 넘어간다. 거부되면 이 차례에 머문다. */
-  add(...selection: Parameters<BackendAdapter['addListingSelection']>): Promise<void>
+  /**
+   * 고른 것을 추가하고 다음으로 넘어간다. 거부되면 이 차례에 머문다. `dropped`는 고른 뒤
+   * 대기열에 들어가 `articles`에서 빠진 작품의 수이며, 중복으로 센다.
+   */
+  add(
+    articles: Parameters<BackendAdapter['addListingSelection']>[0],
+    dropped: number,
+  ): Promise<void>
   /** 추가하지 않고 다음으로 넘어간다. */
   skip(): void
   /** 남은 것까지 모두 그만둔다. */
@@ -173,8 +179,9 @@ export function useIntake(
       ...listings[at.step - 1]!,
       current: at.step,
       total: listings.length,
-      async add(articles) {
-        proceed(at, plus(at.counts, tally(await addListingSelection(articles))))
+      async add(articles, dropped) {
+        const counts = tally(await addListingSelection(articles))
+        proceed(at, plus(at.counts, { ...counts, duplicates: counts.duplicates + dropped }))
       },
       skip: () => proceed(at, at.counts),
       closeAll: () => finish(at.counts),
