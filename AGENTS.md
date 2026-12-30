@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues live in GitHub Issues for `avgnerd/hentaipaw-downloader` (via `gh`). See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues for `avgnerd/pp-2` (via `gh`). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
