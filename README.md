@@ -289,11 +289,12 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
 않는다.
 
 문서·**Slide**·표지·**Listing**·보안 인증 확인·연결 확인 요청이 HTTP `429`를
-받으면, 응답을 보낸 서버(스킴·호스트·포트)는 `Retry-After`가 알려 준 시간 동안
-새 요청을 받지 않는다. 60초보다 긴 `Retry-After`도 그대로 따르며, 헤더가 없거나
-읽을 수 없으면 약 10·20·40초로 늘려 가며 기다린다. 다른 서버로 가는 요청과 이미
-보낸 요청은 기다리지 않는다. 대기한 시간은 연결 수립 예산과 응답 읽기 제한에
-들어가지 않는다.
+받으면, 앱은 그 응답을 보낸 서버(스킴·호스트·포트)로 `Retry-After`가 알려 준
+시간 동안 새 요청을 보내지 않는다. 60초보다 긴 `Retry-After`도 그대로 따르며,
+헤더가 없거나 읽을 수 없으면 약 10·20·40초로 늘려 가며 기다린다. 다른 서버로
+가는 요청과 이미 보낸 요청(연결을 기다리기 시작한 요청 포함)은 기다리지 않으며,
+연결을 다시 시도할 때는 대기와 보류를 다시 확인한다. 대기한 시간은 연결 수립
+예산과 응답 읽기 제한에 들어가지 않는다.
 
 `Settings = { downloadRoot: string, metadataSidecars: boolean, outputTemplate:
 string, outputMode: 'folder' | 'cbz' | 'folderAndCbz' }` (camelCase).

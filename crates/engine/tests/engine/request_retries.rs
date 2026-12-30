@@ -612,7 +612,7 @@ async fn retry_after_http_date_over_the_limit_is_honored_without_failing() {
             "{label}: a Retry-After over 60 seconds must wait instead of retrying immediately"
         );
         let cancelled = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             harness.engine.cancel_job(&submitted.id),
         )
         .await

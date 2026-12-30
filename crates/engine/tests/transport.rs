@@ -2017,6 +2017,7 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
         Duration::from_secs(30),
         RetryPolicy {
             response_retry_initial_delay: Duration::ZERO,
+            rate_limit_retry_initial_delay: Duration::ZERO,
             ..RetryPolicy::default()
         },
     )

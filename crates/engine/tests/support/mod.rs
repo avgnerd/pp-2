@@ -1373,6 +1373,24 @@ pub fn request_count(site: &TestSite, path: &str) -> usize {
         .count()
 }
 
+/// 로컬 시험 서버가 그 경로에 대해 받은 요청의 도착 시각.
+pub fn request_arrivals(site: &TestSite, path: &str) -> Vec<OffsetDateTime> {
+    site.requests()
+        .into_iter()
+        .filter(|request| request.path == path)
+        .map(|request| request.arrived_at)
+        .collect()
+}
+
+/// 스냅샷에서 지정한 **Download Job**을 찾는다.
+pub fn snapshot_job<'a>(snapshot: &'a EngineSnapshot, job_id: &str) -> &'a DownloadJob {
+    snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .unwrap_or_else(|| panic!("Download Job {job_id} is missing from the snapshot"))
+}
+
 /// 이 파일 핸들이 열려 있는 동안 폴더 이름 바꾸기를 막는다.
 ///
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE`만 허용하고 `FILE_SHARE_DELETE`를

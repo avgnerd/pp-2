@@ -9,12 +9,15 @@ use hentaipaw_engine::{
 use time::OffsetDateTime;
 
 use crate::support::{
-    article_url, fast_response_retry_policy, publish_article, request_count, submit_one_article,
-    track_snapshots, verified_test_session, wait_for_condition, wait_for_hold, wait_for_terminal,
-    EngineHarness, TestResponse, TestSite, VALID_PNG,
+    article_url, fast_response_retry_policy, publish_article, request_arrivals, request_count,
+    snapshot_job, submit_one_article, track_snapshots, verified_test_session, wait_for_condition,
+    wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite, VALID_PNG,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
+/// 일시정지·취소·추가·종료가 61초 이상의 대기와 구분되어 바로 통하는지 보는
+/// 단언의 여유 제한. 느린 PC에서도 실제 대기가 끝나기 전에 통과해야 한다.
+const IMMEDIATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn rate_limit_policy(rate_initial: Duration, response_initial: Duration) -> RetryPolicy {
     RetryPolicy {
@@ -236,12 +239,7 @@ async fn server_rate_limit_blocks_every_request_kind_to_that_server_but_not_anot
         "/blocked-cover",
         listing_path,
     ] {
-        let arrivals: Vec<_> = site
-            .requests()
-            .into_iter()
-            .filter(|request| request.path == path)
-            .map(|request| request.arrived_at)
-            .collect();
+        let arrivals = request_arrivals(&site, path);
         assert_eq!(arrivals.len(), 1, "{path}");
         assert!(
             arrivals[0] >= resume_at,
@@ -249,12 +247,7 @@ async fn server_rate_limit_blocks_every_request_kind_to_that_server_but_not_anot
             arrivals[0]
         );
     }
-    let article_arrivals: Vec<_> = site
-        .requests()
-        .into_iter()
-        .filter(|request| request.path == article_path)
-        .map(|request| request.arrived_at)
-        .collect();
+    let article_arrivals = request_arrivals(&site, &article_path);
     assert_eq!(article_arrivals.len(), 2);
     assert!(article_arrivals[1] >= resume_at);
     harness.engine.shutdown().await;
@@ -353,11 +346,7 @@ async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_job
     )
     .await;
     assert_eq!(waiting.hold, None);
-    let delayed_job = waiting
-        .jobs
-        .iter()
-        .find(|job| job.id == delayed.id)
-        .expect("delayed job");
+    let delayed_job = snapshot_job(&waiting, &delayed.id);
     assert_eq!(delayed_job.status, JobStatus::Resolving);
     assert!(delayed_job.error.is_none());
     assert_eq!(request_count(&site, "/articles/9851004"), 0);
@@ -391,12 +380,7 @@ async fn zero_retry_after_keeps_response_backoff_and_extreme_value_serializes_sa
     let submitted = submit_one_article(&harness.engine, &article_url(&site, zero_id)).await;
     let done = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(done.status, JobStatus::Completed, "{:?}", done.error);
-    let arrivals: Vec<_> = site
-        .requests()
-        .into_iter()
-        .filter(|request| request.path == zero_path)
-        .map(|request| request.arrived_at)
-        .collect();
+    let arrivals = request_arrivals(&site, &zero_path);
     assert_eq!(arrivals.len(), 2);
     let gap = arrivals[1] - arrivals[0];
     assert!(
@@ -421,31 +405,21 @@ async fn zero_retry_after_keeps_response_backoff_and_extreme_value_serializes_sa
     let resume_at = job_resume_at(&waiting, &huge.id).expect("resume time");
     assert!(
         resume_at.year() <= 9999,
-        "extreme values must clamp to a serializable year: {resume_at:?}"
+        "extreme values must stay within a serializable wait: {resume_at:?}"
     );
     let json = serde_json::to_value(&waiting).expect("snapshot must serialize for IPC");
     assert!(json["rateLimit"]["jobs"][0]["resumeAt"].is_string());
     assert!(serde_json::to_string(&waiting).is_ok());
-    let job = waiting
-        .jobs
-        .iter()
-        .find(|job| job.id == huge.id)
-        .expect("huge job");
+    let job = snapshot_job(&waiting, &huge.id);
     assert_eq!(job.status, JobStatus::Resolving);
     assert!(job.error.is_none());
     assert_eq!(request_count(&site, &huge_path), 1);
-    let cancelled =
-        tokio::time::timeout(Duration::from_secs(2), harness.engine.cancel_job(&huge.id))
-            .await
-            .expect("cancelling an extreme wait is immediate")
-            .expect("cancel accepted");
+    let cancelled = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.cancel_job(&huge.id))
+        .await
+        .expect("cancelling an extreme wait is immediate")
+        .expect("cancel accepted");
     assert_eq!(
-        cancelled
-            .jobs
-            .iter()
-            .find(|job| job.id == huge.id)
-            .expect("job")
-            .status,
+        snapshot_job(&cancelled, &huge.id).status,
         JobStatus::Cancelled
     );
     harness.engine.shutdown().await;
@@ -530,12 +504,7 @@ async fn a_late_429_extends_the_server_wait_without_shortening_it() {
         second_done.error
     );
     for path in [&first_path, &second_path] {
-        let arrivals: Vec<_> = site
-            .requests()
-            .into_iter()
-            .filter(|request| request.path == *path)
-            .map(|request| request.arrived_at)
-            .collect();
+        let arrivals = request_arrivals(&site, path);
         assert_eq!(arrivals.len(), 2);
         assert!(
             arrivals[1] >= first_resume_at,
@@ -607,18 +576,8 @@ async fn redirect_hop_waits_for_the_target_server_without_using_the_read_timeout
         .expect("join redirect")
         .expect("redirect target response");
     assert_eq!(redirected.bytes, b"redirected");
-    let limited_at = target
-        .requests()
-        .into_iter()
-        .find(|request| request.path == "/limited")
-        .expect("limited request")
-        .arrived_at;
-    let redirected_at = target
-        .requests()
-        .into_iter()
-        .find(|request| request.path == "/target")
-        .expect("redirected request")
-        .arrived_at;
+    let limited_at = request_arrivals(&target, "/limited")[0];
+    let redirected_at = request_arrivals(&target, "/target")[0];
     let gap = redirected_at - limited_at;
     assert!(
         gap.whole_milliseconds() >= 900,
@@ -653,11 +612,7 @@ async fn rate_limit_wait_keeps_slide_progress_and_resumes_without_user_action() 
     })
     .await;
     assert_eq!(waiting.hold, None);
-    let job = waiting
-        .jobs
-        .iter()
-        .find(|job| job.id == submitted.id)
-        .expect("waiting job");
+    let job = snapshot_job(&waiting, &submitted.id);
     assert_eq!(job.status, JobStatus::Downloading);
     assert!(job.error.is_none());
     assert_eq!(job.progress.completed, 1);
@@ -679,7 +634,8 @@ async fn rate_limit_wait_keeps_slide_progress_and_resumes_without_user_action() 
 }
 
 #[tokio::test]
-async fn four_429s_fail_rate_limited_and_last_failure_pauses_other_requests() {
+async fn four_429s_fail_rate_limited_for_jobs_and_listings_and_last_failure_pauses_other_requests()
+{
     let harness = EngineHarness::start_with_policy(
         Duration::from_secs(2),
         rate_limit_policy(Duration::from_millis(50), Duration::from_millis(10)),
@@ -729,12 +685,7 @@ async fn four_429s_fail_rate_limited_and_last_failure_pauses_other_requests() {
         "{:?}",
         completed.error
     );
-    let arrival = site
-        .requests()
-        .into_iter()
-        .find(|request| request.path == other_path)
-        .expect("other job request")
-        .arrived_at;
+    let arrival = request_arrivals(&site, &other_path)[0];
     assert!(
         arrival >= resume_at,
         "the other job must wait for the final 429 deadline: {arrival:?} < {resume_at:?}"
@@ -744,17 +695,6 @@ async fn four_429s_fail_rate_limited_and_last_failure_pauses_other_requests() {
         "the final 429 must already have started a server wait when the job fails: {:?}",
         arrival - failed_at
     );
-    harness.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn listing_four_429s_fail_rate_limited() {
-    let harness = EngineHarness::start_with_policy(
-        Duration::from_secs(2),
-        rate_limit_policy(Duration::from_millis(5), Duration::from_millis(5)),
-    )
-    .await;
-    let site = harness.site.clone();
     let listing_path = "/artists/100001";
     site.serve_sequence(listing_path, vec![TestResponse::status(429); 4]);
     let error = harness
@@ -762,10 +702,13 @@ async fn listing_four_429s_fail_rate_limited() {
         .load_listing(&site.url(listing_path), "listing-four-429")
         .await
         .expect_err("four 429 responses end the Listing read");
-    assert_eq!(error.code, ErrorCode::RateLimited);
-    assert_eq!(error.status, Some(429));
+    assert_eq!(error.code, ErrorCode::RateLimited, "listing four 429s");
+    assert_eq!(error.status, Some(429), "listing four 429s");
     assert_eq!(request_count(&site, listing_path), 4);
-    assert!(harness.engine.snapshot().rate_limit.is_none());
+    assert!(
+        harness.engine.snapshot().rate_limit.is_none(),
+        "listing four 429s leave no wait behind"
+    );
     harness.engine.shutdown().await;
 }
 
@@ -815,11 +758,7 @@ async fn probe_429_clears_network_hold_and_starts_the_server_wait() {
         waiting.hold, None,
         "the probe 429 is a connection, so the hold clears"
     );
-    let job = waiting
-        .jobs
-        .iter()
-        .find(|job| job.id == submitted.id)
-        .expect("waiting job");
+    let job = snapshot_job(&waiting, &submitted.id);
     assert_eq!(job.status, JobStatus::Resolving);
     assert!(job.error.is_none());
     let resume_at = job_resume_at(&waiting, &submitted.id).expect("waiting job time");
@@ -830,12 +769,7 @@ async fn probe_429_clears_network_hold_and_starts_the_server_wait() {
         "{:?}",
         completed.error
     );
-    let arrivals: Vec<_> = site
-        .requests()
-        .into_iter()
-        .filter(|request| request.path == article_path)
-        .map(|request| request.arrived_at)
-        .collect();
+    let arrivals = request_arrivals(&site, &article_path);
     assert_eq!(arrivals.len(), 3, "redirect, probe 429, retry article");
     assert!(
         arrivals[2] >= resume_at,
@@ -930,12 +864,7 @@ async fn network_probe_does_not_reach_a_rate_limited_server_until_the_wait_ends(
     );
     assert_eq!(harness.engine.snapshot().hold, None);
     for path in [&limited_path, &blocked_path] {
-        let arrivals: Vec<_> = site
-            .requests()
-            .into_iter()
-            .filter(|request| request.path == *path)
-            .map(|request| request.arrived_at)
-            .collect();
+        let arrivals = request_arrivals(&site, path);
         assert!(arrivals.len() >= 2, "{path}: {:?}", arrivals);
         for arrival in &arrivals[1..] {
             assert!(
@@ -1052,12 +981,7 @@ async fn hold_and_rate_limit_both_clear_before_a_request_even_when_one_starts_du
     );
     let listing_path_owned = listing_path.to_string();
     for path in [&listed_path, &challenged_path, &listing_path_owned] {
-        let arrivals: Vec<_> = site
-            .requests()
-            .into_iter()
-            .filter(|request| request.path == *path)
-            .map(|request| request.arrived_at)
-            .collect();
+        let arrivals = request_arrivals(&site, path);
         assert!(arrivals.len() >= 2, "{path}");
         for arrival in &arrivals[1..] {
             assert!(
@@ -1128,7 +1052,7 @@ async fn pausing_cancelling_adding_url_and_closing_listing_during_rate_limit_wai
     assert!(job_resume_at(&with_listing, &waiting.id).is_some());
 
     let added = tokio::time::timeout(
-        Duration::from_secs(2),
+        IMMEDIATE_TIMEOUT,
         submit_one_article(&harness.engine, &article_url(&site, added_id)),
     )
     .await
@@ -1139,22 +1063,11 @@ async fn pausing_cancelling_adding_url_and_closing_listing_during_rate_limit_wai
     .await;
     assert_eq!(request_count(&site, &added_path), 0);
 
-    let paused = tokio::time::timeout(
-        Duration::from_secs(2),
-        harness.engine.pause_job(&waiting.id),
-    )
-    .await
-    .expect("pause during a rate-limit wait is immediate")
-    .expect("pause accepted");
-    assert_eq!(
-        paused
-            .jobs
-            .iter()
-            .find(|job| job.id == waiting.id)
-            .expect("paused job")
-            .status,
-        JobStatus::Paused
-    );
+    let paused = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.pause_job(&waiting.id))
+        .await
+        .expect("pause during a rate-limit wait is immediate")
+        .expect("pause accepted");
+    assert_eq!(snapshot_job(&paused, &waiting.id).status, JobStatus::Paused);
     assert!(
         job_resume_at(&paused, &waiting.id).is_none(),
         "the paused job must immediately leave the rate-limit display"
@@ -1162,20 +1075,12 @@ async fn pausing_cancelling_adding_url_and_closing_listing_during_rate_limit_wai
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(request_count(&site, &waiting_path), 1);
 
-    let resumed = tokio::time::timeout(
-        Duration::from_secs(2),
-        harness.engine.resume_job(&waiting.id),
-    )
-    .await
-    .expect("resume is immediate")
-    .expect("resume accepted");
+    let resumed = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.resume_job(&waiting.id))
+        .await
+        .expect("resume is immediate")
+        .expect("resume accepted");
     assert_eq!(
-        resumed
-            .jobs
-            .iter()
-            .find(|job| job.id == waiting.id)
-            .expect("resumed job")
-            .status,
+        snapshot_job(&resumed, &waiting.id).status,
         JobStatus::Resolving
     );
     wait_for_snapshot(&harness.engine, "the resumed job wait", |snapshot| {
@@ -1183,20 +1088,12 @@ async fn pausing_cancelling_adding_url_and_closing_listing_during_rate_limit_wai
     })
     .await;
 
-    let cancelled = tokio::time::timeout(
-        Duration::from_secs(2),
-        harness.engine.cancel_job(&waiting.id),
-    )
-    .await
-    .expect("cancel during a rate-limit wait is immediate")
-    .expect("cancel accepted");
+    let cancelled = tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.cancel_job(&waiting.id))
+        .await
+        .expect("cancel during a rate-limit wait is immediate")
+        .expect("cancel accepted");
     assert_eq!(
-        cancelled
-            .jobs
-            .iter()
-            .find(|job| job.id == waiting.id)
-            .expect("cancelled job")
-            .status,
+        snapshot_job(&cancelled, &waiting.id).status,
         JobStatus::Cancelled
     );
     assert!(job_resume_at(&cancelled, &waiting.id).is_none());
@@ -1207,17 +1104,12 @@ async fn pausing_cancelling_adding_url_and_closing_listing_during_rate_limit_wai
         .await
         .expect("cancel added job");
     assert_eq!(
-        cancelled_added
-            .jobs
-            .iter()
-            .find(|job| job.id == added.id)
-            .expect("added job")
-            .status,
+        snapshot_job(&cancelled_added, &added.id).status,
         JobStatus::Cancelled
     );
 
     harness.engine.cancel_listing("listing-long");
-    let listing_error = tokio::time::timeout(Duration::from_secs(2), listing_task)
+    let listing_error = tokio::time::timeout(IMMEDIATE_TIMEOUT, listing_task)
         .await
         .expect("closing the listing during a rate-limit wait is immediate")
         .expect("join listing")
@@ -1265,23 +1157,13 @@ async fn a_paused_job_stays_paused_after_the_rate_limit_deadline_passes() {
         .await
         .expect("pause accepted");
     assert_eq!(
-        paused
-            .jobs
-            .iter()
-            .find(|job| job.id == submitted.id)
-            .expect("paused job")
-            .status,
+        snapshot_job(&paused, &submitted.id).status,
         JobStatus::Paused
     );
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     let still_paused = harness.engine.snapshot();
     assert_eq!(
-        still_paused
-            .jobs
-            .iter()
-            .find(|job| job.id == submitted.id)
-            .expect("job")
-            .status,
+        snapshot_job(&still_paused, &submitted.id).status,
         JobStatus::Paused
     );
     assert_eq!(request_count(&site, &path), 1);
@@ -1326,11 +1208,11 @@ async fn shutdown_during_a_rate_limit_wait_is_immediate_and_clears_the_display()
     )
     .await;
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(2), harness.engine.shutdown())
+    tokio::time::timeout(IMMEDIATE_TIMEOUT, harness.engine.shutdown())
         .await
         .expect("shutdown during a rate-limit wait is immediate");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < IMMEDIATE_TIMEOUT,
         "shutdown must not wait for a 61-second Retry-After: {:?}",
         started.elapsed()
     );
@@ -1387,12 +1269,7 @@ async fn verification_waits_for_server_rate_limit_then_succeeds_without_installi
         0,
         "verification alone must not install the session"
     );
-    let arrival = site
-        .requests()
-        .into_iter()
-        .find(|request| request.path == "/verify-ok")
-        .expect("verification request")
-        .arrived_at;
+    let arrival = request_arrivals(&site, "/verify-ok")[0];
     assert!(
         arrival >= resume_at,
         "verification must not send before the deadline: {arrival:?} < {resume_at:?}"
@@ -1512,12 +1389,7 @@ async fn verification_that_waited_reports_rate_limited_when_the_timeout_hits_lat
         1,
         "the verification must have been sent after the rate-limit wait and then timed out waiting for its response"
     );
-    let arrival = site
-        .requests()
-        .into_iter()
-        .find(|request| request.path == "/verify-ok")
-        .expect("verification request")
-        .arrived_at;
+    let arrival = request_arrivals(&site, "/verify-ok")[0];
     assert!(arrival >= resume_at, "{arrival:?} < {resume_at:?}");
     verify_gate.release();
     assert_eq!(harness.transport.session_generation(), 0);

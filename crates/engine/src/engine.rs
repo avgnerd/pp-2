@@ -3,10 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant as StdInstant, SystemTime};
+use std::time::{Duration, Instant as StdInstant};
 
 use rusqlite::Connection;
-use time::OffsetDateTime;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -2789,11 +2788,11 @@ impl Inner {
             match wait.waiter {
                 RateLimitWaiter::Job(job_id) => jobs.push(RateLimitJobWait {
                     job_id,
-                    resume_at: safe_resume_at(wait.resume_at),
+                    resume_at: wait.resume_at.into(),
                 }),
                 RateLimitWaiter::Listing(request_id) => listings.push(RateLimitListingWait {
                     request_id,
-                    resume_at: safe_resume_at(wait.resume_at),
+                    resume_at: wait.resume_at.into(),
                 }),
             }
         }
@@ -5838,6 +5837,20 @@ async fn fetch_with_clearance(
                 // 뒤 같은 요청을 다시 보낸다. 응답 재시도 횟수는 늘지 않는다.
                 continue;
             }
+            Err(error @ TransportError::RateLimited { .. }) => {
+                if inner
+                    .transport
+                    .response_retry_delay(response_retries, &error)
+                    .is_none()
+                {
+                    return Err(transport_engine_error(error, label, slide_index).into());
+                }
+                response_retries += 1;
+                // 서버 대기는 429 응답을 받은 전송이 이미 기록했다. 루프
+                // 맨 위에서 같은 서버 대기와 보류가 모두 풀린 뒤 다시 보낸다.
+                rate_limit_responses = rate_limit_responses.saturating_add(1);
+                continue;
+            }
             Err(error) => {
                 let Some(delay) = inner
                     .transport
@@ -5846,12 +5859,6 @@ async fn fetch_with_clearance(
                     return Err(transport_engine_error(error, label, slide_index).into());
                 };
                 response_retries += 1;
-                if matches!(error, TransportError::RateLimited { .. }) {
-                    // 서버 대기는 429 응답을 받은 전송이 이미 기록했다. 루프
-                    // 맨 위에서 같은 서버 대기와 보류가 모두 풀린 뒤 다시 보낸다.
-                    rate_limit_responses = rate_limit_responses.saturating_add(1);
-                    continue;
-                }
                 wait_unless_cancelled(attempt, tokio::time::sleep(delay)).await?;
                 continue;
             }
@@ -5867,19 +5874,6 @@ fn transport_engine_error(
     error
         .into_engine_error(label)
         .with_optional_slide_index(slide_index)
-}
-
-/// 스냅샷과 IPC의 RFC 3339 표현이 감당할 수 있는 범위로 재개 시각을 제한한다.
-/// 매우 큰 `Retry-After`가 와도 직렬화가 패닉하거나 실패하지 않게 한다.
-fn safe_resume_at(time: SystemTime) -> OffsetDateTime {
-    // 9999-12-31T23:59:59Z를 정수 초로 자른 상한.
-    const MAX_RFC3339_NANOS: i128 = 253_402_300_799 * 1_000_000_000;
-    let unix_nanos = time
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|elapsed| i128::try_from(elapsed.as_nanos()).unwrap_or(MAX_RFC3339_NANOS))
-        .unwrap_or(0)
-        .min(MAX_RFC3339_NANOS);
-    OffsetDateTime::from_unix_timestamp_nanos(unix_nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 fn configuration_error(message: String) -> EngineError {
@@ -6553,29 +6547,5 @@ mod tests {
             document.message,
             "The Article page was not found (HTTP 404)."
         );
-    }
-
-    #[test]
-    fn safe_resume_at_clamps_extreme_system_times_and_serializes_rfc3339() {
-        let far = SystemTime::UNIX_EPOCH
-            .checked_add(Duration::from_secs(253_402_300_799 + 86_400 * 365 * 100))
-            .expect("representable far time");
-        let clamped = safe_resume_at(far);
-        assert_eq!(clamped.year(), 9999);
-        let state = RateLimitState {
-            jobs: vec![RateLimitJobWait {
-                job_id: "job".to_string(),
-                resume_at: clamped,
-            }],
-            listings: Vec::new(),
-        };
-        let json = serde_json::to_value(&state).expect("clamped RFC 3339 serializes");
-        assert_eq!(json["jobs"][0]["resumeAt"], "9999-12-31T23:59:59Z");
-        let huge_input = SystemTime::UNIX_EPOCH
-            .checked_add(Duration::from_secs(u64::MAX / 2))
-            .unwrap_or(far);
-        let huge = safe_resume_at(huge_input);
-        assert!(huge.year() <= 9999);
-        let _ = serde_json::to_string(&huge).expect("year in range serializes");
     }
 }
