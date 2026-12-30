@@ -12,6 +12,7 @@ This document is the shared baseline for the main window (originally built for I
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
 - [redownload.md](./redownload.md) — **Issue #12** (중복 확인 모달, 다시 받기 안내와 `다시 받기` 배지, 목록 정리, 설정 `완료 기록` 초기화, 완료 행 로컬 파일 삭제 — 확정(#12, 2026-12-28)).
 - [queue.md](./queue.md) — **Issue #14** (상태 탭, 로컬 검색, 다운로드 속도, 폴더·파일 열기, URL 복사 — 확정(#14, 2026-12-29)), **Issue #41** (작업 행 표지 이미지 — 확정(#41, 2026-12-30)).
+- [listing.md](./listing.md) — **Issue #16** (**Listing** 단일 페이지 선택 창, 작품 선택·다시 받기, 보류·오류 처리, 여러 목록 제출, 통합 제출 요약 — 제안(#16)).
 
 Part 2 at the end tracks remaining future layout slots that are not yet designed.
 
@@ -472,7 +473,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | --- | --- | --- |
 | `app.title` | `HentaiPaw Downloader` | Application name in title bar and header |
 | `input.sectionAriaLabel` | `작품 URL 입력` | Accessible label for URL submission section |
-| `input.label` | `작품 URL` | Visible label above URL input |
+| `input.label` | `작품 URL` *(Issue #16에서 `작품·목록 URL`로 갱신 제안 — [listing.md 9절](./listing.md#기존-문구-변경--제거))* | Visible label above URL input |
 | `input.placeholder` | `https://hentaipaw.com/articles/123456` | Example Article URL placeholder |
 | `input.helper` | *(Updated in [url-intake.md](./url-intake.md#5-centralized-interface-wording-table))* | Helper caption below `<textarea>` when idle |
 | `input.submit` | `다운로드` | Primary submit button (idle) |
@@ -483,7 +484,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `boot.error.retry` | `다시 연결` | Startup error recovery button (idle) |
 | `boot.error.retrying` | `연결 중...` | Startup error recovery button (pending) |
 | `empty.title` | `다운로드 작업이 없습니다` | Empty state card heading |
-| `empty.body` *(Issue #11에서 갱신)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 목록 안내 본문(폴더만 가정하지 않도록 갱신) |
+| `empty.body` *(Issue #11에서 갱신, Issue #16에서 목록 URL 포함 갱신 제안 — [listing.md 9절](./listing.md#기존-문구-변경--제거))* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 목록 안내 본문(폴더만 가정하지 않도록 갱신) |
 | `queue.heading` | `다운로드 작업` | Queue section `<h2>` heading |
 | `queue.summaryActive` | `진행 중 {count}건` | Queue header summary segment when active > 0 |
 | `queue.summaryCompleted` | `완료 {count}건` | Queue header summary segment when completed > 0 |
@@ -1076,4 +1077,4 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | **Status tabs and search** | #14 *([queue.md](./queue.md)에 명세 — 확정(#14, 2026-12-29))*, #12 *(`완료 항목 비우기`는 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행/대기`, `완료`, `실패`, 각 전체 건수 포함) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #12 *([redownload.md](./redownload.md) — 확정(#12, 2026-12-28))*, #14 *([queue.md](./queue.md) — 확정(#14, 2026-12-29))*, #41 *([queue.md 10절](./queue.md#10-작업-행-표지-이미지) — 확정(#41, 2026-12-30))* | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작, #12는 `파일 삭제`·`목록에서 제거`, #14는 `폴더 열기`/`파일 열기`·`URL 복사`와 속도 표시를 넣는다([queue.md](./queue.md)). #41의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다([queue.md 10절](./queue.md#10-작업-행-표지-이미지)). | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 #41 표지 썸네일과 #12·#14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
 | **Settings** | #4, #9, #10, #11 *([settings.md](./settings.md)에 명세)*; #12 *([redownload.md](./redownload.md)에 `완료 기록` 묶음 명세 — 확정(#12, 2026-12-28))*; 후속 항목 #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `저장 형식`(#11), `메타데이터 파일 저장`(#10)을 두며, 아래 형제 묶음으로 `완료 기록`(#12)과 후속 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
-| **Listing selection window** | #16, #17, #18 *(같은 모달 레이어의 #12 중복 확인은 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `다시 받기` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |
+| **Listing selection window** | #16 *([listing.md](./listing.md)에 명세 — 제안(#16))*, #17, #18 *(같은 모달 레이어의 #12 중복 확인은 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | 상단 입력란에 **Listing** (`목록`) URL을 제출하거나 창에 끌어다 놓으면(같은 제출에 #12 중복 확인이 있으면 먼저 끝낸 뒤) 메인 창 위에 넓은 모달 대화상자(`목록 선택`, 최대 `760px`, 행형)로 열린다. `작품 40개 중 12개 선택` 형태로 건수를 보여 주고, #17(여러 쪽 모으기·쪽 이동)과 #18(언어 거르기)은 모달 고정 도구 줄 아래 확장 행에 붙인다. | Keep submission routing in the backend adapter response so a single submit action opens #12 and #16 modals in sequence without changing the input bar structure. |
