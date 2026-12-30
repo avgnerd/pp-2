@@ -174,6 +174,60 @@ describe('메인 창의 요청 제한 대기', () => {
     expect(heard).toEqual([said.waiting('30초'), '일시정지됨: First.'])
   })
 
+  describe.each(['바로', '설정을 닫은 뒤'])('풀린 소식을 %s 읽을 때', (when) => {
+    /** 두 작업이 기다리는 중에 `change`가 일어난 뒤 새로 읽은 것. */
+    async function hearAfter(change: (started: Awaited<ReturnType<typeof startTwo>>) => Promise<void>) {
+      const started = await startTwo()
+      const { first, second, limit, heard } = started
+      await limit({ [first]: 30_000, [second]: 30_000 })
+      const before = heard.length
+      if (when !== '바로') await press(settingsButton())
+      await change(started)
+      expect(banner()).toBeNull()
+      if (when !== '바로') {
+        expect(heard).toHaveLength(before)
+        await settle(() => void fireEvent.keyDown(document.activeElement!, { key: 'Escape' }))
+      }
+      return heard.slice(before)
+    }
+
+    it.each(['paused', 'cancelled'] as const)(
+      '기다리던 작업이 모두 %s가 되었으면 다른 작업이 남아 있어도 읽지 않는다',
+      async (status) => {
+        const news = await hearAfter(async ({ backend, first, second, limit }) => {
+          // 첫째는 먼저 풀려 이어지고, 둘째만 기다리다가 멈춘다.
+          await limit({ [second]: 30_000 })
+          await settle(() => backend.updateJob(second, { status }))
+          await settle(() => backend.setRateLimit())
+          expect(backend.snapshot().jobs.find(({ id }) => id === first)!.status).toBe('downloading')
+        })
+        expect(news).toEqual([])
+      },
+    )
+
+    it('일부만 멈추고 나머지가 이어지면 한 번 읽는다', async () => {
+      const news = await hearAfter(async ({ backend, first }) => {
+        await settle(() => backend.updateJob(first, { status: 'paused' }))
+        expect(body()).toBe(resumesIn('30초'))
+        await settle(() => backend.setRateLimit())
+      })
+      expect(news).toEqual([said.resumed])
+    })
+
+    it('보류로 바뀐 사이에 기다리던 작업이 모두 멈췄으면 보류가 풀린 것만 읽는다', async () => {
+      const news = await hearAfter(async ({ backend, first, second, limit, hold }) => {
+        await limit({ [second]: 30_000 })
+        await hold(blocked)
+        await settle(() => backend.updateJob(second, { status: 'paused' }))
+        await settle(() => backend.setRateLimit())
+        await hold(null)
+        expect(backend.snapshot().jobs.find(({ id }) => id === first)!.status).toBe('downloading')
+      })
+      // 설정을 여닫는 사이에 걸렸다 풀린 보류는 원래 읽지 않는다.
+      expect(news).toEqual(when === '바로' ? [said.blocked, said.connected] : [])
+    })
+  })
+
   it('작업 행은 그대로 두고, 짧은 창에서는 도구 모음을 함께 스크롤하게 한다', async () => {
     const { first, second, limit } = await startTwo()
     const before = rows().map((row) => row.innerHTML)

@@ -18,6 +18,9 @@ export function isActive(status: JobStatus): boolean {
 /** 요청들이 기다리는 이유. `rateLimit`의 `resumeAt`은 Unix 밀리초다. */
 export type Notice = QueueHold | { kind: 'rateLimit'; resumeAt: number }
 
+/** 작업들이 기다리는 이유. `jobIds`는 요청 제한을 기다리는 작업들이다. */
+export type JobNotice = QueueHold | (Extract<Notice, { kind: 'rateLimit' }> & { jobIds: string[] })
+
 /**
  * 작업들이 왜 기다리는지 메인 창에 보여 줄 것. `before`는 지금 보이는 것이고, `now`는
  * Unix 밀리초다. 기다리는 작업이 없으면 알릴 것도 없다. 사용자가 할 일이 있는 보류가
@@ -25,16 +28,18 @@ export type Notice = QueueHold | { kind: 'rateLimit'; resumeAt: number }
  */
 export function visibleNotice(
   { jobs, hold, rateLimit }: EngineSnapshot,
-  before: Notice | null,
+  before: JobNotice | null,
   now: number,
-): Notice | null {
+): JobNotice | null {
   const active = new Set(jobs.filter(({ status }) => isActive(status)).map(({ id }) => id))
   if (active.size === 0) return null
   if (hold) return hold
-  const resumeAt = earliestResume(rateLimit?.jobs.filter(({ jobId }) => active.has(jobId)) ?? [])
+  const waits = rateLimit?.jobs.filter(({ jobId }) => active.has(jobId)) ?? []
+  const resumeAt = earliestResume(waits)
   if (resumeAt === null) return null
   const shown = before?.kind === 'rateLimit'
-  return isWorthShowing(resumeAt, shown, now) ? { kind: 'rateLimit', resumeAt } : null
+  if (!isWorthShowing(resumeAt, shown, now)) return null
+  return { kind: 'rateLimit', resumeAt, jobIds: waits.map(({ jobId }) => jobId) }
 }
 
 /** 완료·실패·취소 가운데 하나로 끝나지 않았다. */

@@ -388,7 +388,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
        - `null` · `clearanceRequired` · `networkBlocked` → `rateLimit` (최소 대기 시간 `3초` 초과로 배너가 새로 나타날 때): `sr.holdRateLimit` (`서버 요청 제한으로 대기 중입니다. 약 {remaining} 후 다운로드가 자동으로 이어집니다.`) — 시작 시점의 남은 시간을 1회만 읽어 주고, 이후 시간이 줄거나 대기가 늘어나도 다시 읽지 않는다. `3초` 이하로 배너가 표시되지 않은 짧은 대기는 읽지 않는다.
        - `clearanceRequired` → `null` (**실제 보류 해제**: 보류·대기 모두 없고 `hasActiveJobs`가 참): `sr.holdClearanceCleared` (`보안 인증이 완료되어 다운로드를 이어갑니다.`)
        - `networkBlocked` → `null` (**실제 보류 해제**: 보류·대기 모두 없고 `hasActiveJobs`가 참): `sr.holdNetworkCleared` (`서버에 다시 연결되어 다운로드를 이어갑니다.`)
-       - `rateLimit` → `null` (**실제 대기 해제**: 보류·대기 모두 없고 `hasActiveJobs`가 참): `sr.holdRateLimitCleared` (`서버 요청 제한이 풀려 다운로드를 이어갑니다.`)
+       - `rateLimit` → `null` (**실제 대기 해제**: 보류·대기 모두 없고, 기다리던 작업이 하나라도 아직 활성일 때): `sr.holdRateLimitCleared` (`서버 요청 제한이 풀려 다운로드를 이어갑니다.`) — 기다리던 작업을 모두 일시정지·취소해 배너가 사라졌으면 다른 활성 작업이 남아 있어도 읽지 않는다.
        - **보류와 겹칠 때의 알림 규칙:** 우선순위가 높은 보류(`clearanceRequired`·`networkBlocked`)가 화면을 차지하는 동안 요청 제한 대기가 생기거나 먼저 끝나도 배너가 바뀌지 않으므로 요청 제한 알림을 내지 않는다. `rateLimit` → `clearanceRequired`/`networkBlocked` 전환에서는 새 보류 알림만 1회 읽고 `sr.holdRateLimitCleared`는 생략한다. 반대로 `clearanceRequired`/`networkBlocked` → `rateLimit` 전환에서는 아직 다운로드가 이어지지 못하므로 이전 보류 해제 알림을 생략하고 `sr.holdRateLimit`만 1회 읽는다.
        - **활성 작업이 0건이 되어 배너가 사라진 경우(`!hasActiveJobs`):** 이어갈 작업이 없으므로 해제 알림(`sr.holdClearanceCleared`·`sr.holdNetworkCleared`·`sr.holdRateLimitCleared`)을 읽지 않는다(사용자의 일시정지·취소 알림이나 작업 완료 알림으로 충분하다).
      - **기존 보안 인증 알림(`clearance.md`)과의 중복 낭독 방지 규칙:**
@@ -658,7 +658,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `duration.hours` | `{hours}시간` | 남은 시간 · `retryAfterSeconds` 표기(1시간 이상, 분 `0`) |
 | `duration.hoursMinutes` | `{hours}시간 {minutes}분` | 남은 시간 · `retryAfterSeconds` 표기(1시간 이상, 분 `> 0`) |
 | `sr.holdRateLimit` | `서버 요청 제한으로 대기 중입니다. 약 {remaining} 후 다운로드가 자동으로 이어집니다.` | 공유 `role="status"` (메인 창 요청 제한 대기 배너가 새로 표시될 때 1회) |
-| `sr.holdRateLimitCleared` | `서버 요청 제한이 풀려 다운로드를 이어갑니다.` | 공유 `role="status"` (메인 창 요청 제한 대기가 풀리고 활성 작업이 남아 있을 때 1회) |
+| `sr.holdRateLimitCleared` | `서버 요청 제한이 풀려 다운로드를 이어갑니다.` | 공유 `role="status"` (메인 창 요청 제한 대기가 풀리고 기다리던 작업이 하나라도 아직 활성일 때 1회) |
 
 #### 저장 형식·완료 저장 위치 문구 (Issue #11, 2026-12-28 확정)
 

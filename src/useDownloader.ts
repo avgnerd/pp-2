@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useState } from 'react'
-import { announceChanges, commandOutcome, noticeNews, type ProgressLog } from './announcements'
+import { announceChanges, commandOutcome, noticeNews, type ProgressLog, stoppedWaiting } from './announcements'
 import type {
   BackendAdapter,
   DownloadJob,
@@ -9,7 +9,7 @@ import type {
   SubmissionResult,
 } from './backend'
 import { describe } from './failure'
-import { jobTitle, type Notice, outputKind, visibleNotice } from './job'
+import { type JobNotice, jobTitle, outputKind, visibleNotice } from './job'
 import { newer, withProgress } from './snapshot'
 import { needsAnswer, summarize, tally } from './submission'
 import { text } from './text'
@@ -28,7 +28,7 @@ interface State {
   /** The newest snapshot received, whichever way it arrived. */
   snapshot: EngineSnapshot
   /** `snapshot`에서, 작업들이 기다리는 이유로 배너에 보이는 것. */
-  notice: Notice | null
+  notice: JobNotice | null
   /** 앞의 것을 놓쳐 반영하지 못한 갱신 중 가장 새로운 `revision`. */
   missedRevision: number
   /** 작업을 추가한 마지막 제출이 만든 작업들. 제출마다 새 배열이다. */
@@ -38,9 +38,9 @@ interface State {
   /**
    * 대화상자가 닫히면 알릴 작업 소식. 열려 있지 않으면 `null`이다. `answered`는
    * 그중에 사용자가 보낸 명령의 결과가 있는지를, `notice`는 대화상자를 열 때 보이던
-   * 배너를 뜻한다.
+   * 배너이며, 풀린 소식을 알릴 필요가 없어지면 `null`이다.
    */
-  deferred: { messages: string[]; answered: boolean; notice: Notice | null } | null
+  deferred: { messages: string[]; answered: boolean; notice: JobNotice | null } | null
   progressLog: ProgressLog
   /** 다시 시작하라고 했지만 아직 `failed`로만 보인 작업. 중간 스냅샷은 빠질 수 있다. */
   restarting: ReadonlySet<string>
@@ -217,10 +217,11 @@ function receive(state: State, incoming: EngineSnapshot, now: Moment): State {
   // What happened before the list was first shown is not news.
   if (next === state || state.phase !== 'ready') return next
   const { snapshot, notice } = next
+  let before = state.deferred ? state.deferred.notice : state.notice
+  // 기다리던 작업이 모두 멈춰 배너가 사라졌으면 풀린 것이 아니므로, 알릴 것이 없다.
+  if (state.notice && !notice && stoppedWaiting(before, snapshot.jobs)) before = null
   // 대화상자가 열려 있으면 닫을 때 한꺼번에 비교한다.
-  const news = state.deferred
-    ? null
-    : noticeNews(state.notice, notice, snapshot.jobs, now.clock)
+  const news = state.deferred ? null : noticeNews(before, notice, snapshot.jobs, now.clock)
   const quietSince = news ? now.elapsed : state.quietSince
   const { messages, log } = announceChanges(
     state.snapshot.jobs,
@@ -236,6 +237,8 @@ function receive(state: State, incoming: EngineSnapshot, now: Moment): State {
           deferred: {
             ...state.deferred,
             messages: [...state.deferred.messages, ...messages],
+            // 닫을 때까지 기다리는 작업이 달라질 수 있다.
+            notice: before?.kind === 'rateLimit' && notice?.kind === 'rateLimit' ? notice : before,
           },
         }
       : { unspoken: [...state.unspoken, ...(news ? [news] : []), ...messages] }),
@@ -257,7 +260,7 @@ export interface Downloader {
   hold: EngineSnapshot['hold']
   rateLimit: EngineSnapshot['rateLimit']
   /** 작업들이 기다리는 이유로 메인 창에 보여 줄 것. */
-  notice: Notice | null
+  notice: JobNotice | null
   /** 작업을 추가한 마지막 제출이 만든 작업들. 제출마다 새 배열이다. */
   lastAdded: string[]
   announcement: Announcement

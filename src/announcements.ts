@@ -1,5 +1,5 @@
 import type { DownloadJob, JobCommand } from './backend'
-import { isActive, jobTitle, knownProgress, type Notice } from './job'
+import { isActive, jobTitle, type JobNotice, knownProgress } from './job'
 import { remainingText } from './rateLimit'
 import { errorText, text } from './text'
 
@@ -48,8 +48,8 @@ export function announceChanges(
  * 밀리초다.
  */
 export function noticeNews(
-  before: Notice | null,
-  after: Notice | null,
+  before: JobNotice | null,
+  after: JobNotice | null,
   jobs: DownloadJob[],
   now: number,
 ): string | null {
@@ -70,6 +70,15 @@ export function noticeNews(
   // 이어 갈 작업이 없어 배너만 사라졌으면 알리지 않는다.
   if (!before || !jobs.some((job) => isActive(job.status))) return null
   return text[clearedNews[before.kind]]
+}
+
+/**
+ * 배너가 사라져 작업이 `jobs`가 되었을 때, `before`가 풀린 것이 아니라 요청 제한을
+ * 기다리던 작업이 모두 멈춘 것인지.
+ */
+export function stoppedWaiting(before: JobNotice | null, jobs: DownloadJob[]): boolean {
+  if (before?.kind !== 'rateLimit') return false
+  return !jobs.some(({ id, status }) => before.jobIds.includes(id) && isActive(status))
 }
 
 const clearedNews = {
