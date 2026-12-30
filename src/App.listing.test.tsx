@@ -282,6 +282,25 @@ describe('추가', () => {
     expect(summary()).toHaveTextContent('작품 1건을 추가했습니다. 중복 1건은 건너뛰었습니다.')
   })
 
+  it('선택에서 빠진 작품은 그 작업이 모르는 사이 끝났어도 추가하지 않고, 건수로 한 번만 알린다', async () => {
+    const backend = site3()
+    const failed = backend.addJob({ articleId: 14, status: 'failed' })
+    const { user } = await submit(backend, first, second)
+    await settle(() => backend.updateJob(failed, { status: 'paused' }))
+    backend.failNext('addListingSelection', locked)
+    await click(user, button('작품 3개 추가'))
+    expect(inDialog().getByRole('alert')).toBeVisible()
+
+    await settle(() => void backend.addJob({ articleId: 11, status: 'paused' }))
+    const release = backend.holdEvents()
+    backend.updateJob(failed, { status: 'failed' })
+    await click(user, button('작품 2개 추가'))
+    expect(queued(backend)).toEqual([14, 11, 13, 12])
+    await settle(release)
+    await click(user, button('작품 2개 추가'))
+    expect(summary()).toHaveTextContent('작품 4건을 추가했습니다. 중복 2건은 건너뛰었습니다.')
+  })
+
   it('답보다 작업 소식이 먼저 와도 누를 때의 모습 그대로이고, 닫거나 바꾸거나 다시 누를 수 없다', async () => {
     const backend = site3()
     remember(backend, 11)

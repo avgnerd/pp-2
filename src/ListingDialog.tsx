@@ -164,9 +164,10 @@ function Contents({
     onAdding(true)
     setAddFailure(null)
     try {
-      // 그사이 대기열에 들어간 것도 보내, 엔진이 중복으로 세게 한다.
-      const chosen = items.filter((item) => item.chosen)
-      await turn.add(chosen.map(({ articleId, redownload }) => ({ articleId, redownload })))
+      await turn.add(
+        selected.map(({ articleId, redownload }) => ({ articleId, redownload })),
+        items.filter(({ chosen, active }) => chosen && active).length,
+      )
     } catch (reason) {
       addFailureCount.current += 1
       setAddFailure(explain(reason, listingAddErrorText))
