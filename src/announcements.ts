@@ -1,5 +1,6 @@
-import type { DownloadJob, EngineSnapshot, JobCommand, QueueHold } from './backend'
-import { isActive, jobTitle, knownProgress, visibleHold } from './job'
+import type { DownloadJob, JobCommand } from './backend'
+import { isActive, jobTitle, knownProgress, type Notice } from './job'
+import { remainingText } from './rateLimit'
 import { errorText, text } from './text'
 
 /** The last progress announcement of each running job, by job id. */
@@ -42,23 +43,40 @@ export function announceChanges(
   return { messages, log: nextLog }
 }
 
-/** 보이던 보류 `before`가 `after`에서 달라졌으면 읽을 글. */
-export function holdNews(before: QueueHold | null, after: EngineSnapshot): string | null {
-  const hold = visibleHold(after)
-  if (hold?.kind === 'networkBlocked') {
-    return before?.kind === 'networkBlocked' ? null : text['sr.holdNetworkBlocked']
-  }
-  if (hold) {
-    const known = before?.kind === 'clearanceRequired' ? before : null
-    if (hold.rejected) return known?.rejected ? null : text['sr.holdClearanceRejected']
-    return known ? null : text['sr.holdClearance']
+/**
+ * 배너에 보이던 `before`가 `after`로 바뀌어 작업이 `jobs`일 때 읽을 글. `now`는 Unix
+ * 밀리초다.
+ */
+export function noticeNews(
+  before: Notice | null,
+  after: Notice | null,
+  jobs: DownloadJob[],
+  now: number,
+): string | null {
+  switch (after?.kind) {
+    case 'networkBlocked':
+      return before?.kind === 'networkBlocked' ? null : text['sr.holdNetworkBlocked']
+    case 'clearanceRequired': {
+      const known = before?.kind === 'clearanceRequired' ? before : null
+      if (after.rejected) return known?.rejected ? null : text['sr.holdClearanceRejected']
+      return known ? null : text['sr.holdClearance']
+    }
+    case 'rateLimit': {
+      // 줄거나 늘어난 시간은 다시 읽지 않는다. 미룬 사이에 다 지났으면 곧 풀린 것을 알린다.
+      const remaining = before?.kind === 'rateLimit' ? null : remainingText(after.resumeAt, now)
+      return remaining && text['sr.holdRateLimit'](remaining)
+    }
   }
   // 이어 갈 작업이 없어 배너만 사라졌으면 알리지 않는다.
-  if (!before || !after.jobs.some((job) => isActive(job.status))) return null
-  return before.kind === 'networkBlocked'
-    ? text['sr.holdNetworkCleared']
-    : text['sr.holdClearanceCleared']
+  if (!before || !jobs.some((job) => isActive(job.status))) return null
+  return text[clearedNews[before.kind]]
 }
+
+const clearedNews = {
+  clearanceRequired: 'sr.holdClearanceCleared',
+  networkBlocked: 'sr.holdNetworkCleared',
+  rateLimit: 'sr.holdRateLimitCleared',
+} as const
 
 const outcomes: Record<
   JobCommand,

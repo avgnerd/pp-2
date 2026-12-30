@@ -190,11 +190,11 @@ describe('속도', () => {
     async (status) => {
       const { backend, id, revision } = await startWith({ progress: progress(10, 5 * MB) })
       expect(speed()).toHaveTextContent('5.0 MB/s')
-      const { jobs, hold } = backend.snapshot()
+      const { jobs, ...others } = backend.snapshot()
       await settle(() =>
         backend.deliver({
+          ...others,
           revision: revision + 1,
-          hold,
           jobs: jobs.map((job) => (job.id === id ? { ...job, status } : job)),
         }),
       )

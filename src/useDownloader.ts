@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useReducer, useState } from 'react'
-import { announceChanges, commandOutcome, holdNews, type ProgressLog } from './announcements'
+import { announceChanges, commandOutcome, noticeNews, type ProgressLog } from './announcements'
 import type {
   BackendAdapter,
   DownloadJob,
   EngineSnapshot,
   JobCommand,
   ProgressUpdate,
-  QueueHold,
   SubmissionResult,
 } from './backend'
 import { describe } from './failure'
-import { jobTitle, outputKind, visibleHold } from './job'
+import { jobTitle, type Notice, outputKind, visibleNotice } from './job'
 import { newer, withProgress } from './snapshot'
 import { needsAnswer, summarize, tally } from './submission'
 import { text } from './text'
@@ -28,6 +27,8 @@ interface State {
   failureDetail: string | null
   /** The newest snapshot received, whichever way it arrived. */
   snapshot: EngineSnapshot
+  /** `snapshot`에서, 작업들이 기다리는 이유로 배너에 보이는 것. */
+  notice: Notice | null
   /** 앞의 것을 놓쳐 반영하지 못한 갱신 중 가장 새로운 `revision`. */
   missedRevision: number
   /** 작업을 추가한 마지막 제출이 만든 작업들. 제출마다 새 배열이다. */
@@ -36,14 +37,14 @@ interface State {
   unspoken: string[]
   /**
    * 대화상자가 닫히면 알릴 작업 소식. 열려 있지 않으면 `null`이다. `answered`는
-   * 그중에 사용자가 보낸 명령의 결과가 있는지를, `hold`는 대화상자를 열 때 보이던
-   * 보류를 뜻한다.
+   * 그중에 사용자가 보낸 명령의 결과가 있는지를, `notice`는 대화상자를 열 때 보이던
+   * 배너를 뜻한다.
    */
-  deferred: { messages: string[]; answered: boolean; hold: QueueHold | null } | null
+  deferred: { messages: string[]; answered: boolean; notice: Notice | null } | null
   progressLog: ProgressLog
   /** 다시 시작하라고 했지만 아직 `failed`로만 보인 작업. 중간 스냅샷은 빠질 수 있다. */
   restarting: ReadonlySet<string>
-  /** `QUIET_WINDOW`를 재기 시작한 때. */
+  /** `QUIET_WINDOW`를 재기 시작한 때의 `elapsed`. */
   quietSince: number
   announcement: Announcement
 }
@@ -54,14 +55,24 @@ export interface Announcement {
   text: string
 }
 
+/** 일이 일어난 때. */
+interface Moment {
+  /** 시계를 고쳐도 일정하게 흐르는 밀리초. 간격을 잴 때 쓴다. */
+  elapsed: number
+  /** Unix 밀리초. 엔진이 알려 준 시각과 견줄 때 쓴다. */
+  clock: number
+}
+
+const moment = (): Moment => ({ elapsed: performance.now(), clock: Date.now() })
+
 type Action =
-  | { type: 'snapshot'; snapshot: EngineSnapshot; now: number }
-  | { type: 'progress'; update: ProgressUpdate; now: number }
-  | { type: 'connected'; snapshot: EngineSnapshot }
+  | { type: 'snapshot'; snapshot: EngineSnapshot; now: Moment }
+  | { type: 'progress'; update: ProgressUpdate; now: Moment }
+  | { type: 'connected'; snapshot: EngineSnapshot; now: Moment }
   | { type: 'unreachable'; detail: string | null }
   | { type: 'reconnect' }
   /** `message`는 결과를 알릴 글. 아직 물어볼 것이 있으면 `null`이다. */
-  | { type: 'submitted'; result: SubmissionResult; message: string | null; now: number }
+  | { type: 'submitted'; result: SubmissionResult; message: string | null; now: Moment }
   | { type: 'restarting'; jobId: string }
   | {
       type: 'controlled'
@@ -69,25 +80,26 @@ type Action =
       /** 명령을 보낼 때의 작업. */
       job: DownloadJob
       snapshot: EngineSnapshot
-      now: number
+      now: Moment
     }
   | {
       type: 'cleared'
       /** 명령을 보낼 때 완료되어 있던 작업들. */
       completed: DownloadJob[]
       snapshot: EngineSnapshot
-      now: number
+      now: Moment
     }
-  | { type: 'told'; message: string; now: number }
-  | { type: 'told_about_job'; message: string; now: number }
+  | { type: 'told'; message: string; now: Moment }
+  | { type: 'told_about_job'; message: string; now: Moment }
   | { type: 'pause_job_news' }
-  | { type: 'resume_job_news'; now: number }
+  | { type: 'resume_job_news'; now: Moment }
   | { type: 'speak' }
 
 const initialState: State = {
   phase: 'booting',
   failureDetail: null,
-  snapshot: { revision: -1, jobs: [], hold: null },
+  snapshot: { revision: -1, jobs: [], hold: null, rateLimit: null },
+  notice: null,
   missedRevision: -1,
   lastAdded: [],
   unspoken: [],
@@ -110,7 +122,7 @@ function reduce(state: State, action: Action): State {
       return receive(state, withProgress(state.snapshot, action.update), action.now)
     }
     case 'connected':
-      return { ...state, phase: 'ready', snapshot: newer(state.snapshot, action.snapshot) }
+      return { ...withSnapshot(state, action.snapshot, action.now), phase: 'ready' }
     case 'unreachable':
       return { ...state, phase: 'unreachable', failureDetail: action.detail }
     case 'reconnect':
@@ -158,18 +170,18 @@ function reduce(state: State, action: Action): State {
         deferred: state.deferred ?? {
           messages: [],
           answered: false,
-          hold: visibleHold(state.snapshot),
+          notice: state.notice,
         },
       }
     case 'resume_job_news': {
       if (!state.deferred) return state
-      const { messages, answered, hold } = state.deferred
-      const news = holdNews(hold, state.snapshot)
+      const { messages, answered, notice } = state.deferred
+      const news = noticeNews(notice, state.notice, state.snapshot.jobs, action.now.clock)
       return {
         ...state,
         unspoken: [...state.unspoken, ...(news ? [news] : []), ...messages],
         deferred: null,
-        quietSince: answered || news ? action.now : state.quietSince,
+        quietSince: answered || news ? action.now.elapsed : state.quietSince,
       }
     }
     case 'speak':
@@ -182,34 +194,43 @@ function reduce(state: State, action: Action): State {
 }
 
 /** Queues the answer to something the user did, and keeps progress off it. */
-function tellUser(state: State, message: string, now: number): State {
-  return { ...state, unspoken: [...state.unspoken, message], quietSince: now }
+function tellUser(state: State, message: string, now: Moment): State {
+  return { ...state, unspoken: [...state.unspoken, message], quietSince: now.elapsed }
 }
 
 /** `tellUser`와 같지만, 대화상자가 열려 있으면 다른 작업 소식과 함께 미룬다. */
-function tellAboutJob(state: State, message: string, now: number): State {
+function tellAboutJob(state: State, message: string, now: Moment): State {
   if (!state.deferred) return tellUser(state, message, now)
   const messages = [...state.deferred.messages, message]
   return { ...state, deferred: { ...state.deferred, messages, answered: true } }
 }
 
-function receive(state: State, incoming: EngineSnapshot, now: number): State {
+/** `incoming`이 더 새로우면 그것과, 그때 보여 줄 배너를 반영한다. */
+function withSnapshot(state: State, incoming: EngineSnapshot, now: Moment): State {
   const snapshot = newer(state.snapshot, incoming)
+  if (snapshot === state.snapshot) return state
+  return { ...state, snapshot, notice: visibleNotice(snapshot, state.notice, now.clock) }
+}
+
+function receive(state: State, incoming: EngineSnapshot, now: Moment): State {
+  const next = withSnapshot(state, incoming, now)
   // What happened before the list was first shown is not news.
-  if (snapshot === state.snapshot || state.phase !== 'ready') return { ...state, snapshot }
+  if (next === state || state.phase !== 'ready') return next
+  const { snapshot, notice } = next
   // 대화상자가 열려 있으면 닫을 때 한꺼번에 비교한다.
-  const news = state.deferred ? null : holdNews(visibleHold(state.snapshot), snapshot)
-  const quietSince = news ? now : state.quietSince
+  const news = state.deferred
+    ? null
+    : noticeNews(state.notice, notice, snapshot.jobs, now.clock)
+  const quietSince = news ? now.elapsed : state.quietSince
   const { messages, log } = announceChanges(
     state.snapshot.jobs,
     snapshot.jobs,
     state.progressLog,
-    now,
-    state.deferred !== null || now - quietSince < QUIET_WINDOW,
+    now.elapsed,
+    state.deferred !== null || now.elapsed - quietSince < QUIET_WINDOW,
   )
   return {
-    ...state,
-    snapshot,
+    ...next,
     ...(state.deferred
       ? {
           deferred: {
@@ -233,7 +254,10 @@ export interface Downloader {
   failureDetail: string | null
   /** Submission order, oldest first. 바뀌지 않은 작업은 같은 객체로 남는다. */
   jobs: DownloadJob[]
-  hold: QueueHold | null
+  hold: EngineSnapshot['hold']
+  rateLimit: EngineSnapshot['rateLimit']
+  /** 작업들이 기다리는 이유로 메인 창에 보여 줄 것. */
+  notice: Notice | null
   /** 작업을 추가한 마지막 제출이 만든 작업들. 제출마다 새 배열이다. */
   lastAdded: string[]
   announcement: Announcement
@@ -286,17 +310,17 @@ export function useDownloader(backend: BackendAdapter): Downloader {
         // Events sent before this resolves are lost, so listen first.
         subscriptions.push(
           await backend.onJobsChanged((snapshot) => {
-            if (active) dispatch({ type: 'snapshot', snapshot, now: performance.now() })
+            if (active) dispatch({ type: 'snapshot', snapshot, now: moment() })
           }),
         )
         subscriptions.push(
           await backend.onJobsProgress((update) => {
-            if (active) dispatch({ type: 'progress', update, now: performance.now() })
+            if (active) dispatch({ type: 'progress', update, now: moment() })
           }),
         )
         if (!active) return
         const snapshot = await backend.listJobs()
-        if (active) dispatch({ type: 'connected', snapshot })
+        if (active) dispatch({ type: 'connected', snapshot, now: moment() })
       } catch (reason) {
         if (active) dispatch({ type: 'unreachable', detail: describe(reason) })
       } finally {
@@ -326,7 +350,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     setResyncing(true)
     backend.listJobs().then(
       (snapshot) => {
-        dispatch({ type: 'snapshot', snapshot, now: performance.now() })
+        dispatch({ type: 'snapshot', snapshot, now: moment() })
         setResyncing(false)
       },
       () => setTimeout(() => setResyncing(false), RESYNC_RETRY),
@@ -338,7 +362,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
       const result = await backend.submitText(input)
       const counts = tally(result)
       const message = needsAnswer(counts) ? null : summarize(counts).text
-      dispatch({ type: 'submitted', result, message, now: performance.now() })
+      dispatch({ type: 'submitted', result, message, now: moment() })
       return result
     },
     [backend],
@@ -347,7 +371,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const forceRedownload = useCallback(
     async (articleIds: number[]) => {
       const result = await backend.forceRedownload(articleIds)
-      dispatch({ type: 'submitted', result, message: null, now: performance.now() })
+      dispatch({ type: 'submitted', result, message: null, now: moment() })
       return result
     },
     [backend],
@@ -356,21 +380,21 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   const addListingSelection = useCallback<BackendAdapter['addListingSelection']>(
     async (articles) => {
       const result = await backend.addListingSelection(articles)
-      dispatch({ type: 'submitted', result, message: null, now: performance.now() })
+      dispatch({ type: 'submitted', result, message: null, now: moment() })
       return result
     },
     [backend],
   )
 
   const applySnapshot = useCallback((snapshot: EngineSnapshot) => {
-    dispatch({ type: 'snapshot', snapshot, now: performance.now() })
+    dispatch({ type: 'snapshot', snapshot, now: moment() })
   }, [])
 
   const { jobs } = state.snapshot
   const clearCompleted = useCallback(async () => {
     const completed = jobs.filter(({ status }) => status === 'completed')
     const snapshot = await backend.clearCompletedJobs()
-    dispatch({ type: 'cleared', completed, snapshot, now: performance.now() })
+    dispatch({ type: 'cleared', completed, snapshot, now: moment() })
   }, [backend, jobs])
 
   const control = useCallback(
@@ -379,14 +403,14 @@ export function useDownloader(backend: BackendAdapter): Downloader {
         dispatch({ type: 'restarting', jobId: job.id })
       }
       const snapshot = await backend.controlJob(command, job.id)
-      dispatch({ type: 'controlled', command, job, snapshot, now: performance.now() })
+      dispatch({ type: 'controlled', command, job, snapshot, now: moment() })
     },
     [backend],
   )
 
   const tellAboutJob = useCallback(
     (message: string) =>
-      dispatch({ type: 'told_about_job', message, now: performance.now() }),
+      dispatch({ type: 'told_about_job', message, now: moment() }),
     [],
   )
 
@@ -408,12 +432,12 @@ export function useDownloader(backend: BackendAdapter): Downloader {
   )
 
   const tell = useCallback(
-    (message: string) => dispatch({ type: 'told', message, now: performance.now() }),
+    (message: string) => dispatch({ type: 'told', message, now: moment() }),
     [],
   )
 
   const pauseJobNews = useCallback(() => dispatch({ type: 'pause_job_news' }), [])
-  const resumeJobNews = useCallback(() => dispatch({ type: 'resume_job_news', now: performance.now() }), [])
+  const resumeJobNews = useCallback(() => dispatch({ type: 'resume_job_news', now: moment() }), [])
 
   // Several changes can land in one render; they are spoken together so that
   // none of them replaces another unheard.
@@ -427,6 +451,8 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     failureDetail: state.failureDetail,
     jobs,
     hold: state.snapshot.hold,
+    rateLimit: state.snapshot.rateLimit,
+    notice: state.notice,
     lastAdded: state.lastAdded,
     announcement: state.announcement,
     reconnect,

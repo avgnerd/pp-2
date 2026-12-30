@@ -39,6 +39,7 @@ export function Queue({
   downloader,
   scroller,
   held,
+  underBanner,
   covered,
   popoverOpen,
   onEmptied,
@@ -49,6 +50,8 @@ export function Queue({
   scroller: RefObject<HTMLDivElement | null>
   /** 대기열이 보류되어 작업들이 기다린다. */
   held: boolean
+  /** 위에 배너가 있어 자리가 좁다. */
+  underBanner: boolean
   covered: boolean
   popoverOpen: boolean
   /** 초점을 가진 채 마지막 작업까지 사라진다. */
@@ -180,7 +183,7 @@ export function Queue({
     <section
       ref={whole}
       aria-labelledby="queue-heading"
-      className={`queue flex min-h-0 flex-1 flex-col ${held ? 'held' : ''}`}
+      className={`queue flex min-h-0 flex-1 flex-col ${underBanner ? 'under-banner' : ''}`}
     >
       <h2 id="queue-heading" className="sr-only">
         {text['queue.heading']}
