@@ -28,6 +28,8 @@ type Command =
   | 'controlJob'
   | 'openJobOutput'
   | 'copyText'
+  | 'getStoredCover'
+  | 'getCover'
   | 'getSettings'
   | 'updateSettings'
   | 'previewOutputPath'
@@ -73,6 +75,14 @@ export class MemoryBackend implements BackendAdapter {
   readonly opened: string[] = []
   /** 클립보드에 든 글. */
   clipboard = ''
+  /** 저장된 표지가 있는지 물어본 **Article**들. 거부된 호출도 센다. */
+  readonly storedCoverRequests: number[] = []
+  /** 표지가 저장된 **Article**. 표지를 받으면 저절로 쌓이고, 직접 넣을 수도 있다. */
+  readonly storedCovers = new Set<number>()
+  /** 표지를 요청한 **Article**들. 거부된 호출도 센다. */
+  readonly coverRequests: number[] = []
+  /** 표지 그림을 만든다. 던지면 그 표지는 받지 못한 것이다. */
+  drawCover: (articleId: number) => string = exampleCover
   /** 전체 상태를 물어본 횟수. 거부된 호출도 센다. */
   listRequests = 0
   /** 인증 창을 열거나 앞으로 가져온 횟수. 거부된 호출은 세지 않는다. */
@@ -207,6 +217,23 @@ export class MemoryBackend implements BackendAdapter {
   async copyText(text: string): Promise<void> {
     return this.#answer('copyText', () => {
       this.clipboard = text
+    })
+  }
+
+  async getStoredCover(articleId: number): Promise<string | null> {
+    this.storedCoverRequests.push(articleId)
+    return this.#answer('getStoredCover', () =>
+      this.storedCovers.has(articleId) ? this.drawCover(articleId) : null,
+    )
+  }
+
+  /** 동시 요청 수와 실패 뒤의 1분은 흉내 내지 않는다. */
+  async getCover(articleId: number): Promise<string> {
+    this.coverRequests.push(articleId)
+    return this.#answer('getCover', () => {
+      const cover = this.drawCover(articleId)
+      this.storedCovers.add(articleId)
+      return cover
     })
   }
 
@@ -548,6 +575,17 @@ function setBy(
     outputArchive: outputMode === 'folder' ? null : `${output}.cbz`,
     progress: { completed: count, total: count },
   }
+}
+
+/** 작품마다 색이 다른 도형 그림. */
+export function exampleCover(articleId: number, width = 240, height = 340): string {
+  const hue = (articleId * 47) % 360
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+    <rect width="100%" height="100%" fill="hsl(${hue} 55% 60%)"/>
+    <circle cx="50%" cy="40%" r="${width / 4}" fill="hsl(${(hue + 150) % 360} 60% 80%)"/>
+    <rect y="75%" width="100%" height="25%" fill="hsl(${hue} 50% 30%)"/>
+  </svg>`
+  return `data:image/svg+xml;base64,${btoa(svg)}`
 }
 
 /** Article metadata with placeholder values. */

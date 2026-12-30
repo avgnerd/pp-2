@@ -23,6 +23,8 @@ export const tauriBackend: BackendAdapter = {
     await invoke('open_job_output', { jobId })
   },
   copyText: (text) => navigator.clipboard.writeText(text),
+  getStoredCover: (articleId) => invoke<string | null>('get_stored_cover', { articleId }),
+  getCover: (articleId) => invoke<string>('get_cover', { articleId }),
   onJobsChanged: (listener) =>
     listen<EngineSnapshot>('jobs-changed', (event) => listener(event.payload)),
   onJobsProgress: (listener) =>

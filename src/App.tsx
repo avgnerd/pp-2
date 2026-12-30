@@ -129,6 +129,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
           )}
           {populated ? (
             <Queue
+              backend={backend}
               downloader={downloader}
               scroller={queue}
               held={hold !== null}
