@@ -12,6 +12,7 @@ This document is the shared baseline for the main window (originally built for I
 - [url-intake.md](./url-intake.md) — **Issue #13** (multi-line `<textarea>` intake, `submit_text` summaries, removal of `invalid_article_url`, and browser drag-and-drop).
 - [redownload.md](./redownload.md) — **Issue #12** (중복 확인 모달, 다시 받기 안내와 `다시 받기` 배지, 목록 정리, 설정 `완료 기록` 초기화, 완료 행 로컬 파일 삭제 — 확정(#12, 2026-12-28)).
 - [queue.md](./queue.md) — **Issue #14** (상태 탭, 로컬 검색, 다운로드 속도, 폴더·파일 열기, URL 복사 — 확정(#14, 2026-12-29)), **Issue #41** (작업 행 표지 이미지 — 확정(#41, 2026-12-30)).
+- [listing.md](./listing.md) — **Issue #16** (**Listing** 단일 페이지 선택 창, 작품 선택·다시 받기, 보류·오류 처리, 여러 목록 제출, 통합 제출 요약 — 확정(#16, 2026-12-30)).
 
 Part 2 at the end tracks remaining future layout slots that are not yet designed.
 
@@ -60,7 +61,7 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
    - Right side: Right-aligned flex container (`margin-left: auto`) holding the `보안 인증` badge button ([clearance.md](./clearance.md), Issue #5) and the `설정` button ([settings.md](./settings.md), Issue #4), with space between them reserved for the Part 2 clipboard toggle (#20).
 2. **Input bar (auto height, non-scrolling).**
    - Background: `--bg-window`. Padding: `12px 16px`. Bottom border: `1px solid var(--border-subtle)`. Reserve `scrollbar-gutter: stable` to align with the Main queue region.
-   - Contains the **Article** URL `<form>` with visible label `작품 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
+   - Contains the **Article** URL `<form>` with visible label `작품·목록 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
 3. **대기열 보류 배너 (조건부, 비스크롤, Issue #8).**
    - Input bar와 Main queue region 사이의 비스크롤 형제 영역(`shrink-0`, `scrollbar-gutter: stable`). 대기·진행 중인 **Download Job**이 1건 이상이고 `EngineSnapshot.hold !== null`일 때만 한 개의 보류 배너를 표시한다(3-2절 참조). 보류가 없거나 대기·진행 중인 작업이 없으면 DOM에서 생략한다.
 4. **Main queue region (`flex: 1`, `min-height: 0`, vertically scrollable).**
@@ -100,7 +101,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 | --- | --- | --- | --- |
 | **Initial loading** (`booting`) | App mounted and initial list command is pending. | Header bar is visible. Input bar is disabled (`#article-url-input` and `다운로드` both disabled). Main queue region shows a centered muted status line: `다운로드 작업을 불러오는 중...` (`aria-busy="true"`). | Wait for the initial list response to resolve. |
 | **Backend unreachable at start** (`startup_error`) | Initial `list_jobs` IPC call fails or rejects (frontend-side transport failure, not an `ErrorCode`). | Header bar is visible. Input bar stays disabled. Main queue region shows a centered card (`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`, `role="alert"`) with heading `다운로더에 연결할 수 없습니다`, body `시작할 때 백그라운드 서비스가 응답하지 않았습니다.`, optional secondary technical detail block (`--bg-subtle`, `text-tech`, `--text-muted`, `lang="en"`) showing the raw IPC error message when present, and primary button `다시 연결` (`min-width: 112px`, `white-space: nowrap`, changes to `연결 중...` and disables while retrying). | Click `다시 연결` (or press `Enter`) to re-attempt startup load, or close the window. |
-| **빈 대기열** (`empty`) | 초기 불러오기가 끝났고 `EngineSnapshot.jobs`에 **Download Job**이 0건일 때. | Header bar와 활성화된 초점 상태의 Input bar. Main queue 영역 가운데에 카드(`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`)를 두고 제목 `다운로드 작업이 없습니다`, 본문 `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` *(Issue #11에서 갱신)* 를 표시한다. 기본 저장 폴더 경로는 여기에 표시하지 않는다(9절 참조). | **Article** URL이나 글을 붙여넣고 `Enter`·`다운로드`를 누르거나, 브라우저 링크를 창에 끌어다 놓기. |
+| **빈 대기열** (`empty`) | 초기 불러오기가 끝났고 `EngineSnapshot.jobs`에 **Download Job**이 0건일 때. | Header bar와 활성화된 초점 상태의 Input bar. Main queue 영역 가운데에 카드(`max-width: 440px`, `--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`, `padding: 24px`)를 두고 제목 `다운로드 작업이 없습니다`, 본문 `위 입력란에 작품이나 목록 URL, 또는 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` *(Issue #11에서 갱신)* 를 표시한다. 기본 저장 폴더 경로는 여기에 표시하지 않는다(9절 참조). | **Article** URL이나 글을 붙여넣고 `Enter`·`다운로드`를 누르거나, 브라우저 링크를 창에 끌어다 놓기. |
 | **Populated queue** (`populated`) | `EngineSnapshot.jobs`에 **Download Job**이 1개 이상 있을 때. | Header bar와 활성화된 Input bar(보류 중이면 사이에 보류 배너 표시). Main queue 영역 안에는 상단 요약 줄을 둔다(*Issue #14에서 상태 탭·검색·`완료 항목 비우기` 도구 모음으로 대체 — [queue.md](./queue.md) 참조*). 바로 아래 둥근 카드 컨테이너(`--bg-card`, `1px solid var(--border-subtle)`, `--radius-lg`) 안에 `1px solid var(--border-subtle)`로 구분된 `<ul role="list">`를 두고 `job.id` 키, 최신순으로 표시한다. | 진행률 확인, 탭·검색 필터링, 작업별 일시정지·재개·취소·재시도·처음부터 다시 받기, 폴더·파일 열기·URL 복사, 보류 해제 대기·인증 창 열기, 목록 스크롤, 새 **Article** URL 추가. |
 
 #### Download Job row layout and metadata selection
@@ -472,7 +473,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | --- | --- | --- |
 | `app.title` | `HentaiPaw Downloader` | Application name in title bar and header |
 | `input.sectionAriaLabel` | `작품 URL 입력` | Accessible label for URL submission section |
-| `input.label` | `작품 URL` | Visible label above URL input |
+| `input.label` | `작품·목록 URL` *(Issue #16에서 갱신 — [listing.md 9절](./listing.md#기존-문구-변경--제거))* | Visible label above URL input |
 | `input.placeholder` | `https://hentaipaw.com/articles/123456` | Example Article URL placeholder |
 | `input.helper` | *(Updated in [url-intake.md](./url-intake.md#5-centralized-interface-wording-table))* | Helper caption below `<textarea>` when idle |
 | `input.submit` | `다운로드` | Primary submit button (idle) |
@@ -483,7 +484,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | `boot.error.retry` | `다시 연결` | Startup error recovery button (idle) |
 | `boot.error.retrying` | `연결 중...` | Startup error recovery button (pending) |
 | `empty.title` | `다운로드 작업이 없습니다` | Empty state card heading |
-| `empty.body` *(Issue #11에서 갱신)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 목록 안내 본문(폴더만 가정하지 않도록 갱신) |
+| `empty.body` *(Issue #11에서 갱신, Issue #16에서 목록 URL을 포함하도록 갱신 — [listing.md 9절](./listing.md#기존-문구-변경--제거))* | `위 입력란에 작품이나 목록 URL, 또는 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 목록 안내 본문(폴더만 가정하지 않도록 갱신) |
 | `queue.heading` | `다운로드 작업` | Queue section `<h2>` heading |
 | `queue.summaryActive` | `진행 중 {count}건` | Queue header summary segment when active > 0 |
 | `queue.summaryCompleted` | `완료 {count}건` | Queue header summary segment when completed > 0 |
@@ -608,7 +609,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 
 | Key | Korean text | 나오는 때 |
 | --- | --- | --- |
-| `empty.body` *(갱신)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 대기열 카드 본문(`이미지가 폴더에 저장됩니다`를 형식 중립 문구로 갱신) |
+| `empty.body` *(갱신)* | `위 입력란에 작품이나 목록 URL, 또는 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | 빈 대기열 카드 본문(`이미지가 폴더에 저장됩니다`를 형식 중립 문구로 갱신) |
 | `completed.bothSuffix` *(추가)* | `(+ .cbz)` | 완료 행에서 `outputFolder`와 `outputArchive`가 모두 있을 때 폴더 경로 뒤에 붙는 시각 표시(`aria-hidden="true"`, `title={outputArchive}`) |
 | `completed.bothSuffixSr` *(추가)* | `같은 위치에 같은 이름의 .cbz 파일 함께 저장됨` | `completed.bothSuffix` 바로 뒤 `.sr-only` 화면 낭독 문구 |
 
@@ -988,7 +989,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] Shows `다운로드 작업을 불러오는 중...` and disables `#article-url-input` and `다운로드` while the initial `list_jobs` call is pending.
 - [ ] On initial `list_jobs` IPC failure (frontend-side transport error, not an `ErrorCode`), renders `다운로더에 연결할 수 없습니다`, shows the raw IPC message only as secondary technical detail (`lang="en"`), focuses `다시 연결`, and keeps `#article-url-input` disabled.
 - [ ] Clicking `다시 연결` disables the button (`연결 중...`), re-invokes `list_jobs`, and on success transitions to the empty or populated state and moves focus to `#article-url-input`.
-- [ ] 초기 `list_jobs`가 작업 0건을 돌려주면 `다운로드 작업이 없습니다`와 `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.`를 표시하고(기본 저장 폴더 경로는 생략) `#article-url-input`에 초점을 둔다.
+- [ ] 초기 `list_jobs`가 작업 0건을 돌려주면 `다운로드 작업이 없습니다`와 `위 입력란에 작품이나 목록 URL, 또는 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.`를 표시하고(기본 저장 폴더 경로는 생략) `#article-url-input`에 초점을 둔다.
 - [ ] When initial `list_jobs` returns persisted `completed` or `failed` jobs from earlier sessions (with unfinished jobs restarting from `0`), renders them without announcing pre-existing finished jobs on startup or on later unrelated snapshots.
 - [ ] Ignores any incoming `EngineSnapshot` (from command response or event) whose `revision <= lastAppliedRevision`.
 
@@ -1076,4 +1077,4 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 | **Status tabs and search** | #14 *([queue.md](./queue.md)에 명세 — 확정(#14, 2026-12-29))*, #12 *(`완료 항목 비우기`는 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행/대기`, `완료`, `실패`, 각 전체 건수 포함) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |
 | **Row actions (and thumbnails)** | #7 *(본 문서 3-1절에 명세)*, #12 *([redownload.md](./redownload.md) — 확정(#12, 2026-12-28))*, #14 *([queue.md](./queue.md) — 확정(#14, 2026-12-29))*, #41 *([queue.md 10절](./queue.md#10-작업-행-표지-이미지) — 확정(#41, 2026-12-30))* | Row 2 오른쪽의 줄바꿈 가능한 동작 슬롯에 배치해 Row 1의 제목과 상태 배지가 밀리지 않게 한다. #7은 상태 제어 동작, #12는 `파일 삭제`·`목록에서 제거`, #14는 `폴더 열기`/`파일 열기`·`URL 복사`와 속도 표시를 넣는다([queue.md](./queue.md)). #41의 `48 × 68px` 로컬 표지 썸네일은 각 `<li>` 가로 플렉스 컨테이너의 맨 왼쪽에 붙는다([queue.md 10절](./queue.md#10-작업-행-표지-이미지)). | 각 `<li>`를 텍스트 열(`flex: 1; min-width: 0`)을 감싸는 가로 플렉스 컨테이너로 두고, Row 2 동작 슬롯에 `flex-wrap: wrap`과 `margin-left: auto`를 유지해 #41 표지 썸네일과 #12·#14 동작이 행 구조를 다시 짜지 않고 붙게 한다. |
 | **Settings** | #4, #9, #10, #11 *([settings.md](./settings.md)에 명세)*; #12 *([redownload.md](./redownload.md)에 `완료 기록` 묶음 명세 — 확정(#12, 2026-12-28))*; 후속 항목 #15, #19 | 헤더 맨 오른쪽 `설정` 버튼으로 메인 창 위에 모달 대화상자를 연다. `저장` 묶음에 `저장 폴더`(#4), `저장 경로 이름 규칙`(#9), `저장 형식`(#11), `메타데이터 파일 저장`(#10)을 두며, 아래 형제 묶음으로 `완료 기록`(#12)과 후속 동시 다운로드(#15), 프록시(#19)를 같은 스크롤 본문에 추가한다. | Never add a sidebar or left navigation rail; keep the single-window queue layout intact. |
-| **Listing selection window** | #16, #17, #18 *(같은 모달 레이어의 #12 중복 확인은 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Triggered automatically when a **Listing** (`목록`) URL is submitted in the top Input bar or dropped onto the window (reported as unsupported count in #13); opens as a large modal dialog (`목록 선택`) centered over the main window displaying `작품` entries with selection phrased around it, such as `작품 40개 중 12개 선택` (the same modal layer hosts the #12 duplicate `건너뛰기` / `다시 받기` dialog). | Keep submission routing in the backend adapter response so a single submit action can later open a modal without changing the input bar structure. |
+| **Listing selection window** | #16 *([listing.md](./listing.md)에 명세 — 확정(#16, 2026-12-30))*, #17, #18 *(같은 모달 레이어의 #12 중복 확인은 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | 상단 입력란에 **Listing** (`목록`) URL을 제출하거나 창에 끌어다 놓으면(같은 제출에 #12 중복 확인이 있으면 먼저 끝낸 뒤) 메인 창 위에 넓은 모달 대화상자(`목록 선택`, 최대 `760px`, 행형)로 열린다. `작품 40개 중 12개 선택` 형태로 건수를 보여 주고, #17(여러 쪽 모으기·쪽 이동)과 #18(언어 거르기)은 모달 고정 도구 줄 아래 확장 행에 붙인다. | Keep submission routing in the backend adapter response so a single submit action opens #12 and #16 modals in sequence without changing the input bar structure. |

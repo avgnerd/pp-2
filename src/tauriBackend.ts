@@ -4,6 +4,7 @@ import type {
   BackendAdapter,
   ClearanceStatus,
   EngineSnapshot,
+  Listing,
   ProgressUpdate,
   Settings,
   SubmissionResult,
@@ -15,6 +16,12 @@ export const tauriBackend: BackendAdapter = {
   submitText: (input) => invoke<SubmissionResult>('submit_text', { input }),
   controlJob: (command, jobId) => invoke<EngineSnapshot>(command, { jobId }),
   forceRedownload: (articleIds) => invoke<SubmissionResult>('force_redownload', { articleIds }),
+  loadListing: (url, requestId) => invoke<Listing>('load_listing', { url, requestId }),
+  cancelListing: async (requestId) => {
+    await invoke('cancel_listing', { requestId })
+  },
+  addListingSelection: (articles) =>
+    invoke<SubmissionResult>('add_listing_selection', { articles }),
   clearCompletedJobs: () => invoke<EngineSnapshot>('clear_completed_jobs'),
   resetCompletedHistory: async () => {
     await invoke('reset_completed_history')

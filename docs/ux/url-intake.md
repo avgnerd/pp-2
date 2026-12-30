@@ -54,6 +54,8 @@ Issue #13 replaces the single-line `<input id="article-url-input">` from [main-w
 ---
 
 > **Issue #12 확장 ([redownload.md](./redownload.md), 확정(#12, 2026-12-28)):** 제출한 **Article** 중 **Completed History**에 이미 있는 항목(`alreadyDownloaded`)이 있으면 새 **Article**은 즉시 추가하고 중복 확인 모달을 연다. `건너뛰기`·`다시 받기` 선택 뒤의 최종 요약 규칙(다시 받는 작품은 추가한 작품으로 합산)과 모달 열림 중 드롭 차단 규칙은 [redownload.md 1절](./redownload.md#1-중복-확인-대화상자)을 따른다.
+>
+> **Issue #16 확장 ([listing.md](./listing.md), 확정(#16, 2026-12-30)):** 제출에 **Listing** URL(`listings`)이 1개 이상 포함되면 더 이상 `목록 URL N개는 아직 지원하지 않습니다.`로 끝내지 않고, 새 **Article** 즉시 추가와 #12 중복 확인을 마친 뒤 **Listing** 선택 창을 하나씩 차례로 연다. 이에 따라 아래 `목록 URL {L}개는 아직 지원하지 않습니다.` 문구 4종(`intake.summary.listingsOnly`, `addedAndListings`, `dupAndListings`, `all`)은 제거하고, 통합 최종 요약(`intake.summary.listingNoneAdded` 추가)·입력란 즉시 비우기 규칙(`added + duplicates + alreadyDownloaded + listings > 0`이면 비움)·`input.label`/`input.helper`/`empty.body`/`drop.validBody`/`intake.summary.none` 문구 갱신은 [listing.md 7·9절](./listing.md#7-닫기추가-뒤-결과-문구와-입력란-비우기)을 따른다.
 
 ## 2. Submission summary, outcomes, and input retention
 
@@ -199,7 +201,7 @@ Use the **one** visually hidden polite live region (`<div role="status" aria-liv
 
 ## 5. Centralized interface wording table
 
-Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_url` and `sr.jobAdded` from `src/text.ts`.
+Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_url` and `sr.jobAdded` from `src/text.ts`. *(Issue #16 확정: `intake.summary.listingsOnly`·`addedAndListings`·`dupAndListings`·`all` 4개 키 제거와 `input.sectionAriaLabel`·`input.label`·`input.helper`·`empty.body`·`drop.validBody`·`intake.summary.none` 갱신, `intake.summary.listingNoneAdded` 추가는 [listing.md 9절](./listing.md#9-문구-표-확정16-2026-12-30) 참조.)*
 
 | Key | Korean text | English gloss |
 | --- | --- | --- |
@@ -301,7 +303,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 
 - Replace `BackendAdapter.submitArticleUrl(input)` with `submitText(input: string): Promise<SubmissionResult>` wrapping `submit_text({ input })`.
 - Remove `invalid_article_url` from `ErrorCode` and `errorTexts`.
-- `listings[i].kind` (`artist` | `tag` | `parody` | `group` | `character` | `category` | `search` | `rank` | `home`) and `listings[i].url` are intentionally summarized as a count (`목록 URL {L}개는 아직 지원하지 않습니다.`) in Issue #13; Issues #16–#18 will route `listings` into the **Listing** selection modal without changing `submit_text`.
+- `listings[i].kind` (`artist` | `tag` | `parody` | `group` | `character` | `category` | `search` | `rank` | `home`) and `listings[i].url` were summarized as an unsupported count in Issue #13, and in Issue #16 route directly into the **Listing** selection modal ([listing.md](./listing.md), 확정(#16, 2026-12-30)) without changing `submit_text`.
 - Gate `result.snapshot` with `revision > lastAppliedRevision`, identical to [main-window.md Section 9](./main-window.md#9-backend-contract-usage).
 
 ---

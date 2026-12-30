@@ -20,7 +20,7 @@ describe('dropping text on the window', () => {
     expect(await dragOnto(heading(), drag)).toBe(true)
     expect(drag.dropEffect).toBe('copy')
     expect(invitation()).toBeVisible()
-    expect(screen.getByText('브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.')).toBeVisible()
+    expect(screen.getByText('브라우저 링크나 텍스트에서 작품이나 목록 URL을 자동으로 추출합니다.')).toBeVisible()
     expect(invitation()!.closest('[aria-hidden="true"]')).not.toBeNull()
 
     expect(await send('drop', heading(), drag)).toBe(true)

@@ -3,7 +3,7 @@ import userEvent, { type UserEvent } from '@testing-library/user-event'
 import { App } from '../App'
 import type { MemoryBackend } from './memoryBackend'
 
-export const urlInput = () => screen.getByRole('textbox', { name: '작품 URL' })
+export const urlInput = () => screen.getByRole('textbox', { name: '작품·목록 URL' })
 export const submitButton = () => screen.getByRole('button', { name: '다운로드' })
 /** The inline outcome of the last submission, found by its close button. */
 export const summary = () =>
@@ -65,7 +65,11 @@ export const templateInput = () =>
 export const sidecarsCheckbox = () =>
   screen.getByRole('checkbox', { name: '메타데이터 파일 저장' })
 export const modeRadio = (name: string) => screen.getByRole('radio', { name })
-export const button = (name: string) => screen.getByRole('button', { name })
+/** 이름이 같은 버튼이 여럿이면 `at`번째(0부터)를 찾는다. */
+export const button = (name: string, at?: number) =>
+  at === undefined
+    ? screen.getByRole('button', { name })
+    : screen.getAllByRole('button', { name })[at]!
 
 /** Starts the app and opens Settings. */
 export async function startInSettings(backend: MemoryBackend) {

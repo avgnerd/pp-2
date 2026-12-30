@@ -1,5 +1,5 @@
 import { memo, type RefObject } from 'react'
-import type { ArticleMetadata, DownloadJob, JobCommand, JobStatus, Language } from './backend'
+import type { ArticleMetadata, DownloadJob, JobCommand, JobStatus } from './backend'
 import { Cover } from './Cover'
 import type { Covers } from './covers'
 import { ProblemPath, TechnicalDetail } from './ErrorDetails'
@@ -14,8 +14,9 @@ import {
   namesOf,
 } from './job'
 import { JobActions, JobConfirm, RefusedAction } from './JobControls'
+import { LanguagePill } from './LanguagePill'
 import { SavedLocation } from './SavedLocation'
-import { errorText, languageText, speedText, statusText, text } from './text'
+import { errorText, speedText, statusText, text } from './text'
 import {
   type ControlSink,
   type PendingAction,
@@ -238,31 +239,6 @@ function Separator() {
   return (
     <span aria-hidden="true" className="text-muted">
       ·
-    </span>
-  )
-}
-
-function LanguagePill({ language }: { language: Language }) {
-  const pill =
-    'pill max-w-[140px] truncate rounded-sm border border-divider bg-subtle px-1.5 text-badge text-secondary'
-
-  if (language.kind === 'mapped') {
-    return <span className={pill}>{languageText(language.code, language.name)}</span>
-  }
-  if (language.kind === 'unrecognized' && language.name.trim()) {
-    return (
-      <span
-        className={pill}
-        title={language.name}
-        aria-label={text['row.languageUnrecognizedAria'](language.name)}
-      >
-        {language.name}
-      </span>
-    )
-  }
-  return (
-    <span className={pill} aria-label={text['row.languageMissingAria']}>
-      {text['row.languageMissing']}
     </span>
   )
 }

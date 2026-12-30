@@ -9,9 +9,9 @@ import {
   useRef,
   useState,
 } from 'react'
-import type { BackendAdapter, JobCommand } from './backend'
+import type { JobCommand } from './backend'
 import { rowButton } from './buttons'
-import { createCovers } from './covers'
+import type { Covers } from './covers'
 import { DismissButton, FailureCallout } from './ErrorDetails'
 import { explain } from './failure'
 import { useFocusLoss } from './focus'
@@ -35,7 +35,7 @@ const ROWS_PER_FRAME = 25
  * 돌아간다.
  */
 export function Queue({
-  backend,
+  covers,
   downloader,
   scroller,
   held,
@@ -43,7 +43,7 @@ export function Queue({
   popoverOpen,
   onEmptied,
 }: {
-  backend: BackendAdapter
+  covers: Covers
   downloader: Downloader
   /** 목록의 스크롤 영역. 초점을 가진 버튼을 더는 쓸 수 없으면 대신 받는다. */
   scroller: RefObject<HTMLDivElement | null>
@@ -107,7 +107,6 @@ export function Queue({
   }, [])
 
   const shownRows = useRef<ShownRows>(new Map())
-  const [covers] = useState(() => createCovers(backend))
 
   const [clearing, setClearing] = useState(false)
   const { refusal, refuse, dismissRefusal } = useRefusal(covered, tellAboutJob)
