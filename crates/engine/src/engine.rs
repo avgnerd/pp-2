@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant as StdInstant};
+use std::time::{Duration, Instant as StdInstant, SystemTime};
 
 use rusqlite::Connection;
+use time::OffsetDateTime;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -22,7 +23,7 @@ use crate::model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
     DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
     JobProgressUpdate, JobStatus, ListingCandidate, ListingPage, ListingSelection, OutputMode,
-    QueueHold, Settings, SubmissionResult,
+    QueueHold, RateLimitJobWait, RateLimitListingWait, RateLimitState, Settings, SubmissionResult,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::output::{self, OutputOpener};
@@ -34,7 +35,10 @@ use crate::staging::{
     SlideRecord, WrittenSlide,
 };
 use crate::storage::{self, Database, EndingOutcome, EndingPersistence, LoadedJob};
-use crate::transport::{ResourceKind, SiteRequest, SiteResponse, SiteTransport};
+use crate::transport::{
+    with_request_tracking, RateLimitWaiter, RequestTracking, ResourceKind, SiteRequest,
+    SiteResponse, SiteTransport,
+};
 use crate::trash::{TrashBin, WindowsTrashBin};
 use crate::viewer::parse_slide_sequence;
 
@@ -564,6 +568,8 @@ struct Inner {
     /// 보류가 바뀌거나 확인 차례 같은 내부 상태가 바뀔 때마다 새 값을 보낸다.
     /// 기다리는 작업은 이 신호로 보류가 풀렸는지, 확인 차례가 되었는지 안다.
     hold_tx: watch::Sender<Option<ActiveHold>>,
+    /// 전송 계층에 넘기는 보류 유무 신호. 보류 중에는 새 요청을 보내지 않는다.
+    hold_present_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// 진행 중이거나 보류를 기다리는 **Listing** 요청과 등록 전에 온 취소 기록.
     /// `cancel_listing`과 종료가 같은 깃발로 즉시 멈추게 한다.
@@ -665,6 +671,8 @@ struct State {
     running: HashMap<String, Arc<Attempt>>,
     /// 앱 전체에 하나뿐인 대기열 보류. 스냅샷의 `hold`가 이 값이다.
     hold: Option<ActiveHold>,
+    /// 마지막으로 스냅샷에 실은 요청 제한 대기 상태.
+    rate_limit: Option<RateLimitState>,
     /// 다음에 만들 보류에 붙일 번호.
     next_hold_serial: u64,
     /// 마지막으로 요청이 성공한 세션 세대. 아직 성공이 없으면 0이다.
@@ -831,6 +839,7 @@ impl DownloaderEngine {
             revision: 0,
             jobs: loaded_jobs.clone(),
             hold: None,
+            rate_limit: None,
         };
         let published_progress = initial_snapshot
             .jobs
@@ -840,8 +849,10 @@ impl DownloaderEngine {
         let (snapshot_tx, _initial_receiver) = watch::channel(initial_snapshot);
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _initial_hold_receiver) = watch::channel(None);
+        let (hold_present_tx, _initial_hold_present_receiver) = watch::channel(false);
         let file_ops = ActiveDbOps::new();
         let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
+        transport.set_hold_gate(hold_present_tx.subscribe());
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -856,6 +867,7 @@ impl DownloaderEngine {
                 settings,
                 running: HashMap::new(),
                 hold: None,
+                rate_limit: None,
                 next_hold_serial: 0,
                 succeeded_generation: 0,
                 deleting_outputs: HashSet::new(),
@@ -867,6 +879,7 @@ impl DownloaderEngine {
             snapshot_tx,
             updates_tx,
             hold_tx,
+            hold_present_tx,
             tasks: Mutex::new(Vec::new()),
             listing_requests: Mutex::new(ListingRequests::default()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
@@ -884,6 +897,13 @@ impl DownloaderEngine {
             let mut tasks = inner.tasks.lock().expect("engine tasks mutex poisoned");
             tasks
                 .push(tokio::runtime::Handle::current().spawn(progress_ticker(Arc::clone(&inner))));
+        }
+        if let Some(changes) = inner.transport.rate_limit_changes() {
+            let mut tasks = inner.tasks.lock().expect("engine tasks mutex poisoned");
+            tasks.push(
+                tokio::runtime::Handle::current()
+                    .spawn(publish_rate_limit_changes(Arc::clone(&inner), changes)),
+            );
         }
         if has_staging_cleanup {
             let scheduled = inner.spawn_staging_cleanup();
@@ -1194,6 +1214,7 @@ impl DownloaderEngine {
             "Listing page",
             None,
             &attempt,
+            RateLimitWaiter::Listing(request_id.to_string()),
         )
         .await
         .map_err(listing_fetch_error)?;
@@ -1663,6 +1684,18 @@ impl DownloaderEngine {
         // 파일 작업도 같은 방식으로 기다린다. abort된 worker가 이미 시작했거나
         // blocking pool에서 기다리던 쓰기·이름 바꾸기가 다음 open과 겹치면 안 된다.
         self.inner.file_ops.wait_idle().await;
+        // 취소된 요청이 모두 사라진 뒤의 대기 표시를 마지막 스냅샷에 맞춘다.
+        // 읽기만 하는 `snapshot()`은 상태를 바꾸지 않으므로 여기서 발행한다.
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            if self.inner.sync_rate_limit_locked(&mut state) {
+                self.inner.publish_snapshot_locked(&mut state);
+            }
+        }
     }
 }
 
@@ -1859,6 +1892,7 @@ impl Inner {
                             revision: state.revision,
                             jobs: state.jobs.clone(),
                             hold: state.hold.map(|hold| hold.kind),
+                            rate_limit: state.rate_limit.clone(),
                         },
                         added: Vec::new(),
                         duplicates,
@@ -2739,6 +2773,47 @@ impl Inner {
             revision: state.revision,
             jobs: state.jobs.clone(),
             hold: state.hold.map(|hold| hold.kind),
+            rate_limit: state.rate_limit.clone(),
+        }
+    }
+
+    /// 전송 계층이 추적하는 요청 제한 대기 상태를 화면용 값으로 바꾼다.
+    fn current_rate_limit(&self) -> Option<RateLimitState> {
+        let waits = self.transport.rate_limit_waits();
+        if waits.is_empty() {
+            return None;
+        }
+        let mut jobs = Vec::new();
+        let mut listings = Vec::new();
+        for wait in waits {
+            match wait.waiter {
+                RateLimitWaiter::Job(job_id) => jobs.push(RateLimitJobWait {
+                    job_id,
+                    resume_at: safe_resume_at(wait.resume_at),
+                }),
+                RateLimitWaiter::Listing(request_id) => listings.push(RateLimitListingWait {
+                    request_id,
+                    resume_at: safe_resume_at(wait.resume_at),
+                }),
+            }
+        }
+        if jobs.is_empty() && listings.is_empty() {
+            return None;
+        }
+        jobs.sort_by(|left, right| left.job_id.cmp(&right.job_id));
+        listings.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+        Some(RateLimitState { jobs, listings })
+    }
+
+    /// 저장된 대기 상태를 지금 전송 계층의 대기 목록과 맞춘다. 값이 바뀌었으면
+    /// `true`다. 호출자는 상태 잠금을 쥐고 있어야 한다.
+    fn sync_rate_limit_locked(&self, state: &mut State) -> bool {
+        let current = self.current_rate_limit();
+        if state.rate_limit == current {
+            false
+        } else {
+            state.rate_limit = current;
+            true
         }
     }
 
@@ -2746,12 +2821,14 @@ impl Inner {
     /// 잠금은 발행이 끝날 때까지 유지해 revision 순서와 최신 상태 일치를
     /// 보장한다.
     fn publish_full_locked(&self, state: &mut State, now: StdInstant) -> EngineSnapshot {
+        self.sync_rate_limit_locked(state);
         self.refresh_speeds_locked(state, now);
         state.revision += 1;
         let snapshot = EngineSnapshot {
             revision: state.revision,
             jobs: state.jobs.clone(),
             hold: state.hold.map(|hold| hold.kind),
+            rate_limit: state.rate_limit.clone(),
         };
         state.published_progress = snapshot
             .jobs
@@ -2870,6 +2947,7 @@ impl Inner {
         // 보류가 걸리거나 풀릴 때 이전 다운로드 기간의 속도 추적을 버린다.
         state.speed.clear();
         self.hold_tx.send_replace(state.hold);
+        self.hold_present_tx.send_replace(state.hold.is_some());
         self.publish_locked(state);
     }
 
@@ -3136,6 +3214,26 @@ async fn progress_ticker(inner: Arc<Inner>) {
             break;
         }
         inner.flush_progress_tick(StdInstant::now());
+    }
+}
+
+/// 요청 제한 대기 상태가 바뀔 때만 전체 스냅샷을 발행한다.
+///
+/// 남은 시간이 줄어드는 것은 값이 아니므로(재개 시각만 싣는다) 여기서 발행하지
+/// 않는다. 표지만 대기하는 변경은 추적 목록에 없으므로 값이 같아 발행하지 않는다.
+async fn publish_rate_limit_changes(inner: Arc<Inner>, mut changes: watch::Receiver<u64>) {
+    loop {
+        if changes.changed().await.is_err() {
+            return;
+        }
+        if inner.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut state = inner.state.lock().expect("engine state mutex poisoned");
+        if !inner.sync_rate_limit_locked(&mut state) {
+            continue;
+        }
+        inner.publish_snapshot_locked(&mut state);
     }
 }
 
@@ -4283,6 +4381,7 @@ async fn execute_job(
             &label,
             Some(index),
             attempt,
+            RateLimitWaiter::Job(attempt.job_id.clone()),
         )
         .await?;
         accept_slide_body(index, &url, &response.bytes)?;
@@ -5123,6 +5222,7 @@ async fn prepare_fresh_download(
         "Article page",
         None,
         attempt,
+        RateLimitWaiter::Job(attempt.job_id.clone()),
     )
     .await?;
     let article_html = decode_html(&article_response.bytes, "Article page")?;
@@ -5209,6 +5309,7 @@ async fn fetch_viewer_slide_sequence(
         "viewer document",
         None,
         attempt,
+        RateLimitWaiter::Job(attempt.job_id.clone()),
     )
     .await?;
     let viewer_html = decode_html(&viewer_response.bytes, "viewer document")?;
@@ -5546,6 +5647,7 @@ async fn wait_for_hold_clear(
     inner: &Arc<Inner>,
     attempt: &Arc<Attempt>,
     request: &SiteRequest,
+    waiter: &RateLimitWaiter,
 ) -> Result<(), JobError> {
     enum Turn {
         Cleared,
@@ -5589,13 +5691,23 @@ async fn wait_for_hold_clear(
                     serial,
                     abandoned: false,
                 };
+                let probe_tracking = RequestTracking {
+                    waiter: Some(waiter.clone()),
+                    hold_gated: false,
+                    rate_limit_response_index: 0,
+                    response_retry_index: 0,
+                    rate_limit_waited: None,
+                };
                 let connected = tokio::select! {
                     biased;
                     _ = attempt.cancelled() => {
                         turn_guard.abandoned = true;
                         return Err(JobError::Stopped);
                     }
-                    connected = inner.transport.probe(request.clone()) => connected,
+                    connected = with_request_tracking(
+                        probe_tracking,
+                        inner.transport.probe(request.clone()),
+                    ) => connected,
                 };
                 if connected {
                     inner.finish_hold(serial);
@@ -5647,30 +5759,44 @@ async fn fetch_with_clearance(
     label: &str,
     slide_index: Option<u32>,
     attempt: &Arc<Attempt>,
+    waiter: RateLimitWaiter,
 ) -> Result<SiteResponse, JobError> {
     // 이 요청이 마지막으로 챌린지를 받은 세대.
     let mut challenged_generation: Option<u64> = None;
     // 응답 자동 재시도를 이미 몇 번 했는지. 보류를 거쳐도 유지한다.
     let mut response_retries = 0usize;
+    // 이 요청이 받은 429 응답 횟수. `Retry-After`가 없는 429의 10·20·40초
+    // 대기 단계에 쓴다.
+    let mut rate_limit_responses = 0u32;
     loop {
-        wait_for_hold_clear(inner, attempt, &request).await?;
-        let fetched = wait_unless_cancelled(attempt, async {
-            match request.kind {
-                ResourceKind::Slide => {
-                    let inner_for_bytes = Arc::clone(inner);
-                    let attempt_for_bytes = Arc::clone(attempt);
-                    let on_body_bytes = move |bytes: u64| {
-                        inner_for_bytes.record_received_bytes(&attempt_for_bytes, bytes);
-                    };
-                    inner
-                        .transport
-                        .fetch_with_progress(request.clone(), &on_body_bytes)
-                        .await
+        wait_for_hold_clear(inner, attempt, &request, &waiter).await?;
+        let tracking = RequestTracking {
+            waiter: Some(waiter.clone()),
+            hold_gated: true,
+            rate_limit_response_index: rate_limit_responses,
+            response_retry_index: response_retries,
+            rate_limit_waited: None,
+        };
+        let fetched = wait_unless_cancelled(
+            attempt,
+            with_request_tracking(tracking, async {
+                match request.kind {
+                    ResourceKind::Slide => {
+                        let inner_for_bytes = Arc::clone(inner);
+                        let attempt_for_bytes = Arc::clone(attempt);
+                        let on_body_bytes = move |bytes: u64| {
+                            inner_for_bytes.record_received_bytes(&attempt_for_bytes, bytes);
+                        };
+                        inner
+                            .transport
+                            .fetch_with_progress(request.clone(), &on_body_bytes)
+                            .await
+                    }
+                    // 사이트 문서 요청은 속도에 넣지 않는다.
+                    ResourceKind::Document => inner.transport.fetch(request.clone()).await,
                 }
-                // 사이트 문서 요청은 속도에 넣지 않는다.
-                ResourceKind::Document => inner.transport.fetch(request.clone()).await,
-            }
-        })
+            }),
+        )
         .await?;
         let generation = fetched.generation;
         match fetched.result {
@@ -5707,6 +5833,11 @@ async fn fetch_with_clearance(
                 inner.report_connection_exhausted(attempt)?;
                 continue;
             }
+            Err(TransportError::HoldBlocked) => {
+                // 새 전송 직전에 보류가 걸렸다. 루프 맨 위에서 보류를 기다린
+                // 뒤 같은 요청을 다시 보낸다. 응답 재시도 횟수는 늘지 않는다.
+                continue;
+            }
             Err(error) => {
                 let Some(delay) = inner
                     .transport
@@ -5715,6 +5846,12 @@ async fn fetch_with_clearance(
                     return Err(transport_engine_error(error, label, slide_index).into());
                 };
                 response_retries += 1;
+                if matches!(error, TransportError::RateLimited { .. }) {
+                    // 서버 대기는 429 응답을 받은 전송이 이미 기록했다. 루프
+                    // 맨 위에서 같은 서버 대기와 보류가 모두 풀린 뒤 다시 보낸다.
+                    rate_limit_responses = rate_limit_responses.saturating_add(1);
+                    continue;
+                }
                 wait_unless_cancelled(attempt, tokio::time::sleep(delay)).await?;
                 continue;
             }
@@ -5730,6 +5867,19 @@ fn transport_engine_error(
     error
         .into_engine_error(label)
         .with_optional_slide_index(slide_index)
+}
+
+/// 스냅샷과 IPC의 RFC 3339 표현이 감당할 수 있는 범위로 재개 시각을 제한한다.
+/// 매우 큰 `Retry-After`가 와도 직렬화가 패닉하거나 실패하지 않게 한다.
+fn safe_resume_at(time: SystemTime) -> OffsetDateTime {
+    // 9999-12-31T23:59:59Z를 정수 초로 자른 상한.
+    const MAX_RFC3339_NANOS: i128 = 253_402_300_799 * 1_000_000_000;
+    let unix_nanos = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| i128::try_from(elapsed.as_nanos()).unwrap_or(MAX_RFC3339_NANOS))
+        .unwrap_or(0)
+        .min(MAX_RFC3339_NANOS);
+    OffsetDateTime::from_unix_timestamp_nanos(unix_nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 fn configuration_error(message: String) -> EngineError {
@@ -5923,9 +6073,11 @@ mod tests {
             revision: 0,
             jobs: Vec::new(),
             hold: None,
+            rate_limit: None,
         });
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _hold_rx) = watch::channel(None);
+        let (hold_present_tx, _hold_present_rx) = watch::channel(false);
         let file_ops = ActiveDbOps::new();
         let inner = Arc::new(Inner {
             config,
@@ -5945,6 +6097,7 @@ mod tests {
                 settings,
                 running,
                 hold: None,
+                rate_limit: None,
                 next_hold_serial: 0,
                 succeeded_generation: 0,
                 deleting_outputs: HashSet::new(),
@@ -5956,6 +6109,7 @@ mod tests {
             snapshot_tx,
             updates_tx,
             hold_tx,
+            hold_present_tx,
             tasks: Mutex::new(Vec::new()),
             listing_requests: Mutex::new(ListingRequests::default()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
@@ -6399,5 +6553,29 @@ mod tests {
             document.message,
             "The Article page was not found (HTTP 404)."
         );
+    }
+
+    #[test]
+    fn safe_resume_at_clamps_extreme_system_times_and_serializes_rfc3339() {
+        let far = SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(253_402_300_799 + 86_400 * 365 * 100))
+            .expect("representable far time");
+        let clamped = safe_resume_at(far);
+        assert_eq!(clamped.year(), 9999);
+        let state = RateLimitState {
+            jobs: vec![RateLimitJobWait {
+                job_id: "job".to_string(),
+                resume_at: clamped,
+            }],
+            listings: Vec::new(),
+        };
+        let json = serde_json::to_value(&state).expect("clamped RFC 3339 serializes");
+        assert_eq!(json["jobs"][0]["resumeAt"], "9999-12-31T23:59:59Z");
+        let huge_input = SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(u64::MAX / 2))
+            .unwrap_or(far);
+        let huge = safe_resume_at(huge_input);
+        assert!(huge.year() <= 9999);
+        let _ = serde_json::to_string(&huge).expect("year in range serializes");
     }
 }

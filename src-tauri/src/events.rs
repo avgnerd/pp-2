@@ -143,6 +143,7 @@ mod tests {
             revision,
             jobs: Vec::new(),
             hold: None,
+            rate_limit: None,
         }
     }
 

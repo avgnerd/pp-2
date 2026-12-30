@@ -1102,6 +1102,7 @@ async fn download_errors_hide_cookie_bearing_redirect_targets() {
         Duration::from_secs(30),
         RetryPolicy {
             response_retry_initial_delay: Duration::ZERO,
+            rate_limit_retry_initial_delay: Duration::ZERO,
             ..RetryPolicy::default()
         },
     )
@@ -2064,15 +2065,6 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
     );
     assert_eq!(
         transport
-            .fetch(SiteRequest::document(server.url("/limited")))
-            .await
-            .result,
-        Err(TransportError::RateLimited {
-            retry_after: Some(Duration::from_secs(61))
-        })
-    );
-    assert_eq!(
-        transport
             .fetch(SiteRequest::document(server.url("/limited-without-header")))
             .await
             .result,
@@ -2110,6 +2102,17 @@ async fn every_typed_transport_failure_is_produced_from_a_real_response() {
             .unwrap_err()
     );
     assert!(!error_text.contains("challenged"), "{error_text}");
+
+    // 61초 대기는 이 서버의 다른 요청을 막으므로 마지막에 확인한다.
+    assert_eq!(
+        transport
+            .fetch(SiteRequest::document(server.url("/limited")))
+            .await
+            .result,
+        Err(TransportError::RateLimited {
+            retry_after: Some(Duration::from_secs(61))
+        })
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -7,8 +7,8 @@ use time::OffsetDateTime;
 
 use crate::support::{
     article_url, fast_response_retry_policy, install_verified_session, publish_article,
-    request_count, submit_one_article, viewer_path, wait_for_condition, wait_for_hold,
-    wait_for_terminal, EngineHarness, RawBodyServer, TestArticle, TestResponse,
+    request_count, submit_one_article, verified_test_session, viewer_path, wait_for_condition,
+    wait_for_hold, wait_for_terminal, EngineHarness, RawBodyServer, TestArticle, TestResponse,
 };
 use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus, QueueHold, RetryPolicy, SiteTransport};
 
@@ -16,6 +16,7 @@ use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus, QueueHold, RetryPolicy
 async fn retries_document_and_slide_requests_on_5xx_429_and_response_timeout() {
     let retry = RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(20),
+        rate_limit_retry_initial_delay: Duration::from_millis(20),
         ..RetryPolicy::default()
     };
     let harness = EngineHarness::start_with_policy(Duration::from_millis(150), retry).await;
@@ -315,6 +316,10 @@ async fn a_challenge_on_a_response_retry_after_a_new_session_is_rejected() {
             TestResponse::challenge(),
         ],
     );
+    // 확인 요청도 같은 서버의 429 대기를 함께 기다리므로, 세션 확인은 작업을
+    // 내보내기 전에 끝내 두고 대기 중에는 설치만 한다.
+    let prepared =
+        verified_test_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
     let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
     wait_for_condition("the first request receives its 429", || {
         request_count(site, &article_path) == 1
@@ -322,7 +327,10 @@ async fn a_challenge_on_a_response_retry_after_a_new_session_is_rejected() {
     .await;
 
     // 첫 요청이 429를 기다리는 동안 세대 1이 설치된다.
-    install_verified_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
+    harness
+        .transport
+        .install_session(prepared)
+        .expect("the prepared session installs");
     assert_eq!(harness.transport.session_generation(), 1);
 
     let outcome = tokio::time::timeout(Duration::from_secs(8), async {
@@ -544,19 +552,11 @@ async fn a_stalled_response_body_times_out_and_is_retried_three_more_times() {
     harness.engine.shutdown().await;
 }
 
-/// 60초를 넘는 `Retry-After` HTTP 날짜는 기다리지 않고 한 번만 보낸 뒤 실패한다.
+/// 60초를 넘는 `Retry-After` HTTP 날짜도 그대로 따른다. 시험은 실제로 2060년까지
+/// 기다리지 않고, 작업이 실패하지 않은 채 대기 상태와 재개 시각을 알리며
+/// 취소가 바로 통하는지 확인한다.
 #[tokio::test]
-async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
-    let harness = EngineHarness::start_with_policy(
-        Duration::from_secs(1),
-        RetryPolicy {
-            response_retry_initial_delay: Duration::from_millis(10),
-            ..fast_response_retry_policy()
-        },
-    )
-    .await;
-    harness.use_id_template().await;
-    let site = &harness.site;
+async fn retry_after_http_date_over_the_limit_is_honored_without_failing() {
     let started = Instant::now();
     for (index, (header_value, label)) in [
         ("Thu, 01 Jan 2060 00:00:00 GMT", "imf-fixdate"),
@@ -566,6 +566,17 @@ async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
     .into_iter()
     .enumerate()
     {
+        let harness = EngineHarness::start_with_policy(
+            Duration::from_secs(1),
+            RetryPolicy {
+                response_retry_initial_delay: Duration::from_millis(10),
+                rate_limit_retry_initial_delay: Duration::from_millis(10),
+                ..fast_response_retry_policy()
+            },
+        )
+        .await;
+        harness.use_id_template().await;
+        let site = &harness.site;
         let article_id = 9_802_451u64 + index as u64;
         let article_path = format!("/articles/{article_id}");
         site.serve(
@@ -573,29 +584,57 @@ async fn retry_after_http_date_over_the_limit_fails_after_one_request() {
             TestResponse::status(429).with_header("retry-after", header_value),
         );
         let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
-        let job = wait_for_terminal(&harness.engine, &submitted.id).await;
-        assert_eq!(job.status, JobStatus::Failed, "{label}");
-        let error = job.error.expect("explicit job failure");
-        assert_eq!(error.code, ErrorCode::RateLimited, "{label}: {error:?}");
-        assert_eq!(error.status, Some(429), "{label}");
-        assert!(
-            error
-                .retry_after_seconds
-                .is_some_and(|seconds| seconds > 60),
-            "{label}: a far-future HTTP date must carry its retry-after, got {error:?}"
-        );
+        wait_for_condition(&format!("{label}: the long Retry-After wait"), || {
+            harness
+                .engine
+                .snapshot()
+                .rate_limit
+                .as_ref()
+                .is_some_and(|state| {
+                    state
+                        .jobs
+                        .iter()
+                        .any(|wait| wait.job_id == submitted.id && wait.resume_at.year() == 2060)
+                })
+        })
+        .await;
+        let waiting = harness.engine.snapshot();
+        let job = waiting
+            .jobs
+            .iter()
+            .find(|job| job.id == submitted.id)
+            .expect("waiting job");
+        assert_eq!(job.status, JobStatus::Resolving, "{label}");
+        assert!(job.error.is_none(), "{label}: {job:?}");
         assert_eq!(
             request_count(site, &article_path),
             1,
-            "{label}: a Retry-After over 60 seconds must not be retried"
+            "{label}: a Retry-After over 60 seconds must wait instead of retrying immediately"
         );
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(2),
+            harness.engine.cancel_job(&submitted.id),
+        )
+        .await
+        .expect("cancelling a long rate-limit wait must be immediate")
+        .expect("cancel is accepted");
+        assert_eq!(
+            cancelled
+                .jobs
+                .iter()
+                .find(|job| job.id == submitted.id)
+                .expect("cancelled job")
+                .status,
+            JobStatus::Cancelled,
+            "{label}"
+        );
+        harness.engine.shutdown().await;
     }
     assert!(
         started.elapsed() < Duration::from_secs(20),
-        "a Retry-After over 60 seconds must not be waited for: {:?}",
+        "the test must not sleep through a far-future Retry-After: {:?}",
         started.elapsed()
     );
-    harness.engine.shutdown().await;
 }
 
 /// `Retry-After` HTTP 날짜가 가리키는 시각 전에는 다시 보내지 않는다.

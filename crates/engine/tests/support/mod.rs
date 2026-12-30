@@ -50,6 +50,7 @@ pub fn large_webp(size: usize) -> Vec<u8> {
 pub fn fast_response_retry_policy() -> RetryPolicy {
     RetryPolicy {
         response_retry_initial_delay: Duration::from_millis(2),
+        rate_limit_retry_initial_delay: Duration::from_millis(2),
         attempt_timeout: Duration::from_secs(2),
         ..RetryPolicy::default()
     }

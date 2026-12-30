@@ -5,7 +5,8 @@ use crate::support::{
 use hentaipaw_engine::{
     CompletedHistoryRecord, DuplicateReason, EngineError, EngineSnapshot, ErrorCode, JobProgress,
     JobProgressEntry, JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingKind,
-    ListingPage, ListingSelection, OutputMode, Settings, Url,
+    ListingPage, ListingSelection, OutputMode, RateLimitJobWait, RateLimitListingWait,
+    RateLimitState, Settings, Url,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -180,8 +181,12 @@ async fn serializes_the_ui_snapshot_contract_with_a_completed_and_a_failed_job()
         .map(String::as_str)
         .collect::<Vec<_>>();
     top_level_keys.sort_unstable();
-    assert_eq!(top_level_keys, vec!["hold", "jobs", "revision"]);
+    assert_eq!(
+        top_level_keys,
+        vec!["hold", "jobs", "rateLimit", "revision"]
+    );
     assert_eq!(json["hold"], json!(null));
+    assert_eq!(json["rateLimit"], json!(null));
 
     let mut job_keys = completed
         .as_object()
@@ -459,6 +464,7 @@ fn serializes_every_queue_hold_variant_in_the_ui_contract() {
             revision: 7,
             jobs: Vec::new(),
             hold,
+            rate_limit: None,
         };
         let json = serde_json::to_value(&snapshot).expect("serialize snapshot with hold");
         assert_eq!(json["revision"], 7);
@@ -547,6 +553,7 @@ fn serializes_the_listing_page_and_candidate_contract() {
             revision: 7,
             jobs: Vec::new(),
             hold: None,
+            rate_limit: None,
         },
     };
 
@@ -582,6 +589,7 @@ fn serializes_the_listing_page_and_candidate_contract() {
                 "revision": 7,
                 "jobs": [],
                 "hold": null,
+                "rateLimit": null,
             },
         })
     );
@@ -781,6 +789,49 @@ fn serializes_output_missing_error_with_and_without_a_path() {
         json!({
             "code": "output_missing",
             "message": "The Download Job has no recorded output.",
+        })
+    );
+}
+
+/// 요청 제한 대기 표시는 작업·Listing별 `resumeAt`만 싣고, 값이 하나뿐인
+/// `reason`이나 맨 위의 `resumeAt`은 넣지 않는다.
+#[test]
+fn serializes_rate_limit_snapshot_contract() {
+    let job_time = time::OffsetDateTime::parse(
+        "2026-12-30T07:00:40Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("job timestamp");
+    let listing_time = time::OffsetDateTime::parse(
+        "2026-12-30T07:00:45Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("listing timestamp");
+    let snapshot = EngineSnapshot {
+        revision: 9,
+        jobs: Vec::new(),
+        hold: None,
+        rate_limit: Some(RateLimitState {
+            jobs: vec![RateLimitJobWait {
+                job_id: "job-1".to_string(),
+                resume_at: job_time,
+            }],
+            listings: vec![RateLimitListingWait {
+                request_id: "listing-1".to_string(),
+                resume_at: listing_time,
+            }],
+        }),
+    };
+    assert_eq!(
+        serde_json::to_value(&snapshot).expect("serialize rate limit snapshot"),
+        json!({
+            "revision": 9,
+            "jobs": [],
+            "hold": null,
+            "rateLimit": {
+                "jobs": [{"jobId": "job-1", "resumeAt": "2026-12-30T07:00:40Z"}],
+                "listings": [{"requestId": "listing-1", "resumeAt": "2026-12-30T07:00:45Z"}]
+            }
         })
     );
 }

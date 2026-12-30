@@ -14,9 +14,9 @@ use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Once, RwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, Once, RwLock, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use reqwest::header::{
@@ -50,12 +50,21 @@ const DEFAULT_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// 응답 실패 뒤 자동 재시도의 첫 대기 시간.
 const DEFAULT_RESPONSE_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+/// `Retry-After`가 없거나 읽을 수 없는 `429` 뒤 자동 재시도의 첫 대기 시간.
+const DEFAULT_RATE_LIMIT_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(10);
 /// 첫 시도 뒤에 더 시도할 수 있는 최대 횟수.
 const MAX_RESPONSE_RETRIES: usize = 3;
-/// 이보다 긴 `Retry-After`는 기다리지 않고 바로 `rate_limited`로 끝낸다.
-const RETRY_AFTER_LIMIT: Duration = Duration::from_secs(60);
 /// `Network blocked` 보류 중 기다리는 작업이 연결을 다시 확인하는 기본 간격.
 const DEFAULT_CONNECTION_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+/// 비정상적으로 큰 `Retry-After`도 앱을 멈추지 않도록 표현 가능한 대기
+/// 시각의 상한으로 쓰는 대체 시간. 정상 범위의 값은 그대로 따른다.
+const RATE_LIMIT_FALLBACK_DELAY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// 대기 중인 연결 시도가 요청 제한이나 보류 때문에 보내지지 않았음을
+/// 커넥터 층에서 바깥으로 알리는 표지.
+const GATE_HOLD_MARKER: &str = "hentaipaw-request-gate:hold";
+const GATE_RATE_BEFORE_INTERVAL_MARKER: &str = "hentaipaw-request-gate:rate-before-interval";
+const GATE_RATE_AFTER_INTERVAL_MARKER: &str = "hentaipaw-request-gate:rate-after-interval";
 
 /// 연결 수립 실패를 다시 시도하는 정책과 세션 확인 마감.
 ///
@@ -79,10 +88,14 @@ const DEFAULT_CONNECTION_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// 읽기 제한(`read_timeout`)과는 별개다.
 ///
 /// 문서·**Slide** 요청의 응답 실패(응답 시간 초과, `5xx`, `429`)는 첫 시도 뒤에
-/// 최대 3번 더 시도한다. `response_retry_initial_delay`에서 시작해 두 배씩
-/// 늘어나며(기본 1·2·4초), 매번 80~100% 사이의 무작위 값으로 조금씩 달라진다.
-/// `429`에 `Retry-After`가 있으면 그 값 이상 기다리되, 60초를 넘으면 기다리지
-/// 않고 바로 실패한다. 세션 확인 요청에는 이 응답 재시도를 적용하지 않는다.
+/// 최대 3번 더 시도한다. 응답 시간 초과와 `5xx`는
+/// `response_retry_initial_delay`에서 시작해 두 배씩 늘어나며(기본 1·2·4초),
+/// 매번 80~100% 사이의 무작위 값으로 조금씩 달라진다. `429`는
+/// `retry_after`가 있으면 그 값, 없거나 읽을 수 없으면
+/// `rate_limit_retry_initial_delay`에서 시작해 두 배씩 늘어나며(기본
+/// 10·20·40초, 마지막 재시도 뒤에도 40초) 매번 80~100% 사이의 무작위 값으로
+/// 달라진다. 응답을 보낸 서버(스킴·호스트·포트)는 그 대기 시간이 끝날 때까지
+/// 새 요청을 받지 않는다. 세션 확인 요청에는 이 응답 재시도를 적용하지 않는다.
 /// 테스트는 첫 지연 값을 줄여 자동 재시도를 빠르게 확인한다.
 ///
 /// `connection_probe_interval`은 `Network blocked` 보류 중 기다리는 작업이
@@ -100,6 +113,9 @@ pub struct RetryPolicy {
     pub verification_timeout: Duration,
     /// 응답 실패 뒤 첫 자동 재시도까지 기다리는 시간. 0이면 쉬지 않는다.
     pub response_retry_initial_delay: Duration,
+    /// `Retry-After`가 없거나 읽을 수 없는 `429` 뒤 첫 대기 시간.
+    /// 기본값은 10초이며, 다음 `429`마다 두 배씩 늘어난다.
+    pub rate_limit_retry_initial_delay: Duration,
     /// `Network blocked` 보류 중 연결을 다시 확인하는 간격. 기본값은 15초.
     pub connection_probe_interval: Duration,
 }
@@ -115,6 +131,7 @@ impl RetryPolicy {
             attempt_timeout,
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
             response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
+            rate_limit_retry_initial_delay: DEFAULT_RATE_LIMIT_RETRY_INITIAL_DELAY,
             connection_probe_interval: DEFAULT_CONNECTION_PROBE_INTERVAL,
         }
     }
@@ -128,6 +145,7 @@ impl Default for RetryPolicy {
             attempt_timeout: Duration::from_secs(10),
             verification_timeout: DEFAULT_VERIFICATION_TIMEOUT,
             response_retry_initial_delay: DEFAULT_RESPONSE_RETRY_INITIAL_DELAY,
+            rate_limit_retry_initial_delay: DEFAULT_RATE_LIMIT_RETRY_INITIAL_DELAY,
             connection_probe_interval: DEFAULT_CONNECTION_PROBE_INTERVAL,
         }
     }
@@ -177,6 +195,229 @@ pub struct FetchOutcome {
     /// 요청을 보낼 때 세션과 함께 읽은 세대. 세션이 없으면 0이다.
     pub generation: u64,
     pub result: Result<SiteResponse, TransportError>,
+}
+
+/// 요청 제한으로 기다리는 요청의 정체성.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RateLimitWaiter {
+    /// **Download Job** 하나.
+    Job(String),
+    /// **Listing** 읽기 하나.
+    Listing(String),
+}
+
+/// 요청 제한으로 기다리는 요청 하나와 다시 시작하는 때.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitWaitSnapshot {
+    pub waiter: RateLimitWaiter,
+    pub resume_at: SystemTime,
+}
+
+/// 한 요청이 새 전송을 보내는 동안의 추적 정보.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestTracking {
+    pub waiter: Option<RateLimitWaiter>,
+    /// 이 요청이 대기열 보류를 지켜야 하는지. 표지·인증 확인·연결 확인은
+    /// 지키지 않는다.
+    pub hold_gated: bool,
+    /// 이 호출이 받을 `429`가 이 요청에서 몇 번째 응답인지(0부터).
+    pub rate_limit_response_index: u32,
+    /// 이 호출까지의 전체 응답 자동 재시도 순번(0부터). 짧은 `Retry-After`와
+    /// 응답 재시도 간격(기본 1·2·4초) 중 긴 쪽을 고르는 데 쓴다.
+    pub response_retry_index: usize,
+    /// 인증 확인이 이번 확인에서 요청 제한 대기를 실제로 했는지 기록하는 깃발.
+    pub rate_limit_waited: Option<Arc<AtomicBool>>,
+}
+
+tokio::task_local! {
+    static REQUEST_TRACKING: RequestTracking;
+}
+
+/// 한 전송 호출 동안 요청 추적 정보를 실어 보낸다.
+pub(crate) async fn with_request_tracking<F, T>(tracking: RequestTracking, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    REQUEST_TRACKING.scope(tracking, future).await
+}
+
+fn current_request_tracking() -> RequestTracking {
+    REQUEST_TRACKING.try_with(Clone::clone).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GateDeadline {
+    instant: Instant,
+    resume_at: SystemTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GateWaitEntry {
+    instant: Instant,
+    resume_at: SystemTime,
+}
+
+#[derive(Default)]
+struct RateLimitGateState {
+    /// 서버(스킴·호스트·포트)마다 다시 요청을 보낼 수 있는 때.
+    deadlines: HashMap<String, GateDeadline>,
+    /// 지금 요청 제한 대기 때문에 막혀 있는 작업·Listing.
+    waiters: HashMap<RateLimitWaiter, GateWaitEntry>,
+    next_serial: u64,
+}
+
+/// 모든 요청이 함께 쓰는 서버별 `429` 대기 상태와 표시할 대기 목록.
+///
+/// 잠금은 상태를 읽고 쓰는 동안만 잡으며, 어떤 비동기 대기도 잠금을 쥔 채 하지
+/// 않는다. 상태가 바뀔 때마다 `changed`에 새 번호를 보내 기다리는 요청과
+/// 스냅샷 발행기가 깨어난다.
+struct RateLimitGate {
+    state: StdMutex<RateLimitGateState>,
+    changed: watch::Sender<u64>,
+    /// 엔진이 연결한 대기열 보류 신호. `None`이면 보류를 지키지 않는다.
+    hold: StdMutex<Option<watch::Receiver<bool>>>,
+}
+
+impl RateLimitGate {
+    fn new() -> Arc<Self> {
+        let (changed, _) = watch::channel(0);
+        Arc::new(Self {
+            state: StdMutex::new(RateLimitGateState::default()),
+            changed,
+            hold: StdMutex::new(None),
+        })
+    }
+
+    fn lock_state(&self) -> StdMutexGuard<'_, RateLimitGateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn notify_locked(&self, state: &mut RateLimitGateState) {
+        state.next_serial = state.next_serial.wrapping_add(1);
+        self.changed.send_replace(state.next_serial);
+    }
+
+    fn notify(&self) {
+        let mut state = self.lock_state();
+        self.notify_locked(&mut state);
+    }
+
+    fn set_hold(&self, hold: watch::Receiver<bool>) {
+        *self
+            .hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hold);
+        self.notify();
+    }
+
+    fn hold_receiver(&self) -> Option<watch::Receiver<bool>> {
+        self.hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn deadline_for(&self, origin: &str) -> Option<GateDeadline> {
+        self.lock_state().deadlines.get(origin).copied()
+    }
+
+    /// 이 서버의 대기 시각을 `delay` 뒤로 미룬다. 이미 더 늦은 대기가 있으면
+    /// 줄이지 않고 그대로 둔다.
+    fn extend_deadline(&self, origin: String, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let now_system = SystemTime::now();
+        let now_instant = Instant::now();
+        let instant = now_instant
+            .checked_add(delay)
+            .or_else(|| now_instant.checked_add(RATE_LIMIT_FALLBACK_DELAY))
+            .unwrap_or(now_instant);
+        let resume_at = now_system
+            .checked_add(delay)
+            .or_else(|| now_system.checked_add(RATE_LIMIT_FALLBACK_DELAY))
+            .unwrap_or(now_system);
+        let mut state = self.lock_state();
+        let should_update = state
+            .deadlines
+            .get(&origin)
+            .is_none_or(|current| current.instant < instant);
+        if should_update {
+            state
+                .deadlines
+                .insert(origin, GateDeadline { instant, resume_at });
+            self.notify_locked(&mut state);
+        }
+    }
+
+    fn set_waiter(&self, waiter: &RateLimitWaiter, entry: Option<GateWaitEntry>) {
+        let mut state = self.lock_state();
+        let changed = match entry {
+            Some(entry) => {
+                if state.waiters.get(waiter) == Some(&entry) {
+                    false
+                } else {
+                    state.waiters.insert(waiter.clone(), entry);
+                    true
+                }
+            }
+            None => state.waiters.remove(waiter).is_some(),
+        };
+        if changed {
+            self.notify_locked(&mut state);
+        }
+    }
+
+    fn waits(&self) -> Vec<RateLimitWaitSnapshot> {
+        let now = Instant::now();
+        self.lock_state()
+            .waiters
+            .iter()
+            .filter(|(_, entry)| entry.instant > now)
+            .map(|(waiter, entry)| RateLimitWaitSnapshot {
+                waiter: waiter.clone(),
+                resume_at: entry.resume_at,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateBlock {
+    RateLimit,
+    Hold,
+}
+
+fn gate_blocked_by(gate: &RateLimitGate, origin: &str, hold_gated: bool) -> Option<GateBlock> {
+    if hold_gated {
+        let receiver = gate.hold_receiver();
+        if receiver.is_some_and(|receiver| *receiver.borrow()) {
+            return Some(GateBlock::Hold);
+        }
+    }
+    gate.deadline_for(origin)
+        .filter(|deadline| deadline.instant > Instant::now())
+        .map(|_| GateBlock::RateLimit)
+}
+
+/// 대기 중인 요청이 사라지면(취소·종료) 표시 목록에서도 즉시 지운다.
+struct WaiterRegistration<'a> {
+    gate: &'a RateLimitGate,
+    waiter: Option<RateLimitWaiter>,
+}
+
+impl Drop for WaiterRegistration<'_> {
+    fn drop(&mut self) {
+        if let Some(waiter) = &self.waiter {
+            self.gate.set_waiter(waiter, None);
+        }
+    }
 }
 
 /// Port for fetching documents and **Slides**.
@@ -231,6 +472,21 @@ pub trait SiteTransport: Send + Sync {
 
     /// `Network blocked` 보류 중 연결을 다시 확인하는 간격.
     fn connection_probe_interval(&self) -> Duration;
+
+    /// 대기열 보류가 있는 동안 새 요청을 보내지 않도록 보류 신호를 연결한다.
+    /// 기본 구현은 보류 신호를 쓰지 않는다.
+    fn set_hold_gate(&self, _hold: watch::Receiver<bool>) {}
+
+    /// 요청 제한 대기 상태가 바뀔 때마다 새 값을 받는 구독. 대기 상태를
+    /// 제공하지 않는 전송은 `None`이다.
+    fn rate_limit_changes(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
+    /// 지금 요청 제한으로 기다리는 작업·Listing. 기본 구현은 빈 목록이다.
+    fn rate_limit_waits(&self) -> Vec<RateLimitWaitSnapshot> {
+        Vec::new()
+    }
 
     /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.
     ///
@@ -312,6 +568,8 @@ pub struct ReqwestSiteTransport {
     /// 표지 전용 연결 수립 조정자. Slide와 같은 호스트라도 연결 차례와 재시도
     /// 예산을 다운로드와 나누지 않는다.
     cover_connections: ConnectionCoordinator,
+    /// 모든 요청이 함께 쓰는 서버별 `429` 대기 상태와 대기 표시 목록.
+    rate_limit_gate: Arc<RateLimitGate>,
 }
 
 impl ReqwestSiteTransport {
@@ -403,6 +661,10 @@ impl ReqwestSiteTransport {
                 "response_retry_initial_delay",
                 retry.response_retry_initial_delay,
             ),
+            (
+                "rate_limit_retry_initial_delay",
+                retry.rate_limit_retry_initial_delay,
+            ),
             ("connection_probe_interval", retry.connection_probe_interval),
         ] {
             if deadline_now.checked_add(value).is_none() {
@@ -442,6 +704,7 @@ impl ReqwestSiteTransport {
             session_changes,
             connections: ConnectionCoordinator::default(),
             cover_connections: ConnectionCoordinator::default(),
+            rate_limit_gate: RateLimitGate::new(),
         })
     }
 
@@ -487,16 +750,25 @@ impl ReqwestSiteTransport {
             ));
         }
         let request = SiteRequest::document(verify_url.clone());
+        let waited_for_rate_limit = Arc::new(AtomicBool::new(false));
         let verification = async {
-            self.fetch_with_session(
-                &request,
-                Some(&session),
-                RedirectScope::SiteOriginOnly,
-                None,
-                &self.connections,
-                None,
-            )
-            .await?;
+            let tracking = RequestTracking {
+                rate_limit_waited: Some(Arc::clone(&waited_for_rate_limit)),
+                ..RequestTracking::default()
+            };
+            let (_, result) = with_request_tracking(tracking, async {
+                self.fetch_with_session(
+                    &request,
+                    SessionSource::Fixed(&session),
+                    RedirectScope::SiteOriginOnly,
+                    None,
+                    &self.connections,
+                    None,
+                )
+                .await
+            })
+            .await;
+            result?;
             Ok(VerifiedSession {
                 session,
                 origin: self.site_origin.clone(),
@@ -504,10 +776,28 @@ impl ReqwestSiteTransport {
         };
         match tokio::time::timeout(self.retry.verification_timeout, verification).await {
             Ok(result) => result,
-            Err(_) => Err(TransportError::RequestFailed(format!(
-                "timed out while verifying the clearance session after {:?}",
-                self.retry.verification_timeout
-            ))),
+            Err(_) => {
+                // 대기 때문에 확인 전체의 마감을 넘겼다면 시간 초과가 아니라
+                // 요청 제한 오류로 알리고 남은 대기 시간을 싣는다.
+                let remaining = self
+                    .rate_limit_gate
+                    .deadline_for(&origin_key(verify_url))
+                    .and_then(|deadline| {
+                        let now = Instant::now();
+                        (deadline.instant > now).then(|| deadline.instant - now)
+                    });
+                if remaining.is_some() || waited_for_rate_limit.load(Ordering::SeqCst) {
+                    let retry_after = remaining.map(|delay| {
+                        let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
+                        Duration::from_secs(seconds.max(1))
+                    });
+                    return Err(TransportError::RateLimited { retry_after });
+                }
+                Err(TransportError::RequestFailed(format!(
+                    "timed out while verifying the clearance session after {:?}",
+                    self.retry.verification_timeout
+                )))
+            }
         }
     }
 
@@ -609,34 +899,47 @@ impl ReqwestSiteTransport {
     /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
     /// 리다이렉트를 따르지 않는다.
     ///
-    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 응답 본문을 다 읽기 전
-    /// 연결이 끊긴 경우와 리다이렉트 처리 실패는 여기서 바로 끝나고 다시
-    /// 시도하지 않는다. 본문 읽기 시간 초과는
-    /// [`TransportError::ResponseTimeout`]으로 돌려 자동 재시도 대상이 된다.
+    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 각 홉과 연결 재시도는 새
+    /// 요청이므로 보내기 직전에 서버별 `429` 대기와(해당 요청이면) 보류를 다시
+    /// 확인하고, 대기 뒤에 그 시점의 세션과 세대를 쓴다. 응답 자동 재시도는
+    /// 호출자(엔진)가 하고, 여기서는 429를 받은 서버의 대기 시각만 기록한다.
+    /// 응답 본문을 다 읽기 전 연결이 끊긴 경우와 리다이렉트 처리 실패는
+    /// 여기서 바로 끝난다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
-        session: Option<&ClearanceSession>,
+        session_source: SessionSource<'_>,
         redirects: RedirectScope,
         on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
         connections: &ConnectionCoordinator,
         max_body_bytes: Option<usize>,
-    ) -> Result<SiteResponse, TransportError> {
+    ) -> (u64, Result<SiteResponse, TransportError>) {
         const MAX_REDIRECTS: usize = 10;
+        let tracking = current_request_tracking();
+        let tracking = &tracking;
 
         let mut url = request.url.clone();
         let mut redirects_followed = 0usize;
+        let mut last_generation = 0u64;
         loop {
-            self.check_url(&url, false)?;
-            let response = self
-                .send_with_retry(&url, request.kind, session, connections)
-                .await?;
+            if let Err(error) = self.check_url(&url, false) {
+                return (last_generation, Err(error));
+            }
+            let sent = self
+                .send_with_retry(&url, request.kind, session_source, connections, tracking)
+                .await;
+            let generation = sent.generation;
+            last_generation = generation;
+            let response = match sent.result {
+                Ok(response) => response,
+                Err(error) => return (generation, Err(error)),
+            };
             let status = response.status();
             let headers = response.headers().clone();
             // 챌린지가 리다이렉트와 함께 올 수 있으므로 Location을 따르기 전에
             // 처리한다. 챌린지 URL은 이 홉의 URL이다.
             if is_challenge(&headers) {
-                return Err(TransportError::ChallengeRequired(url));
+                return (generation, Err(TransportError::ChallengeRequired(url)));
             }
 
             let is_redirect = matches!(
@@ -649,30 +952,50 @@ impl ReqwestSiteTransport {
             );
             if is_redirect {
                 if let Some(location) = headers.get(LOCATION) {
-                    let location = location.to_str().map_err(|_| {
-                        TransportError::UnexpectedContent(
-                            "redirect has a non-text Location header".to_string(),
-                        )
-                    })?;
-                    let next = url.join(location.trim()).map_err(|_| {
-                        TransportError::UnexpectedContent(
-                            "redirect has an invalid Location URL".to_string(),
-                        )
-                    })?;
+                    let location = match location.to_str() {
+                        Ok(location) => location,
+                        Err(_) => {
+                            return (
+                                generation,
+                                Err(TransportError::UnexpectedContent(
+                                    "redirect has a non-text Location header".to_string(),
+                                )),
+                            )
+                        }
+                    };
+                    let next = match url.join(location.trim()) {
+                        Ok(next) => next,
+                        Err(_) => {
+                            return (
+                                generation,
+                                Err(TransportError::UnexpectedContent(
+                                    "redirect has an invalid Location URL".to_string(),
+                                )),
+                            )
+                        }
+                    };
                     if redirects == RedirectScope::SiteOriginOnly
                         && !self.site_origin.matches(&next)
                     {
-                        return Err(TransportError::UnexpectedContent(
-                            "the clearance verification redirect leaves the configured site origin"
-                                .to_string(),
-                        ));
+                        return (
+                            generation,
+                            Err(TransportError::UnexpectedContent(
+                                "the clearance verification redirect leaves the configured site origin"
+                                    .to_string(),
+                            )),
+                        );
                     }
                     if redirects_followed >= MAX_REDIRECTS {
-                        return Err(TransportError::RequestFailed(format!(
-                            "too many redirects (more than {MAX_REDIRECTS})"
-                        )));
+                        return (
+                            generation,
+                            Err(TransportError::RequestFailed(format!(
+                                "too many redirects (more than {MAX_REDIRECTS})"
+                            ))),
+                        );
                     }
-                    self.check_url(&next, true)?;
+                    if let Err(error) = self.check_url(&next, true) {
+                        return (generation, Err(error));
+                    }
                     redirects_followed += 1;
                     url = next;
                     continue;
@@ -680,31 +1003,46 @@ impl ReqwestSiteTransport {
             }
 
             if status == StatusCode::FORBIDDEN {
-                return Err(TransportError::AccessDenied);
+                return (generation, Err(TransportError::AccessDenied));
             }
             if status == StatusCode::NOT_FOUND {
-                return Err(TransportError::NotFound);
+                return (generation, Err(TransportError::NotFound));
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(TransportError::RateLimited {
-                    retry_after: parse_retry_after(&headers),
-                });
+                let retry_after = parse_retry_after(&headers);
+                self.note_rate_limit(
+                    &url,
+                    retry_after,
+                    tracking.rate_limit_response_index,
+                    tracking.response_retry_index,
+                );
+                return (generation, Err(TransportError::RateLimited { retry_after }));
             }
             if !status.is_success() {
-                return Err(TransportError::HttpError {
-                    status: status.as_u16(),
-                });
+                return (
+                    generation,
+                    Err(TransportError::HttpError {
+                        status: status.as_u16(),
+                    }),
+                );
             }
             if status != StatusCode::OK {
-                return Err(TransportError::UnexpectedContent(format!(
-                    "the server returned HTTP {status} instead of 200 OK"
-                )));
+                return (
+                    generation,
+                    Err(TransportError::UnexpectedContent(format!(
+                        "the server returned HTTP {status} instead of 200 OK"
+                    ))),
+                );
             }
             let final_url = response.url().clone();
-            let bytes = self
+            let bytes = match self
                 .read_response_body(response, on_body_bytes, max_body_bytes)
-                .await?;
-            return Ok(SiteResponse { bytes, final_url });
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => return (generation, Err(error)),
+            };
+            return (generation, Ok(SiteResponse { bytes, final_url }));
         }
     }
 
@@ -772,30 +1110,175 @@ impl ReqwestSiteTransport {
     ///
     /// 재시도 루프는 이 future 안에서 돈다. 호출자가 future를 버리면 진행 중인
     /// 연결 시도와 `sleep`이 함께 즉시 취소된다.
+    /// 이 서버가 `429` 대기 중이거나 지켜야 할 보류가 있으면 풀릴 때까지
+    /// 기다린다. 잠금을 쥔 채 기다리지 않으며, 대기하거나 보류에 막혀 돌아갈
+    /// 때는 이 요청이 들고 있던 공유 연결 예산을 놓아 대기 시간이 예산에 들지
+    /// 않게 한다.
+    async fn wait_for_gate(
+        &self,
+        url: &Url,
+        tracking: &RequestTracking,
+        budget: &Arc<BudgetSlot>,
+    ) -> Result<(), TransportError> {
+        let origin = origin_key(url);
+        let waiter = tracking.waiter.as_ref();
+        let _registration = WaiterRegistration {
+            gate: &self.rate_limit_gate,
+            waiter: waiter.cloned(),
+        };
+        let mut changed = self.rate_limit_gate.subscribe();
+        loop {
+            let hold_rx = self.rate_limit_gate.hold_receiver();
+            let held =
+                tracking.hold_gated && hold_rx.as_ref().is_some_and(|receiver| *receiver.borrow());
+            if held {
+                *budget
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                return Err(TransportError::HoldBlocked);
+            }
+            let active = self
+                .rate_limit_gate
+                .deadline_for(&origin)
+                .filter(|deadline| deadline.instant > Instant::now());
+            if let Some(deadline) = active {
+                *budget
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                if let Some(waited) = &tracking.rate_limit_waited {
+                    waited.store(true, Ordering::SeqCst);
+                }
+                if let Some(waiter) = waiter {
+                    self.rate_limit_gate.set_waiter(
+                        waiter,
+                        Some(GateWaitEntry {
+                            instant: deadline.instant,
+                            resume_at: deadline.resume_at,
+                        }),
+                    );
+                }
+                let mut hold_change = hold_rx.filter(|_| tracking.hold_gated);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.instant)) => {}
+                    _ = changed.changed() => {}
+                    _ = async {
+                        match hold_change.as_mut() {
+                            Some(receiver) => { let _ = receiver.changed().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+                continue;
+            }
+            if let Some(waiter) = waiter {
+                self.rate_limit_gate.set_waiter(waiter, None);
+            }
+            return Ok(());
+        }
+    }
+
+    /// 응답을 보낸 서버의 `429` 대기 시각을 기록한다. `Retry-After`가 있으면
+    /// 그 값, 없거나 읽을 수 없으면 10·20·40초 백오프를 쓰며, 이미 더 늦은
+    /// 대기가 있으면 그대로 둔다.
+    fn note_rate_limit(
+        &self,
+        url: &Url,
+        retry_after: Option<Duration>,
+        rate_limit_index: u32,
+        response_retry_index: usize,
+    ) {
+        let origin = origin_key(url);
+        let delay = match retry_after {
+            Some(retry_after) => {
+                // 짧거나 지난 `Retry-After`도 기존 응답 재시도 간격(기본
+                // 1·2·4초)보다 짧게 기다리지 않는다.
+                let backoff = jittered_response_retry_delay(
+                    self.retry.response_retry_initial_delay,
+                    response_retry_index.min(MAX_RESPONSE_RETRIES - 1),
+                    RandomState::new().hash_one(response_retry_index),
+                );
+                retry_after.max(backoff)
+            }
+            None => jittered_rate_limit_delay(
+                self.retry.rate_limit_retry_initial_delay,
+                rate_limit_index,
+                RandomState::new().hash_one((rate_limit_index, origin.as_str())),
+            ),
+        };
+        self.rate_limit_gate.extend_deadline(origin, delay);
+    }
+
     async fn send_with_retry(
         &self,
         url: &Url,
         kind: ResourceKind,
-        session: Option<&ClearanceSession>,
+        session_source: SessionSource<'_>,
         connections: &ConnectionCoordinator,
-    ) -> Result<reqwest::Response, TransportError> {
+        tracking: &RequestTracking,
+    ) -> AttemptSend {
         let origin = connections.origin(url);
+        let gate_origin = origin_key(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
         let mut retry_delay = Duration::ZERO;
         loop {
-            let request = self.build_request(url, kind, session)?;
+            if let Err(error) = self.wait_for_gate(url, tracking, &budget).await {
+                return AttemptSend {
+                    generation: self.session_generation(),
+                    result: Err(error),
+                };
+            }
+            // 대기 뒤에 나가는 요청은 그 시점의 세션과 세대를 쓴다.
+            let (session, generation) = match session_source {
+                SessionSource::Current => self.session_snapshot(),
+                SessionSource::Fixed(session) => (Some(session.clone()), self.session_generation()),
+            };
+            let request = match self.build_request(url, kind, session.as_ref()) {
+                Ok(request) => request,
+                Err(error) => {
+                    return AttemptSend {
+                        generation,
+                        result: Err(error),
+                    }
+                }
+            };
             let result = self
-                .send_in_connection_context(&origin, &budget, retry_delay, request.send())
+                .send_in_connection_context(
+                    &origin,
+                    &gate_origin,
+                    tracking.hold_gated,
+                    &budget,
+                    retry_delay,
+                    request.send(),
+                )
                 .await;
             match result {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    return AttemptSend {
+                        generation,
+                        result: Ok(response),
+                    }
+                }
                 Err(SendFailure::HeaderTimeout) => {
-                    return Err(TransportError::ResponseTimeout(format!(
-                        "timed out while waiting for response headers after {:?}",
-                        self.read_timeout
-                    )));
+                    return AttemptSend {
+                        generation,
+                        result: Err(TransportError::ResponseTimeout(format!(
+                            "timed out while waiting for response headers after {:?}",
+                            self.read_timeout
+                        ))),
+                    };
+                }
+                Err(SendFailure::HoldBlocked) => {
+                    return AttemptSend {
+                        generation,
+                        result: Err(TransportError::HoldBlocked),
+                    };
+                }
+                Err(SendFailure::RateLimitedBeforeInterval) => continue,
+                Err(SendFailure::RateLimitedAfterInterval) => {
+                    retry_delay = Duration::ZERO;
+                    continue;
                 }
                 Err(SendFailure::Request(error)) if is_retryable_connect_failure(&error) => {
                     let current = budget
@@ -804,24 +1287,44 @@ impl ReqwestSiteTransport {
                         .clone()
                         .expect("a retryable connect failure must come from the connector layer");
                     if Instant::now() >= current.deadline {
-                        return Err(TransportError::ConnectionResetExhausted);
+                        return AttemptSend {
+                            generation,
+                            result: Err(TransportError::ConnectionResetExhausted),
+                        };
                     }
                     retry_delay = self.retry.interval;
                 }
-                Err(SendFailure::Request(error)) => return Err(map_request_error(error)),
+                Err(SendFailure::Request(error)) => {
+                    return AttemptSend {
+                        generation,
+                        result: Err(map_request_error(error)),
+                    }
+                }
             }
         }
     }
 
     /// 한 번의 `request.send()`를 이 요청의 호스트·예산 문맥 안에서 보내고,
     /// 응답 헤더를 연결 문맥이 정한 마감까지 기다린다.
+    ///
+    /// 보내기 직전에 대기와 보류를 한 번 더 확인해, 풀 연결을 바로 쓰는 경로에서도
+    /// 막힌 서버로 요청이 나가지 않게 한다. 응답 헤더 제한은 이 확인 뒤에 새로
+    /// 건다.
     async fn send_in_connection_context(
         &self,
         origin: &Arc<OriginConnections>,
+        gate_origin: &str,
+        hold_gated: bool,
         budget: &Arc<BudgetSlot>,
         retry_delay: Duration,
         send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
     ) -> Result<reqwest::Response, SendFailure> {
+        if let Some(block) = gate_blocked_by(&self.rate_limit_gate, gate_origin, hold_gated) {
+            return Err(match block {
+                GateBlock::Hold => SendFailure::HoldBlocked,
+                GateBlock::RateLimit => SendFailure::RateLimitedBeforeInterval,
+            });
+        }
         let header = HeaderDeadline::new(self.read_timeout);
         let deadlines = header.subscribe();
         let context = ConnectionContext {
@@ -831,13 +1334,18 @@ impl ReqwestSiteTransport {
             budget_duration: self.retry.budget,
             retry_delay,
             header,
+            gate: Arc::clone(&self.rate_limit_gate),
+            gate_origin: gate_origin.to_string(),
+            hold_gated,
         };
-        wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await
+        let result = wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await;
+        result.map_err(classify_send_failure)
     }
 
     /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
-    /// [`MAX_RESPONSE_RETRIES`]번 더 시도하고, `429`에 `Retry-After`가 있으면 그만큼
-    /// 이상 기다리되 60초를 넘으면 기다리지 않는다.
+    /// [`MAX_RESPONSE_RETRIES`]번 더 시도할 수 있다. 응답 시간 초과와 `5xx`는
+    /// 기존 지수 백오프(기본 1·2·4초)를 쓰고, `429`의 실제 대기는 응답을 받은
+    /// 서버의 게이트가 `Retry-After` 또는 10·20·40초로 정한다.
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
         if retry_index >= MAX_RESPONSE_RETRIES {
             return None;
@@ -857,23 +1365,92 @@ impl ReqwestSiteTransport {
             RandomState::new().hash_one(retry_index),
         );
         match error {
-            TransportError::RateLimited {
-                retry_after: Some(retry_after),
-            } => {
-                if *retry_after > RETRY_AFTER_LIMIT {
-                    return None;
-                }
-                Some((*retry_after).max(backoff))
-            }
+            TransportError::RateLimited { retry_after } => Some(retry_after.unwrap_or(backoff)),
             _ => Some(backoff),
         }
     }
+}
+
+/// 일반 요청은 대기 뒤에 그 시점의 현재 세션을 읽고, 인증 확인은 확인할
+/// 후보 세션을 고정해 쓴다.
+#[derive(Clone, Copy)]
+enum SessionSource<'a> {
+    Current,
+    Fixed(&'a ClearanceSession),
+}
+
+/// 한 번의 전송 시도 결과와 그 시도에 실제로 쓴 세션 세대.
+struct AttemptSend {
+    generation: u64,
+    result: Result<reqwest::Response, TransportError>,
+}
+
+fn classify_send_failure(failure: SendFailure) -> SendFailure {
+    match failure {
+        SendFailure::Request(error) => {
+            if let Some(marker) = gate_marker(&error) {
+                match marker {
+                    GATE_HOLD_MARKER => SendFailure::HoldBlocked,
+                    GATE_RATE_BEFORE_INTERVAL_MARKER => SendFailure::RateLimitedBeforeInterval,
+                    GATE_RATE_AFTER_INTERVAL_MARKER => SendFailure::RateLimitedAfterInterval,
+                    _ => SendFailure::Request(error),
+                }
+            } else {
+                SendFailure::Request(error)
+            }
+        }
+        other => other,
+    }
+}
+
+fn gate_error(marker: &'static str) -> io::Error {
+    io::Error::other(marker)
+}
+
+fn gate_marker(error: &reqwest::Error) -> Option<&'static str> {
+    const MARKERS: [&str; 3] = [
+        GATE_HOLD_MARKER,
+        GATE_RATE_BEFORE_INTERVAL_MARKER,
+        GATE_RATE_AFTER_INTERVAL_MARKER,
+    ];
+    marker_in_error(error, &MARKERS)
+}
+
+fn marker_in_error(
+    error: &(dyn std::error::Error + 'static),
+    markers: &[&'static str],
+) -> Option<&'static str> {
+    if let Some(io_error) = error.downcast_ref::<io::Error>() {
+        let message = io_error.to_string();
+        if let Some(marker) = markers.iter().copied().find(|marker| message == *marker) {
+            return Some(marker);
+        }
+        if let Some(inner) = io_error.get_ref() {
+            if let Some(marker) = marker_in_error(inner, markers) {
+                return Some(marker);
+            }
+        }
+    }
+    let mut source = error.source();
+    while let Some(next) = source {
+        if let Some(marker) = marker_in_error(next, markers) {
+            return Some(marker);
+        }
+        source = next.source();
+    }
+    None
 }
 
 /// 한 번의 `request.send()` 결과.
 enum SendFailure {
     /// 연결은 준비됐지만 응답 헤더가 `read_timeout` 안에 오지 않았다.
     HeaderTimeout,
+    /// 보내기 직전 또는 연결 시도 직전에 대기열 보류가 걸려 있었다.
+    HoldBlocked,
+    /// 보내기 직전 또는 연결 재시도 간격 전에 서버가 `429` 대기 중이었다.
+    RateLimitedBeforeInterval,
+    /// 연결 재시도 간격을 쉬는 동안 서버가 `429` 대기로 들어갔다.
+    RateLimitedAfterInterval,
     /// 전송·연결 오류.
     Request(reqwest::Error),
 }
@@ -1025,6 +1602,12 @@ struct ConnectionContext {
     retry_delay: Duration,
     /// 응답 헤더 제한 시각. 요청 전송과 커넥터 층이 함께 갱신한다.
     header: Arc<HeaderDeadline>,
+    /// 서버별 `429` 대기와 보류를 확인하는 게이트.
+    gate: Arc<RateLimitGate>,
+    /// 이 연결 대상의 서버 키.
+    gate_origin: String,
+    /// 이 요청이 대기열 보류를 지켜야 하는지.
+    hold_gated: bool,
 }
 
 tokio::task_local! {
@@ -1161,14 +1744,35 @@ where
                 budget_duration,
                 retry_delay,
                 header,
+                gate,
+                gate_origin,
+                hold_gated,
             } = context;
             // turn을 기다리는 동안 예산을 붙들려고 먼저 합류하고, 차례 뒤에는 그사이 성공으로 예산이 바뀌었을 수 있어 다시 합류한다.
             let _joined_before_turn = origin.join_budget(&budget, budget_duration);
             let _turn = origin.turn.lock().await;
+            // 차례를 기다리는 사이 대기나 보류가 시작됐으면 잠금을 놓고
+            // 바깥 루프가 기다리게 한다. 연결 시도 자체는 아직 시작하지 않았다.
+            if let Some(block) = gate_blocked_by(&gate, &gate_origin, hold_gated) {
+                drop(_turn);
+                return Err(gate_error(match block {
+                    GateBlock::Hold => GATE_HOLD_MARKER,
+                    GateBlock::RateLimit => GATE_RATE_BEFORE_INTERVAL_MARKER,
+                })
+                .into());
+            }
             // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
             // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
             if !retry_delay.is_zero() {
                 tokio::time::sleep(retry_delay).await;
+                if let Some(block) = gate_blocked_by(&gate, &gate_origin, hold_gated) {
+                    drop(_turn);
+                    return Err(gate_error(match block {
+                        GateBlock::Hold => GATE_HOLD_MARKER,
+                        GateBlock::RateLimit => GATE_RATE_AFTER_INTERVAL_MARKER,
+                    })
+                    .into());
+                }
             }
             // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
             // 예산에 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
@@ -1236,34 +1840,67 @@ impl SiteTransport for ReqwestSiteTransport {
         self.retry.connection_probe_interval
     }
 
+    fn set_hold_gate(&self, hold: watch::Receiver<bool>) {
+        self.rate_limit_gate.set_hold(hold);
+    }
+
+    fn rate_limit_changes(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.rate_limit_gate.subscribe())
+    }
+
+    fn rate_limit_waits(&self) -> Vec<RateLimitWaitSnapshot> {
+        self.rate_limit_gate.waits()
+    }
+
     async fn probe(&self, request: SiteRequest) -> bool {
         if self.check_url(&request.url, false).is_err() {
             return false;
         }
-        let (session, _) = self.session_snapshot();
+        let tracking = current_request_tracking();
         let origin = self.connections.origin(&request.url);
+        let gate_origin = origin_key(&request.url);
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
-        let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
-            Ok(builder) => builder,
-            Err(_) => return false,
-        };
-        match self
-            .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send())
-            .await
-        {
-            Ok(response) => {
-                // 연결은 맺어졌다. 내용은 필요 없으므로 본문을 읽지 않고 버린다.
-                drop(response);
-                true
+        loop {
+            if self
+                .wait_for_gate(&request.url, &tracking, &budget)
+                .await
+                .is_err()
+            {
+                return false;
             }
-            Err(SendFailure::HeaderTimeout) => {
-                // 연결은 준비됐고 응답 헤더만 늦었다. 연결 자체는 맺어진 것이다.
-                true
-            }
-            Err(SendFailure::Request(error)) => {
-                // 연결 단계의 실패만 "연결되지 않음"이다. 연결 뒤 응답을
-                // 기다리다 시간 초과된 것은 연결 자체가 맺어진 것이다.
-                !error.is_connect()
+            let (session, _) = self.session_snapshot();
+            let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
+                Ok(builder) => builder,
+                Err(_) => return false,
+            };
+            match self
+                .send_in_connection_context(
+                    &origin,
+                    &gate_origin,
+                    false,
+                    &budget,
+                    Duration::ZERO,
+                    builder.send(),
+                )
+                .await
+            {
+                Ok(response) => {
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                        let retry_after = parse_retry_after(response.headers());
+                        self.note_rate_limit(&request.url, retry_after, 0, 0);
+                    }
+                    drop(response);
+                    return true;
+                }
+                Err(SendFailure::HeaderTimeout) => {
+                    return true;
+                }
+                Err(SendFailure::HoldBlocked) => return false,
+                Err(SendFailure::RateLimitedBeforeInterval)
+                | Err(SendFailure::RateLimitedAfterInterval) => continue,
+                Err(SendFailure::Request(error)) => {
+                    return !error.is_connect();
+                }
             }
         }
     }
@@ -1276,16 +1913,15 @@ impl ReqwestSiteTransport {
         on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
         cover_max_body_bytes: Option<usize>,
     ) -> FetchOutcome {
-        let (session, generation) = self.session_snapshot();
         let connections = if cover_max_body_bytes.is_some() {
             &self.cover_connections
         } else {
             &self.connections
         };
-        let result = self
+        let (generation, result) = self
             .fetch_with_session(
                 &request,
-                session.as_ref(),
+                SessionSource::Current,
                 RedirectScope::Any,
                 on_body_bytes,
                 connections,
@@ -1305,6 +1941,17 @@ impl ReqwestSiteTransport {
 fn jittered_response_retry_delay(initial: Duration, retry_index: usize, random: u64) -> Duration {
     let base = initial.saturating_mul(1u32 << retry_index);
     // 80%에서 100% 사이.
+    let percent = 80 + (random % 21) as u32;
+    base.mul_f64(f64::from(percent) / 100.0)
+}
+
+/// `Retry-After`가 없는 `429` 뒤 대기 시간을 무작위로 조금씩 흔든다.
+///
+/// 순번 0·1·2·3은 10·20·40·40초 기준에 80~100% 배율을 곱한다. 세 번의 재시도
+/// 뒤 마지막 `429`도 다른 요청을 위해 늘어나지 않는 40초 대기를 시작한다.
+fn jittered_rate_limit_delay(initial: Duration, retry_index: u32, random: u64) -> Duration {
+    let step = retry_index.min(2);
+    let base = initial.saturating_mul(1u32 << step);
     let percent = 80 + (random % 21) as u32;
     base.mul_f64(f64::from(percent) / 100.0)
 }
@@ -1471,6 +2118,10 @@ mod tests {
         assert_eq!(policy.interval, Duration::from_millis(400));
         assert_eq!(policy.verification_timeout, Duration::from_secs(90));
         assert_eq!(policy.response_retry_initial_delay, Duration::from_secs(1));
+        assert_eq!(
+            policy.rate_limit_retry_initial_delay,
+            Duration::from_secs(10)
+        );
         assert_eq!(policy.connection_probe_interval, Duration::from_secs(15));
         assert_eq!(
             RetryPolicy::new(
@@ -1609,6 +2260,13 @@ mod tests {
                 "response_retry_initial_delay",
                 RetryPolicy {
                     response_retry_initial_delay: Duration::MAX,
+                    ..base
+                },
+            ),
+            (
+                "rate_limit_retry_initial_delay",
+                RetryPolicy {
+                    rate_limit_retry_initial_delay: Duration::MAX,
                     ..base
                 },
             ),
@@ -2657,5 +3315,169 @@ mod tests {
             "probe와 verify_session의 연결 시도가 겹치면 안 된다"
         );
         assert!(server.accepts.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn default_rate_limit_backoffs_are_ten_twenty_forty_with_jitter() {
+        let initial = RetryPolicy::default().rate_limit_retry_initial_delay;
+        assert_eq!(initial, Duration::from_secs(10));
+        let expectations = [(0u32, 8u64, 10u64), (1, 16, 20), (2, 32, 40), (3, 32, 40)];
+        for (index, low_secs, high_secs) in expectations {
+            let low = Duration::from_secs(low_secs);
+            let high = Duration::from_secs(high_secs);
+            let mut seen = std::collections::HashSet::new();
+            for seed in 0..64u64 {
+                let delay = jittered_rate_limit_delay(initial, index, seed);
+                assert!(
+                    delay >= low && delay <= high,
+                    "rate limit retry {index} seed {seed}: {delay:?} not in [{low:?}, {high:?}]"
+                );
+                seen.insert(delay);
+            }
+            assert!(seen.len() > 1, "jitter must vary at {index}");
+        }
+        assert_eq!(
+            jittered_rate_limit_delay(Duration::ZERO, 3, 9),
+            Duration::ZERO
+        );
+    }
+
+    fn rate_gate_transport(
+        response_initial: Duration,
+        rate_initial: Duration,
+    ) -> ReqwestSiteTransport {
+        let origin =
+            SiteOrigin::from_url(&Url::parse("https://hentaipaw.com/").expect("valid URL"))
+                .expect("valid origin");
+        ReqwestSiteTransport::with_policy(
+            origin,
+            Duration::from_secs(1),
+            RetryPolicy {
+                response_retry_initial_delay: response_initial,
+                rate_limit_retry_initial_delay: rate_initial,
+                ..RetryPolicy::default()
+            },
+        )
+        .expect("valid test transport")
+    }
+
+    fn gate_remaining(transport: &ReqwestSiteTransport, url: &Url) -> Option<Duration> {
+        transport
+            .rate_limit_gate
+            .deadline_for(&origin_key(url))
+            .map(|deadline| deadline.instant.saturating_duration_since(Instant::now()))
+    }
+
+    #[test]
+    fn long_retry_after_is_honored_never_shortened_and_huge_values_do_not_panic() {
+        let url = Url::parse("https://hentaipaw.com/articles/1").expect("valid URL");
+        let transport = rate_gate_transport(Duration::from_millis(10), Duration::from_secs(10));
+        transport.note_rate_limit(&url, Some(Duration::from_secs(61)), 0, 0);
+        let remaining = gate_remaining(&transport, &url).expect("deadline");
+        assert!(
+            remaining >= Duration::from_secs(60) && remaining <= Duration::from_secs(62),
+            "Retry-After over 60 seconds must be honored: {remaining:?}"
+        );
+        transport.note_rate_limit(&url, Some(Duration::from_secs(1)), 0, 1);
+        let extended = gate_remaining(&transport, &url).expect("deadline");
+        assert!(
+            extended + Duration::from_millis(50) >= remaining,
+            "a later 429 must not shorten the server wait: {remaining:?} -> {extended:?}"
+        );
+
+        let huge = rate_gate_transport(Duration::from_millis(10), Duration::from_secs(10));
+        huge.note_rate_limit(&url, Some(Duration::from_secs(u64::MAX)), 0, 0);
+        assert!(
+            gate_remaining(&huge, &url).is_some(),
+            "an extreme Retry-After still registers a bounded wait"
+        );
+        huge.note_rate_limit(&url, None, 3, 0);
+
+        for (index, low_secs, high_secs) in
+            [(0u32, 8u64, 10u64), (1, 16, 20), (2, 32, 40), (3, 32, 40)]
+        {
+            let gate = rate_gate_transport(Duration::from_millis(10), Duration::from_secs(10));
+            gate.note_rate_limit(&url, None, index, 0);
+            let remaining = gate_remaining(&gate, &url).expect("deadline");
+            assert!(
+                remaining <= Duration::from_secs(high_secs)
+                    && remaining + Duration::from_millis(100) >= Duration::from_secs(low_secs),
+                "no-header 429 index {index}: {remaining:?}"
+            );
+        }
+
+        let short = rate_gate_transport(Duration::from_millis(200), Duration::from_millis(10));
+        short.note_rate_limit(&url, Some(Duration::ZERO), 0, 0);
+        let remaining = gate_remaining(&short, &url).expect("deadline");
+        assert!(
+            remaining >= Duration::from_millis(150) && remaining <= Duration::from_millis(210),
+            "Retry-After: 0 keeps the response retry backoff: {remaining:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_retries_wait_for_server_rate_limit_without_spending_budget() {
+        let server =
+            start_scripted_tls_server(100_000, Duration::from_millis(10), Duration::ZERO).await;
+        let transport = Arc::new(scripted_tls_transport(
+            &server,
+            RetryPolicy {
+                budget: Duration::from_millis(400),
+                interval: Duration::from_millis(60),
+                attempt_timeout: Duration::from_millis(200),
+                response_retry_initial_delay: Duration::from_millis(10),
+                rate_limit_retry_initial_delay: Duration::from_millis(10),
+                ..RetryPolicy::default()
+            },
+        ));
+        let url = tls_url(server.port);
+        let fetch_transport = Arc::clone(&transport);
+        let fetch_url = url.clone();
+        let started = Instant::now();
+        let task = tokio::spawn(async move {
+            fetch_transport
+                .fetch(SiteRequest::document(fetch_url))
+                .await
+                .result
+        });
+        let setup_deadline = Instant::now() + Duration::from_secs(3);
+        while server.accepts.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < setup_deadline,
+                "connection retries never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        transport.note_rate_limit(&url, Some(Duration::from_millis(600)), 0, 0);
+        // 진행 중이던 시도가 끝나고 대기로 들어갈 시간을 준 뒤 기준을 잡는다.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let paused = server.accepts.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            paused,
+            "connection retries must not start while the server is rate-limited"
+        );
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while server.accepts.load(Ordering::SeqCst) == paused {
+            assert!(
+                Instant::now() < resume_deadline,
+                "connection retries did not resume after the rate-limit wait"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("connection retries must finish")
+            .expect("join fetch");
+        assert!(matches!(
+            result,
+            Err(TransportError::ConnectionResetExhausted)
+        ));
+        assert!(
+            started.elapsed() >= Duration::from_millis(850),
+            "the rate-limit wait must not consume the connection budget: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -256,10 +256,44 @@ URL로 중복을 없애고 나온 순서와 원래 쿼리의 순서를 지킨다
 `/articles/{id}`이다. 동시에 진행되는(`resolving`, `downloading`) 작업은 최대 두
 개이고, 나머지는 제출한 순서대로 `queued`에서 기다리다 자리가 나면 시작한다.
 
-`EngineSnapshot = { revision: number, jobs: DownloadJob[] }`; snapshots are
-complete, ordered, append-only views. `revision` is process-lifetime monotonic.
-Events may coalesce intermediate revisions; callers should subscribe before
-`list_jobs` and ignore snapshots with a lower revision.
+`EngineSnapshot = { revision: number, jobs: DownloadJob[], hold: QueueHold | null,
+rateLimit: RateLimitState | null }`; snapshots are complete, ordered, append-only
+views. `revision` is process-lifetime monotonic. Events may coalesce intermediate
+revisions; callers should subscribe before `list_jobs` and ignore snapshots with a
+lower revision.
+
+`RateLimitState = { jobs: { jobId: string, resumeAt: string }[],
+listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의 HTTP
+`429` 대기 때문에 지금 요청을 시작하지 못하고 기다리는 **Download Job**과
+**Listing** 읽기만 싣는다. 표지 요청만 기다릴 때는 `null`이고 이 때문에 스냅샷
+`revision`이 커지지 않는다. `resumeAt`은 그 요청이 다시 요청을 보낼 수 있는 절대
+시각이다(UTC, RFC 3339). 남은 시간이 줄 때마다 갱신을 보내지 않으며, 대기 시작과
+종료, 재개 시각이 뒤로 밀림, 기다리던 작업·**Listing**이 일시정지·취소·종료로
+사라질 때만 값이 바뀌고 `revision`이 커진다. 보류(`hold`)와 겹치면 화면은
+사용자가 할 일이 있는 `hold`를 우선 보여 준다. 대기 중인 목록이 비면 `rateLimit`은
+`null`이다.
+
+```json
+{
+  "revision": 12,
+  "jobs": [],
+  "hold": null,
+  "rateLimit": {
+    "jobs": [{ "jobId": "job-1", "resumeAt": "2026-12-30T07:00:40Z" }],
+    "listings": [{ "requestId": "listing-1", "resumeAt": "2026-12-30T07:00:45Z" }]
+  }
+}
+```
+
+`snapshot()`과 `list_jobs()`는 읽기만 하며 `revision`을 올리거나 이벤트를 보내지
+않는다.
+
+문서·**Slide**·표지·**Listing**·보안 인증 확인·연결 확인 요청이 HTTP `429`를
+받으면, 응답을 보낸 서버(스킴·호스트·포트)는 `Retry-After`가 알려 준 시간 동안
+새 요청을 받지 않는다. 60초보다 긴 `Retry-After`도 그대로 따르며, 헤더가 없거나
+읽을 수 없으면 약 10·20·40초로 늘려 가며 기다린다. 다른 서버로 가는 요청과 이미
+보낸 요청은 기다리지 않는다. 대기한 시간은 연결 수립 예산과 응답 읽기 제한에
+들어가지 않는다.
 
 `Settings = { downloadRoot: string, metadataSidecars: boolean, outputTemplate:
 string, outputMode: 'folder' | 'cbz' | 'folderAndCbz' }` (camelCase).
@@ -280,8 +314,9 @@ All UI-facing failures use `EngineError { code, message, status?, path?,
 retryAfterSeconds?, slideIndex? }` with a closed `ErrorCode` enum (snake_case
 strings); absent optional details are omitted. See `crates/engine/src/error.rs`.
 `DownloadJob.error` uses the same shape; `status` is a stable code
-(`queued | resolving | downloading | completed | failed`). Full serialization
-examples are locked by `crates/engine/tests/engine/serialization_contract.rs`.
+(`queued | resolving | downloading | paused | completed | failed | cancelled`).
+Full serialization examples are locked by
+`crates/engine/tests/engine/serialization_contract.rs`.
 
 Settings validation failures use `download_root_not_absolute`,
 `download_root_not_a_folder` (the path exists but is a file),
