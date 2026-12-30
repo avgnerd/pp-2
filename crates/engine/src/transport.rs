@@ -205,6 +205,17 @@ pub trait SiteTransport: Send + Sync {
         self.fetch(request).await
     }
 
+    /// 표지 요청 하나를 `max_body_bytes` 이내로 받는다.
+    ///
+    /// 기본 구현은 [`Self::fetch`]에 위임한다. 운영 전송은 본문을 받는 도중
+    /// 크기 제한을 적용하고, 같은 호스트의 다운로드 요청과 연결 차례·재시도
+    /// 예산을 공유하지 않는다. 표지 요청은 세션 확인이나 대기열 보류로 이어지지
+    /// 않는다.
+    async fn fetch_cover(&self, request: SiteRequest, max_body_bytes: usize) -> FetchOutcome {
+        let _ = max_body_bytes;
+        self.fetch(request).await
+    }
+
     /// 응답 실패 뒤 다음 시도까지 기다릴 시간. `retry_index`는 0부터 시작하는
     /// 재시도 순번이고, 정책상 더 시도하지 않으면 `None`이다.
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration>;
@@ -298,6 +309,9 @@ pub struct ReqwestSiteTransport {
     session_changes: watch::Sender<u64>,
     /// 호스트마다 하나씩 두는 연결 수립 조정자.
     connections: ConnectionCoordinator,
+    /// 표지 전용 연결 수립 조정자. Slide와 같은 호스트라도 연결 차례와 재시도
+    /// 예산을 다운로드와 나누지 않는다.
+    cover_connections: ConnectionCoordinator,
 }
 
 impl ReqwestSiteTransport {
@@ -427,6 +441,7 @@ impl ReqwestSiteTransport {
             session: RwLock::new(SessionState::default()),
             session_changes,
             connections: ConnectionCoordinator::default(),
+            cover_connections: ConnectionCoordinator::default(),
         })
     }
 
@@ -477,6 +492,8 @@ impl ReqwestSiteTransport {
                 &request,
                 Some(&session),
                 RedirectScope::SiteOriginOnly,
+                None,
+                &self.connections,
                 None,
             )
             .await?;
@@ -602,6 +619,8 @@ impl ReqwestSiteTransport {
         session: Option<&ClearanceSession>,
         redirects: RedirectScope,
         on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+        connections: &ConnectionCoordinator,
+        max_body_bytes: Option<usize>,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
 
@@ -609,7 +628,9 @@ impl ReqwestSiteTransport {
         let mut redirects_followed = 0usize;
         loop {
             self.check_url(&url, false)?;
-            let response = self.send_with_retry(&url, request.kind, session).await?;
+            let response = self
+                .send_with_retry(&url, request.kind, session, connections)
+                .await?;
             let status = response.status();
             let headers = response.headers().clone();
             // 챌린지가 리다이렉트와 함께 올 수 있으므로 Location을 따르기 전에
@@ -680,7 +701,9 @@ impl ReqwestSiteTransport {
                 )));
             }
             let final_url = response.url().clone();
-            let bytes = self.read_response_body(response, on_body_bytes).await?;
+            let bytes = self
+                .read_response_body(response, on_body_bytes, max_body_bytes)
+                .await?;
             return Ok(SiteResponse { bytes, final_url });
         }
     }
@@ -693,11 +716,19 @@ impl ReqwestSiteTransport {
         &self,
         mut response: reqwest::Response,
         on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+        max_body_bytes: Option<usize>,
     ) -> Result<Vec<u8>, TransportError> {
         let mut bytes = Vec::new();
         loop {
             match tokio::time::timeout(self.read_timeout, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
+                    if let Some(limit) = max_body_bytes {
+                        if bytes.len().saturating_add(chunk.len()) > limit {
+                            return Err(TransportError::UnexpectedContent(format!(
+                                "the response body exceeds the {limit}-byte limit"
+                            )));
+                        }
+                    }
                     bytes.extend_from_slice(&chunk);
                     if let Some(on_body_bytes) = on_body_bytes {
                         on_body_bytes(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
@@ -746,8 +777,9 @@ impl ReqwestSiteTransport {
         url: &Url,
         kind: ResourceKind,
         session: Option<&ClearanceSession>,
+        connections: &ConnectionCoordinator,
     ) -> Result<reqwest::Response, TransportError> {
-        let origin = self.connections.origin(url);
+        let origin = connections.origin(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
@@ -1170,7 +1202,7 @@ fn connection_timed_out() -> io::Error {
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
-        self.fetch_impl(request, None).await
+        self.fetch_impl(request, None, None).await
     }
 
     async fn fetch_with_progress(
@@ -1178,7 +1210,11 @@ impl SiteTransport for ReqwestSiteTransport {
         request: SiteRequest,
         on_body_bytes: &(dyn Fn(u64) + Send + Sync),
     ) -> FetchOutcome {
-        self.fetch_impl(request, Some(on_body_bytes)).await
+        self.fetch_impl(request, Some(on_body_bytes), None).await
+    }
+
+    async fn fetch_cover(&self, request: SiteRequest, max_body_bytes: usize) -> FetchOutcome {
+        self.fetch_impl(request, None, Some(max_body_bytes)).await
     }
 
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
@@ -1238,14 +1274,22 @@ impl ReqwestSiteTransport {
         &self,
         request: SiteRequest,
         on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
+        cover_max_body_bytes: Option<usize>,
     ) -> FetchOutcome {
         let (session, generation) = self.session_snapshot();
+        let connections = if cover_max_body_bytes.is_some() {
+            &self.cover_connections
+        } else {
+            &self.connections
+        };
         let result = self
             .fetch_with_session(
                 &request,
                 session.as_ref(),
                 RedirectScope::Any,
                 on_body_bytes,
+                connections,
+                cover_max_body_bytes,
             )
             .await;
         FetchOutcome { generation, result }

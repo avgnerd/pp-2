@@ -131,6 +131,34 @@ pub async fn open_job_output(
         .await
 }
 
+/// 작품 번호만 받아 그 작품의 표지를 읽거나 받아 data URL로 돌려준다.
+///
+/// 주소와 저장 경로는 엔진이 저장된 작품 정보에서 정하며 화면은 지정하지 못한다.
+#[tauri::command]
+pub async fn get_cover(state: State<'_, AppState>, article_id: u64) -> Result<String, EngineError> {
+    let engine = state.engine.clone();
+    engine
+        .cover_for_article(article_id)
+        .await
+        .map(|cover| cover.data_url())
+}
+
+/// 저장된 표지만 곧바로 읽어 data URL로 돌려준다.
+///
+/// 저장된 표지가 없거나 작품 정보를 아직 모르거나 읽을 수 없으면 `null`이다.
+/// 네트워크와 표지 요청 자리를 쓰지 않으며 받기 실패로 세지 않는다.
+#[tauri::command]
+pub async fn get_stored_cover(
+    state: State<'_, AppState>,
+    article_id: u64,
+) -> Result<Option<String>, EngineError> {
+    let engine = state.engine.clone();
+    Ok(engine
+        .stored_cover_for_article(article_id)
+        .await
+        .map(|cover| cover.data_url()))
+}
+
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()

@@ -12,6 +12,7 @@
 mod archive;
 mod article;
 mod clearance;
+mod cover;
 mod engine;
 mod error;
 mod intake;
@@ -32,6 +33,7 @@ mod trash_journal;
 mod viewer;
 
 pub use clearance::ClearanceProvider;
+pub use cover::{CoverFormat, CoverImage};
 pub use engine::{DownloaderEngine, EngineConfig};
 pub use error::{ConfigError, EngineError, ErrorCode, TransportError, TransportInitError};
 pub use intake::{Listing, ListingKind};

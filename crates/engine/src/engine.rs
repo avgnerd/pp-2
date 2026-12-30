@@ -14,6 +14,7 @@ use url::Url;
 use crate::archive::{self, ArchiveEntry, ArchiveError, ArchiveMatch};
 use crate::article::parse_article_metadata;
 use crate::clearance::ClearanceProvider;
+use crate::cover::{CoverImage, CoverService};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
 use crate::intake::{extract_intake, Listing};
 use crate::model::{
@@ -462,6 +463,7 @@ struct Inner {
     db: Arc<Database>,
     transport: Arc<dyn SiteTransport>,
     clearance: Arc<dyn ClearanceProvider>,
+    covers: Arc<CoverService>,
     state: Mutex<State>,
     /// 상태 변경의 전체 스냅샷만 보내는 기존 구독 채널.
     snapshot_tx: watch::Sender<EngineSnapshot>,
@@ -502,13 +504,13 @@ struct Inner {
     shutting_down: AtomicBool,
 }
 
-struct ActiveDbOps {
+pub(crate) struct ActiveDbOps {
     count: Mutex<usize>,
     changed: watch::Sender<usize>,
 }
 
 impl ActiveDbOps {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let (changed, _receiver) = watch::channel(0);
         Arc::new(Self {
             count: Mutex::new(0),
@@ -516,7 +518,7 @@ impl ActiveDbOps {
         })
     }
 
-    fn enter(self: &Arc<Self>) -> ActiveDbOpGuard {
+    pub(crate) fn enter(self: &Arc<Self>) -> ActiveDbOpGuard {
         let mut count = self
             .count
             .lock()
@@ -547,7 +549,7 @@ impl ActiveDbOps {
     }
 }
 
-struct ActiveDbOpGuard {
+pub(crate) struct ActiveDbOpGuard {
     active: Arc<ActiveDbOps>,
 }
 
@@ -747,12 +749,15 @@ impl DownloaderEngine {
         let (snapshot_tx, _initial_receiver) = watch::channel(initial_snapshot);
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _initial_hold_receiver) = watch::channel(None);
+        let file_ops = ActiveDbOps::new();
+        let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
         let inner = Arc::new(Inner {
             config,
             site_origin,
             db: database,
             transport,
             clearance,
+            covers,
             state: Mutex::new(State {
                 revision: 0,
                 jobs: loaded_jobs,
@@ -773,7 +778,7 @@ impl DownloaderEngine {
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
-            file_ops: ActiveDbOps::new(),
+            file_ops,
             archive_turn: tokio::sync::Mutex::new(()),
             cleanup_turn: tokio::sync::Mutex::new(()),
             deletion_gate: tokio::sync::Mutex::new(()),
@@ -844,6 +849,62 @@ impl DownloaderEngine {
         self.inner
             .run_file_op(move || output::open_recorded_output(&target, opener.as_ref()))
             .await
+    }
+
+    /// 작업 없이 작품 번호와 표지 주소로 표지를 읽거나 받는다.
+    ///
+    /// 저장된 파일이 있으면 네트워크 없이 그대로 읽는다. 없으면 요청을 받아
+    /// 검증한 뒤 데이터 루트 아래에 저장하고 돌려준다. 표지 요청 실패는
+    /// **Download Job**과 대기열 보류를 바꾸지 않는다.
+    pub async fn cover(&self, article_id: u64, cover_url: &Url) -> Result<CoverImage, EngineError> {
+        self.inner.covers.get(article_id, cover_url).await
+    }
+
+    /// 저장된 작업 메타데이터의 표지 주소로 그 작품의 표지를 읽거나 받는다.
+    ///
+    /// 작품 정보가 아직 없으면 받기 실패로 세지 않고 `not_found`로 거부한다.
+    pub async fn cover_for_article(&self, article_id: u64) -> Result<CoverImage, EngineError> {
+        let Some(cover_url) = self.cover_url_for_article(article_id) else {
+            return Err(EngineError::new(
+                ErrorCode::NotFound,
+                format!("No stored Article metadata has a cover URL for Article {article_id}."),
+            ));
+        };
+        self.inner.covers.get(article_id, &cover_url).await
+    }
+
+    /// 저장된 표지만 읽는다. 없거나 읽을 수 없으면 `None`이다.
+    ///
+    /// 네트워크와 진행 중인 표지 요청, 동시 요청 자리를 쓰지 않으며 받기 실패로
+    /// 세지 않는다. 작업 없이 작품 번호만으로 같은 저장소를 읽을 수 있다.
+    pub async fn stored_cover(&self, article_id: u64) -> Option<CoverImage> {
+        self.inner.covers.read_stored(article_id).await
+    }
+
+    /// 저장된 작업 메타데이터가 있는 작품의 저장된 표지만 읽는다.
+    ///
+    /// 작품 정보를 아직 모르거나 저장된 표지가 없거나 읽을 수 없으면 `None`이다.
+    /// 네트워크와 표지 요청 자리를 쓰지 않는다.
+    pub async fn stored_cover_for_article(&self, article_id: u64) -> Option<CoverImage> {
+        self.cover_url_for_article(article_id)?;
+        self.inner.covers.read_stored(article_id).await
+    }
+
+    fn cover_url_for_article(&self, article_id: u64) -> Option<Url> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned");
+        state.jobs.iter().rev().find_map(|job| {
+            (job.article_id == article_id)
+                .then(|| {
+                    job.metadata
+                        .as_ref()
+                        .map(|metadata| metadata.cover_url.clone())
+                })
+                .flatten()
+        })
     }
 
     /// Current Settings: the saved download root, or the configured default
@@ -1313,6 +1374,10 @@ impl DownloaderEngine {
         // submissions still finish creating and registering their workers
         // under the lifecycle read gate; shutdown then aborts those workers.
         self.inner.shutdown_requested.store(true, Ordering::SeqCst);
+        // 표지 요청은 수명주기 읽기 잠금을 쥐지 않으므로 여기서 바로 끊는다.
+        // 느린 네트워크 요청을 기다리지 않고, 이미 시작한 파일 쓰기만 아래의
+        // `file_ops.wait_idle()`이 끝나기를 기다린다.
+        self.inner.covers.begin_shutdown();
         // Wait for an in-flight submission to finish creating and registering
         // its worker, and reject later submissions.
         let _lifecycle = self.inner.lifecycle.write().await;
@@ -2752,6 +2817,7 @@ impl Inner {
         // 멈추도록 모든 활성 시도를 취소한다.
         self.shutdown_requested.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.covers.begin_shutdown();
         {
             let state = self.state.lock().expect("engine state mutex poisoned");
             for attempt in state.running.values() {
@@ -5528,6 +5594,7 @@ mod tests {
         .expect("create test engine config");
         let site_origin =
             SiteOrigin::from_url(config.site_base_url()).expect("create test site origin");
+        let cover_root = data_root.clone();
         let database = tokio::task::spawn_blocking(move || Database::open(&data_root))
             .await
             .expect("join database open")
@@ -5545,12 +5612,18 @@ mod tests {
         });
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _hold_rx) = watch::channel(None);
+        let file_ops = ActiveDbOps::new();
         let inner = Arc::new(Inner {
             config,
             site_origin,
             db: Arc::new(database),
             transport: Arc::new(UnusedTransport),
             clearance: Arc::new(UnusedClearance),
+            covers: CoverService::new(
+                &cover_root,
+                Arc::clone(&file_ops),
+                Arc::new(UnusedTransport),
+            ),
             state: Mutex::new(State {
                 revision: 0,
                 jobs: Vec::new(),
@@ -5571,7 +5644,7 @@ mod tests {
             tasks: Mutex::new(Vec::new()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
-            file_ops: ActiveDbOps::new(),
+            file_ops,
             archive_turn: tokio::sync::Mutex::new(()),
             cleanup_turn: tokio::sync::Mutex::new(()),
             deletion_gate: tokio::sync::Mutex::new(()),

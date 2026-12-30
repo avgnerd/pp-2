@@ -1,21 +1,26 @@
 #!/usr/bin/env node
-// Local synthetic fixture server for HentaiPaw Downloader smoke and manual runs.
+// HentaiPaw Downloader smoke·수동 확인용 로컬 합성 fixture 서버.
 //
-// It never contacts hentaipaw.com. It serves two invented Articles, their
-// single-chunk viewer Flight documents and raw Slide bytes on 127.0.0.1, so the
-// built executable can be exercised through HENTAIPAW_SITE_BASE_URL.
+// hentaipaw.com에는 접속하지 않는다. 기존 smoke 작품 2개와 앱 확인용 작품
+// 500개(합계 502개)의 문서, 단일 청크 viewer Flight 문서, Slide 원본 바이트,
+// 48x68 PNG 표지를 127.0.0.1에서 제공한다.
 //
 // Usage:
 //   node scripts/fixture-server.mjs [--port 0] [--state-file <path>] [--requests-file <path>]
 //
 // After listening it writes JSON to --state-file:
-//   { "baseUrl", "port", "articleUrls": { "9000001": "...", "9000002": "..." }, "slides": [...] }
+//   { "baseUrl", "port", "articleUrls": { "9000001": "...", ... }, "slides": [...] }
 import { createServer } from 'node:http'
 import { readFileSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
+import { crc32, deflateSync } from 'node:zlib'
 
 const HOST = '127.0.0.1'
-const ARTICLE_IDS = [9000001, 9000002]
+const EXISTING_ARTICLE_IDS = [9000001, 9000002]
+const ADDED_ARTICLE_IDS = Array.from({ length: 500 }, (_, index) => 9000003 + index)
+const ARTICLE_IDS = [...EXISTING_ARTICLE_IDS, ...ADDED_ARTICLE_IDS]
+const COVER_WIDTH = 48
+const COVER_HEIGHT = 68
 
 function parseOption(name, fallback) {
   const index = process.argv.indexOf(name)
@@ -66,10 +71,80 @@ const fixtures = new Map([
   ],
 ])
 
+const reusedSlideBytes = EXISTING_ARTICLE_IDS.flatMap((articleId) =>
+  [1, 2, 3].map((index) => slideBytes(articleId, index)),
+)
+
+for (const [articleIndex, articleId] of ADDED_ARTICLE_IDS.entries()) {
+  fixtures.set(articleId, {
+    title: `Smoke Fixture Article ${articleId}`,
+    language: articleIndex % 2 === 0 ? '中文' : '日本語',
+    groups: [[501, 'Smoke Group']],
+    characters: [[601, 'Smoke Character']],
+    slides: [1, 2, 3].map((index) => ({
+      path: `/cdn/${articleId}/${index}.webp`,
+      bytes: reusedSlideBytes[(articleIndex * 3 + index - 1) % reusedSlideBytes.length],
+    })),
+  })
+}
+
 function slideBytes(articleId, index) {
   return readFileSync(
     new URL(`./fixtures/slides/${articleId}-${index}.webp`, import.meta.url),
   )
+}
+
+// 표지는 작품마다 다른 48x68 PNG 로 만든다. 주 색이 겹치지 않아 바이트와
+// 화면 색이 모두 달라지고, 표준 zlib 압축만으로 짧게 만든다.
+function coverPng(articleIndex) {
+  const main = [
+    24 + (articleIndex % 26) * 8,
+    24 + Math.floor(articleIndex / 26) * 10,
+    24 + ((articleIndex * 67) % 200),
+  ]
+  const lighter = main.map((channel) => channel + Math.round((255 - channel) * 0.65))
+  const darker = main.map((channel) => Math.round(channel * 0.5))
+  const border = [246, 240, 230]
+  const stride = 1 + COVER_WIDTH * 3
+  const raw = Buffer.alloc(stride * COVER_HEIGHT)
+  for (let y = 0; y < COVER_HEIGHT; y++) {
+    const offset = y * stride
+    for (let x = 0; x < COVER_WIDTH; x++) {
+      let color = main
+      if (x === 0 || x === COVER_WIDTH - 1 || y === 0 || y === COVER_HEIGHT - 1) color = border
+      else if (y < 16) color = lighter
+      else if (y >= 56) color = darker
+      raw.set(color, offset + 1 + x * 3)
+    }
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(COVER_WIDTH, 0)
+  header.writeUInt32BE(COVER_HEIGHT, 4)
+  header[8] = 8
+  header[9] = 2
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length)
+    out.writeUInt32BE(data.length, 0)
+    out.write(type, 4, 4, 'ascii')
+    data.copy(out, 8)
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+    return out
+  }
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+const covers = new Map(
+  ARTICLE_IDS.map((articleId, articleIndex) => [articleId, coverPng(articleIndex)]),
+)
+
+const slidesByPath = new Map()
+for (const fixture of fixtures.values()) {
+  for (const slide of fixture.slides) slidesByPath.set(slide.path, slide.bytes)
 }
 
 function escapeHtml(value) {
@@ -109,7 +184,7 @@ function articleHtml(articleId) {
     metadataField('Category', 'categories', [[1, 'Hentai CG']]),
   ].join('')
 
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${title} - HentaiPaw</title></head><body><main><div id="article-details"><div class="container"><div class="flex"><div class="cover"><a href="/viewer?articleId=${articleId}&amp;page=1"><img src="/covers/${articleId}.webp" alt="${title}"></a></div><div class="details"><h1>${title}</h1><div id="article-tag-information"><div>${fields}</div></div></div></div></div></div></main></body></html>`
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${title} - HentaiPaw</title></head><body><main><div id="article-details"><div class="container"><div class="flex"><div class="cover"><a href="/viewer?articleId=${articleId}&amp;page=1"><img src="/covers/${articleId}.png" alt="${title}"></a></div><div class="details"><h1>${title}</h1><div id="article-tag-information"><div>${fields}</div></div></div></div></div></div></main></body></html>`
 }
 
 function viewerHtml(articleId, baseUrl) {
@@ -175,13 +250,21 @@ const server = createServer((req, res) => {
     return
   }
 
-  for (const [articleId, fixture] of fixtures) {
-    for (const slide of fixture.slides) {
-      if (url === slide.path) {
-        send(res, 200, 'image/webp', slide.bytes)
-        return
-      }
+  const coverMatch = /^\/covers\/(\d+)\.png$/.exec(url)
+  if (coverMatch) {
+    const cover = covers.get(Number(coverMatch[1]))
+    if (cover !== undefined) {
+      send(res, 200, 'image/png', cover)
+    } else {
+      send(res, 404, 'text/plain; charset=utf-8', 'not found')
     }
+    return
+  }
+
+  const slide = slidesByPath.get(url)
+  if (slide !== undefined) {
+    send(res, 200, 'image/webp', slide)
+    return
   }
 
   send(res, 404, 'text/plain; charset=utf-8', 'not found')

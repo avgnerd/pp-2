@@ -19,6 +19,8 @@ fn main() {
             "reset_completed_history",
             "delete_job_files",
             "open_job_output",
+            "get_cover",
+            "get_stored_cover",
             "get_settings",
             "update_settings",
             "preview_output_path",

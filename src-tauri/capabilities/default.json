@@ -19,6 +19,8 @@
     "allow-reset-completed-history",
     "allow-delete-job-files",
     "allow-open-job-output",
+    "allow-get-cover",
+    "allow-get-stored-cover",
     "allow-get-settings",
     "allow-update-settings",
     "allow-preview-output-path",
