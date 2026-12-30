@@ -211,6 +211,8 @@ impl Attempt {
         )
     }
 
+    /// 이 시도를 취소한다. 호출자는 엔진 상태 잠금을 쥐고 있어야 하며,
+    /// 보류·성공 기록처럼 상태 잠금 안에서 확인하는 공유 상태와 직렬화된다.
     fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
@@ -295,30 +297,27 @@ impl ListingRequests {
         }
     }
 
-    fn cancel(&mut self, request_id: &str) {
+    fn cancel(&mut self, request_id: &str) -> Option<Arc<Attempt>> {
         if let Some(attempt) = self.active.remove(request_id) {
-            attempt.cancel();
-            return;
+            return Some(attempt);
         }
         if self
             .cancelled
             .iter()
             .any(|cancelled| cancelled == request_id)
         {
-            return;
+            return None;
         }
         if self.cancelled.len() >= MAX_REMEMBERED_LISTING_CANCELLATIONS {
             self.cancelled.pop_front();
         }
         self.cancelled.push_back(request_id.to_string());
+        None
     }
 
-    fn cancel_all(&mut self) {
-        for attempt in self.active.values() {
-            attempt.cancel();
-        }
-        self.active.clear();
+    fn cancel_all(&mut self) -> Vec<Arc<Attempt>> {
         self.cancelled.clear();
+        self.active.drain().map(|(_, attempt)| attempt).collect()
     }
 }
 
@@ -1160,7 +1159,7 @@ impl DownloaderEngine {
             .ok_or_else(listing_url_error)?;
         let request_url = Url::parse(&listing.url).map_err(|_| listing_url_error())?;
         let (attempt, _worker_done) = Attempt::new(request_id, false);
-        {
+        let previous = {
             let mut requests = self
                 .inner
                 .listing_requests
@@ -1173,12 +1172,16 @@ impl DownloaderEngine {
             }
             match requests.register(request_id, Arc::clone(&attempt)) {
                 ListingRegistration::Cancelled => return Err(listing_cancelled_error()),
-                ListingRegistration::Registered(previous) => {
-                    if let Some(previous) = previous {
-                        previous.cancel();
-                    }
-                }
+                ListingRegistration::Registered(previous) => previous,
             }
+        };
+        if let Some(previous) = previous {
+            let _state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            previous.cancel();
         }
         let _registration = ListingRequestGuard {
             inner: Arc::clone(&self.inner),
@@ -1267,11 +1270,20 @@ impl DownloaderEngine {
     /// 아직 등록되지 않은 요청의 취소도 기억해 두었다가 뒤에 온 같은
     /// `request_id`의 `load_listing`을 거부한다.
     pub fn cancel_listing(&self, request_id: &str) {
-        self.inner
+        let attempt = self
+            .inner
             .listing_requests
             .lock()
             .expect("listing requests mutex poisoned")
             .cancel(request_id);
+        if let Some(attempt) = attempt {
+            let _state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            attempt.cancel();
+        }
     }
 
     async fn add_occurrences(
@@ -2883,17 +2895,23 @@ impl Inner {
     /// `generation`은 요청을 보낼 때의 세션 세대다. 상태 잠금 안에서 지금 세대가
     /// 더 크면 그 사이 새 세션이 설치된 것이므로 보류를 걸지 않고 돌아간다.
     /// 새 보류를 걸었으면 세션 세대가 바뀔 때 보류를 풀 감시자를 띄우고, 셸에
-    /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다).
+    /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다). 상태
+    /// 잠금 안에서 확인한 뒤 취소된 시도는 보류·스냅샷·인증 흐름 없이
+    /// [`JobError::Stopped`]로 끝난다.
     async fn report_challenge(
         self: &Arc<Self>,
+        attempt: &Attempt,
         challenged_url: Url,
         rejected: bool,
         generation: u64,
-    ) {
+    ) -> Result<(), JobError> {
         let created = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
+            if attempt.is_cancelled() {
+                return Err(JobError::Stopped);
+            }
             if self.transport.session_generation() > generation {
-                return;
+                return Ok(());
             }
             let hold =
                 self.start_hold_locked(&mut state, QueueHold::ClearanceRequired { rejected });
@@ -2903,23 +2921,31 @@ impl Inner {
             hold
         };
         let Some(hold) = created else {
-            return;
+            return Ok(());
         };
         self.spawn_clearance_watcher(hold.serial, generation);
         Arc::clone(&self.clearance)
             .challenge_received(challenged_url, rejected)
             .await;
+        Ok(())
     }
 
     /// 호스트의 연결 수립 예산이 바닥났을 때 Network 보류를 건다.
-    fn report_connection_exhausted(&self) {
+    ///
+    /// 상태 잠금 안에서 확인한 뒤 취소된 시도는 보류와 스냅샷을 남기지 않고
+    /// [`JobError::Stopped`]로 끝난다.
+    fn report_connection_exhausted(&self, attempt: &Attempt) -> Result<(), JobError> {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if attempt.is_cancelled() {
+            return Err(JobError::Stopped);
+        }
         if self
             .start_hold_locked(&mut state, QueueHold::NetworkBlocked)
             .is_some()
         {
             self.publish_hold_locked(&mut state);
         }
+        Ok(())
     }
 
     /// 이 번호의 보류를 푼다. 보류가 이미 다른 것으로 바뀌었으면 아무것도 하지 않는다.
@@ -3084,10 +3110,15 @@ impl Inner {
     }
 
     fn cancel_listing_requests(&self) {
-        self.listing_requests
+        let attempts = self
+            .listing_requests
             .lock()
             .expect("listing requests mutex poisoned")
             .cancel_all();
+        let _state = self.state.lock().expect("engine state mutex poisoned");
+        for attempt in attempts {
+            attempt.cancel();
+        }
     }
 }
 
@@ -5667,13 +5698,13 @@ async fn fetch_with_clearance(
                     || (current > 0 && !inner.session_succeeded(current));
                 challenged_generation = Some(generation);
                 inner
-                    .report_challenge(challenged_url, rejected, generation)
-                    .await;
+                    .report_challenge(attempt, challenged_url, rejected, generation)
+                    .await?;
                 continue;
             }
             Err(TransportError::ConnectionResetExhausted) => {
                 // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
-                inner.report_connection_exhausted();
+                inner.report_connection_exhausted(attempt)?;
                 continue;
             }
             Err(error) => {
@@ -5972,7 +6003,7 @@ mod tests {
         let mut requests = ListingRequests::default();
 
         // 등록 전에 온 취소는 소비될 때까지 기억하고, 소비한 뒤의 새 등록은 막지 않는다.
-        requests.cancel("early");
+        assert!(requests.cancel("early").is_none());
         let (early, _early_done) = Attempt::new("early", false);
         assert!(matches!(
             requests.register("early", Arc::clone(&early)),
@@ -6008,14 +6039,17 @@ mod tests {
             requests.register("active", Arc::clone(&active)),
             ListingRegistration::Registered(None)
         ));
-        requests.cancel("active");
+        let cancelled = requests
+            .cancel("active")
+            .expect("an active request is returned for cancellation");
+        cancelled.cancel();
         assert!(active.is_cancelled());
         assert!(requests.active.is_empty());
         assert!(requests.cancelled.is_empty());
 
         // 알 수 없는 ID 취소는 상한 안에서만 기억하고 오래된 것부터 잊는다.
         for index in 0..(MAX_REMEMBERED_LISTING_CANCELLATIONS * 2) {
-            requests.cancel(&format!("missing-{index}"));
+            assert!(requests.cancel(&format!("missing-{index}")).is_none());
         }
         assert_eq!(
             requests.cancelled.len(),
@@ -6039,7 +6073,9 @@ mod tests {
             requests.register("last", Arc::clone(&last)),
             ListingRegistration::Registered(None)
         ));
-        requests.cancel_all();
+        let attempts = requests.cancel_all();
+        assert_eq!(attempts.len(), 1);
+        attempts[0].cancel();
         assert!(last.is_cancelled());
         assert!(requests.active.is_empty());
         assert!(requests.cancelled.is_empty());
