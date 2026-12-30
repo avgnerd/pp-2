@@ -54,30 +54,31 @@ Issue #13 replaces the single-line `<input id="article-url-input">` from [main-w
 ---
 
 > **Issue #12 확장 ([redownload.md](./redownload.md), 확정(#12, 2026-12-28)):** 제출한 **Article** 중 **Completed History**에 이미 있는 항목(`alreadyDownloaded`)이 있으면 새 **Article**은 즉시 추가하고 중복 확인 모달을 연다. `건너뛰기`·`다시 받기` 선택 뒤의 최종 요약 규칙(다시 받는 작품은 추가한 작품으로 합산)과 모달 열림 중 드롭 차단 규칙은 [redownload.md 1절](./redownload.md#1-중복-확인-대화상자)을 따른다.
+>
+> **Issue #16 확장 ([listing.md](./listing.md), 확정(#16, 2026-12-30)):** 제출에 **Listing** URL(`listings`)이 1개 이상 포함되면 새 **Article** 즉시 추가와 #12 중복 확인을 마친 뒤 **Listing** 선택 창을 하나씩 차례로 연다. 모두 끝난 뒤의 통합 요약과 입력란을 비우는 규칙은 [listing.md 7절](./listing.md#7-닫기추가-뒤-결과-문구와-입력란-비우기)을 따른다.
 
 ## 2. Submission summary, outcomes, and input retention
 
-`submit_text({ input })` returns `SubmissionResult { snapshot, added, duplicates, listings }`. Let:
+`submit_text({ input })` returns `SubmissionResult { snapshot, added, duplicates, alreadyDownloaded, listings }`. Let:
 - `A = added.length`
 - `D = duplicates.length`
 - `L = listings.length`
 
-Three empty lists (`A = 0, D = 0, L = 0`) are a **normal result**, not an error. The backend emits at most one `duplicates` entry per `articleId` (`already_active` takes precedence over `repeated_in_submission`), and any repeated **Article** that is not already active is also present in `added`; therefore, whenever `A = 0` and `D > 0`, every duplicate is `already_active`.
+아래 표는 이미 받은 작품(`alreadyDownloaded`)이 없을 때의 규칙이다. 있으면 [redownload.md 1절](./redownload.md#1-중복-확인-대화상자)을 함께 따른다.
 
-### Exact Korean sentence for every combination
+Empty lists are a **normal result**, not an error. The backend emits at most one `duplicates` entry per `articleId` (`already_active` takes precedence over `repeated_in_submission`), and any repeated **Article** that is not already active is also present in `added`; therefore, whenever `A = 0` and `D > 0`, every duplicate is `already_active`.
+
+### 제출 결과별 문구
 
 Every sentence uses formal polite `합니다체`, approved Glossary terms (`작품`, `목록`), and batchim-invariant counters (`건`, `개`):
 
 | Case `(A, D, L)` | Exact Korean sentence | Visual tone | Typed input (`#article-url-input`) | Queue scroll |
 | --- | --- | --- | --- | --- |
-| **`0, 0, 0`** *(none found)* | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | Warning (`--status-warn-*`) | **Keep** text (normal result; **no** `aria-invalid`) | Unchanged |
+| **`0, 0, 0`** *(none found)* | `추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.` | Warning (`--status-warn-*`) | **Keep** text (normal result; **no** `aria-invalid`) | Unchanged |
 | **`A > 0, 0, 0`** *(added only)* | `작품 {A}건을 추가했습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
 | **`0, D > 0, 0`** *(duplicates only)* | `이미 대기·진행·일시정지 중인 작품 {D}건은 중복으로 건너뛰었습니다.` | Neutral (`--status-queued-*`) | **Clear** to `""` (collapse to 1 line) | Unchanged |
-| **`0, 0, L > 0`** *(unsupported listings only)* | `목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Keep** text (**no** `aria-invalid`) | Unchanged |
+| **`L > 0`** *(작품이 섞여도 같음)* | 제출 직후에는 요약을 보여 주지 않고 **Listing** 선택 창을 차례로 연다. 모두 끝나면 [listing.md 7절](./listing.md#7-닫기추가-뒤-결과-문구와-입력란-비우기)의 통합 요약을 한 번 보여 준다. | 통합 요약을 따름 | 응답 직후 `""`로 **비움**(1줄로 줄임) | `A > 0`이면 `0`으로 이동 |
 | **`A > 0, D > 0, 0`** *(added + duplicates)* | `작품 {A}건을 추가했습니다. 중복 {D}건은 건너뛰었습니다.` | Done (`--status-done-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
-| **`A > 0, 0, L > 0`** *(added + listings)* | `작품 {A}건을 추가했습니다. 목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
-| **`0, D > 0, L > 0`** *(duplicates + listings)* | `중복 {D}건은 건너뛰었습니다. 목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Keep** text (**no** `aria-invalid`) | Unchanged |
-| **`A > 0, D > 0, L > 0`** *(all three)* | `작품 {A}건을 추가했습니다. 중복 {D}건은 건너뛰었고, 목록 URL {L}개는 아직 지원하지 않습니다.` | Warning (`--status-warn-*`) | **Clear** to `""` (collapse to 1 line) | Scroll to `0` |
 
 **Input retention rule for drag-and-drop submissions:** When a submission originated from a **window drop** rather than `#article-url-input`, **never modify or clear** any draft text currently sitting in `#article-url-input`. Apply the exact same summary text, tone, snapshot revision gating, and queue scroll (`scrollTop = 0` only when `A > 0`).
 
@@ -175,7 +176,7 @@ Drag-and-drop is strictly an optional pointer shortcut; every intake capability 
 
 Use the **one** visually hidden polite live region (`<div role="status" aria-live="polite" aria-atomic="true" class="sr-only">`) shared with [main-window.md](./main-window.md#5-accessibility-wcag-21-aa) and [settings.md](./settings.md#4-accessibility-focus-keyboard-and-live-announcements):
 
-1. **Submission summary replaces `sr.jobAdded`:** Whenever `submit_text` resolves—whether from `#article-url-input` or from a window drop—emit the exact Korean summary sentence from Section 2 (such as `작품 2건을 추가했습니다.` or `작품 1건을 추가했습니다. 목록 URL 1개는 아직 지원하지 않습니다.`) into `unspoken` **before** applying `result.snapshot`. If any job in that same snapshot also ended (`completed` or `failed`), both strings join with `' '` in one atomic announcement so neither overwrites the other.
+1. **Submission summary replaces `sr.jobAdded`:** 입력란이나 창에 놓기로 보낸 `submit_text`가 끝나면, `result.snapshot`을 적용하기 **전에** 2절의 요약 문구(예: `작품 2건을 추가했습니다.`)를 `unspoken`에 넣는다. 같은 스냅샷에서 끝난 작업(`completed`, `failed`)이 있으면 두 문구를 `' '`로 이어 한 번에 읽어, 서로 덮어쓰지 않게 한다. 이미 받은 작품이나 **Listing**이 있으면 이때 알리지 않고, 사용자가 모두 고른 뒤 통합 요약을 한 번 읽는다.
 2. **Empty-drop notice:** When an accepted drop yields no text (`drop.notice.empty`), emit its Korean sentence through the same polite live region.
 3. **3-second progress quiet window:** Whenever a submission summary or empty-drop notice is emitted, record `lastUserAnnouncementAt = now`. Suppress routine throttled **Download Job** progress announcements (`25%`/`50%`/`75%` and 15-second unknown-total ticks) for `3000ms` afterward so background progress chatter never talks over a fresh submission summary. Terminal `completed` and `failed` announcements are never suppressed.
 4. **Errors:** Backend/IPC failures from `submit_text` use `role="alert"` on `#article-url-error` (Korean message only; English detail outside alert).
@@ -199,23 +200,20 @@ Use the **one** visually hidden polite live region (`<div role="status" aria-liv
 
 ## 5. Centralized interface wording table
 
-Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_url` and `sr.jobAdded` from `src/text.ts`.
+Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_url` and `sr.jobAdded` from `src/text.ts`. *(Issue #16에서 바뀐 문구를 반영했다. 바뀐 내역은 [listing.md 9절](./listing.md#기존-문구-변경--제거)에 있다.)*
 
 | Key | Korean text | English gloss |
 | --- | --- | --- |
-| `input.helper` *(updated)* | `작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)` | Helper caption below `<textarea>` when idle |
-| `empty.body` *(Issue #11에서 갱신)* | `위 입력란에 작품 URL이나 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | Empty state card body |
+| `input.helper` *(updated)* | `작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)` | Helper caption below `<textarea>` when idle |
+| `empty.body` *(Issue #11에서 갱신)* | `위 입력란에 작품이나 목록 URL, 또는 글을 붙여넣고 '다운로드'를 누르거나, 브라우저 링크를 창에 끌어다 놓으면 이미지가 저장됩니다.` | Empty state card body |
 | `intake.dismissAria` | `결과 닫기` | Accessible label and tooltip for summary `×` button |
-| `intake.summary.none` | `추가할 수 있는 작품 URL을 찾지 못했습니다.` | `A = 0, D = 0, L = 0` |
+| `intake.summary.none` | `추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.` | `A = 0, D = 0, L = 0` |
 | `intake.summary.added` | `작품 {added}건을 추가했습니다.` | `A > 0, D = 0, L = 0` |
 | `intake.summary.dupOnly` | `이미 대기·진행·일시정지 중인 작품 {duplicates}건은 중복으로 건너뛰었습니다.` | `A = 0, D > 0, L = 0` |
-| `intake.summary.listingsOnly` | `목록 URL {listings}개는 아직 지원하지 않습니다.` | `A = 0, D = 0, L > 0` |
+| `intake.summary.listingNoneAdded` | `목록에서 추가한 작품이 없습니다.` | 목록을 제출했으나 추가하거나 건너뛴 작품이 없음 |
 | `intake.summary.addedAndDup` | `작품 {added}건을 추가했습니다. 중복 {duplicates}건은 건너뛰었습니다.` | `A > 0, D > 0, L = 0` |
-| `intake.summary.addedAndListings` | `작품 {added}건을 추가했습니다. 목록 URL {listings}개는 아직 지원하지 않습니다.` | `A > 0, D = 0, L > 0` |
-| `intake.summary.dupAndListings` | `중복 {duplicates}건은 건너뛰었습니다. 목록 URL {listings}개는 아직 지원하지 않습니다.` | `A = 0, D > 0, L > 0` |
-| `intake.summary.all` | `작품 {added}건을 추가했습니다. 중복 {duplicates}건은 건너뛰었고, 목록 URL {listings}개는 아직 지원하지 않습니다.` | `A > 0, D > 0, L > 0` |
 | `drop.validTitle` | `여기에 놓아 다운로드 작업 추가` | Drag overlay heading for links/text |
-| `drop.validBody` | `브라우저 링크나 텍스트에서 작품 URL을 자동으로 추출합니다.` | Drag overlay subtext for links/text |
+| `drop.validBody` | `브라우저 링크나 텍스트에서 작품이나 목록 URL을 자동으로 추출합니다.` | Drag overlay subtext for links/text |
 | `drop.unsupportedTitle` | `파일이나 이미지는 지원하지 않습니다` | Drag overlay heading for file/image-only drag |
 | `drop.unsupportedBody` | `브라우저에서 링크나 텍스트를 끌어다 놓아 주세요.` | Drag overlay subtext for file/image-only drag |
 | `drop.notice.empty` | `끌어다 놓은 항목에 텍스트나 URL이 없습니다.` | Inline notice + polite announcement on empty accepted drop |
@@ -232,30 +230,29 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
-| 작품 URL                                                                   |
+| 작품·목록 URL                                                              |
 | +---------------------------------------------------------+                |
 | | 이거 두 개 추천합니다                                   |                |
 | | https://hentaipaw.com/articles/123456                   |                |
 | | https://hentaipaw.com/viewer?articleId=987654&page=1    | +------------+ |
 | | https://hentaipaw.com/artists/example                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에    |
-| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
+| 작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나,    |
+| 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                |
 +----------------------------------------------------------------------------+
 ```
 
-### After submission (mixed outcome: added + duplicate + unsupported listing, max 2 active jobs)
+### 제출한 뒤 (작품 추가와 중복이 섞임, 동시에 최대 2개 진행)
 
 ```text
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
-| 작품 URL                                                                   |
+| 작품·목록 URL                                                              |
 | +---------------------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| [ 작품 3건을 추가했습니다. 중복 1건은 건너뛰었고, 목록 URL 1개는      [X] ] |
-| [ 아직 지원하지 않습니다.                                                ] |
+| [ 작품 3건을 추가했습니다. 중복 1건은 건너뛰었습니다.                 [X] ] |
 +----------------------------------------------------------------------------+
 | 다운로드 작업  3                                             진행 중 3건   |
 | +------------------------------------------------------------------------+ |
@@ -286,8 +283,8 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 |  |             +-----------------------------------------+             |   |
 |  |             |     여기에 놓아 다운로드 작업 추가      |             |   |
 |  |             |                                         |             |   |
-|  |             |  브라우저 링크나 텍스트에서 작품 URL을  |             |   |
-|  |             |  자동으로 추출합니다.                   |             |   |
+|  |             |  브라우저 링크나 텍스트에서 작품이나    |             |   |
+|  |             |  목록 URL을 자동으로 추출합니다.        |             |   |
 |  |             +-----------------------------------------+             |   |
 |  |                                                                     |   |
 |  |                                                                     |   |
@@ -301,7 +298,7 @@ Update and add these stable keys in `src/text.ts`. **Remove** `invalid_article_u
 
 - Replace `BackendAdapter.submitArticleUrl(input)` with `submitText(input: string): Promise<SubmissionResult>` wrapping `submit_text({ input })`.
 - Remove `invalid_article_url` from `ErrorCode` and `errorTexts`.
-- `listings[i].kind` (`artist` | `tag` | `parody` | `group` | `character` | `category` | `search` | `rank` | `home`) and `listings[i].url` are intentionally summarized as a count (`목록 URL {L}개는 아직 지원하지 않습니다.`) in Issue #13; Issues #16–#18 will route `listings` into the **Listing** selection modal without changing `submit_text`.
+- `listings[i].kind` (`artist` | `tag` | `parody` | `group` | `character` | `category` | `search` | `rank` | `home`) and `listings[i].url` route directly into the **Listing** selection modal ([listing.md](./listing.md), 확정(#16, 2026-12-30)) without changing `submit_text`.
 - Gate `result.snapshot` with `revision > lastAppliedRevision`, identical to [main-window.md Section 9](./main-window.md#9-backend-contract-usage).
 
 ---
@@ -318,9 +315,9 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] While `submitText` is pending, `#article-url-input` stays `readOnly`, `다운로드` becomes disabled `추가 중...` with `aria-busy="true"`, and duplicate `Enter`/`Ctrl+Enter`/click submissions are ignored.
 
 ### Submission outcomes, wording, and input retention
-- [ ] Renders the exact Korean sentence and announces it in the single `role="status"` live region for all 8 `(added, duplicates, listings)` combinations.
-- [ ] When `added.length === 0 && duplicates.length === 0 && listings.length === 0`, renders `추가할 수 있는 작품 URL을 찾지 못했습니다.` as a normal summary (not `role="alert"` and not `aria-invalid="true"`), keeps typed text in `#article-url-input`, and does not scroll the queue.
-- [ ] Clears `#article-url-input` and when `added.length > 0`, scrolls the queue to `scrollTop = 0` only if at least one added job is visible in the current tab and search ([queue.md section 2](./queue.md#다른-탭을-보거나-검색하는-중에-새-작업을-추가했을-때)); clears `#article-url-input` without scrolling on duplicates-only (`A = 0, D > 0, L = 0`); keeps `#article-url-input` without `aria-invalid` when `A = 0 && L > 0`.
+- [ ] 2절의 결과별 문구를 보여 주고 하나뿐인 `role="status"`로 알린다. **Listing**이 있으면 선택 창이 모두 끝난 뒤 통합 요약을 한 번만 알린다.
+- [ ] When `added.length === 0 && duplicates.length === 0 && listings.length === 0`, renders `추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.` as a normal summary (not `role="alert"` and not `aria-invalid="true"`), keeps typed text in `#article-url-input`, and does not scroll the queue.
+- [ ] Clears `#article-url-input` and when `added.length > 0`, scrolls the queue to `scrollTop = 0` only if at least one added job is visible in the current tab and search ([queue.md section 2](./queue.md#다른-탭을-보거나-검색하는-중에-새-작업을-추가했을-때)); clears `#article-url-input` without scrolling when `A = 0` but duplicates or listings were found.
 - [ ] Summary persists across unrelated background `EngineSnapshot` updates (no auto-dismiss timer) and clears on typing (`onChange`), `Escape` inside `#article-url-input`, clicking `결과 닫기` (`×`, returning focus to `#article-url-input`), or starting a new submission.
 - [ ] On `submitText` backend `EngineError` or IPC rejection, shows `role="alert"` with the Korean message and secondary English detail (`lang="en"`) outside the alert, sets `aria-invalid="true"` only for `#article-url-input` submissions, and keeps `#article-url-input` text intact.
 - [ ] When a submission adds more than 2 jobs, all appear newest-first with at most 2 running and the rest shown as `대기 중`.

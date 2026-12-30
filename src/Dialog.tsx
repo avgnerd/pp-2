@@ -19,6 +19,8 @@ export function Dialog({
   element,
   id,
   title,
+  subtitle,
+  wide,
   describedBy,
   closeLabel,
   closeDisabled,
@@ -31,6 +33,10 @@ export function Dialog({
   /** 제목의 `id`는 여기에 `-title`을 붙인 것이다. */
   id: string
   title: string
+  /** 제목 아래의 한 줄. */
+  subtitle?: ReactNode
+  /** 긴 목록을 담는다. */
+  wide?: boolean
   describedBy?: string
   closeLabel: string
   closeDisabled: boolean
@@ -47,7 +53,8 @@ export function Dialog({
   const handleKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
     if (isComposing(event)) return
     if (event.key === 'Tab') keepTabInside(dialog.current!, event)
-    if (event.key === 'Escape') onEscape()
+    // 누르고 있어도 이어서 열린 다음 것까지 닫지 않는다.
+    if (event.key === 'Escape' && !event.repeat) onEscape()
   })
   useEffect(() => {
     window.addEventListener('keydown', handleKey)
@@ -63,18 +70,23 @@ export function Dialog({
         aria-labelledby={`${id}-title`}
         aria-describedby={describedBy}
         tabIndex={-1}
-        className="dialog flex max-h-full w-full max-w-[520px] flex-col overflow-hidden rounded-lg border border-divider bg-card shadow-dialog outline-none"
+        className={`dialog flex max-h-full w-full flex-col overflow-hidden rounded-lg border border-divider bg-card shadow-dialog outline-none ${wide ? 'max-w-[760px]' : 'max-w-[520px]'}`}
       >
-        <header className="flex shrink-0 items-center justify-between border-b border-divider px-4 py-3">
-          <h2 id={`${id}-title`} className="text-title">
-            {title}
-          </h2>
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-divider px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <h2 id={`${id}-title`} className="text-title">
+              {title}
+            </h2>
+            {subtitle}
+          </div>
           <button
             type="button"
             aria-label={closeLabel}
             title={closeLabel}
             disabled={closeDisabled}
-            onClick={onClose}
+            onClick={(event) => {
+              if (!isSecondClick(event)) onClose()
+            }}
             className="flex size-7 shrink-0 items-center justify-center rounded-md text-secondary hover:bg-hover disabled:pointer-events-none disabled:text-disabled-text"
           >
             <CloseIcon />
@@ -101,6 +113,9 @@ function keepTabInside(dialog: HTMLElement, event: globalThis.KeyboardEvent) {
   stops.at(event.shiftKey ? -1 : 0)?.focus()
 }
 
+/** 더블 클릭의 두 번째 클릭. 첫 번째로 내용이 바뀐 대화상자까지 닫지 않게 한다. */
+const isSecondClick = ({ detail }: MouseEvent) => detail > 1
+
 /** Dims the main window. A press counts only if it also began here. */
 function Backdrop({ onPress, children }: { onPress(): void; children: ReactNode }) {
   const pressed = useRef(false)
@@ -115,6 +130,7 @@ function Backdrop({ onPress, children }: { onPress(): void; children: ReactNode 
     <div
       onMouseDown={press}
       onClick={(event) => {
+        if (isSecondClick(event)) return
         if (pressed.current && event.target === event.currentTarget) onPress()
       }}
       className="dialog-backdrop fixed inset-0 z-40 flex items-center justify-center bg-backdrop p-4"

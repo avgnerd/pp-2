@@ -16,11 +16,13 @@ use crate::article::parse_article_metadata;
 use crate::clearance::ClearanceProvider;
 use crate::cover::{CoverImage, CoverService};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError, TransportError};
-use crate::intake::{extract_intake, Listing};
+use crate::intake::{extract_intake, recognized_listing, Listing};
+use crate::listing::parse_listing;
 use crate::model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
     DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
-    JobProgressUpdate, JobStatus, OutputMode, QueueHold, Settings, SubmissionResult,
+    JobProgressUpdate, JobStatus, ListingCandidate, ListingPage, ListingSelection, OutputMode,
+    QueueHold, Settings, SubmissionResult,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::output::{self, OutputOpener};
@@ -37,6 +39,11 @@ use crate::trash::{TrashBin, WindowsTrashBin};
 use crate::viewer::parse_slide_sequence;
 
 const MAX_ACTIVE_JOBS: usize = 2;
+
+/// 등록보다 먼저 도착한 **Listing** 취소를 기억해 두는 최대 개수.
+///
+/// 취소 기록은 일치하는 등록이 오면 소비되고, 넘치면 오래된 것부터 잊는다.
+const MAX_REMEMBERED_LISTING_CANCELLATIONS: usize = 64;
 
 /// 앱 전체에 하나뿐인 진행률·속도 발행 간격.
 ///
@@ -204,6 +211,8 @@ impl Attempt {
         )
     }
 
+    /// 이 시도를 취소한다. 호출자는 엔진 상태 잠금을 쥐고 있어야 하며,
+    /// 보류·성공 기록처럼 상태 잠금 안에서 확인하는 공유 상태와 직렬화된다.
     fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
@@ -227,6 +236,88 @@ impl Attempt {
 
     async fn wait_finished(&self) {
         self.finished.closed().await;
+    }
+}
+
+/// **Listing** 요청 등록을 지운다. 같은 `request_id`의 새 요청이 이미 자리를
+/// 차지했으면 그대로 둔다.
+struct ListingRequestGuard {
+    inner: Arc<Inner>,
+    request_id: String,
+    attempt: Arc<Attempt>,
+}
+
+impl Drop for ListingRequestGuard {
+    fn drop(&mut self) {
+        self.inner
+            .listing_requests
+            .lock()
+            .expect("listing requests mutex poisoned")
+            .finish(&self.request_id, &self.attempt);
+    }
+}
+
+/// 등록된 **Listing** 요청과 등록 전에 온 취소 기록.
+///
+/// 활성 요청이 있으면 취소는 그 요청을 바로 깨우고, 없으면 나중에 같은 ID의
+/// 등록이 왔을 때 거부하도록 최근 취소 목록에 남긴다.
+#[derive(Default)]
+struct ListingRequests {
+    active: HashMap<String, Arc<Attempt>>,
+    cancelled: VecDeque<String>,
+}
+
+enum ListingRegistration {
+    Registered(Option<Arc<Attempt>>),
+    Cancelled,
+}
+
+impl ListingRequests {
+    /// 등록 전에 온 취소가 있으면 그것을 소비하고 거부한다. 없으면 요청을
+    /// 등록하고 같은 ID의 이전 요청을 돌려준다.
+    fn register(&mut self, request_id: &str, attempt: Arc<Attempt>) -> ListingRegistration {
+        if let Some(position) = self
+            .cancelled
+            .iter()
+            .position(|cancelled| cancelled == request_id)
+        {
+            self.cancelled.remove(position);
+            return ListingRegistration::Cancelled;
+        }
+        ListingRegistration::Registered(self.active.insert(request_id.to_string(), attempt))
+    }
+
+    fn finish(&mut self, request_id: &str, attempt: &Arc<Attempt>) {
+        if self
+            .active
+            .get(request_id)
+            .is_some_and(|current| Arc::ptr_eq(current, attempt))
+        {
+            self.active.remove(request_id);
+        }
+    }
+
+    fn cancel(&mut self, request_id: &str) -> Option<Arc<Attempt>> {
+        if let Some(attempt) = self.active.remove(request_id) {
+            return Some(attempt);
+        }
+        if self
+            .cancelled
+            .iter()
+            .any(|cancelled| cancelled == request_id)
+        {
+            return None;
+        }
+        if self.cancelled.len() >= MAX_REMEMBERED_LISTING_CANCELLATIONS {
+            self.cancelled.pop_front();
+        }
+        self.cancelled.push_back(request_id.to_string());
+        None
+    }
+
+    fn cancel_all(&mut self) -> Vec<Arc<Attempt>> {
+        self.cancelled.clear();
+        self.active.drain().map(|(_, attempt)| attempt).collect()
     }
 }
 
@@ -474,6 +565,9 @@ struct Inner {
     /// 기다리는 작업은 이 신호로 보류가 풀렸는지, 확인 차례가 되었는지 안다.
     hold_tx: watch::Sender<Option<ActiveHold>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// 진행 중이거나 보류를 기다리는 **Listing** 요청과 등록 전에 온 취소 기록.
+    /// `cancel_listing`과 종료가 같은 깃발로 즉시 멈추게 한다.
+    listing_requests: Mutex<ListingRequests>,
     /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
     /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -589,6 +683,9 @@ struct State {
     /// 마지막으로 발행한 작업별 진행률. 진행률·속도만 바뀐 갱신에 넣을 작업을
     /// 고르는 데 쓴다. 상태 변경 전체 스냅샷을 발행할 때 함께 맞춘다.
     published_progress: HashMap<String, JobProgress>,
+    /// **Listing** 카드에서 읽은 작품별 표지 주소. 아직 작업이 없는 작품도
+    /// `get_cover`·`get_stored_cover`가 작품 번호만으로 표지를 찾게 한다.
+    listing_covers: HashMap<u64, Url>,
 }
 
 /// 완료 worker의 파일 뒤처리 동안 살아 있는 표시. drop되면 기다리던 쪽이
@@ -624,12 +721,6 @@ impl Drop for PostProcessingGuard {
 /// 완료 worker의 뒤처리가 끝나 표시가 지워질 때까지 기다린다.
 async fn wait_for_post_processing(mut receiver: watch::Receiver<()>) {
     while receiver.changed().await.is_ok() {}
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubmissionKind {
-    SubmitText,
-    ForceRedownload,
 }
 
 struct SubmissionPlan {
@@ -771,11 +862,13 @@ impl DownloaderEngine {
                 post_processing: HashMap::new(),
                 speed: HashMap::new(),
                 published_progress,
+                listing_covers: HashMap::new(),
             }),
             snapshot_tx,
             updates_tx,
             hold_tx,
             tasks: Mutex::new(Vec::new()),
+            listing_requests: Mutex::new(ListingRequests::default()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
             file_ops,
@@ -896,15 +989,20 @@ impl DownloaderEngine {
             .state
             .lock()
             .expect("engine state mutex poisoned");
-        state.jobs.iter().rev().find_map(|job| {
-            (job.article_id == article_id)
-                .then(|| {
-                    job.metadata
-                        .as_ref()
-                        .map(|metadata| metadata.cover_url.clone())
-                })
-                .flatten()
-        })
+        state
+            .jobs
+            .iter()
+            .rev()
+            .find_map(|job| {
+                (job.article_id == article_id)
+                    .then(|| {
+                        job.metadata
+                            .as_ref()
+                            .map(|metadata| metadata.cover_url.clone())
+                    })
+                    .flatten()
+            })
+            .or_else(|| state.listing_covers.get(&article_id).cloned())
     }
 
     /// Current Settings: the saved download root, or the configured default
@@ -992,10 +1090,9 @@ impl DownloaderEngine {
                 .inner
                 .article_url(article_id)
                 .map_err(configuration_error)?;
-            occurrences.push((article_id, source_url));
+            occurrences.push((article_id, source_url, false));
         }
-        self.add_occurrences(intake.listings, occurrences, SubmissionKind::SubmitText)
-            .await
+        self.add_occurrences(intake.listings, occurrences).await
     }
 
     /// 완료 기록에 있는 **Article**들을 그때의 설정으로 교체 작업에 추가한다.
@@ -1012,17 +1109,187 @@ impl DownloaderEngine {
                 .inner
                 .article_url(article_id)
                 .map_err(configuration_error)?;
-            occurrences.push((article_id, source_url));
+            occurrences.push((article_id, source_url, true));
         }
-        self.add_occurrences(Vec::new(), occurrences, SubmissionKind::ForceRedownload)
-            .await
+        self.add_occurrences(Vec::new(), occurrences).await
+    }
+
+    /// **Listing** 선택 창에서 고른 작품을 화면에 나온 순서대로 추가한다.
+    ///
+    /// `redownload`가 `true`인 항목은 완료 기록에 있어도 교체 작업으로
+    /// 추가한다. `false`인 항목이 그사이 완료 기록에 들어갔으면
+    /// `already_downloaded`에 넣고, 이미 대기열에 있으면 `redownload` 값과
+    /// 무관하게 `duplicates`에 넣고 작업을 만들지 않는다. 모든 작업은 한
+    /// 트랜잭션으로 저장한다.
+    pub async fn add_listing_selection(
+        &self,
+        selections: impl AsRef<[ListingSelection]>,
+    ) -> Result<SubmissionResult, EngineError> {
+        let mut occurrences = Vec::with_capacity(selections.as_ref().len());
+        for selection in selections.as_ref() {
+            let source_url = self
+                .inner
+                .article_url(selection.article_id)
+                .map_err(configuration_error)?;
+            occurrences.push((selection.article_id, source_url, selection.redownload));
+        }
+        self.add_occurrences(Vec::new(), occurrences).await
+    }
+
+    /// 한 쪽 **Listing** 문서를 읽어 **Listing Candidate**를 돌려준다.
+    ///
+    /// #13이 인식하는 설정 사이트의 **Listing** URL만 받는다. 챌린지나 연결
+    /// 실패는 다운로드와 같은 보류를 쓰고, 보류가 풀리면 이어서 읽는다.
+    /// 결과가 없는 목록은 빈 `candidates`이고, 구조가 바뀐 경우는
+    /// `site_layout_changed`다. `request_id`는 화면이 정하며 `cancel_listing`
+    /// 으로 바로 그만둘 수 있다. `snapshot`은 `completed`·`active`를 판정한
+    /// 시점의 엔진 상태이며, 이 호출이 새 스냅샷을 발행하거나 revision을 올리지
+    /// 않는다.
+    pub async fn load_listing(
+        &self,
+        url: &str,
+        request_id: &str,
+    ) -> Result<ListingPage, EngineError> {
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(shutting_down_error());
+        }
+        let listing = recognized_listing(url, self.inner.config.site_base_url())
+            .ok_or_else(listing_url_error)?;
+        let request_url = Url::parse(&listing.url).map_err(|_| listing_url_error())?;
+        let (attempt, _worker_done) = Attempt::new(request_id, false);
+        let previous = {
+            let mut requests = self
+                .inner
+                .listing_requests
+                .lock()
+                .expect("listing requests mutex poisoned");
+            if self.inner.shutdown_requested.load(Ordering::SeqCst)
+                || self.inner.shutting_down.load(Ordering::SeqCst)
+            {
+                return Err(shutting_down_error());
+            }
+            match requests.register(request_id, Arc::clone(&attempt)) {
+                ListingRegistration::Cancelled => return Err(listing_cancelled_error()),
+                ListingRegistration::Registered(previous) => previous,
+            }
+        };
+        if let Some(previous) = previous {
+            let _state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            previous.cancel();
+        }
+        let _registration = ListingRequestGuard {
+            inner: Arc::clone(&self.inner),
+            request_id: request_id.to_string(),
+            attempt: Arc::clone(&attempt),
+        };
+        let response = fetch_with_clearance(
+            &self.inner,
+            SiteRequest::document(request_url),
+            "Listing page",
+            None,
+            &attempt,
+        )
+        .await
+        .map_err(listing_fetch_error)?;
+        if attempt.is_cancelled() {
+            return Err(listing_cancelled_error());
+        }
+        let html = decode_html(&response.bytes, "Listing page")?;
+        let parsed = parse_listing(&html, &response.final_url, listing.kind)
+            .map_err(site_layout_job_error)?;
+        let article_ids = parsed
+            .iter()
+            .map(|candidate| candidate.article_id)
+            .collect::<Vec<_>>();
+        let (candidates, snapshot) = self
+            .inner
+            .run_db_op({
+                let attempt = Arc::clone(&attempt);
+                move |inner| {
+                    let connection = inner.db.lock();
+                    let completed = if article_ids.is_empty() {
+                        HashSet::new()
+                    } else {
+                        storage::read_completed_history_for_articles(
+                            &connection,
+                            inner.db.path(),
+                            &article_ids,
+                        )?
+                        .into_iter()
+                        .map(|record| record.article_id)
+                        .collect::<HashSet<_>>()
+                    };
+                    let mut state = inner.state.lock().expect("engine state mutex poisoned");
+                    if attempt.is_cancelled() {
+                        return Err(listing_cancelled_error());
+                    }
+                    for candidate in &parsed {
+                        if let Some(cover_url) = &candidate.cover_url {
+                            state
+                                .listing_covers
+                                .insert(candidate.article_id, cover_url.clone());
+                        }
+                    }
+                    let active = state
+                        .jobs
+                        .iter()
+                        .filter(|job| !job.status.is_terminal())
+                        .map(|job| job.article_id)
+                        .collect::<HashSet<_>>();
+                    let candidates = parsed
+                        .into_iter()
+                        .map(|candidate| ListingCandidate {
+                            article_id: candidate.article_id,
+                            title: candidate.title,
+                            language: candidate.language,
+                            completed: completed.contains(&candidate.article_id),
+                            active: active.contains(&candidate.article_id),
+                        })
+                        .collect::<Vec<_>>();
+                    let snapshot = inner.snapshot_locked(&mut state);
+                    Ok((candidates, snapshot))
+                }
+            })
+            .await?;
+        Ok(ListingPage {
+            kind: listing.kind,
+            url: listing.url,
+            candidates,
+            snapshot,
+        })
+    }
+
+    /// 진행 중이거나 보류를 기다리는 **Listing** 요청을 바로 그만둔다.
+    ///
+    /// 아직 등록되지 않은 요청의 취소도 기억해 두었다가 뒤에 온 같은
+    /// `request_id`의 `load_listing`을 거부한다.
+    pub fn cancel_listing(&self, request_id: &str) {
+        let attempt = self
+            .inner
+            .listing_requests
+            .lock()
+            .expect("listing requests mutex poisoned")
+            .cancel(request_id);
+        if let Some(attempt) = attempt {
+            let _state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            attempt.cancel();
+        }
     }
 
     async fn add_occurrences(
         &self,
         listings: Vec<Listing>,
-        occurrences: Vec<(u64, Url)>,
-        kind: SubmissionKind,
+        occurrences: Vec<(u64, Url, bool)>,
     ) -> Result<SubmissionResult, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
@@ -1039,8 +1306,7 @@ impl DownloaderEngine {
         inner
             .run_db_op(move |inner| {
                 let _lifecycle = lifecycle;
-                let (result, started) =
-                    inner.add_submission_blocking(listings, occurrences, kind)?;
+                let (result, started) = inner.add_submission_blocking(listings, occurrences)?;
                 // Drop은 lifecycle write를 기다리지 않고 shutdown 상태를 먼저
                 // 세팅한다. 그래서 spawn_attempt가 false를 돌려줄 수 있으며, 이때
                 // 커밋된 작업은 다음 open의 복구가 이어받는다.
@@ -1378,6 +1644,8 @@ impl DownloaderEngine {
         // 느린 네트워크 요청을 기다리지 않고, 이미 시작한 파일 쓰기만 아래의
         // `file_ops.wait_idle()`이 끝나기를 기다린다.
         self.inner.covers.begin_shutdown();
+        // 목록 요청도 워커가 아니라 호출자의 future에서 돌므로 즉시 취소한다.
+        self.inner.cancel_listing_requests();
         // Wait for an in-flight submission to finish creating and registering
         // its worker, and reject later submissions.
         let _lifecycle = self.inner.lifecycle.write().await;
@@ -1487,13 +1755,12 @@ impl Inner {
     fn add_submission_blocking(
         &self,
         listings: Vec<Listing>,
-        occurrences: Vec<(u64, Url)>,
-        kind: SubmissionKind,
+        occurrences: Vec<(u64, Url, bool)>,
     ) -> Result<(SubmissionResult, Vec<StartedAttempt>), EngineError> {
         let mut connection = self.db.lock();
         let requested_articles = occurrences
             .iter()
-            .map(|(article_id, _)| *article_id)
+            .map(|(article_id, _, _)| *article_id)
             .collect::<Vec<_>>();
         let history = storage::read_completed_history_for_articles(
             &connection,
@@ -1509,7 +1776,6 @@ impl Inner {
                 .filter(|job| !job.status.is_terminal())
                 .map(|job| job.article_id)
                 .collect();
-            let is_replacement = kind == SubmissionKind::ForceRedownload;
             let mut handled: HashSet<u64> = HashSet::new();
             let mut duplicate_articles: HashSet<u64> = HashSet::new();
             let mut duplicates: Vec<DuplicateArticle> = Vec::new();
@@ -1523,7 +1789,7 @@ impl Inner {
                     duplicates.push(DuplicateArticle { article_id, reason });
                 }
             };
-            for (article_id, source_url) in occurrences {
+            for (article_id, source_url, is_replacement) in occurrences {
                 if active_before.contains(&article_id) {
                     push_duplicate(
                         &mut duplicate_articles,
@@ -2629,17 +2895,23 @@ impl Inner {
     /// `generation`은 요청을 보낼 때의 세션 세대다. 상태 잠금 안에서 지금 세대가
     /// 더 크면 그 사이 새 세션이 설치된 것이므로 보류를 걸지 않고 돌아간다.
     /// 새 보류를 걸었으면 세션 세대가 바뀔 때 보류를 풀 감시자를 띄우고, 셸에
-    /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다).
+    /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다). 상태
+    /// 잠금 안에서 확인한 뒤 취소된 시도는 보류·스냅샷·인증 흐름 없이
+    /// [`JobError::Stopped`]로 끝난다.
     async fn report_challenge(
         self: &Arc<Self>,
+        attempt: &Attempt,
         challenged_url: Url,
         rejected: bool,
         generation: u64,
-    ) {
+    ) -> Result<(), JobError> {
         let created = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
+            if attempt.is_cancelled() {
+                return Err(JobError::Stopped);
+            }
             if self.transport.session_generation() > generation {
-                return;
+                return Ok(());
             }
             let hold =
                 self.start_hold_locked(&mut state, QueueHold::ClearanceRequired { rejected });
@@ -2649,23 +2921,31 @@ impl Inner {
             hold
         };
         let Some(hold) = created else {
-            return;
+            return Ok(());
         };
         self.spawn_clearance_watcher(hold.serial, generation);
         Arc::clone(&self.clearance)
             .challenge_received(challenged_url, rejected)
             .await;
+        Ok(())
     }
 
     /// 호스트의 연결 수립 예산이 바닥났을 때 Network 보류를 건다.
-    fn report_connection_exhausted(&self) {
+    ///
+    /// 상태 잠금 안에서 확인한 뒤 취소된 시도는 보류와 스냅샷을 남기지 않고
+    /// [`JobError::Stopped`]로 끝난다.
+    fn report_connection_exhausted(&self, attempt: &Attempt) -> Result<(), JobError> {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if attempt.is_cancelled() {
+            return Err(JobError::Stopped);
+        }
         if self
             .start_hold_locked(&mut state, QueueHold::NetworkBlocked)
             .is_some()
         {
             self.publish_hold_locked(&mut state);
         }
+        Ok(())
     }
 
     /// 이 번호의 보류를 푼다. 보류가 이미 다른 것으로 바뀌었으면 아무것도 하지 않는다.
@@ -2818,6 +3098,7 @@ impl Inner {
         self.shutdown_requested.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
         self.covers.begin_shutdown();
+        self.cancel_listing_requests();
         {
             let state = self.state.lock().expect("engine state mutex poisoned");
             for attempt in state.running.values() {
@@ -2826,6 +3107,18 @@ impl Inner {
         }
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         std::mem::take(&mut *tasks)
+    }
+
+    fn cancel_listing_requests(&self) {
+        let attempts = self
+            .listing_requests
+            .lock()
+            .expect("listing requests mutex poisoned")
+            .cancel_all();
+        let _state = self.state.lock().expect("engine state mutex poisoned");
+        for attempt in attempts {
+            attempt.cancel();
+        }
     }
 }
 
@@ -3708,6 +4001,27 @@ fn shutting_down_error() -> EngineError {
         ErrorCode::InternalError,
         "The download engine is shutting down.",
     )
+}
+
+fn listing_cancelled_error() -> EngineError {
+    EngineError::new(
+        ErrorCode::InternalError,
+        "The Listing request was cancelled.",
+    )
+}
+
+fn listing_url_error() -> EngineError {
+    EngineError::new(
+        ErrorCode::InternalError,
+        "The requested URL is not a supported Listing URL on the configured site.",
+    )
+}
+
+fn listing_fetch_error(error: JobError) -> EngineError {
+    match error {
+        JobError::Stopped => listing_cancelled_error(),
+        JobError::Failed(error) => error,
+    }
 }
 
 async fn start_recovered_jobs(inner: Arc<Inner>) {
@@ -5384,13 +5698,13 @@ async fn fetch_with_clearance(
                     || (current > 0 && !inner.session_succeeded(current));
                 challenged_generation = Some(generation);
                 inner
-                    .report_challenge(challenged_url, rejected, generation)
-                    .await;
+                    .report_challenge(attempt, challenged_url, rejected, generation)
+                    .await?;
                 continue;
             }
             Err(TransportError::ConnectionResetExhausted) => {
                 // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
-                inner.report_connection_exhausted();
+                inner.report_connection_exhausted(attempt)?;
                 continue;
             }
             Err(error) => {
@@ -5637,11 +5951,13 @@ mod tests {
                 post_processing: HashMap::new(),
                 speed: HashMap::new(),
                 published_progress: HashMap::new(),
+                listing_covers: HashMap::new(),
             }),
             snapshot_tx,
             updates_tx,
             hold_tx,
             tasks: Mutex::new(Vec::new()),
+            listing_requests: Mutex::new(ListingRequests::default()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
             file_ops,
@@ -5680,6 +5996,342 @@ mod tests {
         assert!(outcome.expect("returned").is_ok());
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(_blocker_finished);
+    }
+
+    #[test]
+    fn listing_requests_keep_cancellations_bounded_and_only_remove_their_own_attempt() {
+        let mut requests = ListingRequests::default();
+
+        // 등록 전에 온 취소는 소비될 때까지 기억하고, 소비한 뒤의 새 등록은 막지 않는다.
+        assert!(requests.cancel("early").is_none());
+        let (early, _early_done) = Attempt::new("early", false);
+        assert!(matches!(
+            requests.register("early", Arc::clone(&early)),
+            ListingRegistration::Cancelled
+        ));
+        assert!(requests.cancelled.is_empty());
+        assert!(!requests.active.contains_key("early"));
+        let (first, _first_done) = Attempt::new("early", false);
+        assert!(matches!(
+            requests.register("early", Arc::clone(&first)),
+            ListingRegistration::Registered(None)
+        ));
+
+        // 같은 ID의 새 요청은 이전 요청을 취소하고, 이전 요청의 해제는 새 요청을 지우지 않는다.
+        let (replacement, _replacement_done) = Attempt::new("early", false);
+        let previous = match requests.register("early", Arc::clone(&replacement)) {
+            ListingRegistration::Registered(Some(previous)) => previous,
+            _ => panic!("expected a replaced listing request"),
+        };
+        previous.cancel();
+        assert!(previous.is_cancelled());
+        requests.finish("early", &first);
+        assert!(requests
+            .active
+            .get("early")
+            .is_some_and(|current| Arc::ptr_eq(current, &replacement)));
+        requests.finish("early", &replacement);
+        assert!(!requests.active.contains_key("early"));
+
+        // 활성 요청 취소는 취소 기록을 남기지 않는다.
+        let (active, _active_done) = Attempt::new("active", false);
+        assert!(matches!(
+            requests.register("active", Arc::clone(&active)),
+            ListingRegistration::Registered(None)
+        ));
+        let cancelled = requests
+            .cancel("active")
+            .expect("an active request is returned for cancellation");
+        cancelled.cancel();
+        assert!(active.is_cancelled());
+        assert!(requests.active.is_empty());
+        assert!(requests.cancelled.is_empty());
+
+        // 알 수 없는 ID 취소는 상한 안에서만 기억하고 오래된 것부터 잊는다.
+        for index in 0..(MAX_REMEMBERED_LISTING_CANCELLATIONS * 2) {
+            assert!(requests.cancel(&format!("missing-{index}")).is_none());
+        }
+        assert_eq!(
+            requests.cancelled.len(),
+            MAX_REMEMBERED_LISTING_CANCELLATIONS
+        );
+        assert!(!requests.cancelled.iter().any(|id| id == "missing-0"));
+        let oldest_kept = format!("missing-{MAX_REMEMBERED_LISTING_CANCELLATIONS}");
+        assert_eq!(
+            requests.cancelled.front().map(String::as_str),
+            Some(oldest_kept.as_str())
+        );
+        let newest = format!("missing-{}", MAX_REMEMBERED_LISTING_CANCELLATIONS * 2 - 1);
+        assert_eq!(
+            requests.cancelled.back().map(String::as_str),
+            Some(newest.as_str())
+        );
+
+        // 종료는 활성 요청과 취소 기록을 모두 비운다.
+        let (last, _last_done) = Attempt::new("last", false);
+        assert!(matches!(
+            requests.register("last", Arc::clone(&last)),
+            ListingRegistration::Registered(None)
+        ));
+        let attempts = requests.cancel_all();
+        assert_eq!(attempts.len(), 1);
+        attempts[0].cancel();
+        assert!(last.is_cancelled());
+        assert!(requests.active.is_empty());
+        assert!(requests.cancelled.is_empty());
+    }
+
+    struct ListingRaceTransport {
+        fetched: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+        article_id: u64,
+    }
+
+    #[async_trait]
+    impl SiteTransport for ListingRaceTransport {
+        async fn fetch(&self, request: SiteRequest) -> crate::transport::FetchOutcome {
+            self.fetched.store(true, Ordering::SeqCst);
+            self.release.notified().await;
+            let html = format!(
+                concat!(
+                    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><main>",
+                    "<div class=\"container\"><h1>Race Listing</h1>",
+                    "<div class=\"grid\"><a href=\"/articles/{id}\">",
+                    "<div class=\"line-clamp-2\">{title}</div></a></div>",
+                    "</div></main></body></html>"
+                ),
+                id = self.article_id,
+                title = "Race Article",
+            );
+            crate::transport::FetchOutcome {
+                // `record_session_success`가 상태 잠금을 잡지 않도록 현재 세대와 다른
+                // 세대를 싣는다. 이 시험은 완료 기록 읽기와 상태 읽기 사이만 다룬다.
+                generation: 0,
+                result: Ok(SiteResponse {
+                    bytes: html.into_bytes(),
+                    final_url: request.url,
+                }),
+            }
+        }
+
+        fn response_retry_delay(
+            &self,
+            _retry_index: usize,
+            _error: &TransportError,
+        ) -> Option<Duration> {
+            None
+        }
+
+        fn session_generation(&self) -> u64 {
+            1
+        }
+
+        fn session_changes(&self) -> watch::Receiver<u64> {
+            let (_sender, receiver) = watch::channel(0);
+            receiver
+        }
+
+        fn connection_probe_interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+
+        async fn probe(&self, _request: SiteRequest) -> bool {
+            false
+        }
+    }
+
+    /// 완료 기록을 읽고 상태 잠금을 잡는 사이에 완료 커밋이 끼어들면, 목록 결과가
+    /// 완료된 작품을 새 작품(completed=false, active=false)으로 돌려준다.
+    ///
+    /// 바깥에서 이 순서를 만들 수 없어 엔진 내부 시험으로 상태 잠금을 쥔 채 목록의
+    /// 완료 기록 읽기를 끝내고, 실제 완료 영속화 함수를 그 틈에 실행한다. 잠금
+    /// 순서를 고친 뒤에는 목록이 DB 잠금을 쥔 채 상태 잠금을 기다리므로 커밋이
+    /// 끼어들지 못하고, 목록은 아직 활성인 작업을 active=true로 돌려준다.
+    #[test]
+    fn listing_reads_cannot_miss_a_completion_committed_between_history_and_state() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let site_url = Url::parse("http://127.0.0.1:1/").expect("site URL");
+        let config =
+            EngineConfig::new(site_url, temp.path().join("downloads")).expect("engine config");
+        let fetched = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let article_id = 9_999_001u64;
+        let transport: Arc<dyn SiteTransport> = Arc::new(ListingRaceTransport {
+            fetched: Arc::clone(&fetched),
+            release: Arc::clone(&release),
+            article_id,
+        });
+        let engine = rt
+            .block_on(DownloaderEngine::open_with_trash(
+                config,
+                temp.path().join("data"),
+                transport,
+                Arc::new(UnusedClearance),
+                Arc::new(UnusedTrash),
+            ))
+            .expect("open engine");
+        let inner = Arc::clone(&engine.inner);
+        let article_url =
+            Url::parse(&format!("http://127.0.0.1:1/articles/{article_id}")).expect("article URL");
+        let settings = inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .settings
+            .clone();
+        let mut connection = inner.db.lock();
+        let created = storage::persist_submission_jobs(
+            &mut connection,
+            inner.db.path(),
+            &settings,
+            &[],
+            &[storage::NewJobSpec {
+                article_id,
+                source_url: article_url.clone(),
+                status: JobStatus::Downloading,
+                is_replacement: false,
+            }],
+        )
+        .expect("seed an active Download Job");
+        drop(connection);
+        let created_job = created.into_iter().next().expect("seeded job");
+        let job_id = created_job.id.clone();
+        let ending = DownloadJob {
+            id: job_id.clone(),
+            article_id,
+            source_url: article_url,
+            status: JobStatus::Completed,
+            progress: JobProgress {
+                completed: 1,
+                total: Some(1),
+                bytes_per_second: None,
+            },
+            metadata: Some(ArticleMetadata {
+                article_id,
+                title: "Race Article".to_string(),
+                artists: Vec::new(),
+                groups: Vec::new(),
+                parodies: Vec::new(),
+                characters: Vec::new(),
+                tags: Vec::new(),
+                language: crate::model::Language::Missing,
+                category: None,
+                cover_url: Url::parse("http://127.0.0.1:1/cover.webp").expect("cover URL"),
+            }),
+            output_folder: Some(temp.path().join("downloads").join(article_id.to_string())),
+            output_archive: None,
+            error: None,
+            is_replacement: false,
+        };
+
+        let listing_url = "http://127.0.0.1:1/artists/100001?page=2";
+        let engine_for_listing = engine.clone();
+        let listing_task = rt.spawn(async move {
+            engine_for_listing
+                .load_listing(listing_url, "completion-race")
+                .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !fetched.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the listing fetch did not start"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut state = inner.state.lock().expect("engine state mutex poisoned");
+        state.jobs.push(created_job);
+        // 상태 잠금을 쥔 채 응답을 돌려주어, 목록이 완료 기록을 읽은 뒤 상태
+        // 잠금을 기다리도록 만든다.
+        release.notify_one();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (injected_tx, injected_rx) = std::sync::mpsc::channel();
+        let injector = {
+            let inner = Arc::clone(&inner);
+            let stop = Arc::clone(&stop);
+            let ending = ending.clone();
+            std::thread::spawn(move || {
+                let mut connection = inner.db.lock();
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let persistence = storage::persist_ending_with_fallback(
+                    &mut connection,
+                    inner.db.path(),
+                    &ending,
+                    &[],
+                    time::OffsetDateTime::now_utc(),
+                );
+                assert_eq!(
+                    persistence.outcome,
+                    EndingOutcome::EndingAndClaims,
+                    "the injected completion must commit"
+                );
+                let _ = injected_tx.send(());
+            })
+        };
+        let injected = injected_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+        if injected {
+            // 완료 커밋이 성공한 경우에는 메모리 상태에도 같은 종료를 반영한다.
+            let job = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == job_id)
+                .expect("seeded job in memory");
+            job.status = ending.status;
+            job.progress = ending.progress;
+            job.metadata = ending.metadata.clone();
+            job.output_folder = ending.output_folder.clone();
+            job.output_archive = ending.output_archive.clone();
+            job.error = ending.error.clone();
+        } else {
+            stop.store(true, Ordering::SeqCst);
+        }
+        drop(state);
+
+        let page = rt
+            .block_on(listing_task)
+            .expect("join listing task")
+            .expect("listing result");
+        injector.join().expect("join completion injector");
+        rt.block_on(engine.shutdown());
+        assert_eq!(page.candidates.len(), 1);
+        let candidate = &page.candidates[0];
+        assert_eq!(candidate.article_id, article_id);
+        if injected {
+            assert!(
+                candidate.completed,
+                "a completion committed before the state read must be reported as completed"
+            );
+            assert!(
+                !candidate.active,
+                "a completed Download Job must not be reported as active"
+            );
+        } else {
+            assert!(
+                candidate.active,
+                "a Download Job that was still active must remain active in the listing"
+            );
+            assert!(!candidate.completed);
+            assert_eq!(
+                page.snapshot.revision, 0,
+                "load_listing must not publish a snapshot or bump the revision"
+            );
+            let snapshotted = page
+                .snapshot
+                .jobs
+                .iter()
+                .find(|job| job.id == job_id)
+                .expect("the listing snapshot contains the active job");
+            assert_eq!(snapshotted.status, JobStatus::Downloading);
+        }
     }
 
     #[test]

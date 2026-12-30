@@ -165,41 +165,23 @@ describe('submitting text', () => {
 
   const other = 'https://example.com/articles/5'
   const active = `${origin}/articles/7`
-  const listing = `${origin}/artists/example?page=2`
   const cleared = ''
 
   it.each([
-    { found: 'nothing', lines: [other], says: '추가할 수 있는 작품 URL을 찾지 못했습니다.', keeps: true },
+    { found: 'nothing', lines: [other], says: '추가할 수 있는 작품이나 목록 URL을 찾지 못했습니다.', keeps: true },
     { found: 'new Articles', lines: [articleUrl, `${origin}/articles/2`], says: '작품 2건을 추가했습니다.' },
     {
       found: 'active Articles',
       lines: [active],
       says: '이미 대기·진행·일시정지 중인 작품 1건은 중복으로 건너뛰었습니다.',
     },
-    { found: 'Listings', lines: [listing], says: '목록 URL 1개는 아직 지원하지 않습니다.', keeps: true },
     {
       found: 'new Articles and duplicates',
       lines: [articleUrl, articleUrl, active],
       says: '작품 1건을 추가했습니다. 중복 2건은 건너뛰었습니다.',
     },
-    {
-      found: 'new Articles and Listings',
-      lines: [articleUrl, listing],
-      says: '작품 1건을 추가했습니다. 목록 URL 1개는 아직 지원하지 않습니다.',
-    },
-    {
-      found: 'duplicates and Listings',
-      lines: [active, listing],
-      says: '중복 1건은 건너뛰었습니다. 목록 URL 1개는 아직 지원하지 않습니다.',
-      keeps: true,
-    },
-    {
-      found: 'all three',
-      lines: [articleUrl, active, listing],
-      says: '작품 1건을 추가했습니다. 중복 1건은 건너뛰었고, 목록 URL 1개는 아직 지원하지 않습니다.',
-    },
   ])('sums up a text with $found', async ({ lines, says, keeps }) => {
-    const backend = new MemoryBackend({ origin, listings: [{ kind: 'artist', url: listing }] })
+    const backend = new MemoryBackend({ origin })
     backend.addJob({ articleId: 7 })
     const user = await start(backend)
     const heard = listen()
@@ -248,7 +230,7 @@ describe('submitting text', () => {
       await user.keyboard('x')
       expect(summary()).toBeNull()
       expect(urlInput()).toHaveAccessibleDescription(
-        '작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)',
+        '작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)',
       )
     })
 

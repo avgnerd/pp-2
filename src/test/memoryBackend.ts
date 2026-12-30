@@ -10,6 +10,8 @@ import {
   type JobCommand,
   type JobProgress,
   type JobStatus,
+  type Listing,
+  type ListingCandidate,
   type OutputMode,
   type ProgressUpdate,
   type QueueHold,
@@ -18,11 +20,13 @@ import {
   defaultOutputTemplate,
 } from '../backend'
 
-type Listing = SubmissionResult['listings'][number]
+type FoundListing = SubmissionResult['listings'][number]
 type Command =
   | 'listJobs'
   | 'submitText'
   | 'forceRedownload'
+  | 'loadListing'
+  | 'addListingSelection'
   | 'clearCompletedJobs'
   | 'resetCompletedHistory'
   | 'controlJob'
@@ -55,13 +59,21 @@ export class MemoryBackend implements BackendAdapter {
   /** The one site this engine downloads from. */
   readonly #origin: string
   /** What this engine recognises as Listings. */
-  readonly #listings: Listing[]
+  readonly #listings: FoundListing[]
   /** Inputs that reached the engine, including refused ones. */
   readonly submissions: string[] = []
   /** 다시 받으라고 한 **Article**들. 거부된 호출도 센다. */
   readonly forced: number[][] = []
   /** 이미 받은 **Article**. 작업이 완료되면 저절로 쌓이고, 직접 넣을 수도 있다. */
   readonly history = new Map<number, DownloadedArticle>()
+  /** **Listing**의 URL마다 거기에 나오는 작품들. 없으면 결과가 없는 목록이다. */
+  readonly pages = new Map<string, Omit<ListingCandidate, 'completed' | 'active'>[]>()
+  /** 읽으라고 한 **Listing**들. 거부된 호출도 센다. */
+  readonly listingRequests: { url: string; requestId: string }[] = []
+  /** 그만두라고 한 요청들의 `requestId`. */
+  readonly cancelledListings: string[] = []
+  /** 추가하라고 한 선택들. 거부된 호출도 센다. */
+  readonly selections: Parameters<BackendAdapter['addListingSelection']>[0][] = []
   /** What is saved. Assign it to start from other settings. */
   settings: Settings = {
     downloadRoot: 'C:\\Downloads\\HentaiPaw',
@@ -94,6 +106,8 @@ export class MemoryBackend implements BackendAdapter {
   /** 작업을 추가할 때의 저장 형식. 나중에 설정을 바꿔도 그대로다. */
   #outputModes = new Map<string, OutputMode>()
   #queueHold: QueueHold | null = null
+  /** 보류가 풀리기를 기다리는 **Listing** 요청들. */
+  #heldListings = new Map<string, { resume(): void; refuse(reason: EngineError): void }>()
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
   #holds = new Map<Command, Promise<void>>()
@@ -105,7 +119,7 @@ export class MemoryBackend implements BackendAdapter {
   constructor({
     origin = 'https://hentaipaw.com',
     listings = [],
-  }: { origin?: string; listings?: Listing[] } = {}) {
+  }: { origin?: string; listings?: FoundListing[] } = {}) {
     this.#listings = listings
     this.#origin = new URL(origin).origin
   }
@@ -159,6 +173,53 @@ export class MemoryBackend implements BackendAdapter {
         .filter((articleId) => active.has(articleId))
         .map((articleId) => ({ articleId, reason: 'already_active' as const }))
       return { ...this.#add(jobs), duplicates, alreadyDownloaded: [], listings: [] }
+    })
+  }
+
+  /** 보류를 기다리는 동안에만 취소된다. `hold`로 붙잡은 답은 취소해도 늦게 도착한다. */
+  async loadListing(url: string, requestId: string): Promise<Listing> {
+    this.listingRequests.push({ url, requestId })
+    if (this.#queueHold) {
+      await new Promise<void>((resume, refuse) =>
+        this.#heldListings.set(requestId, { resume, refuse }),
+      )
+    }
+    return this.#answer('loadListing', () => {
+      const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
+      const candidates = (this.pages.get(url) ?? []).map((article) => ({
+        ...article,
+        completed: this.history.has(article.articleId),
+        active: active.has(article.articleId),
+      }))
+      const { kind } = this.#listings.find((listing) => listing.url === url)!
+      return { kind, url, candidates, snapshot: this.snapshot() }
+    })
+  }
+
+  async cancelListing(requestId: string): Promise<void> {
+    this.cancelledListings.push(requestId)
+    this.#heldListings
+      .get(requestId)
+      ?.refuse({ code: 'internal_error', message: 'the request was cancelled' })
+    this.#heldListings.delete(requestId)
+  }
+
+  async addListingSelection(
+    articles: { articleId: number; redownload: boolean }[],
+  ): Promise<SubmissionResult> {
+    this.selections.push(articles)
+    return this.#answer('addListingSelection', () => {
+      const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
+      const jobs: DownloadJob[] = []
+      const duplicates: SubmissionResult['duplicates'] = []
+      const alreadyDownloaded: DownloadedArticle[] = []
+      for (const { articleId, redownload } of articles) {
+        const downloaded = this.history.get(articleId)
+        if (active.has(articleId)) duplicates.push({ articleId, reason: 'already_active' })
+        else if (downloaded && !redownload) alreadyDownloaded.push({ ...downloaded })
+        else jobs.push(this.#newJob({ articleId, isReplacement: redownload }))
+      }
+      return { ...this.#add(jobs), duplicates, alreadyDownloaded, listings: [] }
     })
   }
 
@@ -384,6 +445,9 @@ export class MemoryBackend implements BackendAdapter {
   setQueueHold(hold: QueueHold | null): void {
     this.#queueHold = hold
     this.#publish()
+    if (hold) return
+    this.#heldListings.forEach(({ resume }) => resume())
+    this.#heldListings.clear()
   }
 
   /** Oldest first, up to two running jobs. */
@@ -453,7 +517,9 @@ export class MemoryBackend implements BackendAdapter {
         .filter((id) => /^\d+$/.test(id))
         .map(Number)
         .filter((id) => id > 0 && Number.isSafeInteger(id)),
-      listings: this.#listings.filter(({ url }) => words.includes(url)),
+      listings: [...new Set(words)].flatMap((word) =>
+        this.#listings.filter(({ url }) => url === word),
+      ),
     }
   }
 

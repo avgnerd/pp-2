@@ -3,8 +3,9 @@ use crate::support::{
     VALID_WEBP,
 };
 use hentaipaw_engine::{
-    CompletedHistoryRecord, DuplicateReason, EngineError, ErrorCode, JobProgress, JobProgressEntry,
-    JobProgressUpdate, JobStatus, Language, ListingKind, OutputMode, Settings, Url,
+    CompletedHistoryRecord, DuplicateReason, EngineError, EngineSnapshot, ErrorCode, JobProgress,
+    JobProgressEntry, JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingKind,
+    ListingPage, ListingSelection, OutputMode, Settings, Url,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -505,6 +506,101 @@ fn serializes_every_listing_kind_and_duplicate_reason() {
             expected
         );
     }
+}
+
+/// `load_listing` 명령과 선택 창이 쓰는 **Listing** 문서 계약. 정확한 camelCase
+/// 키와 `Language` 세 모양을 JSON 전체로 고정한다.
+#[test]
+fn serializes_the_listing_page_and_candidate_contract() {
+    let page = ListingPage {
+        kind: ListingKind::Artist,
+        url: "https://hentaipaw.com/artists/100001?page=2".to_string(),
+        candidates: vec![
+            ListingCandidate {
+                article_id: 9_100_001,
+                title: "示例作品 16".to_string(),
+                language: Language::Mapped {
+                    name: "中文".to_string(),
+                    code: "zh".to_string(),
+                },
+                completed: true,
+                active: false,
+            },
+            ListingCandidate {
+                article_id: 9_100_002,
+                title: "알 수 없는 작품".to_string(),
+                language: Language::Unrecognized {
+                    name: "Klingon".to_string(),
+                },
+                completed: false,
+                active: true,
+            },
+            ListingCandidate {
+                article_id: 9_100_003,
+                title: "국기 없는 작품".to_string(),
+                language: Language::Missing,
+                completed: false,
+                active: false,
+            },
+        ],
+        snapshot: EngineSnapshot {
+            revision: 7,
+            jobs: Vec::new(),
+            hold: None,
+        },
+    };
+
+    assert_eq!(
+        serde_json::to_value(&page).expect("직렬화한 ListingPage"),
+        json!({
+            "kind": "artist",
+            "url": "https://hentaipaw.com/artists/100001?page=2",
+            "candidates": [
+                {
+                    "articleId": 9_100_001,
+                    "title": "示例作品 16",
+                    "language": {"kind": "mapped", "name": "中文", "code": "zh"},
+                    "completed": true,
+                    "active": false,
+                },
+                {
+                    "articleId": 9_100_002,
+                    "title": "알 수 없는 작품",
+                    "language": {"kind": "unrecognized", "name": "Klingon"},
+                    "completed": false,
+                    "active": true,
+                },
+                {
+                    "articleId": 9_100_003,
+                    "title": "국기 없는 작품",
+                    "language": {"kind": "missing"},
+                    "completed": false,
+                    "active": false,
+                },
+            ],
+            "snapshot": {
+                "revision": 7,
+                "jobs": [],
+                "hold": null,
+            },
+        })
+    );
+}
+
+/// `add_listing_selection` 명령의 `articles` 항목이 받는 `ListingSelection` 모양.
+#[test]
+fn deserializes_listing_selection_contract() {
+    assert_eq!(
+        serde_json::from_value::<ListingSelection>(json!({
+            "articleId": 123,
+            "redownload": true
+        }))
+        .expect("ListingSelection 역직렬화"),
+        ListingSelection {
+            article_id: 123,
+            redownload: true,
+        }
+    );
 }
 
 /// **Output Mode**와 그 결과물 경로가 UI·완료 기록 계약에서 쓰는 이름과 null

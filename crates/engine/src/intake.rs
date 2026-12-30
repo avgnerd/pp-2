@@ -421,3 +421,33 @@ fn has_numeric_page_query(url: &Url) -> bool {
         key == "page" && !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
     })
 }
+
+/// 입력 전체가 설정된 사이트의 **Listing** URL 하나로 인식되면 그 정규화 결과를
+/// 돌려준다.
+///
+/// `load_listing`처럼 화면이 넘긴 주소 하나를 받는 경계에서 쓴다. 주소 안에
+/// 다른 글자가 섞였거나, Article URL이거나, 설정된 사이트 밖이면 `None`이다.
+pub(crate) fn recognized_listing(input: &str, site_base_url: &Url) -> Option<Listing> {
+    let normalized = input.parse::<Url>().ok()?.to_string();
+    let intake = extract_intake(&normalized, site_base_url);
+    if !intake.articles.is_empty() || intake.listings.len() != 1 {
+        return None;
+    }
+    let listing = intake.listings.into_iter().next()?;
+    (listing.url == normalized).then_some(listing)
+}
+
+/// 카드 링크의 경로 전체가 `/articles/{id}`일 때만 작품 번호를 읽는다.
+///
+/// 붙여 넣은 글의 주소를 찾는 [`article_id`]와 달리 뒤에 다른 경로·쿼리·문자가
+/// 붙은 링크는 받아들이지 않는다.
+pub(crate) fn card_article_id(href: &str) -> Option<u64> {
+    let digits = href.strip_prefix("/articles/")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|id| (1..=MAX_ARTICLE_ID).contains(id))
+}

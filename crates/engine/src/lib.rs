@@ -17,6 +17,7 @@ mod engine;
 mod error;
 mod intake;
 mod language;
+mod listing;
 mod model;
 mod naming;
 mod output;
@@ -40,8 +41,8 @@ pub use intake::{Listing, ListingKind};
 pub use model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
     DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
-    JobProgressUpdate, JobStatus, Language, OutputMode, QueueHold, Settings, SubmissionResult,
-    TagRef,
+    JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingPage, ListingSelection,
+    OutputMode, QueueHold, Settings, SubmissionResult, TagRef,
 };
 pub use output::OutputOpener;
 pub use session::{ClearanceSession, SiteOrigin};

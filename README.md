@@ -1,15 +1,14 @@
 # HentaiPaw Downloader
 
-Windows desktop downloader for `hentaipaw.com` **Articles** — Rust + Tauri v2,
-with a React/TypeScript/Tailwind UI. The engine accepts arbitrary text through
-`submit_text`: it extracts every **Article** and **Listing** URL, maps
-`/viewer?articleId={id}` to the same Article as `/articles/{id}`, deduplicates
-Articles within the submission and against the active queue, recognizes Listing
-URLs without fetching them yet, and keeps at most two Download Jobs active at
-once. Each Download Job resolves its **Article** metadata and **Slide
-Sequence** and saves every **Slide** byte-for-byte into a folder. The
-**Download Job** list, user Settings and **Completed History** persist in
-SQLite under the data root across restarts.
+`hentaipaw.com`의 **Article**을 받는 Windows 데스크톱 프로그램이다(Rust, Tauri v2,
+React/TypeScript/Tailwind). 엔진은 `submit_text`로 아무 글이나 받아 그 안의
+**Article**과 **Listing** URL을 모두 찾는다. `/viewer?articleId={id}`는
+`/articles/{id}`와 같은 **Article**로 다루고, 한 번의 제출과 끝나지 않은 작업
+안에서 중복된 **Article**을 걸러 낸다. **Listing**은 붙여 넣은 주소의 한 쪽을 읽어
+받을 작품을 고르게 한다. **Download Job**은 동시에 최대 두 개가 진행되며, 작품
+정보와 **Slide Sequence**를 확인한 뒤 모든 **Slide**를 받은 바이트 그대로 폴더나
+`.cbz`에 저장한다. **Download Job** 목록, 설정, **Completed History**는 데이터
+폴더의 SQLite에 남아 다시 시작해도 유지된다.
 
 Domain terms are defined in [`GLOSSARY.md`](GLOSSARY.md); transport governance is
 in [`docs/adr/0002-evidence-gated-site-transport.md`](docs/adr/0002-evidence-gated-site-transport.md).
@@ -229,29 +228,33 @@ The engine is Tauri-independent; `src-tauri/src/commands.rs` exposes only:
 
 `SubmissionResult = { snapshot: EngineSnapshot, added: { jobId, articleId }[],
 duplicates: { articleId, reason: 'repeated_in_submission' | 'already_active' }[],
-listings: { kind, url }[] }`, where `kind` is one of `artist`, `tag`, `parody`,
+alreadyDownloaded: DownloadedArticle[], listings: { kind, url }[] }`, where `kind` is one of `artist`, `tag`, `parody`,
 `group`, `character`, `category`, `search`, `rank` or `home`.
 
-Text without a usable URL is a normal result with three empty lists, never a
-rejection. New Articles become Download Jobs in order of first appearance and
-are published in one snapshot. A submission that changes the queue is one
-SQLite transaction and one published snapshot: every new Download Job is stored
-or none is, and the call rejects with `storage_error` without publishing
-anything. Its duplicate check, inserts, slot claims and publication use the
-same serialization as job endings, so they cannot interleave with another
-submission or a job ending. An Article that already appeared in the same
-text is `repeated_in_submission`; one with a queued, resolving or downloading
-job is `already_active` (this reason wins, and there is at most one duplicate
-entry per Article id). Completed or failed jobs do not block a new job;
-Completed History checks belong to #12. Listing URLs are only reported, create
-no jobs, are deduplicated by normalized URL in order of appearance, and keep
-their query parameters in their original order. A Listing path needs a
-non-empty identifier segment (`/artists`, `/tags`, etc. are ignored). `/viewer?articleId={digits}`
-(with or without `page`, in any parameter order) and `/articles/{digits}` are
-the same Article; both create a job whose `sourceUrl` is the canonical
-`/articles/{id}` URL. At most two Download Jobs are active (`resolving` or
-`downloading`); further new jobs stay `queued` in submission order and start as
-slots free.
+쓸 수 있는 URL이 없는 글은 거부하지 않고, 목록이 모두 빈 정상 결과로 답한다. 새
+**Article**은 글에 처음 나온 순서대로 **Download Job**이 된다. 대기열을 바꾸는
+제출 하나는 SQLite 트랜잭션 하나이고 스냅샷도 한 번만 발행한다. 새 작업은 모두
+저장되거나 하나도 저장되지 않으며, 저장하지 못하면 아무것도 발행하지 않고
+`storage_error`로 거부한다. 중복 확인, 저장, 자리 배정, 발행은 작업의 종료와 같은
+순서로 직렬화되어 다른 제출이나 작업의 종료와 섞이지 않는다.
+
+같은 글에 다시 나온 **Article**은 `repeated_in_submission`, 끝나지 않은 작업
+(`queued`, `resolving`, `downloading`, `paused`)이 있는 **Article**은
+`already_active`이다. 둘 다 해당하면 `already_active`로 알리며, 중복은 **Article**마다
+최대 하나다. **Completed History**에 있는 **Article**은 작업을 만들지 않고
+`alreadyDownloaded`로 알리며, 사용자가 다시 받겠다고 할 때만 받는다.
+
+`submit_text`는 **Listing**의 작업을 만들지 않고 `listings`로 알리기만 한다. 정규화한
+URL로 중복을 없애고 나온 순서와 원래 쿼리의 순서를 지킨다. 식별자가 필요한 경로에
+식별자가 없으면(`/artists`, `/tags` 등) 무시한다. 화면은 알려 준 **Listing**을 하나씩
+`load_listing`으로 읽어 작품을 고르게 하고, 고른 작품을 `add_listing_selection`으로
+추가한다. 읽는 중에 창을 닫으면 `cancel_listing`으로 그만둔다. 한 번에 붙여 넣은 주소의
+한 쪽만 읽는다.
+
+`/viewer?articleId={숫자}`(`page`가 있거나 매개변수의 순서가 달라도 같다)와
+`/articles/{숫자}`는 같은 **Article**이며, 작업의 `sourceUrl`은 언제나
+`/articles/{id}`이다. 동시에 진행되는(`resolving`, `downloading`) 작업은 최대 두
+개이고, 나머지는 제출한 순서대로 `queued`에서 기다리다 자리가 나면 시작한다.
 
 `EngineSnapshot = { revision: number, jobs: DownloadJob[] }`; snapshots are
 complete, ordered, append-only views. `revision` is process-lifetime monotonic.
@@ -395,14 +398,14 @@ There is one record per Article id; a later completion updates it.
 
 ## Current limits
 
-Implemented: messy-text extraction and look-alike rejection, viewer-URL
-normalization, Article deduplication within a submission and against the active
-queue, Listing classification with query preservation, the fixed two-active-job
-scheduler, SQLite persistence, Settings, Completed History, and atomic
-submission/ending transactions with the recovery and shutdown rules above.
+구현한 것: 글에서 URL 찾기와 비슷하지만 다른 주소의 거부, 뷰어 URL 정규화, 한 번의
+제출과 끝나지 않은 작업 안의 중복 제거, **Completed History** 중복 확인과 다시 받기,
+**Listing** 한 쪽을 읽어 작품을 골라 추가하기, 동시에 두 개까지 진행하는 고정
+스케줄러, SQLite 저장, 설정, **Completed History**, 위의 복구·종료 규칙을 따르는
+제출과 종료의 트랜잭션.
 
-아직 구현하지 않은 것: Completed History 중복 검사(#12), Listing 수집, 설정
-가능한 스케줄링(#15), 결과물 폴더 열기, 시스템 트레이.
+아직 구현하지 않은 것: **Listing** 여러 쪽 모으기와 쪽 범위 선택(#17), 언어로 거르기와
+모르는 언어 알아보기(#18), 설정 가능한 스케줄링(#15), 시스템 트레이(#20).
 
 작업은 `<캡처한 저장 폴더>\.hentaipaw-staging\<무작위 이름>`에 **Slide**를
 `.part`로 써서 검증한 뒤 이름을 바꾸고, 완료되면 캡처한 Output Mode에 따라

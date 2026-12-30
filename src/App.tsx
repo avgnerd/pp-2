@@ -2,11 +2,13 @@ import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 're
 import type { BackendAdapter } from './backend'
 import { headerButton, primaryButton } from './buttons'
 import { ClearanceBadge } from './ClearanceBadge'
+import { createCovers } from './covers'
 import { DropOverlay } from './DropOverlay'
 import { DuplicateDialog } from './DuplicateDialog'
 import { HoldBanner } from './HoldBanner'
 import { visibleHold } from './job'
 import { bar, column } from './layout'
+import { ListingDialog } from './ListingDialog'
 import { Queue } from './Queue'
 import { useRepeatGuard } from './repeats'
 import { SettingsDialog } from './SettingsDialog'
@@ -27,13 +29,24 @@ export function App({ backend }: { backend: BackendAdapter }) {
     onAnswered: resumeNews,
   })
   // 설정이 열려 있으면 닫힐 때까지 묻지 않는다.
-  const dialog = inSettings ? 'settings' : intake.question ? 'duplicates' : null
+  const dialog = inSettings
+    ? 'settings'
+    : intake.question
+      ? 'duplicates'
+      : intake.listing
+        ? 'listing'
+        : null
   const covered = dialog !== null
   const hold = ready ? visibleHold(downloader) : null
+  const required = downloader.hold?.kind === 'clearanceRequired'
+  // 작업이 없어 배너가 보이지 않아도, 읽던 목록이 인증을 기다릴 수 있다.
+  const [readingListing, setReadingListing] = useState(false)
+  const heldInDialog = required && readingListing
   const clearance = useClearance(backend, {
     connected: ready,
-    required: downloader.hold?.kind === 'clearanceRequired',
-    held: hold?.kind === 'clearanceRequired',
+    required,
+    held: hold?.kind === 'clearanceRequired' || heldInDialog,
+    heldInDialog,
     tell: downloader.tell,
   })
   const dragged = useWindowDrop({
@@ -51,14 +64,18 @@ export function App({ backend }: { backend: BackendAdapter }) {
   }, [dragging, closeClearance])
   const populated = ready && downloader.jobs.length > 0
 
+  // 엔진이 동시에 받는 만큼만 요청하도록 앱 전체가 하나를 쓴다.
+  const [covers] = useState(() => createCovers(backend))
   const queue = useRef<HTMLDivElement>(null)
   const settingsButton = useRef<HTMLButtonElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const lastDialog = useRef(dialog)
   // 메인 창의 `inert`가 풀린 뒤에야 초점을 받을 수 있다.
   useLayoutEffect(() => {
-    if (!dialog && lastDialog.current === 'settings') settingsButton.current?.focus()
-    if (!dialog && lastDialog.current === 'duplicates') input.current?.focus()
+    if (!dialog && lastDialog.current) {
+      const opener = lastDialog.current === 'settings' ? settingsButton : input
+      opener.current?.focus()
+    }
     lastDialog.current = dialog
   }, [dialog])
 
@@ -69,8 +86,8 @@ export function App({ backend }: { backend: BackendAdapter }) {
 
   function closeSettings() {
     setInSettings(false)
-    // 기다리던 물음이 있으면 바로 이어서 열린다.
-    if (!intake.question) resumeNews()
+    // 기다리던 것이 있으면 바로 이어서 열린다.
+    if (!intake.question && !intake.listing) resumeNews()
   }
 
   function pauseNews() {
@@ -129,7 +146,7 @@ export function App({ backend }: { backend: BackendAdapter }) {
           )}
           {populated ? (
             <Queue
-              backend={backend}
+              covers={covers}
               downloader={downloader}
               scroller={queue}
               held={hold !== null}
@@ -165,6 +182,16 @@ export function App({ backend }: { backend: BackendAdapter }) {
         />
       )}
       {dialog === 'duplicates' && <DuplicateDialog question={intake.question!} />}
+      {dialog === 'listing' && (
+        <ListingDialog
+          backend={backend}
+          covers={covers}
+          turn={intake.listing!}
+          downloader={downloader}
+          clearance={clearance}
+          onReading={setReadingListing}
+        />
+      )}
       {/* Outside the main window, so that it is never inert. */}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         <p key={downloader.announcement.id}>{downloader.announcement.text}</p>

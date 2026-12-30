@@ -6,14 +6,14 @@
 //! 재시도·단일 비행은 전송 시험이 따로 본다.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    DownloadJob, DownloaderEngine, EngineConfig, EngineUpdate, FetchOutcome, JobStatus, QueueHold,
-    ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport, TransportError,
-    VerifiedSession,
+    DownloadJob, DownloaderEngine, EngineConfig, EngineUpdate, ErrorCode, FetchOutcome, JobStatus,
+    QueueHold, ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport,
+    TransportError, VerifiedSession,
 };
 use tokio::sync::watch;
 
@@ -666,11 +666,11 @@ async fn shutdown_is_immediate_during_a_clearance_hold() {
 // 네트워크 보류: 실제 전송을 감싸 예산 소진과 확인 결과를 주입한다.
 // ---------------------------------------------------------------------------
 
-struct NetworkGate {
+pub(crate) struct NetworkGate {
     inner: Arc<ReqwestSiteTransport>,
     down: AtomicBool,
-    fetches: AtomicUsize,
-    probes: AtomicUsize,
+    pub(crate) fetches: AtomicUsize,
+    pub(crate) probes: AtomicUsize,
     probe_paths: Mutex<Vec<String>>,
     probe_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
@@ -687,7 +687,7 @@ impl NetworkGate {
         })
     }
 
-    fn recover(&self) {
+    pub(crate) fn recover(&self) {
         self.down.store(false, Ordering::SeqCst);
     }
 
@@ -750,16 +750,16 @@ impl SiteTransport for NetworkGate {
     }
 }
 
-struct GateHarness {
-    engine: DownloaderEngine,
-    site: TestSite,
-    gate: Arc<NetworkGate>,
-    clearance: Arc<TestClearanceProvider>,
+pub(crate) struct GateHarness {
+    pub(crate) engine: DownloaderEngine,
+    pub(crate) site: TestSite,
+    pub(crate) gate: Arc<NetworkGate>,
+    pub(crate) clearance: Arc<TestClearanceProvider>,
     _downloads: tempfile::TempDir,
 }
 
 impl GateHarness {
-    async fn start(probe_interval: Duration) -> Self {
+    pub(crate) async fn start(probe_interval: Duration) -> Self {
         let site = TestSite::start().await;
         let inner = Arc::new(
             ReqwestSiteTransport::with_policy(
@@ -1535,4 +1535,124 @@ async fn a_challenge_after_a_previous_generation_challenge_is_rejected_despite_a
     assert_eq!(harness.clearance.rejecteds(), vec![false, true]);
     assert_eq!(harness.clearance.calls(), 2);
     harness.engine.shutdown().await;
+}
+
+#[derive(Clone, Copy)]
+enum CancelBeforeResult {
+    Challenge,
+    Exhausted,
+}
+
+/// 전송 결과를 돌려주기 직전에 같은 요청을 취소하는 전송. `wait_unless_cancelled`가
+/// 취소를 먼저 보지 못한 채 이 결과가 도착하는 경합을 만든다.
+struct CancelBeforeResultTransport {
+    inner: Arc<ReqwestSiteTransport>,
+    engine: Arc<OnceLock<DownloaderEngine>>,
+    request_id: String,
+    outcome: CancelBeforeResult,
+}
+
+#[async_trait]
+impl SiteTransport for CancelBeforeResultTransport {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+        self.engine
+            .get()
+            .expect("the engine handle is installed")
+            .cancel_listing(&self.request_id);
+        let generation = self.inner.session_generation();
+        let result = match self.outcome {
+            CancelBeforeResult::Challenge => Err(TransportError::ChallengeRequired(request.url)),
+            CancelBeforeResult::Exhausted => Err(TransportError::ConnectionResetExhausted),
+        };
+        FetchOutcome { generation, result }
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    async fn probe(&self, request: SiteRequest) -> bool {
+        self.inner.probe(request).await
+    }
+}
+
+/// N2: 등록된 목록 요청의 전송을 처리하는 도중 취소가 끝나고 같은 poll에서
+/// 챌린지나 연결 예산 소진이 돌아와도 새 보류·스냅샷·인증 흐름을 만들지 않고
+/// 취소 오류로 끝난다.
+#[tokio::test]
+async fn cancellation_during_the_final_transport_poll_leaves_no_hold_snapshot_or_clearance() {
+    for (outcome, label) in [
+        (CancelBeforeResult::Challenge, "challenge"),
+        (CancelBeforeResult::Exhausted, "connection exhausted"),
+    ] {
+        let site = TestSite::start().await;
+        let inner = scripted_inner_transport(&site, Duration::from_millis(30));
+        let engine_slot = Arc::new(OnceLock::new());
+        let request_id = "cancel-before-transport-result";
+        let transport = Arc::new(CancelBeforeResultTransport {
+            inner,
+            engine: Arc::clone(&engine_slot),
+            request_id: request_id.to_string(),
+            outcome,
+        });
+        let harness =
+            ScriptedEngine::start(&site, Arc::clone(&transport) as Arc<dyn SiteTransport>).await;
+        assert!(
+            engine_slot.set(harness.engine.clone()).is_ok(),
+            "the engine handle installs once"
+        );
+        let before = harness.engine.snapshot();
+        let listing_url = site.url("/artists/100001?page=2");
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            harness.engine.load_listing(&listing_url, request_id),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label}: cancelled listing must end promptly"))
+        .expect_err("a cancelled listing request must be rejected");
+        assert_eq!(
+            error.code,
+            ErrorCode::InternalError,
+            "{label}: unexpected error code: {}",
+            error.message
+        );
+        assert!(
+            error.message.to_lowercase().contains("cancel"),
+            "{label}: cancelled message: {}",
+            error.message
+        );
+        let after = harness.engine.snapshot();
+        assert_eq!(
+            after.hold, None,
+            "{label}: a cancelled request must not leave a hold"
+        );
+        assert_eq!(
+            after.revision, before.revision,
+            "{label}: a cancelled request must not publish a snapshot"
+        );
+        assert_eq!(after, before, "{label}: state must remain unchanged");
+        assert_eq!(
+            harness.clearance.calls(),
+            0,
+            "{label}: a cancelled request must not start the clearance flow"
+        );
+        assert!(
+            harness.clearance.received_urls().is_empty(),
+            "{label}: no challenged URL may be reported"
+        );
+        harness.engine.shutdown().await;
+    }
 }

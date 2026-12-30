@@ -13,8 +13,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hentaipaw_engine::{
     ClearanceProvider, DownloaderEngine, EngineConfig, EngineError, EngineSnapshot, ErrorCode,
-    FetchOutcome, JobStatus, ReqwestSiteTransport, ResourceKind, SiteOrigin, SiteRequest,
-    SiteResponse, SiteTransport, SubmissionResult, TransportError,
+    FetchOutcome, JobStatus, ListingKind, ListingPage, ReqwestSiteTransport, ResourceKind,
+    SiteOrigin, SiteRequest, SiteResponse, SiteTransport, SubmissionResult, TransportError,
 };
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
@@ -242,10 +242,49 @@ fn open_job_output_is_allowed_from_main_and_rejected_from_the_clearance_window()
 const SHELL_COVER_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 shell-cover-bytes";
 const SHELL_SLIDE_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 shell-slide-bytes";
 const SHELL_COVER_URL: &str = "https://cdn.example.invalid/9000001/thumbnails/cover.webp";
+const SHELL_LISTING_URL: &str = "https://hentaipaw.com/artists/100001?page=2";
+const SHELL_LISTING_ARTICLE_1: u64 = 9_100_001;
+const SHELL_LISTING_ARTICLE_2: u64 = 9_100_002;
+const SHELL_LISTING_COVER_1: &str = "https://cdn.example.invalid/9100001/thumbnails/cover.webp";
+const SHELL_LISTING_COVER_2: &str = "https://cdn.example.invalid/9100002/thumbnails/cover.webp";
+
+/// 계약 6번 셸 시험용 Listing 문서. 카드 두 개(표지 `img`, 국기, 제목)와 쪽 이동을
+/// 갖춘 실제 목록 구조다.
+fn shell_listing_html() -> String {
+    format!(
+        concat!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+            "<title>Listing Shell Fixture</title></head><body class=\"dark\"><main class=\"my-5\">",
+            "<div class=\"container\"><h1>Sample Artist</h1>",
+            "<div class=\"grid grid-cols-2 gap-2\">",
+            "<a class=\"group\" href=\"/articles/{first_id}\">",
+            "<div class=\"relative\"><img class=\"h-full w-full object-cover\" alt=\"첫 번째 작품\" ",
+            "src=\"{first_cover}\" loading=\"lazy\"/></div>",
+            "<div class=\"flex gap-2\"><div class=\"w-fit\"><span class=\"fi fi-us\"></span></div>",
+            "<div><div class=\"line-clamp-2\" title=\"첫 번째 작품\">첫 번째 작품</div></div></div></a>",
+            "<a class=\"group\" href=\"/articles/{second_id}\">",
+            "<div class=\"relative\"><img class=\"h-full w-full object-cover\" alt=\"두 번째 작품\" ",
+            "src=\"{second_cover}\" loading=\"lazy\"/></div>",
+            "<div class=\"flex gap-2\"><div class=\"w-fit\"><span class=\"fi fi-jp\"></span></div>",
+            "<div><div class=\"line-clamp-2\" title=\"두 번째 작품\">두 번째 작품</div></div></div></a>",
+            "</div>",
+            "<nav role=\"navigation\" aria-label=\"pagination\"><ul><li>",
+            "<a aria-current=\"page\" href=\"/artists/100001?page=2\">2</a>",
+            "</li></ul></nav>",
+            "</div></main></body></html>"
+        ),
+        first_id = SHELL_LISTING_ARTICLE_1,
+        second_id = SHELL_LISTING_ARTICLE_2,
+        first_cover = SHELL_LISTING_COVER_1,
+        second_cover = SHELL_LISTING_COVER_2,
+    )
+}
 
 struct ShellCoverTransport {
     article_html: String,
     viewer_html: String,
+    listing_html: String,
+    document_requests: Mutex<Vec<String>>,
     cover_requests: Mutex<Vec<String>>,
 }
 
@@ -290,8 +329,17 @@ impl ShellCoverTransport {
         Self {
             article_html,
             viewer_html,
+            listing_html: shell_listing_html(),
+            document_requests: Mutex::new(Vec::new()),
             cover_requests: Mutex::new(Vec::new()),
         }
+    }
+
+    fn document_requests(&self) -> Vec<String> {
+        self.document_requests
+            .lock()
+            .expect("document requests lock")
+            .clone()
     }
 
     fn cover_requests(&self) -> Vec<String> {
@@ -305,6 +353,10 @@ impl ShellCoverTransport {
 #[async_trait]
 impl SiteTransport for ShellCoverTransport {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+        self.document_requests
+            .lock()
+            .expect("document requests lock")
+            .push(request.url.to_string());
         let result = match request.kind {
             ResourceKind::Document if request.url.path().starts_with("/articles/") => {
                 Ok(SiteResponse {
@@ -314,6 +366,10 @@ impl SiteTransport for ShellCoverTransport {
             }
             ResourceKind::Document if request.url.path() == "/viewer" => Ok(SiteResponse {
                 bytes: self.viewer_html.clone().into_bytes(),
+                final_url: request.url,
+            }),
+            ResourceKind::Document if request.url.path() == "/artists/100001" => Ok(SiteResponse {
+                bytes: self.listing_html.clone().into_bytes(),
                 final_url: request.url,
             }),
             ResourceKind::Document => Err(TransportError::NotFound),
@@ -540,6 +596,199 @@ fn cover_commands_are_main_only_and_use_stored_job_metadata() {
     shutdown_engine_mock_app(app, engine, temp);
 }
 
+/// 계약 6번: `load_listing`으로 읽은 **Listing** 카드의 표지는 작업이 없는
+/// 작품도 작품 번호만으로 `get_cover`·`get_stored_cover`에서 동작한다. 화면이
+/// 보낸 표지 주소·경로는 무시하고 카드의 표지 주소로 받는다.
+#[test]
+fn listing_covers_use_card_urls_for_articles_without_jobs() {
+    let (app, main_window, _clearance_window, engine, transport, temp) = build_shell_cover_app();
+    let load_request = |url: &str, request_id: &str| {
+        let mut request = invoke_request("load_listing");
+        request.body = InvokeBody::Json(serde_json::json!({
+            "url": url,
+            "requestId": request_id,
+        }));
+        request
+    };
+    let stored_request = |article_id: u64| {
+        let mut request = invoke_request("get_stored_cover");
+        request.body = InvokeBody::Json(serde_json::json!({ "articleId": article_id }));
+        request
+    };
+
+    get_ipc_response(&main_window, load_request(SHELL_LISTING_URL, "contract-6"))
+        .expect("the main window may call load_listing with a Listing URL");
+
+    // 작업 없는 Listing 작품도 작품 번호만으로 표지를 받는다. 화면이 보낸 여분
+    // 필드(coverUrl·path·url)는 무시하고 카드의 표지 주소만 요청한다.
+    let mut extra_fields_request = invoke_request("get_cover");
+    extra_fields_request.body = InvokeBody::Json(serde_json::json!({
+        "articleId": SHELL_LISTING_ARTICLE_1,
+        "coverUrl": "https://attacker.invalid/evil.webp",
+        "path": "C:\\attacker\\evil.webp",
+        "url": "https://attacker.invalid/other.webp"
+    }));
+    let response = get_ipc_response(&main_window, extra_fields_request)
+        .expect("Listing에서 본 작품도 작품 번호만으로 표지를 받는다");
+    let first_data_url: String = response.deserialize().expect("data URL string");
+    assert!(
+        first_data_url.starts_with("data:image/webp;base64,"),
+        "unexpected cover payload: {first_data_url}"
+    );
+    assert_eq!(
+        transport.cover_requests(),
+        vec![SHELL_LISTING_COVER_1.to_string()],
+        "카드의 표지 주소만 요청해야 한다"
+    );
+    let response = get_ipc_response(&main_window, stored_request(SHELL_LISTING_ARTICLE_1))
+        .expect("get_stored_cover is allowed after the cover was fetched");
+    let stored: Option<String> = response
+        .deserialize()
+        .expect("get_stored_cover returns string or null");
+    assert_eq!(stored.as_deref(), Some(first_data_url.as_str()));
+    assert_eq!(
+        transport.cover_requests().len(),
+        1,
+        "저장된 표지는 저장소에서 읽고 다시 받지 않는다"
+    );
+
+    shutdown_engine_mock_app(app, engine, temp);
+}
+
+/// 계약 17번: 인증 창은 이 티켓의 새 명령 세 개를 모두 Tauri ACL이 거부하고,
+/// 핸들러에 닿지 않아 엔진 상태가 바뀌지 않는다. 메인 창에서는 세 명령이
+/// 핸들러까지 닿는다.
+#[test]
+fn listing_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
+    let (app, main_window, clearance_window, engine, transport, temp) = build_shell_cover_app();
+    let load_request = |url: &str, request_id: &str| {
+        let mut request = invoke_request("load_listing");
+        request.body = InvokeBody::Json(serde_json::json!({
+            "url": url,
+            "requestId": request_id,
+        }));
+        request
+    };
+    let cancel_request = |request_id: &str| {
+        let mut request = invoke_request("cancel_listing");
+        request.body = InvokeBody::Json(serde_json::json!({ "requestId": request_id }));
+        request
+    };
+    let selection_request = |articles: serde_json::Value| {
+        let mut request = invoke_request("add_listing_selection");
+        request.body = InvokeBody::Json(serde_json::json!({ "articles": articles }));
+        request
+    };
+
+    // 인증 창은 세 명령 모두 capability가 없어 핸들러에 닿기 전에 거부된다.
+    for (command, request) in [
+        (
+            "load_listing",
+            load_request(SHELL_LISTING_URL, "clearance-load"),
+        ),
+        ("cancel_listing", cancel_request("clearance-cancel")),
+        (
+            "add_listing_selection",
+            selection_request(serde_json::json!([
+                {"articleId": SHELL_LISTING_ARTICLE_1, "redownload": false}
+            ])),
+        ),
+    ] {
+        let error = get_ipc_response(&clearance_window, request)
+            .expect_err("the clearance window must not call Listing commands");
+        let message = error.to_string();
+        assert!(
+            message.contains("not allowed") || message.contains("ACL"),
+            "expected an ACL rejection for {command}, got: {message}"
+        );
+    }
+    assert!(
+        transport.document_requests().is_empty(),
+        "ACL에 막힌 Listing 요청은 문서를 가져오지 않는다"
+    );
+    assert!(transport.cover_requests().is_empty());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.revision, 0);
+    assert!(snapshot.jobs.is_empty());
+    assert!(tauri::async_runtime::block_on(engine.completed_history())
+        .expect("completed history")
+        .is_empty());
+
+    // 메인 창에서는 `load_listing`이 핸들러까지 닿아 ListingPage를 돌려준다.
+    let response = get_ipc_response(&main_window, load_request(SHELL_LISTING_URL, "main-load"))
+        .expect("the main window may call load_listing");
+    let page: ListingPage = response.deserialize().expect("ListingPage payload");
+    assert_eq!(page.kind, ListingKind::Artist);
+    assert_eq!(page.url, SHELL_LISTING_URL);
+    assert_eq!(
+        page.snapshot,
+        engine.snapshot(),
+        "the Listing response carries the same-point engine snapshot"
+    );
+    assert_eq!(page.snapshot.revision, 0);
+    assert_eq!(page.candidates.len(), 2);
+    assert_eq!(page.candidates[0].article_id, SHELL_LISTING_ARTICLE_1);
+    assert_eq!(page.candidates[1].article_id, SHELL_LISTING_ARTICLE_2);
+    assert_eq!(
+        transport.document_requests(),
+        vec![SHELL_LISTING_URL.to_string()]
+    );
+
+    // 없는 요청 취소는 no-op이며 성공 시 `null`을 돌려준다.
+    let response = get_ipc_response(&main_window, cancel_request("missing-listing-request"))
+        .expect("the main window may call cancel_listing for an unknown request");
+    let cancelled: serde_json::Value = response
+        .deserialize()
+        .expect("cancel_listing returns JSON null on success");
+    assert_eq!(
+        cancelled,
+        serde_json::json!(null),
+        "cancel_listing 성공 결과는 null이어야 한다"
+    );
+
+    // 빈 선택은 핸들러까지 닿아 작업을 만들지 않고 SubmissionResult를 돌려준다.
+    let response = get_ipc_response(&main_window, selection_request(serde_json::json!([])))
+        .expect("the main window may call add_listing_selection with an empty selection");
+    let result: SubmissionResult = response
+        .deserialize()
+        .expect("add_listing_selection returns a SubmissionResult");
+    assert!(result.added.is_empty());
+
+    shutdown_engine_mock_app(app, engine, temp);
+}
+
+/// 계약 6번: 메인 창도 설정된 사이트의 **Listing** 주소만 요청할 수 있다.
+/// 다른 출처의 주소는 핸들러가 거부하고 문서 요청을 보내지 않는다.
+#[test]
+fn main_window_cannot_load_a_listing_from_another_origin() {
+    let (app, main_window, _clearance_window, engine, transport, temp) = build_shell_cover_app();
+    let mut request = invoke_request("load_listing");
+    request.body = InvokeBody::Json(serde_json::json!({
+        "url": "https://other.example/artists/100001?page=2",
+        "requestId": "other-origin-listing",
+    }));
+
+    let error = get_ipc_response(&main_window, request)
+        .expect_err("the main window must not load another origin's Listing");
+    let engine_error: EngineError =
+        serde_json::from_value(error).expect("load_listing rejects with EngineError");
+    assert_eq!(engine_error.code, ErrorCode::InternalError);
+    assert!(
+        engine_error.message.contains("Listing URL"),
+        "unexpected rejection: {}",
+        engine_error.message
+    );
+    assert!(
+        transport.document_requests().is_empty(),
+        "a rejected Listing URL must not send a document request"
+    );
+    assert!(transport.cover_requests().is_empty());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.revision, 0);
+    assert!(snapshot.jobs.is_empty());
+    shutdown_engine_mock_app(app, engine, temp);
+}
+
 #[test]
 fn the_clearance_window_cannot_subscribe_to_events() {
     let (_app, main_window, clearance_window) = build_test_app();
@@ -656,7 +905,10 @@ fn build_mock_app(
                 commands::delete_job_files,
                 commands::open_job_output,
                 commands::get_cover,
-                commands::get_stored_cover
+                commands::get_stored_cover,
+                commands::load_listing,
+                commands::cancel_listing,
+                commands::add_listing_selection
             ]);
     let builder = match app_state {
         Some(state) => builder.manage(state),

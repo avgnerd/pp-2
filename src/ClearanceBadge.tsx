@@ -189,7 +189,8 @@ function Popover({
   )
 }
 
-function explainCheck(error: Clearance['status']['error']): Failure {
+/** 인증 결과를 확인하지 못한 이유. */
+export function explainCheck(error: Clearance['status']['error']): Failure {
   if (error) return explain(error, clearanceCheckErrorText)
   return { message: clearanceCheckErrorText(undefined), technicalDetail: null, path: null }
 }

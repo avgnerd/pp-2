@@ -10,7 +10,7 @@ import type { BackendAdapter, ClearanceState, ClearanceStatus } from './backend'
 import { explain, type Failure } from './failure'
 import { clearanceCheckErrorText, clearanceOpenErrorText, text } from './text'
 
-/** 인증 창을 여는 버튼이 있는 곳. */
+/** 인증 창을 여는 버튼이 있는 곳. 대화상자 안의 보류 안내는 배너를 대신한다. */
 export type WindowOpener = 'popover' | 'banner'
 
 interface State {
@@ -131,14 +131,17 @@ export function useClearance(
     connected,
     required,
     held,
+    heldInDialog,
     tell,
   }: {
     /** 백엔드와 연결되었다. 그 전에는 상태를 읽지 않는다. */
     connected: boolean
     /** 대기열이 보안 인증을 기다린다. */
     required: boolean
-    /** 그 보류의 배너가 보인다. 이어 갈 작업이 없으면 보이지 않는다. */
+    /** 그 보류의 배너나, 대화상자 안의 안내가 보인다. */
     held: boolean
+    /** 안내가 대화상자 안에 있다. 그동안에는 소식을 미루지 않는다. */
+    heldInDialog: boolean
     /** 화면 읽기 프로그램으로 알린다. */
     tell(message: string): void
   },
@@ -163,11 +166,13 @@ export function useClearance(
     dispatch({ type: 'changed', status, reveal: isNews && finished && !paused.current && !resuming })
     const message = isNews && newsOf(before, status, resuming)
     if (!message) return
-    if (paused.current) postponed.current = { message, about: status.state }
+    if (isDeferring()) postponed.current = { message, about: status.state }
     else tell(message)
   })
 
   const isHeld = useRef(held)
+  const isHeldInDialog = useRef(heldInDialog)
+  const isDeferring = () => paused.current && !isHeldInDialog.current
   /** 보류가 먼저 풀려, 곧 올 `ready`는 이미 알린 소식이다. */
   const lifted = useRef(false)
   useLayoutEffect(() => {
@@ -176,7 +181,8 @@ export function useClearance(
       dispatch({ type: 'dismiss_refusal', from: 'banner' })
     }
     isHeld.current = held
-  }, [held, required])
+    isHeldInDialog.current = heldInDialog
+  }, [held, heldInDialog, required])
 
   /** 구독이나 첫 조회 중 실패한 것을 다시 시도한다. 없으면 아무 일도 하지 않는다. */
   const retry = useRef<(() => void) | null>(null)
@@ -240,13 +246,13 @@ export function useClearance(
         dispatch({ type: 'window_opened' })
       } catch (reason) {
         const failure = explain(reason, clearanceOpenErrorText)
-        if (paused.current) {
+        if (isDeferring()) {
           const message = text['sr.clearanceOpenFailed'](failure.message)
           postponed.current = { message, about: null }
         }
         dispatch({
           type: 'window_refused',
-          failure: paused.current ? null : failure,
+          failure: isDeferring() ? null : failure,
           // 배너가 사라졌으면 팝오버가 대신 알린다.
           from: isHeld.current ? from : 'popover',
         })

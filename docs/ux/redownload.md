@@ -8,7 +8,7 @@
 - **문구 상태:** **확정(#12, 2026-12-28)** — 이 문서의 배치와 [8절 문구 표](#8-확정-문구-표-12-2026-12-28)는 2026-12-28 사용자 승인으로 확정되었다.
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다.
 - **도메인 용어:** 본 문서의 설명에는 `GLOSSARY.md`의 영어 용어(**Article**, **Slide**, **Download Job**, **Completed History**, **Output Mode**, **Metadata Sidecar**, **Listing**)를 쓰고, 화면 문구에는 [main-window.md](./main-window.md#korean-display-terminology-glossary-mapping)의 확정 한국어 표시 용어(`작품`, `이미지`, `다운로드 작업`, `완료 기록`, `저장 형식`, `저장 폴더`, `저장 위치:`, `완료`)를 쓴다. `Force Re-download`의 화면 문구는 **`다시 받기`**로 통일한다.
-- **범위 밖(이 문서에서 다루지 않음):** 폴더·파일 열기·URL 복사·상태 탭·검색·속도(#14, [queue.md](./queue.md)에 명세), 표지 썸네일(#41, [queue.md 10절](./queue.md#10-작업-행-표지-이미지)에 명세), **Listing** 선택 모달과 중복 배지(#16), **Article**별 완료 기록 열람·개별 삭제, 휴지통 없는 위치의 영구 삭제. 다만 후속 #14·#16·#41 자리에 부딪치지 않도록 배치 경계를 함께 검증한다.
+- **범위 밖(이 문서에서 다루지 않음):** 폴더·파일 열기·URL 복사·상태 탭·검색·속도(#14, [queue.md](./queue.md)에 명세), 표지 썸네일(#41, [queue.md 10절](./queue.md#10-작업-행-표지-이미지)에 명세), **Listing** 선택 모달과 중복 배지(#16, [listing.md](./listing.md)에 명세 — 확정(#16, 2026-12-30)), **Article**별 완료 기록 열람·개별 삭제, 휴지통 없는 위치의 영구 삭제. 다만 후속 #14·#16·#41 자리에 부딪치지 않도록 배치 경계를 함께 검증한다.
 
 ---
 
@@ -61,16 +61,17 @@
 
 ### 제출 요약 문구(`url-intake.md`) 및 입력란 비우기와의 관계
 
-`submit_text` 결과에서 `alreadyDownloaded.length === 0`이면 기존 [url-intake.md 2절](./url-intake.md#2-submission-summary-outcomes-and-input-retention)을 그대로 따른다. `alreadyDownloaded.length > 0`이면:
+`submit_text` 결과에서 `alreadyDownloaded.length === 0`이면 기존 [url-intake.md 2절](./url-intake.md#2-submission-summary-outcomes-and-input-retention)(#16에서 `listings`가 있으면 [listing.md 7절](./listing.md#7-닫기추가-뒤-결과-문구와-입력란-비우기))을 따른다. `alreadyDownloaded.length > 0`이면:
 
-1. **입력란 비우기:** `submit_text` 응답 직후 기존 규칙을 그대로 적용한다(`#article-url-input`에서 제출했고 `added.length > 0`이거나 `listings.length === 0`이면 입력란을 비우고, `added.length === 0 && listings.length > 0`이면 미지원 목록 URL을 고칠 수 있게 입력란을 유지한다. 창 드롭 제출은 입력란 초안을 건드리지 않는다).
-2. **최종 요약 표시 시점:** 중복 확인 모달에서 사용자가 `건너뛰기` 또는 `다시 받기`/`모두 다시 받기`를 끝내고 모달이 닫힐 때, `#article-url-summary`에 **그 제출의 최종 결과 한 문장**을 표시하고 공유 `role="status"`로 1회 알린다. `forcedAdded > 0`이면 목록 스크롤을 `scrollTop = 0`으로 올려 새 교체 작업을 바로 보여 준다.
+1. **입력란 비우기:** `submit_text` 응답 직후 입력란 비우기 규칙을 적용한다(`#article-url-input`에서 제출했고 인식된 항목이 있으면 비운다. #16부터는 `listings.length > 0`인 경우에도 바로 비운다 — [listing.md 7절](./listing.md#7-닫기추가-뒤-결과-문구와-입력란-비우기). 창 드롭 제출은 입력란 초안을 건드리지 않는다).
+2. **최종 요약 표시 시점과 #16 목록 선택 창 연계:** 중복 확인 모달에서 사용자가 `건너뛰기` 또는 `다시 받기`/`모두 다시 받기`를 끝냈을 때, 같은 제출에 `listings`가 없으면 모달을 닫으며 `#article-url-summary`에 **그 제출의 최종 결과 한 문장**을 표시하고 공유 `role="status"`로 1회 알린다(`forcedAdded > 0`이고 현재 탭·검색에 보이면 `scrollTop = 0`). 같은 제출에 `listings`가 함께 있으면(#16, [listing.md 6·7절](./listing.md#6-여러-listing-제출-차례와-12-확인-창과의-순서)) 중복 확인이 끝난 뒤 메인 창 `inert`와 배경 알림 보류를 유지한 채 곧바로 첫 번째 **Listing** 선택 창으로 이어지고, 모든 목록이 끝난 뒤 통합 최종 결과 한 문장을 표시한다.
 3. **최종 요약 조합 규칙 (`A = initialAdded`, `F = forcedAdded`, `D = activeDuplicates + skippedDuringForce`, `S = completedSkipped`, `L = listings`):**
-   - **`건너뛰기` 선택 (`F = 0, S > 0`):**
-     - `A = 0, D = 0, L = 0` → `이미 받은 작품 {S}건은 건너뛰었습니다.` (`intake.summary.completedSkippedOnly`, tone: `neutral`)
-     - `A = 0, D > 0, L = 0` → `중복 {D + S}건은 건너뛰었습니다.` (`intake.summary.mixedDupOnly`, tone: `neutral`)
-     - 그 외(`A > 0` 또는 `L > 0`) → `duplicates = D + S`로 합산해 기존 [url-intake.md 2절](./url-intake.md#exact-korean-sentence-for-every-combination) 문구와 톤을 그대로 사용한다.
-   - **`다시 받기` / `모두 다시 받기` 선택 (`S = 0`):**
+   - #16에서 `listings`가 함께 있는 경우의 통합 합산 규칙은 [listing.md 7절](./listing.md#7-닫기추가-뒤-결과-문구와-입력란-비우기)을 따른다.
+   - **`건너뛰기` 선택 (`F = 0, S > 0`, `L = 0`):**
+     - `A = 0, D = 0` → `이미 받은 작품 {S}건은 건너뛰었습니다.` (`intake.summary.completedSkippedOnly`, tone: `neutral`)
+     - `A = 0, D > 0` → `중복 {D + S}건은 건너뛰었습니다.` (`intake.summary.mixedDupOnly`, tone: `neutral`)
+     - `A > 0` → `duplicates = D + S`로 합산해 `작품 {A}건을 추가했습니다. 중복 {D + S}건은 건너뛰었습니다.` (`done`)
+   - **`다시 받기` / `모두 다시 받기` 선택 (`S = 0`, `L = 0`):**
      - 다시 받는 작품도 추가한 작품으로 세어 `added = A + F`, `duplicates = D`로 합산한 뒤 기존 [url-intake.md 2절](./url-intake.md#exact-korean-sentence-for-every-combination)의 문구(`작품 {added}건을 추가했습니다.` 등)와 톤을 그대로 사용한다. 고르는 사이 모두 활성 중복이 되어 `F = 0`이 된 경우에도 같은 규칙을 적용한다.
 
 ---

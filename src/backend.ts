@@ -163,8 +163,28 @@ export interface SubmissionResult {
   duplicates: { articleId: number; reason: 'repeated_in_submission' | 'already_active' }[]
   /** 이미 받은 적이 있어 작업을 만들지 않았다. `forceRedownload`로만 다시 받는다. */
   alreadyDownloaded: DownloadedArticle[]
-  /** Recognised, but not supported yet. */
+  /** 알아본 **Listing**. 작업은 만들지 않았고, `loadListing`으로 읽어 고르게 한다. */
   listings: { kind: ListingKind; url: string }[]
+}
+
+/** **Listing**에 나온 **Article** 하나. */
+export interface ListingCandidate {
+  articleId: number
+  title: string
+  language: Language
+  /** **Completed History**에 있다. */
+  completed: boolean
+  /** 끝나지 않은 작업이 있다. */
+  active: boolean
+}
+
+export interface Listing {
+  kind: ListingKind
+  url: string
+  /** 사이트에 나온 순서이며 작품마다 하나다. 결과가 없으면 비어 있다. */
+  candidates: ListingCandidate[]
+  /** `completed`와 `active`를 정한 때의 상태. */
+  snapshot: EngineSnapshot
 }
 
 /** 새 Download Job이 만드는 결과물. */
@@ -226,6 +246,21 @@ export interface BackendAdapter {
    * 중이 된 것은 `duplicates`에 들어간다. `submitText`와 같이 거부된다.
    */
   forceRedownload(articleIds: number[]): Promise<SubmissionResult>
+  /**
+   * **Listing**의 그 쪽 하나를 읽는다. 대기열이 보류되면 풀릴 때까지 답하지 않고, 풀리면
+   * 이어서 읽는다. `submitText`와 같이 거부되고, `cancelListing`을 부르면 거부되며 끝난다.
+   */
+  loadListing(url: string, requestId: string): Promise<Listing>
+  /** `loadListing`에 준 `requestId`의 요청을 그만둔다. 이미 끝났으면 아무 일도 없다. */
+  cancelListing(requestId: string): Promise<void>
+  /**
+   * 고른 작품마다 작업을 하나씩, 준 순서대로 추가한다. 그사이 작업이 생긴 것은
+   * `duplicates`에, `redownload`가 아닌데 이미 받은 것은 `alreadyDownloaded`에 들어간다.
+   * `submitText`와 같이 거부되고, 거부되면 하나도 추가하지 않는다.
+   */
+  addListingSelection(
+    articles: { articleId: number; redownload: boolean }[],
+  ): Promise<SubmissionResult>
   /**
    * 최신 스냅샷으로 이행한다. 그사이 상태가 바뀌어 통하지 않는 명령은 아무것도
    * 바꾸지 않는다. 거부되는 두 가지 경우는 `submitText`와 같고, 거부되면 작업은
