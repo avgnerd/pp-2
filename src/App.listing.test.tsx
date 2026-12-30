@@ -196,6 +196,27 @@ describe('작품 고르기', () => {
     expect(checked()).toEqual([14, 12])
   })
 
+  it('작업 소식이 늦어도 엔진이 알려 준 대로 배지를 붙이고, 작업이 끝나면 뗀다', async () => {
+    const backend = site3()
+    backend.setQueueHold({ kind: 'networkBlocked' })
+    await submit(backend, first)
+    const release = backend.holdEvents()
+    const paused = backend.addJob({ articleId: 14, status: 'paused' })
+    backend.addJob({ articleId: 13, status: 'completed' })
+    backend.history.clear()
+    await settle(() => backend.setQueueHold(null))
+    expect(box(14)).toBeDisabled()
+    expect(box(14)).toHaveAccessibleDescription('일본어#14다운로드 작업에 있음')
+    // 완료 기록을 지웠으면, 완료된 작업이 남아 있어도 새 작품이다.
+    expect(box(13)).toHaveAccessibleDescription('일본어#13')
+
+    await settle(release)
+    expect(box(14)).toBeDisabled()
+    await settle(() => backend.updateJob(paused, { status: 'cancelled' }))
+    expect(box(14)).toBeEnabled()
+    expect(box(14)).toHaveAccessibleDescription('일본어#14')
+  })
+
   it('열린 사이 표지와 배지가 바뀌어도 고른 것을 유지하고, 다시 받겠다고 하지 않은 것은 다시 받지 않는다', async () => {
     const backend = site3()
     const release = backend.hold('getCover')
@@ -248,12 +269,30 @@ describe('추가', () => {
     },
   )
 
-  it('답을 기다리는 동안 닫거나 바꾸거나 다시 누를 수 없다', async () => {
+  it('고른 뒤 대기열에 들어가 선택에서 빠진 작품도 건수로 알린다', async () => {
     const backend = site3()
+    backend.addJob({ articleId: 14, status: 'paused' })
+    const { user } = await submit(backend, first)
+    await click(user, box(13))
+    await settle(() => {
+      for (const articleId of [11, 13]) backend.addJob({ articleId, status: 'paused' })
+    })
+    expect(inDialog().getByText('작품 4개 중 1개 선택')).toBeVisible()
+    await click(user, button('작품 1개 추가'))
+    expect(summary()).toHaveTextContent('작품 1건을 추가했습니다. 중복 1건은 건너뛰었습니다.')
+  })
+
+  it('답보다 작업 소식이 먼저 와도 누를 때의 모습 그대로이고, 닫거나 바꾸거나 다시 누를 수 없다', async () => {
+    const backend = site3()
+    remember(backend, 11)
     const { user } = await submit(backend, first, second)
+    await click(user, box(11))
     const release = backend.hold('addListingSelection')
-    backend.holdEvents()
     await click(user, button('작품 4개 추가'))
+    expect(queued(backend)).toHaveLength(4)
+    expect(checked()).toEqual([14, 11, 13, 12])
+    expect(dialog()).toHaveTextContent('작품 4개 중 4개 선택 (다시 받기 1개)')
+    expect(dialog()).toHaveTextContent('이미 받은 작품 1개를 지금 설정으로 다시 받습니다.')
     const pending = button('추가 중...')
     expect(pending).toHaveFocus()
     expect(pending).toHaveAttribute('aria-disabled', 'true')
@@ -298,6 +337,20 @@ describe('추가', () => {
     expect(backend.selections[1]).toEqual(backend.selections[0])
     expect(queued(backend)).toEqual([14, 11, 12])
     expect(dialog()).toBeNull()
+  })
+
+  it('기다리는 동안 온 작업 소식은 거부된 뒤에 배지로 보여 준다', async () => {
+    const backend = site3()
+    const { user } = await submit(backend, first)
+    const release = backend.hold('addListingSelection')
+    backend.failNext('addListingSelection', locked)
+    await click(user, button('작품 4개 추가'))
+    await settle(() => void backend.addJob({ articleId: 14, status: 'paused' }))
+    expect(checked()).toEqual([14, 11, 13, 12])
+    await settle(release)
+    expect(inDialog().getByRole('alert')).toBeVisible()
+    expect(box(14)).toHaveAccessibleDescription('일본어#14다운로드 작업에 있음')
+    expect(checked()).toEqual([11, 13, 12])
   })
 })
 
@@ -492,7 +545,7 @@ describe('여러 목록', () => {
   it('새 작품은 바로 추가하고, 이미 받은 작품을 먼저 물은 뒤 하나씩 연다', async () => {
     const backend = site3()
     remember(backend, 7)
-    const { user, heard } = await submit(backend, second, article(8), first, article(7), third)
+    const { user, heard } = await submit(backend, third, article(8), first, article(7), second)
     expect(queued(backend)).toEqual([8])
     expect(document.getElementById('article-url-input')).toHaveValue('')
     expect(dialog()).toBeNull()
@@ -501,26 +554,36 @@ describe('여러 목록', () => {
     expect(summary()).toBeNull()
 
     expect(dialog()).toHaveAccessibleName('목록 선택 (1 / 3)')
-    await click(user, box(11))
-    await click(user, button('작품 3개 추가'))
+    await click(user, button('작품 1개 추가'))
     expect(dialog()).toHaveAccessibleName('목록 선택 (2 / 3)')
-    expect(dialog()).toHaveAccessibleDescription(`검색${second}`)
-    expect(queued(backend)).toEqual([8, 14, 13, 12])
+    expect(dialog()).toHaveAccessibleDescription(`작가${first}`)
+    expect(queued(backend)).toEqual([8, 31])
     await click(user, button('이 목록 건너뛰기'))
     expect(dialog()).toHaveAccessibleName('목록 선택 (3 / 3)')
     expect(screen.queryByRole('button', { name: '남은 목록 모두 닫기' })).toBeNull()
+    await click(user, box(21))
     await click(user, button('작품 1개 추가'))
+    expect(backend.listingRequests.map(({ url }) => url)).toEqual([third, first, second])
 
-    const result = '작품 5건을 추가했습니다. 중복 1건은 건너뛰었습니다.'
+    const result = '작품 3건을 추가했습니다. 중복 1건은 건너뛰었습니다.'
     expect(summary()).toHaveTextContent(result)
     expect(heard).toEqual([
-      '목록을 불러왔습니다. 작품 4개 중 4개가 선택되었습니다.',
-      '작품 3건을 추가했습니다. 다음 목록을 불러오는 중입니다. (2 / 3)',
-      '목록을 불러왔습니다. 작품 2개 중 2개가 선택되었습니다.',
-      '다음 목록을 불러오는 중입니다. (3 / 3)',
       '목록을 불러왔습니다. 작품 1개 중 1개가 선택되었습니다.',
+      '작품 1건을 추가했습니다. 다음 목록을 불러오는 중입니다. (2 / 3)',
+      '목록을 불러왔습니다. 작품 4개 중 4개가 선택되었습니다.',
+      '다음 목록을 불러오는 중입니다. (3 / 3)',
+      '목록을 불러왔습니다. 작품 2개 중 2개가 선택되었습니다.',
       result,
     ])
+  })
+
+  it('바로 추가한 것, 다시 받는 것, 목록에서 추가한 것을 합쳐 알린다', async () => {
+    const backend = site3()
+    remember(backend, 7)
+    const { user } = await submit(backend, article(8), article(7), first)
+    await click(user, button('다시 받기'))
+    await click(user, button('작품 4개 추가'))
+    expect(summary()).toHaveTextContent('작품 6건을 추가했습니다.')
   })
 
   it('남은 목록을 모두 닫아도 앞서 추가한 것은 남는다', async () => {

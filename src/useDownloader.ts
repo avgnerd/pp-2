@@ -247,6 +247,8 @@ export interface Downloader {
   forceRedownload(articleIds: number[]): Promise<SubmissionResult>
   /** `BackendAdapter.addListingSelection`과 같이 끝난다. 결과는 알리지 않는다. */
   addListingSelection: BackendAdapter['addListingSelection']
+  /** 다른 답에 함께 온 상태를, 지금 것보다 새로우면 반영한다. */
+  applySnapshot(snapshot: EngineSnapshot): void
   /** 완료된 작업을 목록에서 비우고 건수를 알린다. `controlJob`과 같이 거부된다. */
   clearCompleted(): Promise<void>
   /** `BackendAdapter.controlJob`과 같이 끝난다. 뜻대로 되었으면 결과를 알린다. */
@@ -360,6 +362,10 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     [backend],
   )
 
+  const applySnapshot = useCallback((snapshot: EngineSnapshot) => {
+    dispatch({ type: 'snapshot', snapshot, now: performance.now() })
+  }, [])
+
   const { jobs } = state.snapshot
   const clearCompleted = useCallback(async () => {
     const completed = jobs.filter(({ status }) => status === 'completed')
@@ -427,6 +433,7 @@ export function useDownloader(backend: BackendAdapter): Downloader {
     submit,
     forceRedownload,
     addListingSelection,
+    applySnapshot,
     clearCompleted,
     control,
     openOutput,
