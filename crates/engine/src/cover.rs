@@ -49,29 +49,25 @@ pub enum CoverFormat {
 }
 
 impl CoverFormat {
-    /// 바이트 앞부분의 이미지 서명으로 형식을 알아낸다.
+    /// 응답 바이트가 허용한 이미지 형식의 틀을 끝까지 갖췄는지 확인한다.
+    /// 서명만 있거나 중간에 끊긴 응답은 형식도 인정하지 않는다.
     fn detect(bytes: &[u8]) -> Option<Self> {
-        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-        const JPEG: &[u8] = &[0xff, 0xd8, 0xff];
-        if bytes.starts_with(PNG) {
-            return Some(Self::Png);
-        }
-        if bytes.starts_with(JPEG) {
-            return Some(Self::Jpeg);
-        }
-        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            return Some(Self::Gif);
-        }
-        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            return Some(Self::WebP);
-        }
-        if bytes.len() >= 12
+        if bytes.starts_with(PNG_SIGNATURE) {
+            complete_png(bytes).map(|()| Self::Png)
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            complete_jpeg(bytes).map(|()| Self::Jpeg)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            complete_gif(bytes).map(|()| Self::Gif)
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            complete_webp(bytes).map(|()| Self::WebP)
+        } else if bytes.len() >= 12
             && &bytes[4..8] == b"ftyp"
             && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
         {
-            return Some(Self::Avif);
+            complete_avif(bytes).map(|()| Self::Avif)
+        } else {
+            None
         }
-        None
     }
 
     /// `data:` URL에 쓸 MIME 형식.
@@ -380,6 +376,130 @@ fn cover_from_bytes(article_id: u64, bytes: Vec<u8>) -> Result<CoverImage, Engin
     Ok(CoverImage { format, bytes })
 }
 
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn be(bytes: &[u8], offset: usize, len: usize) -> Option<usize> {
+    let mut value = 0usize;
+    for &byte in bytes.get(offset..offset.checked_add(len)?)? {
+        value = (value << 8) | usize::from(byte);
+    }
+    Some(value)
+}
+
+/// PNG 덩어리를 길이대로 건너뛰어 IEND에 닿는지 본다.
+fn complete_png(bytes: &[u8]) -> Option<()> {
+    let mut offset = PNG_SIGNATURE.len();
+    while offset + 12 <= bytes.len() {
+        let end = offset + 12 + be(bytes, offset, 4)?;
+        bytes.get(offset..end)?;
+        if &bytes[offset + 4..offset + 8] == b"IEND" {
+            return Some(());
+        }
+        offset = end;
+    }
+    None
+}
+
+/// JPEG 세그먼트를 길이대로 건너뛰어 스캔 시작과 그 뒤의 EOI를 찾는다.
+fn complete_jpeg(bytes: &[u8]) -> Option<()> {
+    let mut offset = 2;
+    loop {
+        offset = bytes[offset..].iter().position(|&byte| byte == 0xff)? + offset;
+        while bytes.get(offset) == Some(&0xff) {
+            offset += 1;
+        }
+        let marker = *bytes.get(offset)?;
+        offset += 1;
+        if marker == 0xd9 {
+            return None;
+        }
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        let end = offset + be(bytes, offset, 2).filter(|&length| length >= 2)?;
+        if marker == 0xda {
+            return bytes
+                .get(end..)?
+                .windows(2)
+                .any(|pair| pair == [0xff, 0xd9])
+                .then_some(());
+        }
+        bytes.get(offset..end)?;
+        offset = end;
+    }
+}
+
+fn gif_color_table_len(packed: u8) -> usize {
+    if packed & 0x80 == 0 {
+        0
+    } else {
+        3usize << (usize::from(packed & 7) + 1)
+    }
+}
+
+/// GIF 블록을 길이대로 건너뛰어 끝 표시와 그림 블록이 있는지 본다.
+fn complete_gif(bytes: &[u8]) -> Option<()> {
+    let packed = *bytes.get(10)?;
+    let mut offset = 13 + gif_color_table_len(packed);
+    let mut image = false;
+    loop {
+        let introducer = *bytes.get(offset)?;
+        offset += 1;
+        let (is_image, mut cursor) = match introducer {
+            0x3b => return image.then_some(()),
+            0x21 => (false, offset + 1),
+            0x2c => {
+                let packed = *bytes.get(offset + 8)?;
+                let next = offset + 9 + gif_color_table_len(packed);
+                bytes.get(next)?;
+                (true, next + 1)
+            }
+            _ => return None,
+        };
+        loop {
+            let size = usize::from(*bytes.get(cursor)?);
+            cursor += 1;
+            if size == 0 {
+                break;
+            }
+            cursor += size;
+            bytes.get(cursor - 1)?;
+        }
+        image |= is_image;
+        offset = cursor;
+    }
+}
+
+/// RIFF가 선언한 길이만큼 바이트가 있고 첫 덩어리의 머리가 있는지 본다.
+fn complete_webp(bytes: &[u8]) -> Option<()> {
+    let size = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let end = 8usize.checked_add(size)?;
+    (20..=bytes.len()).contains(&end).then_some(())
+}
+
+/// 최상위 상자를 길이대로 건너뛰어 모두 바이트 안에 있고 그림 정보와
+/// 데이터 상자가 있는지 본다.
+fn complete_avif(bytes: &[u8]) -> Option<()> {
+    let mut offset = 0;
+    let (mut info, mut data) = (false, false);
+    while offset + 8 <= bytes.len() {
+        let kind = &bytes[offset + 4..offset + 8];
+        let (size, header) = match be(bytes, offset, 4)? {
+            0 => (bytes.len() - offset, 8),
+            1 => (be(bytes, offset + 8, 8)?, 16),
+            size => (size, 8),
+        };
+        let end = offset.checked_add(size)?;
+        if size < header || end > bytes.len() {
+            return (info && data).then_some(());
+        }
+        info |= kind == b"meta" || kind == b"moov";
+        data |= kind == b"mdat" && end > offset + header;
+        offset = end;
+    }
+    (info && data).then_some(())
+}
+
 fn write_cover_file(
     service: &CoverService,
     article_id: u64,
@@ -441,4 +561,93 @@ fn cover_shutdown_error() -> EngineError {
         ErrorCode::InternalError,
         "The cover store is shutting down.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::engine::ActiveDbOps;
+    use crate::session::SiteOrigin;
+    use crate::transport::ReqwestSiteTransport;
+
+    const VALID_JPEG: &[u8] = include_bytes!("../tests/fixtures/images/slide.jpg");
+    const VALID_PNG: &[u8] = include_bytes!("../tests/fixtures/images/slide.png");
+    const VALID_GIF: &[u8] = include_bytes!("../tests/fixtures/images/slide.gif");
+    const VALID_WEBP: &[u8] = include_bytes!("../tests/fixtures/images/slide.webp");
+    const VALID_AVIF: &[u8] = include_bytes!("../tests/fixtures/images/slide.avif");
+
+    const CASES: [(CoverFormat, &[u8], usize); 5] = [
+        (CoverFormat::Jpeg, VALID_JPEG, 3),
+        (CoverFormat::Png, VALID_PNG, 8),
+        (CoverFormat::Gif, VALID_GIF, 6),
+        (CoverFormat::WebP, VALID_WEBP, 12),
+        (CoverFormat::Avif, VALID_AVIF, 12),
+    ];
+
+    fn test_service(data_root: &Path) -> Arc<CoverService> {
+        let origin = SiteOrigin::from_url(
+            &Url::parse("http://127.0.0.1:1/").expect("valid loopback origin"),
+        )
+        .expect("loopback origin");
+        let transport = ReqwestSiteTransport::loopback_only(origin).expect("loopback transport");
+        CoverService::new(data_root, ActiveDbOps::new(), Arc::new(transport))
+    }
+
+    #[test]
+    fn formats_accept_complete_images_and_reject_incomplete_ones() {
+        for (format, valid, signature_len) in CASES {
+            assert_eq!(CoverFormat::detect(valid), Some(format));
+            let mut with_trailing = valid.to_vec();
+            with_trailing.extend_from_slice(b"trailing");
+            assert_eq!(
+                CoverFormat::detect(&with_trailing),
+                Some(format),
+                "{format:?} 말미 바이트"
+            );
+            for incomplete in [&valid[..signature_len], &valid[..valid.len() / 2]] {
+                let error = cover_from_bytes(1, incomplete.to_vec())
+                    .expect_err("서명만 있거나 끊긴 응답은 표지가 아니다");
+                assert_eq!(error.code, ErrorCode::UnexpectedContent, "{format:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn final_rename_failure_returns_io_error_and_leaves_no_partial_file() {
+        let temp = tempfile::tempdir().expect("temp");
+        let service = test_service(temp.path());
+        let covers_dir = temp.path().join(COVERS_DIR_NAME);
+        let final_path = covers_dir.join("42");
+        fs::create_dir_all(final_path.join("blocker")).expect("blocking folder");
+        let error = service
+            .write_saved(42, VALID_PNG)
+            .await
+            .expect_err("비어 있지 않은 폴더로 이름을 바꿀 수 없다");
+        assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+        assert!(final_path.join("blocker").is_dir());
+        let entries: Vec<_> = fs::read_dir(&covers_dir)
+            .expect("covers dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("42")],
+            "이름 바꾸기 실패 뒤에 임시 파일이 남지 않는다"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_after_shutdown_starts_is_rejected_without_creating_files() {
+        let temp = tempfile::tempdir().expect("temp");
+        let service = test_service(temp.path());
+        service.begin_shutdown();
+        let error = service
+            .write_saved(43, VALID_PNG)
+            .await
+            .expect_err("종료가 시작되면 쓰기를 거부한다");
+        assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
+        assert!(!temp.path().join(COVERS_DIR_NAME).exists());
+    }
 }
