@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use crate::support::{
     article_url, fast_response_retry_policy, install_verified_session, publish_article,
     request_count, slide_facts, submit_one_article, verified_test_session, wait_for_hold,
-    wait_for_terminal, EngineHarness, TestClearanceProvider, TestResponse, TestSite,
+    wait_for_terminal, EngineHarness, TestClearanceProvider, TestResponse, TestSite, STALL_TIMEOUT,
 };
 
 fn fast_retry_with_probe_interval(interval: Duration) -> RetryPolicy {
@@ -329,7 +329,7 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
     first_slide_gate.release();
     let mut prior_progress_revisions = Vec::new();
     let held = loop {
-        let update = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        let update = tokio::time::timeout(STALL_TIMEOUT, updates.recv())
             .await
             .expect("timed out waiting for the hold update")
             .expect("engine update channel closed before the hold was set");
@@ -417,7 +417,7 @@ async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_sli
         .transport
         .install_session(verified)
         .expect("the renewed session installs");
-    let update = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+    let update = tokio::time::timeout(STALL_TIMEOUT, updates.recv())
         .await
         .expect("timed out waiting for the hold to clear")
         .expect("engine update channel closed before the hold cleared");
@@ -797,7 +797,7 @@ impl GateHarness {
 }
 
 async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         if condition() {
             return;

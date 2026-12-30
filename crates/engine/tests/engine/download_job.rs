@@ -4,7 +4,8 @@ use crate::support::{
     collect_states_until_terminal, collect_states_until_terminal_with, install_verified_session,
     list_dir_sorted, request_count, slide_facts, staging_folder, submit_one_article,
     viewer_html_with_payload, wait_for_hold, wait_for_terminal, EngineHarness, RawBodyServer,
-    TestArticle, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    TestArticle, TestResponse, TestSite, STALL_TIMEOUT, VALID_AVIF, VALID_GIF, VALID_JPEG,
+    VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobStatus, Language, QueueHold, TagRef, Url};
 use serde_json::json;
@@ -1023,7 +1024,7 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
         submitted_jobs.push(job.id);
     }
 
-    // 전체 실행 시간이 아니라 마지막 스냅샷 변화 이후 10초 동안 멈춰 있는지를
+    // 전체 실행 시간이 아니라 마지막 스냅샷 변화 이후 60초 동안 멈춰 있는지를
     // 본다. 느린 CI 디스크에서 정상적인 진행을 시간 초과로 오인하지 않기 위해서다.
     let mut observed_revisions = Vec::new();
     loop {
@@ -1034,9 +1035,9 @@ async fn concurrent_jobs_publish_snapshots_in_order_and_all_finish() {
         {
             break;
         }
-        tokio::time::timeout(Duration::from_secs(10), rx.changed())
+        tokio::time::timeout(STALL_TIMEOUT, rx.changed())
             .await
-            .expect("no snapshot change for 10 seconds while waiting for concurrent Download Jobs to finish")
+            .expect("no snapshot change for 60 seconds while waiting for concurrent Download Jobs to finish")
             .expect("engine snapshot channel closed before every Download Job finished");
     }
 

@@ -4,7 +4,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    submit_one_article, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    submit_one_article, wait_for_terminal, DurableHarness, TestArticle, TestResponse,
+    STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{EngineError, ErrorCode, JobStatus, Settings};
 
@@ -19,7 +20,7 @@ fn publish_one_slide(harness: &DurableHarness, article_id: u64) {
 }
 
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         if harness.site.request_paths().iter().any(|seen| seen == path) {
             return;

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use crate::support::{
     create_directory_junction, list_dir_sorted, open_handle_blocking_rename, request_count,
     slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_condition,
-    wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_JPEG,
-    VALID_PNG, VALID_WEBP,
+    wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT,
+    VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus};
 
@@ -999,7 +999,7 @@ async fn run_slide_rename_retry_scenario() -> bool {
     rename_for_test_swap(&swap_link, &staging);
 
     let failed = tokio::time::timeout(
-        Duration::from_secs(60),
+        STALL_TIMEOUT,
         wait_for_terminal(harness.engine(), &submitted.id),
     )
     .await
