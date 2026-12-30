@@ -13,7 +13,7 @@ use crate::support::{
     list_dir_sorted, naming_archive_path, open_handle_blocking_rename, publish_slides,
     request_count, staging_folder, submit_one_article, wait_for_condition, wait_for_job,
     wait_for_terminal, DurableHarness, EngineHarness, TestArticle, TestResponse, TestSite,
-    VALID_JPEG, VALID_PNG, VALID_WEBP,
+    STALL_TIMEOUT, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 
 pub(crate) async fn settings_for(
@@ -1207,7 +1207,7 @@ async fn pausing_during_a_failed_replacement_publish_restores_old_outputs_and_en
             .is_err(),
         "pause must wait for the blocked publishing attempt to finish"
     );
-    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), pause)
+    let snapshot = tokio::time::timeout(STALL_TIMEOUT, pause)
         .await
         .expect("pause returns after the publishing attempt fails")
         .expect("pause task joins")

@@ -18,7 +18,7 @@ use crate::holds::GateHarness;
 use crate::support::{
     article_url, escape_html, install_verified_session, request_count, submit_one_article,
     wait_for_condition, wait_for_hold, wait_for_job, wait_for_terminal, EngineHarness, TestArticle,
-    TestResponse, TestSite, VALID_PNG, VALID_WEBP,
+    TestResponse, TestSite, STALL_TIMEOUT, VALID_PNG, VALID_WEBP,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -1804,7 +1804,7 @@ async fn an_unreachable_listing_uses_the_network_hold_and_resumes_after_probes()
     .await;
 
     harness.gate.recover();
-    let page = tokio::time::timeout(Duration::from_secs(10), &mut task)
+    let page = tokio::time::timeout(STALL_TIMEOUT, &mut task)
         .await
         .expect("the listing must resume after the connection recovers")
         .expect("join listing task")

@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use crate::support::{
     list_dir_sorted, open_handle_blocking_rename, slide_facts, staging_folder, stored_paths,
     wait_for_condition, wait_for_terminal, DurableHarness, ResponseGate, TestArticle, TestResponse,
-    VALID_WEBP,
+    STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus, SubmissionResult,
@@ -46,7 +46,7 @@ async fn wait_for_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         let snapshot = engine.snapshot();
         if condition(&snapshot) {
@@ -183,16 +183,29 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
     });
     let settings_while_locked =
         tokio::time::timeout(Duration::from_millis(600), settings_call).await;
-    let snapshot_before_slide = tokio::time::timeout(Duration::from_secs(2), async {
-        gate_two.release();
+    // Slide 2 파일 쓰기·동기화와 스냅샷 읽기는 외부 writer lock이 잡혀 있는
+    // 동안, 즉 제출이 아직 잠금에 막혀 있는 동안 끝나야 한다. SQLite 잠금
+    // 대기는 5초에서 끝나므로 시간 제한만 늘리면 검증력이 사라진다. 그래서
+    // 관찰하는 시점에 제출이 아직 끝나지 않았는지 순서로 확인한다.
+    gate_two.release();
+    let snapshot_before_slide = tokio::time::timeout(STALL_TIMEOUT, async {
         wait_for_condition("Slide 2 파일이 staging에 쓰인 상태", || {
             active_staging.join("002.webp").is_file()
         })
         .await;
-        engine.snapshot()
+        assert!(
+            !submit_task.is_finished(),
+            "Slide 2 파일이 쓰이는 동안 제출이 외부 writer lock에서 풀리면 안 된다"
+        );
+        let snapshot = engine.snapshot();
+        assert!(
+            !submit_task.is_finished(),
+            "스냅샷을 읽는 동안 제출이 외부 writer lock에서 풀리면 안 된다"
+        );
+        snapshot
     })
     .await
-    .expect("Slide 2 파일이 staging에 쓰이기를 기다리다 시간 초과");
+    .expect("외부 writer lock 동안 Slide 2 파일 쓰기와 스냅샷 읽기가 끝나지 않았다");
 
     // Slide 2 파일은 이미 이름이 바뀌었지만, 검증 기록은 writer lock 때문에
     // 커밋되지 않았다. 계약상 커밋된 기록만 진행률에 센다.
@@ -228,7 +241,7 @@ async fn settings_snapshot_and_progress_stay_responsive_during_a_blocked_submiss
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
     drop(blocker);
-    let submission_result = tokio::time::timeout(Duration::from_secs(10), &mut submit_task)
+    let submission_result = tokio::time::timeout(STALL_TIMEOUT, &mut submit_task)
         .await
         .expect("the submission must finish after the writer lock is released")
         .expect("join submission")
@@ -640,12 +653,8 @@ async fn cancelling_a_blocked_submission_still_starts_its_committed_jobs() {
     assert_eq!(third_submission.added.len(), 1);
     assert_eq!(third_submission.added[0].article_id, third);
 
-    let final_snapshot = tokio::time::timeout(
-        Duration::from_secs(10),
-        wait_until_all_terminal(&engine, 3, "all three jobs after the cancelled submission"),
-    )
-    .await
-    .expect("a cancelled submission stranded its committed jobs; all jobs did not finish");
+    let final_snapshot =
+        wait_until_all_terminal(&engine, 3, "all three jobs after the cancelled submission").await;
     assert!(
         final_snapshot
             .jobs
@@ -726,7 +735,7 @@ fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_panic(
         // 마지막 handle이 떨어진 뒤 blocking closure가 Inner를 놓으면 snapshot
         // watch의 sender도 사라져 subscribe receiver가 닫힌다. 원시 SQL 대신
         // 이 공개 신호를 기다린 다음 재오픈한다.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(STALL_TIMEOUT, async {
             while closed.changed().await.is_ok() {}
         })
         .await
@@ -735,16 +744,12 @@ fn dropping_the_last_handle_after_a_cancelled_submission_recovers_without_panic(
         );
 
         harness.open().await;
-        let final_snapshot = tokio::time::timeout(
-            Duration::from_secs(10),
-            wait_until_all_terminal(
-                harness.engine(),
-                2,
-                "jobs recovered after dropping the last handle",
-            ),
+        let final_snapshot = wait_until_all_terminal(
+            harness.engine(),
+            2,
+            "jobs recovered after dropping the last handle",
         )
-        .await
-        .expect("committed jobs must be recovered and finish after the last handle is dropped");
+        .await;
         harness.close().await;
         final_snapshot
     });

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use crate::support::{
     create_directory_junction, list_dir_sorted, open_handle_blocking_rename, request_count,
     slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_condition,
-    wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_JPEG,
-    VALID_PNG, VALID_WEBP,
+    wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT,
+    VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus};
 
@@ -901,8 +901,54 @@ async fn a_slide_resized_during_publish_retry_fails_as_a_mismatch() {
     .await;
 }
 
-#[tokio::test]
-async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
+/// 엔진의 이름 바꾸기 시도와 겹쳐 생기는 순간적인 Windows 공유 위반만
+/// 짧게 다시 시도한다. 엔진의 공유 위반 재시도 예산은 3초이므로 그보다
+/// 먼저 끝나는 1초까지만 기다리고, 계속되면 시험 실패다.
+fn rename_for_test_swap(source: &Path, target: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match std::fs::rename(source, target) {
+            Ok(()) => return,
+            Err(error) if is_transient_rename_conflict(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "staging 바꿔치기 이름 바꾸기 {} -> {}가 계속 접근 거부된다: {error}",
+                    source.display(),
+                    target.display()
+                );
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            Err(error) => panic!(
+                "staging 바꿔치기 이름 바꾸기 {} -> {} 실패: {error}",
+                source.display(),
+                target.display()
+            ),
+        }
+    }
+}
+
+fn is_transient_rename_conflict(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// 이름 바꾸기 재시도 중 staging 폴더를 연결 폴더로 바꿔치기하는 한 번의
+/// 시나리오. 연결 폴더가 놓인 뒤의 재시도가 staging 폴더 자체를 경로로
+/// 거부했으면 `true`, 두 이름 바꾸기 사이에 폴더가 없던 순간을 본 이름
+/// 바꾸기 실패이거나 바꿔치기가 늦어 연결 폴더를 보기 전에 공유 위반 재시도
+/// 예산을 다 쓴 실패면 `false`를 돌려준다. 그 밖의 결과는 즉시 단언 실패한다.
+async fn run_slide_rename_retry_scenario() -> bool {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
     let article_id = 9_600_507u64;
@@ -950,11 +996,11 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
     let moved = harness
         .default_download_root
         .with_file_name("slide-rename-moved-staging");
-    std::fs::rename(&staging, &moved).expect("move staging aside");
-    std::fs::rename(&swap_link, &staging).expect("put junction in place of staging");
+    rename_for_test_swap(&staging, &moved);
+    rename_for_test_swap(&swap_link, &staging);
 
     let failed = tokio::time::timeout(
-        Duration::from_secs(15),
+        STALL_TIMEOUT,
         wait_for_terminal(harness.engine(), &submitted.id),
     )
     .await
@@ -962,11 +1008,6 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
     assert_eq!(failed.status, JobStatus::Failed);
     let error = failed.error.expect("explicit io_error");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
-    assert_eq!(
-        error.path.as_deref(),
-        Some(staging.to_string_lossy().as_ref()),
-        "재시도 직전에 거부한 staging 연결 폴더 경로를 실어야 한다"
-    );
     assert!(failed.output_folder.is_none());
     assert_eq!(list_dir_sorted(&junction_target), vec!["keep.txt"]);
     assert_eq!(
@@ -988,15 +1029,96 @@ async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
         std::fs::read(moved.join("001.webp.part")).expect("read moved part"),
         VALID_WEBP
     );
+    assert_eq!(
+        list_dir_sorted(&moved),
+        vec!["001.webp", "001.webp.part"],
+        "옮겨 둔 staging에는 원래 대상과 .part만 남아야 한다"
+    );
     assert!(!harness
         .default_download_root
         .join(article_id.to_string())
         .exists());
+    let slide_target = staging.join("001.webp");
+    let junction_rejected = if error.path.as_deref() == Some(staging.to_string_lossy().as_ref()) {
+        // 연결 폴더가 놓인 뒤의 재시도가 staging 폴더 자체를 경로로 거부했다.
+        assert_eq!(
+            error.message,
+            format!(
+                "The staging folder {} is a symbolic link or junction.",
+                staging.display()
+            ),
+            "staging 경로를 실은 오류는 연결 폴더 거부뿐이어야 한다: {error:?}"
+        );
+        assert_eq!(
+            error.slide_index, None,
+            "연결 폴더 거부는 Slide 이름 바꾸기 오류가 아니다: {error:?}"
+        );
+        true
+    } else {
+        // 두 이름 바꾸기 사이에 staging 폴더가 없는 순간을 본 경우나
+        // 바꿔치기가 늦어 연결 폴더를 보기 전에 공유 위반 재시도 예산을
+        // 다 쓴 경우에만 다시 만든다. 그 밖의 001.webp 오류는 즉시 실패한다.
+        assert_eq!(
+            error.path.as_deref(),
+            Some(slide_target.to_string_lossy().as_ref()),
+            "연결 폴더 거부나 두 이름 바꾸기 사이의 폴더 없음이 아닌 다른 경로를 보고하면 안 된다: {error:?}"
+        );
+        let rename_prefix = format!("Could not rename Slide 1 to {}: ", slide_target.display());
+        if let Some(detail) = error.message.strip_prefix(&rename_prefix) {
+            assert!(
+                detail.ends_with("(os error 3)"),
+                "두 이름 바꾸기 사이에 staging 폴더가 없어서 난 경로 없음 오류만 다시 만든다: {error:?}"
+            );
+            assert_eq!(
+                error.slide_index,
+                Some(1),
+                "폴더 없음 결과는 Slide 1 이름 바꾸기 실패여야 한다: {error:?}"
+            );
+            false
+        } else {
+            let sharing_prefix = format!(
+                "Could not rename Slide 1 to {} after retrying Windows sharing violations for 3 seconds: ",
+                slide_target.display()
+            );
+            assert!(
+                error.message.starts_with(&sharing_prefix)
+                    && error.message.ends_with("(os error 5)"),
+                "두 이름 바꾸기 사이의 폴더 없음이나 연결 폴더를 보기 전 공유 위반 재시도 예산 소진만 다시 만든다: {error:?}"
+            );
+            assert_eq!(
+                error.slide_index,
+                Some(1),
+                "재시도 예산 소진 결과는 Slide 1 이름 바꾸기 실패여야 한다: {error:?}"
+            );
+            false
+        }
+    };
 
     std::fs::set_permissions(moved.join("001.webp"), original_permissions)
         .expect("restore the original permissions for cleanup");
     std::fs::remove_dir(&staging).expect("remove junction before cleanup");
     harness.close().await;
+    junction_rejected
+}
+
+#[tokio::test]
+async fn a_slide_rename_retry_stops_when_staging_becomes_a_junction() {
+    const MAX_ATTEMPTS: usize = 3;
+
+    let mut junction_rejected = false;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if run_slide_rename_retry_scenario().await {
+            junction_rejected = true;
+            break;
+        }
+        eprintln!(
+            "두 이름 바꾸기 사이의 폴더 없음 창에 걸린 시도 {attempt}/{MAX_ATTEMPTS}: 새 작업으로 다시 만든다"
+        );
+    }
+    assert!(
+        junction_rejected,
+        "연결 폴더가 놓인 뒤의 재시도가 staging 경로로 거부된 결과를 {MAX_ATTEMPTS}번 안에 한 번도 관찰하지 못했다"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

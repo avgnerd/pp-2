@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::support::{wait_for_terminal, EngineHarness, TestArticle, TestResponse, VALID_WEBP};
+use crate::support::{
+    wait_for_terminal, EngineHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
+};
 use hentaipaw_engine::{
     DownloaderEngine, DuplicateArticle, DuplicateReason, EngineSnapshot, JobStatus,
 };
@@ -26,7 +28,7 @@ async fn wait_for_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         let snapshot = engine.snapshot();
         if condition(&snapshot) {
@@ -258,7 +260,7 @@ async fn keeps_at_most_two_jobs_active_and_starts_queued_jobs_in_order() {
         "failure and completion both free a slot for the queued jobs"
     );
 
-    let seen = tokio::time::timeout(Duration::from_secs(10), collector)
+    let seen = tokio::time::timeout(STALL_TIMEOUT, collector)
         .await
         .expect("snapshot collector timed out")
         .expect("snapshot collector task panicked");

@@ -8,14 +8,12 @@ use rusqlite::Connection;
 use crate::support::{
     open_handle_blocking_rename, staging_folder, stored_paths, wait_for_condition,
     wait_for_terminal, DurableHarness, ResponseGate, TestArticle, TestResponse, TestSite,
-    VALID_WEBP,
+    STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloaderEngine, DuplicateArticle, DuplicateReason, EngineSnapshot, ErrorCode, JobProgress,
     JobStatus, SubmissionResult,
 };
-
-const WAIT: Duration = Duration::from_secs(10);
 
 fn active_count(snapshot: &EngineSnapshot) -> usize {
     snapshot
@@ -84,7 +82,7 @@ async fn wait_for_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + WAIT;
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         let snapshot = engine.snapshot();
         if condition(&snapshot) {
@@ -111,7 +109,7 @@ fn request_count(site: &TestSite, path: &str) -> usize {
 }
 
 async fn wait_for_request_count(site: &TestSite, path: &str, expected: usize) {
-    let deadline = tokio::time::Instant::now() + WAIT;
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         if request_count(site, path) >= expected {
             return;
@@ -1325,7 +1323,7 @@ async fn shutdown_during_a_job_ending_does_not_start_the_waiting_job() {
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
     drop(blocker);
-    tokio::time::timeout(Duration::from_secs(10), shutdown_task)
+    tokio::time::timeout(STALL_TIMEOUT, shutdown_task)
         .await
         .expect("shutdown timed out")
         .expect("join shutdown");

@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, watch};
 use crate::support::{
     article_url, install_verified_session, large_webp, publish_article, request_count,
     track_snapshots, viewer_path, wait_for_condition, EngineHarness, SnapshotTracker, TestArticle,
-    TestResponse, TestSite,
+    TestResponse, TestSite, STALL_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -176,7 +176,7 @@ async fn wait_for_engine_snapshot<F>(
 where
     F: FnMut(&EngineSnapshot) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         let snapshot = engine.snapshot();
         if predicate(&snapshot) {
@@ -420,8 +420,9 @@ async fn wait_for_revision(
     from: usize,
     revision: u64,
     label: &str,
+    timeout: Duration,
 ) -> (usize, TimedUpdate) {
-    log.wait_for_from(from, label, Duration::from_secs(5), |event| {
+    log.wait_for_from(from, label, timeout, |event| {
         update_revision(&event.update) == revision
     })
     .await
@@ -437,7 +438,7 @@ async fn assert_next_update_chains(
         .wait_for_from(
             previous_index + 1,
             &format!("update after {label}"),
-            Duration::from_secs(5),
+            STALL_TIMEOUT,
             |_| true,
         )
         .await;
@@ -792,13 +793,14 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     let b_id = job_id_for(&submitted.snapshot, b_article);
     wait_for_engine_snapshot(
         &harness.engine,
-        "A and B downloading with speed and A's first Slide verified",
+        "A와 B가 첫 Slide를 검증하고 속도를 내며 내려받는 상태",
         |snapshot| {
             snapshot.jobs.len() == 2
                 && snapshot.jobs.iter().all(|job| {
                     job.status == JobStatus::Downloading && job.progress.bytes_per_second.is_some()
                 })
                 && job(snapshot, &a_id).progress.completed >= 1
+                && job(snapshot, &b_id).progress.completed >= 1
         },
     )
     .await;
@@ -808,7 +810,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         log.len(),
         "fresh Progress before pause",
-        Duration::from_secs(5),
+        STALL_TIMEOUT,
         |event| {
             matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| (entry.id == a_id || entry.id == b_id) && entry.progress.bytes_per_second.is_some()))
         },
@@ -849,7 +851,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         .wait_for_from(
             pause_before,
             "full Snapshot for pause A",
-            Duration::from_secs(5),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == a_id && job.status == JobStatus::Paused && job.progress.bytes_per_second.is_none())),
         )
         .await;
@@ -875,10 +877,11 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         pause_before,
         pause_resp.revision,
         "event at pause response revision",
+        STALL_TIMEOUT,
     )
     .await;
     assert!(pause_resp_index >= pause_event_index);
-    let (_, after_pause) =
+    let (after_pause_index, after_pause) =
         assert_next_update_chains(&log, pause_resp_index, pause_resp.revision, "pause A").await;
     let after_pause_progress = match &after_pause.update {
         EngineUpdate::Progress(update) => update,
@@ -901,15 +904,22 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     );
 
     // pause 직후에도 B의 Progress는 이어지고 A의 속도는 null로 남는다.
-    let pause_quiet = log.len();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let after_pause_events = log.events();
-    assert!(
-        after_pause_events[pause_quiet..]
-            .iter()
-            .any(|event| matches!(&event.update, EngineUpdate::Progress(_))),
-        "pause 뒤에도 B의 Progress가 이어져야 한다"
-    );
+    // 250ms 같은 절대 시간에 기대지 않고, pause 뒤 첫 Progress 다음에도 B의
+    // Progress가 도착하는지 조건으로 확인한다.
+    log.wait_for_from(
+        after_pause_index + 1,
+        "pause 뒤 다음 B Progress",
+        STALL_TIMEOUT,
+        |event| {
+            matches!(
+                &event.update,
+                EngineUpdate::Progress(update)
+                    if update.jobs.iter().all(|entry| entry.id != a_id)
+                        && update.jobs.iter().any(|entry| entry.id == b_id)
+            )
+        },
+    )
+    .await;
     assert_eq!(
         job(&harness.engine.snapshot(), &a_id)
             .progress
@@ -922,7 +932,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         log.len(),
         "fresh Progress before C submission",
-        Duration::from_secs(5),
+        STALL_TIMEOUT,
         |event| matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| entry.id == b_id && entry.progress.bytes_per_second.is_some())),
     )
     .await;
@@ -966,6 +976,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         before_submit_c,
         submit_c.snapshot.revision,
         "Snapshot for C submission",
+        STALL_TIMEOUT,
     )
     .await;
     assert!(
@@ -986,7 +997,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         submit_c_index + 1,
         "Progress with C's speed",
-        Duration::from_secs(6),
+        STALL_TIMEOUT,
         |event| matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| entry.id == c_id && entry.progress.bytes_per_second.is_some())),
     )
     .await;
@@ -996,7 +1007,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
     log.wait_for_from(
         log.len(),
         "fresh Progress before cancel A",
-        Duration::from_secs(5),
+        STALL_TIMEOUT,
         |event| matches!(&event.update, EngineUpdate::Progress(update) if update.jobs.iter().any(|entry| (entry.id == b_id || entry.id == c_id) && entry.progress.bytes_per_second.is_some())),
     )
     .await;
@@ -1031,7 +1042,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         .wait_for_from(
             before_cancel,
             "full Snapshot for cancel A",
-            Duration::from_secs(5),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == a_id && job.status == JobStatus::Cancelled && job.progress.bytes_per_second.is_none())),
         )
         .await;
@@ -1047,6 +1058,7 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
         before_cancel,
         cancel_resp.revision,
         "event at cancel response revision",
+        STALL_TIMEOUT,
     )
     .await;
     assert!(cancel_resp_index >= cancel_event_index);
@@ -1308,7 +1320,7 @@ async fn revision_chain_recovers_missed_updates_and_ignores_stale_progress() {
         &harness.engine,
         &mut tracker_updates,
         "A cancelled and B, C completed",
-        Duration::from_secs(10),
+        STALL_TIMEOUT,
         |snapshot| {
             snapshot.jobs.len() == 3
                 && job(snapshot, &a_id).status == JobStatus::Cancelled
@@ -1587,7 +1599,7 @@ async fn a_large_slow_slide_reports_body_only_speed_while_completed_stays_zero()
         .wait_for_from(
             downloading_index + 1,
             "Completed Snapshot for the large slow Slide",
-            Duration::from_secs(12),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == job_id && job.status == JobStatus::Completed)),
         )
         .await;
@@ -2017,7 +2029,7 @@ async fn pause_and_resume_clear_speed_and_skip_previous_slide_bytes() {
         .wait_for_from(
             quiet_start,
             "Completed Snapshot after resume",
-            Duration::from_secs(10),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == job_id && job.status == JobStatus::Completed)),
         )
         .await;
@@ -2173,7 +2185,7 @@ async fn hold_clears_speed_and_release_does_not_reuse_pre_hold_bytes() {
         .wait_for_from(
             release_index + 1,
             "Completed Snapshot after hold release",
-            Duration::from_secs(12),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == job_id && job.status == JobStatus::Completed)),
         )
         .await;
@@ -2272,7 +2284,7 @@ async fn completion_failure_and_cancellation_all_clear_speed() {
         .wait_for_from(
             0,
             "Failed Snapshot",
-            Duration::from_secs(10),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == fail_id && job.status == JobStatus::Failed)),
         )
         .await;
@@ -2361,6 +2373,7 @@ async fn completion_failure_and_cancellation_all_clear_speed() {
         cancel_before,
         cancel_resp.revision,
         "event at cancel response revision",
+        Duration::from_secs(5),
     )
     .await;
     assert!(cancel_resp_index >= cancel_index);
@@ -2391,7 +2404,7 @@ async fn completion_failure_and_cancellation_all_clear_speed() {
         .wait_for_from(
             complete_start,
             "Completed Snapshot",
-            Duration::from_secs(10),
+            STALL_TIMEOUT,
             |event| matches!(&event.update, EngineUpdate::Snapshot(snapshot) if snapshot.jobs.iter().any(|job| job.id == complete_id && job.status == JobStatus::Completed)),
         )
         .await;

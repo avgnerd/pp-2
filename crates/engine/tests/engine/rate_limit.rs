@@ -12,7 +12,8 @@ use time::OffsetDateTime;
 use crate::support::{
     article_url, fast_response_retry_policy, publish_article, request_arrivals, request_count,
     snapshot_job, submit_one_article, track_snapshots, verified_test_session, wait_for_condition,
-    wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite, VALID_PNG,
+    wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite, STALL_TIMEOUT,
+    VALID_PNG,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -57,7 +58,7 @@ where
     F: FnMut(&EngineSnapshot) -> bool,
 {
     let (mut tracker, mut updates) = track_snapshots(engine);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         if predicate(&tracker.snapshot) {
             return tracker.snapshot.clone();
@@ -142,7 +143,7 @@ impl SnapshotLog {
     where
         F: FnMut(&[LoggedSnapshot]) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
         loop {
             let logged = self.logged();
             if predicate(&logged) {

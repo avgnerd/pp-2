@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::support::{
     list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_job,
-    wait_for_terminal, DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    wait_for_terminal, DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, Settings};
 
@@ -186,7 +186,7 @@ impl Drop for DenyInheritedFileCreationAcl {
 }
 
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         if harness.site.request_paths().iter().any(|seen| seen == path) {
             return;

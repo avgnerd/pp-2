@@ -6,16 +6,14 @@ use rusqlite::Connection;
 
 use crate::support::{
     staging_folder, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
-    DurableHarness, TestArticle, TestResponse, VALID_WEBP,
+    DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloadJob, ErrorCode, JobProgress, JobStatus, Settings, CURRENT_SCHEMA_VERSION,
 };
 
-const WAIT: Duration = Duration::from_secs(10);
-
 async fn wait_for_site_request(harness: &DurableHarness, path: &str) {
-    let deadline = tokio::time::Instant::now() + WAIT;
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
     loop {
         if harness.site.request_paths().iter().any(|seen| seen == path) {
             return;
@@ -964,7 +962,7 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
         .execute_batch("ROLLBACK;")
         .expect("release SQLite writer lock");
     drop(blocker);
-    tokio::time::timeout(Duration::from_secs(10), harness.close())
+    tokio::time::timeout(STALL_TIMEOUT, harness.close())
         .await
         .expect("closing the harness after the aborted shutdown timed out");
 }

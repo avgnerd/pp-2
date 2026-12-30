@@ -3,7 +3,6 @@
 use std::fs;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use hentaipaw_engine::{EngineError, ErrorCode, JobStatus, OutputMode};
 
@@ -713,12 +712,7 @@ async fn b3_rollback_keeps_backup_records_while_the_download_root_is_away() {
     let detached = root.with_file_name("downloads-detached-b3-backup");
     fs::rename(&root, &detached).expect("detach download root");
     harness.open().await;
-    let failed = tokio::time::timeout(
-        Duration::from_secs(10),
-        wait_for_terminal(harness.engine(), &job_id),
-    )
-    .await
-    .expect("job reaches terminal state while root is unavailable");
+    let failed = wait_for_terminal(harness.engine(), &job_id).await;
     assert_eq!(failed.status, JobStatus::Failed, "{:?}", failed.error);
     let error = failed.error.expect("missing root failure detail");
     assert_eq!(error.code, ErrorCode::IoError, "{error:?}");

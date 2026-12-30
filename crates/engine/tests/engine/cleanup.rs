@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
 
 use hentaipaw_engine::{
     DownloadJob, EngineError, EngineSnapshot, ErrorCode, JobStatus, OutputMode, TrashBin,
@@ -18,7 +17,7 @@ use crate::support::{
     article_url, assert_archive_contents, assert_folder_contents, create_directory_junction,
     open_handle_blocking_rename, publish_slides, staging_folder, stored_paths, submit_one_article,
     wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, TestArticle, TestResponse,
-    VALID_JPEG, VALID_PNG, VALID_WEBP,
+    STALL_TIMEOUT, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 
 fn tree_snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -1670,7 +1669,7 @@ async fn deleting_files_blocks_a_replacement_until_the_trash_move_finishes() {
         if first_for_action.swap(false, Ordering::SeqCst) {
             entered_tx.send(()).expect("signal trash entry");
             release_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(STALL_TIMEOUT)
                 .expect("wait for release");
         }
         move_into_fake_trash(path, &closure_dir)
@@ -1691,7 +1690,7 @@ async fn deleting_files_blocks_a_replacement_until_the_trash_move_finishes() {
         tokio::spawn(async move { delete_engine.delete_job_files(&delete_job_id).await });
     tokio::task::spawn_blocking(move || {
         entered_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(STALL_TIMEOUT)
             .expect("delete entered the trash boundary")
     })
     .await
@@ -1781,7 +1780,7 @@ async fn deleting_files_waits_for_a_normal_job_claiming_the_same_name() {
             move_into_fake_trash(path, &closure_dir)?;
             entered_tx.send(()).expect("signal trash entry");
             release_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(STALL_TIMEOUT)
                 .expect("wait for release");
             return Ok(());
         }
@@ -1808,7 +1807,7 @@ async fn deleting_files_waits_for_a_normal_job_claiming_the_same_name() {
         tokio::spawn(async move { delete_engine.delete_job_files(&delete_job_id).await });
     tokio::task::spawn_blocking(move || {
         entered_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(STALL_TIMEOUT)
             .expect("delete entered the trash boundary")
     })
     .await
