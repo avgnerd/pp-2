@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use hentaipaw_engine::{
-    DownloaderEngine, EngineError, EngineSnapshot, ErrorCode, Settings, SubmissionResult,
+    DownloaderEngine, EngineError, EngineSnapshot, ErrorCode, ListingPage, ListingSelection,
+    Settings, SubmissionResult,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -34,6 +35,46 @@ pub async fn force_redownload(
 ) -> Result<SubmissionResult, EngineError> {
     let engine = state.engine.clone();
     engine.force_redownload(article_ids).await
+}
+
+/// 화면이 넘긴 **Listing** 주소 한 쪽을 읽어 **Listing Candidate**를 돌려준다.
+///
+/// 주소 인식, 사이트 요청, 보류와 취소는 엔진이 맡는다. `request_id`는 화면이
+/// 정하며, 같은 요청을 그만둘 때 `cancel_listing`에 그대로 넘긴다.
+#[tauri::command]
+pub async fn load_listing(
+    state: State<'_, AppState>,
+    url: String,
+    request_id: String,
+) -> Result<ListingPage, EngineError> {
+    let engine = state.engine.clone();
+    engine.load_listing(&url, &request_id).await
+}
+
+/// 진행 중이거나 보류를 기다리는 **Listing** 요청을 그만둔다. 없는 요청이면
+/// 아무것도 하지 않고 성공한다.
+#[tauri::command]
+pub async fn cancel_listing(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), EngineError> {
+    let engine = state.engine.clone();
+    engine.cancel_listing(&request_id);
+    Ok(())
+}
+
+/// 선택 창에서 고른 **Listing Candidate**를 화면이 보낸 순서대로 추가한다.
+///
+/// 이미 대기열에 있거나 그사이 완료된 작품은 건너뛰고, 다시 받기로 고른 작품은
+/// `Force Re-download`로 추가한다. 반환한 `SubmissionResult`의 `added` 순서가
+/// 작업 생성 순서다.
+#[tauri::command]
+pub async fn add_listing_selection(
+    state: State<'_, AppState>,
+    articles: Vec<ListingSelection>,
+) -> Result<SubmissionResult, EngineError> {
+    let engine = state.engine.clone();
+    engine.add_listing_selection(articles).await
 }
 
 #[tauri::command]
