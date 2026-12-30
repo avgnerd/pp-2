@@ -89,11 +89,10 @@ install the app. CI runs the real `npm run tauri build`.
 
 ### Manual run against the local fixture server
 
-`scripts/fixture-server.mjs` serves the two original smoke Articles (ids
-`9000001` and `9000002`) and 500 more for manual app checks (ids
-`9000003`..`9000502`), their viewer Flight documents, raw Slide bytes and
-48×68 GIF covers at `/covers/<Article id>.webp` on loopback. All 502 cover
-addresses are distinct. It never contacts `hentaipaw.com`.
+`scripts/fixture-server.mjs`는 원래 smoke 작품 2개(번호 `9000001`, `9000002`)와
+수동 앱 확인용 작품 500개(번호 `9000003`..`9000502`)의 문서, viewer Flight 문서,
+원본 Slide 바이트, 48×68 PNG 표지를 루프백의 `/covers/<Article id>.png`로
+제공한다. 502개 표지 주소는 모두 다르다. `hentaipaw.com`에는 접속하지 않는다.
 
 ```powershell
 node scripts/fixture-server.mjs --port 48777

@@ -3,7 +3,7 @@
 //
 // hentaipaw.com에는 접속하지 않는다. 기존 smoke 작품 2개와 앱 확인용 작품
 // 500개(합계 502개)의 문서, 단일 청크 viewer Flight 문서, Slide 원본 바이트,
-// 48x68 GIF 표지를 127.0.0.1에서 제공한다.
+// 48x68 PNG 표지를 127.0.0.1에서 제공한다.
 //
 // Usage:
 //   node scripts/fixture-server.mjs [--port 0] [--state-file <path>] [--requests-file <path>]
@@ -13,6 +13,7 @@
 import { createServer } from 'node:http'
 import { readFileSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
+import { crc32, deflateSync } from 'node:zlib'
 
 const HOST = '127.0.0.1'
 const EXISTING_ARTICLE_IDS = [9000001, 9000002]
@@ -93,116 +94,52 @@ function slideBytes(articleId, index) {
   )
 }
 
-// 표지는 작품마다 다른 48x68 GIF 로 만든다. 팔레트의 주 색이 모두 달라
-// 바이트와 화면 색이 겹치지 않고, 엔진이 바이트 서명으로 MIME 을 판별할 수 있다.
-function coverPalette(articleIndex) {
-  const r = 24 + (articleIndex % 26) * 8
-  const g = 24 + Math.floor(articleIndex / 26) * 10
-  const b = 24 + ((articleIndex * 67) % 200)
-  const main = [r, g, b]
-  return [
-    main,
-    main.map((channel) => channel + Math.round((255 - channel) * 0.65)),
-    main.map((channel) => Math.round(channel * 0.5)),
-    [246, 240, 230],
+// 표지는 작품마다 다른 48x68 PNG 로 만든다. 주 색이 겹치지 않아 바이트와
+// 화면 색이 모두 달라지고, 표준 zlib 압축만으로 짧게 만든다.
+function coverPng(articleIndex) {
+  const main = [
+    24 + (articleIndex % 26) * 8,
+    24 + Math.floor(articleIndex / 26) * 10,
+    24 + ((articleIndex * 67) % 200),
   ]
-}
-
-function coverPixels() {
-  const pixels = new Uint8Array(COVER_WIDTH * COVER_HEIGHT)
+  const lighter = main.map((channel) => channel + Math.round((255 - channel) * 0.65))
+  const darker = main.map((channel) => Math.round(channel * 0.5))
+  const border = [246, 240, 230]
+  const stride = 1 + COVER_WIDTH * 3
+  const raw = Buffer.alloc(stride * COVER_HEIGHT)
   for (let y = 0; y < COVER_HEIGHT; y++) {
+    const offset = y * stride
     for (let x = 0; x < COVER_WIDTH; x++) {
-      let color = 0
-      if (x === 0 || x === COVER_WIDTH - 1 || y === 0 || y === COVER_HEIGHT - 1) color = 3
-      else if (y < 16) color = 1
-      else if (y >= 56) color = 2
-      pixels[y * COVER_WIDTH + x] = color
+      let color = main
+      if (x === 0 || x === COVER_WIDTH - 1 || y === 0 || y === COVER_HEIGHT - 1) color = border
+      else if (y < 16) color = lighter
+      else if (y >= 56) color = darker
+      raw.set(color, offset + 1 + x * 3)
     }
   }
-  return pixels
-}
-
-function encodeGifLzw(pixels, minCodeSize) {
-  const clearCode = 1 << minCodeSize
-  const endCode = clearCode + 1
-  const bytes = []
-  let bitBuffer = 0
-  let bitCount = 0
-  let codeSize = minCodeSize + 1
-  let nextCode = endCode + 1
-  let dictionary = new Map()
-
-  function writeCode(code) {
-    bitBuffer |= code << bitCount
-    bitCount += codeSize
-    while (bitCount >= 8) {
-      bytes.push(bitBuffer & 0xff)
-      bitBuffer >>>= 8
-      bitCount -= 8
-    }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(COVER_WIDTH, 0)
+  header.writeUInt32BE(COVER_HEIGHT, 4)
+  header[8] = 8
+  header[9] = 2
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length)
+    out.writeUInt32BE(data.length, 0)
+    out.write(type, 4, 4, 'ascii')
+    data.copy(out, 8)
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+    return out
   }
-
-  writeCode(clearCode)
-  let prefix = pixels[0]
-  for (let i = 1; i < pixels.length; i++) {
-    const suffix = pixels[i]
-    const key = (prefix << 8) | suffix
-    const entry = dictionary.get(key)
-    if (entry !== undefined) {
-      prefix = entry
-      continue
-    }
-    writeCode(prefix)
-    if (nextCode === 4096) {
-      writeCode(clearCode)
-      dictionary = new Map()
-      nextCode = endCode + 1
-      codeSize = minCodeSize + 1
-    } else {
-      dictionary.set(key, nextCode)
-      nextCode++
-      if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++
-    }
-    prefix = suffix
-  }
-  writeCode(prefix)
-  writeCode(endCode)
-  if (bitCount > 0) bytes.push(bitBuffer & 0xff)
-  return Uint8Array.from(bytes)
-}
-
-function coverGif(articleIndex) {
-  const palette = coverPalette(articleIndex)
-  const lzw = encodeGifLzw(coverPixels(), 2)
-  const header = Buffer.from('GIF89a', 'ascii')
-  const screen = Buffer.alloc(7)
-  screen.writeUInt16LE(COVER_WIDTH, 0)
-  screen.writeUInt16LE(COVER_HEIGHT, 2)
-  screen[4] = 0x80 | 0x70 | 0x01
-  const globalColorTable = Buffer.from(palette.flat())
-  const descriptor = Buffer.alloc(10)
-  descriptor[0] = 0x2c
-  descriptor.writeUInt16LE(COVER_WIDTH, 5)
-  descriptor.writeUInt16LE(COVER_HEIGHT, 7)
-  const blocks = []
-  for (let offset = 0; offset < lzw.length; offset += 255) {
-    const chunk = lzw.subarray(offset, offset + 255)
-    blocks.push(Buffer.from([chunk.length]), Buffer.from(chunk))
-  }
-  blocks.push(Buffer.from([0]))
   return Buffer.concat([
-    header,
-    screen,
-    globalColorTable,
-    descriptor,
-    Buffer.from([2]),
-    ...blocks,
-    Buffer.from([0x3b]),
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
   ])
 }
 
 const covers = new Map(
-  ARTICLE_IDS.map((articleId, articleIndex) => [articleId, coverGif(articleIndex)]),
+  ARTICLE_IDS.map((articleId, articleIndex) => [articleId, coverPng(articleIndex)]),
 )
 
 const slidesByPath = new Map()
@@ -247,7 +184,7 @@ function articleHtml(articleId) {
     metadataField('Category', 'categories', [[1, 'Hentai CG']]),
   ].join('')
 
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${title} - HentaiPaw</title></head><body><main><div id="article-details"><div class="container"><div class="flex"><div class="cover"><a href="/viewer?articleId=${articleId}&amp;page=1"><img src="/covers/${articleId}.webp" alt="${title}"></a></div><div class="details"><h1>${title}</h1><div id="article-tag-information"><div>${fields}</div></div></div></div></div></div></main></body></html>`
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${title} - HentaiPaw</title></head><body><main><div id="article-details"><div class="container"><div class="flex"><div class="cover"><a href="/viewer?articleId=${articleId}&amp;page=1"><img src="/covers/${articleId}.png" alt="${title}"></a></div><div class="details"><h1>${title}</h1><div id="article-tag-information"><div>${fields}</div></div></div></div></div></div></main></body></html>`
 }
 
 function viewerHtml(articleId, baseUrl) {
@@ -313,11 +250,11 @@ const server = createServer((req, res) => {
     return
   }
 
-  const coverMatch = /^\/covers\/(\d+)\.webp$/.exec(url)
+  const coverMatch = /^\/covers\/(\d+)\.png$/.exec(url)
   if (coverMatch) {
     const cover = covers.get(Number(coverMatch[1]))
     if (cover !== undefined) {
-      send(res, 200, 'image/gif', cover)
+      send(res, 200, 'image/png', cover)
     } else {
       send(res, 404, 'text/plain; charset=utf-8', 'not found')
     }
