@@ -201,7 +201,7 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 #### 배치, 크기, `560 × 440` 최소 창 보장
 
-- **위치:** `<main>` 안에서 입력 영역(`<section aria-label="작품 URL 입력">`) 바로 아래, 작업 목록 영역(`<section aria-labelledby="queue-heading">`) 바로 위의 비스크롤 형제 요소(`<section id="queue-hold-banner" role="region" aria-labelledby="queue-hold-title">`, `flex-shrink: 0`)로 둔다.
+- **위치:** `<main>` 안에서 입력 영역(`<section aria-label="작품·목록 URL 입력">`) 바로 아래, 작업 목록 영역(`<section aria-labelledby="queue-heading">`) 바로 위의 비스크롤 형제 요소(`<section id="queue-hold-banner" role="region" aria-labelledby="queue-hold-title">`, `flex-shrink: 0`)로 둔다.
 - **외곽과 정렬:** 전체 폭 배경(`--status-warn-bg`, `--status-failed-bg`, `--status-active-bg` 중 하나)과 하단 경계선(`1px solid` 대응 테두리 색), 그리고 `[scrollbar-gutter:stable]`을 설정해 오른쪽 끝을 Header bar·Input bar·Main queue와 맞춘다. 내부 컨테이너는 다른 영역과 같은 `max-width: 1152px; margin-inline: auto; padding: 8px 16px;`를 쓴다.
 - **내부 구성:**
   - **주 행:** `display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;`.
@@ -288,11 +288,11 @@ Every startup and runtime window state is mutually exclusive inside the Main que
 
 #### Semantic structure and focus order
 
-- Set `<html lang="ko">`. Use one `<header>` (`<h1>`), one `<main>`, one `<section aria-label="작품 URL 입력">` containing the submission `<form>`, and one `<section aria-labelledby="queue-heading">` (`<h2 id="queue-heading">`). When the window is in `booting`, `startup_error`, or `empty` states, keep `<h2 id="queue-heading" class="sr-only">다운로드 작업</h2>` in the DOM so heading levels never skip from `h1` to `h3`.
+- Set `<html lang="ko">`. Use one `<header>` (`<h1>`), one `<main>`, one `<section aria-label="작품·목록 URL 입력">` containing the submission `<form>`, and one `<section aria-labelledby="queue-heading">` (`<h2 id="queue-heading">`). When the window is in `booting`, `startup_error`, or `empty` states, keep `<h2 id="queue-heading" class="sr-only">다운로드 작업</h2>` in the DOM so heading levels never skip from `h1` to `h3`.
 - **`empty`·`populated` 상태의 `Tab` 순서 (설정·팝오버 닫힘):**
   1. 헤더 `보안 인증` 배지 버튼 ([clearance.md](./clearance.md), 비활성일 때 건너뜀; 비모달 팝오버가 열리면 팝오버 컨트롤이 바로 이어짐)
   2. 헤더 `설정` 버튼 ([settings.md](./settings.md), 비활성일 때 건너뜀)
-  3. `#article-url-input` (보이는 `<label htmlFor="article-url-input">작품 URL</label>` 연결; 앱 준비 시 초기 초점 유지 — 보류 배너가 나타나도 초점을 뺏지 않음)
+  3. `#article-url-input` (보이는 `<label htmlFor="article-url-input">작품·목록 URL</label>` 연결; 앱 준비 시 초기 초점 유지 — 보류 배너가 나타나도 초점을 뺏지 않음)
   4. `다운로드` 버튼 (비활성일 때 자동 건너뜀)
   5. 제출 요약 `결과 닫기` (`×`) 버튼 (요약이 보일 때만; [url-intake.md](./url-intake.md))
   6. **대기열 보류 배너 컨트롤 (`#queue-hold-banner`, `visibleHold !== null`이고 버튼이 있을 때만):** `clearanceRequired` 보류의 동작 버튼(`인증 창 열기`·`인증 창 앞으로 가져오기`·`인증 창 다시 열기`·`확인 중...`·`창 여는 중...` — `aria-disabled="true"`를 쓰므로 확인 중·창 여는 중에도 초점 유지) → 배너 안 거부 오류 `오류 닫기`(`×`) 버튼(오류가 보일 때만). `networkBlocked` 배너에는 버튼이 없으므로 `Tab` 정류장을 만들지 않는다.
@@ -472,7 +472,7 @@ Keep every user-visible and screen-reader Korean string in one TypeScript module
 | Key | Korean text | English gloss |
 | --- | --- | --- |
 | `app.title` | `HentaiPaw Downloader` | Application name in title bar and header |
-| `input.sectionAriaLabel` | `작품 URL 입력` | Accessible label for URL submission section |
+| `input.sectionAriaLabel` | `작품·목록 URL 입력` | Accessible label for URL submission section |
 | `input.label` | `작품·목록 URL` *(Issue #16에서 갱신 — [listing.md 9절](./listing.md#기존-문구-변경--제거))* | Visible label above URL input |
 | `input.placeholder` | `https://hentaipaw.com/articles/123456` | Example Article URL placeholder |
 | `input.helper` | *(Updated in [url-intake.md](./url-intake.md#5-centralized-interface-wording-table))* | Helper caption below `<textarea>` when idle |
@@ -677,21 +677,21 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
-| 작품 URL                                                                   |
+| 작품·목록 URL                                                              |
 | +---------------------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
-| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
+| 작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나,    |
+| 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |                                                                            |
 |             +------------------------------------------------+             |
 |             |            다운로드 작업이 없습니다            |             |
 |             |                                                |             |
-|             |  위 입력란에 작품 URL이나 글을 붙여넣고        |             |
-|             |  '다운로드'를 누르거나, 브라우저 링크를 창에   |             |
-|             |  끌어다 놓으면 이미지가 저장됩니다.            |             |
+|             |  위 입력란에 작품이나 목록 URL, 또는 글을      |             |
+|             |  붙여넣고 '다운로드'를 누르거나, 브라우저      |             |
+|             |  링크를 창에 끌어다 놓으면 이미지가 저장됩니다.|             |
 |             +------------------------------------------------+             |
 |                                                                            |
 |                                                                            |
@@ -706,12 +706,12 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
-| 작품 URL                                                                   |
+| 작품·목록 URL                                                              |
 | +---------------------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
-| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
+| 작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나,    |
+| 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                |
 +----------------------------------------------------------------------------+
 | 다운로드 작업  6                         진행 중 4건, 완료 1건, 실패 1건   |
 | +------------------------------------------------------------------------+ |
@@ -807,11 +807,12 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                        [ ! 보안 인증 필요 ]  [ 설정 ] |
 +----------------------------------------------------------------------------+
-| 작품 URL                                                                   |
+| 작품·목록 URL                                                              |
 | +---------------------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456                   | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
+| 작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나,    |
+| 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                |
 +----------------------------------------------------------------------------+
 | (!) 보안 인증 필요                                                         |
 |     사이트에서 보안 인증을 요청해 다운로드를 보류했습니다.   [ 인증 창 열기 ]|
@@ -871,11 +872,13 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +--------------------------------------------------------------+
 | HentaiPaw Downloader            [ 보안 인증 ]       [ 설정 ] |
 +--------------------------------------------------------------+
-| 작품 URL                                                     |
+| 작품·목록 URL                                                |
 | +-------------------------------------------+ +------------+ |
 | | https://hentaipaw.com/articles/123456     | |  다운로드  | |
 | +-------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나  |
+| 작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter     |
+| 키를 누르거나, 링크를 창에 끌어다 놓으면 추가됩니다.         |
+| (Shift+Enter: 줄바꿈)                                        |
 +--------------------------------------------------------------+
 | (/o) 서버에 연결할 수 없음                                   |
 |      서버 연결이 계속 실패해 다운로드를 보류했습니다. VPN이나|
@@ -931,12 +934,12 @@ Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Wind
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader                                              [ 설정 ] |
 +----------------------------------------------------------------------------+
-| 작품 URL                                                                   |
+| 작품·목록 URL                                                              |
 | +---------------------------------------------------------+ +------------+ |
 | | (비활성화됨)                                            | |  다운로드  | |
 | +---------------------------------------------------------+ +------------+ |
-| 작품 URL이나 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나, 링크를 창에   |
-| 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                            |
+| 작품이나 목록 URL, 또는 URL이 포함된 글을 붙여넣고 Enter 키를 누르거나,    |
+| 링크를 창에 끌어다 놓으면 추가됩니다. (Shift+Enter: 줄바꿈)                |
 +----------------------------------------------------------------------------+
 |                                                                            |
 |              +----------------------------------------------+              |
