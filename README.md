@@ -257,10 +257,10 @@ URL로 중복을 없애고 나온 순서와 원래 쿼리의 순서를 지킨다
 개이고, 나머지는 제출한 순서대로 `queued`에서 기다리다 자리가 나면 시작한다.
 
 `EngineSnapshot = { revision: number, jobs: DownloadJob[], hold: QueueHold | null,
-rateLimit: RateLimitState | null }`; snapshots are complete, ordered, append-only
-views. `revision` is process-lifetime monotonic. Events may coalesce intermediate
-revisions; callers should subscribe before `list_jobs` and ignore snapshots with a
-lower revision.
+rateLimit: RateLimitState | null }`. 스냅샷은 완전하고 순서가 있으며 발행된
+순서대로만 쌓이는 뷰다. `revision`은 프로세스 수명 동안 단조 증가한다. 이벤트가
+중간 revision을 합쳐 보낼 수 있으므로 호출자는 `list_jobs` 전에 구독하고 더 낮은
+revision의 스냅샷은 무시해야 한다.
 
 `RateLimitState = { jobs: { jobId: string, resumeAt: string }[],
 listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의 HTTP
@@ -276,7 +276,20 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
 ```json
 {
   "revision": 12,
-  "jobs": [],
+  "jobs": [
+    {
+      "id": "job-1",
+      "articleId": 123456,
+      "sourceUrl": "https://hentaipaw.com/articles/123456",
+      "status": "resolving",
+      "progress": { "completed": 0, "total": null, "bytesPerSecond": null },
+      "metadata": null,
+      "outputFolder": null,
+      "outputArchive": null,
+      "error": null,
+      "isReplacement": false
+    }
+  ],
   "hold": null,
   "rateLimit": {
     "jobs": [{ "jobId": "job-1", "resumeAt": "2026-12-30T07:00:40Z" }],

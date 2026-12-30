@@ -666,6 +666,15 @@ async fn four_429s_fail_rate_limited_for_jobs_and_listings_and_last_failure_paus
     assert_eq!(error.status, Some(429));
     assert_eq!(error.retry_after_seconds, Some(1));
     assert_eq!(request_count(&site, &limited_path), 4);
+    let arrivals = request_arrivals(&site, &limited_path);
+    assert_eq!(arrivals.len(), 4);
+    let gap_1 = (arrivals[1] - arrivals[0]).whole_milliseconds();
+    let gap_2 = (arrivals[2] - arrivals[1]).whole_milliseconds();
+    let gap_3 = (arrivals[3] - arrivals[2]).whole_milliseconds();
+    assert!(
+        gap_1 >= 35 && gap_2 >= 70 && gap_3 >= 140,
+        "Retry-After 없는 429 뒤 간격은 50·100·200ms 기준으로 늘어나야 한다: {gap_1}ms, {gap_2}ms, {gap_3}ms"
+    );
     let failed_at = OffsetDateTime::now_utc();
 
     // 마지막 재시도의 429도 다른 요청을 위해 서버 대기를 시작한다.
@@ -705,9 +714,103 @@ async fn four_429s_fail_rate_limited_for_jobs_and_listings_and_last_failure_paus
     assert_eq!(error.code, ErrorCode::RateLimited, "listing four 429s");
     assert_eq!(error.status, Some(429), "listing four 429s");
     assert_eq!(request_count(&site, listing_path), 4);
+    let listing_arrivals = request_arrivals(&site, listing_path);
+    assert_eq!(listing_arrivals.len(), 4);
+    let listing_gaps: Vec<i128> = listing_arrivals
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).whole_milliseconds())
+        .collect();
+    assert!(
+        listing_gaps[0] >= 35 && listing_gaps[1] >= 70 && listing_gaps[2] >= 140,
+        "Retry-After 없는 Listing 429 뒤 간격도 늘어나야 한다: {listing_gaps:?}"
+    );
     assert!(
         harness.engine.snapshot().rate_limit.is_none(),
         "listing four 429s leave no wait behind"
+    );
+    harness.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn challenge_with_429_still_starts_the_server_wait_on_direct_and_redirected_hops() {
+    let harness = EngineHarness::start_with_policy(
+        Duration::from_secs(2),
+        rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10)),
+    )
+    .await;
+    let site = harness.site.clone();
+
+    let direct = TestSite::start().await;
+    let challenged_path = "/challenged-429";
+    direct.serve(
+        challenged_path,
+        TestResponse::status(429)
+            .with_header("cf-mitigated", "challenge")
+            .with_header("retry-after", "1"),
+    );
+    direct.serve("/plain", TestResponse::bytes(b"plain".to_vec()));
+    let direct_challenged =
+        Url::parse(&direct.url(challenged_path)).expect("direct challenged URL");
+    let outcome = harness
+        .transport
+        .fetch(SiteRequest::document(direct_challenged.clone()))
+        .await;
+    assert_eq!(
+        outcome.result,
+        Err(TransportError::ChallengeRequired(direct_challenged)),
+        "429에 챌린지가 함께 와도 챌린지로 분류한다"
+    );
+    let started = Instant::now();
+    let plain = harness
+        .transport
+        .fetch(SiteRequest::document(
+            Url::parse(&direct.url("/plain")).expect("plain URL"),
+        ))
+        .await;
+    assert_eq!(plain.result.expect("plain response").bytes, b"plain");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "챌린지가 함께 온 429도 그 서버의 대기를 걸어야 한다: {:?}",
+        started.elapsed()
+    );
+
+    let target = TestSite::start().await;
+    target.serve(
+        challenged_path,
+        TestResponse::status(429)
+            .with_header("cf-mitigated", "challenge")
+            .with_header("retry-after", "1"),
+    );
+    target.serve("/plain", TestResponse::bytes(b"plain".to_vec()));
+    let target_challenged =
+        Url::parse(&target.url(challenged_path)).expect("redirect challenged URL");
+    site.serve(
+        "/redirect-to-challenged-429",
+        TestResponse::status(302).with_header("location", target_challenged.as_str()),
+    );
+    let outcome = harness
+        .transport
+        .fetch(SiteRequest::document(
+            Url::parse(&site.url("/redirect-to-challenged-429")).expect("redirect URL"),
+        ))
+        .await;
+    assert_eq!(
+        outcome.result,
+        Err(TransportError::ChallengeRequired(target_challenged)),
+        "리다이렉트 홉의 429+챌린지도 그 홉의 챌린지로 분류한다"
+    );
+    let started = Instant::now();
+    let plain = harness
+        .transport
+        .fetch(SiteRequest::document(
+            Url::parse(&target.url("/plain")).expect("target plain URL"),
+        ))
+        .await;
+    assert_eq!(plain.result.expect("target plain response").bytes, b"plain");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "리다이렉트 홉의 429+챌린지도 대상 서버의 대기를 걸어야 한다: {:?}",
+        started.elapsed()
     );
     harness.engine.shutdown().await;
 }
@@ -1222,6 +1325,62 @@ async fn shutdown_during_a_rate_limit_wait_is_immediate_and_clears_the_display()
         "the cancelled wait must clear from the published snapshot: {final_snapshot:?}"
     );
     assert_eq!(request_count(&site, &path), 1);
+}
+
+#[tokio::test]
+async fn verification_timeout_without_its_own_rate_limit_wait_is_request_failed() {
+    let harness = EngineHarness::start_with_policy(
+        Duration::from_secs(2),
+        RetryPolicy {
+            verification_timeout: Duration::from_millis(800),
+            ..rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10))
+        },
+    )
+    .await;
+    let site = harness.site.clone();
+    site.serve("/verify-held", TestResponse::bytes(b"verified".to_vec()));
+    site.serve(
+        "/limited",
+        TestResponse::status(429).with_header("retry-after", "2"),
+    );
+    let verify_gate = site.hold_response("/verify-held");
+    let candidate = ClearanceSession::new(
+        [("cf_clearance", "candidate")],
+        "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
+    );
+    let verify_url = Url::parse(&site.url("/verify-held")).expect("verify URL");
+    let limited_url = Url::parse(&site.url("/limited")).expect("limited URL");
+    let trigger = async {
+        wait_for_condition("the verification request waits for its response", || {
+            request_count(&site, "/verify-held") == 1
+        })
+        .await;
+        let limited = harness
+            .transport
+            .fetch(SiteRequest::document(limited_url))
+            .await;
+        assert!(
+            matches!(limited.result, Err(TransportError::RateLimited { .. })),
+            "another request must put the server into a rate-limit wait: {:?}",
+            limited.result
+        );
+    };
+    let (verification, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            harness.transport.verify_session(candidate, &verify_url),
+            trigger
+        )
+    })
+    .await
+    .expect("verification finishes at its own timeout");
+    let error = verification.expect_err("held verification times out");
+    assert!(
+        matches!(error, TransportError::RequestFailed(_)),
+        "인증 확인 자신이 요청 제한을 기다리지 않았으면 시간 초과는 RequestFailed여야 한다: {error:?}"
+    );
+    assert_eq!(harness.transport.session_generation(), 0);
+    verify_gate.release();
+    harness.engine.shutdown().await;
 }
 
 #[tokio::test]

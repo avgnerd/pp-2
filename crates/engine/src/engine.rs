@@ -2796,9 +2796,6 @@ impl Inner {
                 }),
             }
         }
-        if jobs.is_empty() && listings.is_empty() {
-            return None;
-        }
         jobs.sort_by(|left, right| left.job_id.cmp(&right.job_id));
         listings.sort_by(|left, right| left.request_id.cmp(&right.request_id));
         Some(RateLimitState { jobs, listings })
