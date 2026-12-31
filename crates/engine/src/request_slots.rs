@@ -3,7 +3,8 @@
 //! 모든 종류의 요청(문서, **Slide**, 표지, **Listing**, 보안 인증 확인, 연결
 //! 확인)이 같은 자리 한도를 쓴다. 자리가 모자라면 쪽마다 따로 만든 대기열에서
 //! 번갈아 하나씩 배정하고, 같은 쪽 안에서는 기다리기 시작한 순서를 지킨다.
-//! 표지 요청은 앱 전체 자리와 별도로 동시에 두 개까지만 나간다.
+//! 표지 요청은 앱 전체 자리와 별도로 동시에 두 개까지만 나가고, 한 작업은
+//! 앱 전체 자리와 별도로 동시에 정해진 수의 요청만 나간다.
 //!
 //! 잠금은 상태를 읽고 쓰는 동안만 잡으며 비동기 대기에 잠금을 쥐지 않는다.
 //! 상태가 바뀔 때마다 깨우는 것은 자리를 실제로 배정받은 요청뿐이다.
@@ -28,12 +29,6 @@ pub(crate) enum RequestSide {
     Check,
 }
 
-impl RequestSide {
-    fn is_cover(&self) -> bool {
-        matches!(self, Self::Cover)
-    }
-}
-
 struct WaitEntry {
     granted: AtomicBool,
     notify: Notify,
@@ -50,8 +45,10 @@ impl WaitEntry {
 
 struct SlotState {
     limit: usize,
+    job_limit: usize,
     active: usize,
     active_covers: usize,
+    active_jobs: HashMap<String, usize>,
     /// 쪽마다 기다리기 시작한 순서대로 둔 대기열.
     queues: HashMap<RequestSide, VecDeque<Arc<WaitEntry>>>,
     /// 자리를 배정할 차례가 된 쪽. 대기열이 비면 빠진다.
@@ -193,12 +190,14 @@ impl Drop for FirstRequestGuard {
 }
 
 impl RequestSlots {
-    pub(crate) fn new(limit: usize) -> Arc<Self> {
+    pub(crate) fn new(limit: usize, job_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SlotState {
                 limit,
+                job_limit,
                 active: 0,
                 active_covers: 0,
+                active_jobs: HashMap::new(),
                 queues: HashMap::new(),
                 rotation: VecDeque::new(),
             }),
@@ -211,14 +210,17 @@ impl RequestSlots {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 현재 한도를 바꾼다. 올리면 빈 자리만큼 기다리던 요청을 바로 배정하고,
-    /// 내려도 이미 나간 요청은 그대로 두어 끝나면서 새 한도로 줄어든다.
-    pub(crate) fn set_limit(&self, limit: usize) {
+    /// 앱 전체 한도와 작업별 한도를 함께 바꾼다. 둘을 모두 적용한 뒤 한 번만
+    /// 배정하므로 중간 상태로 새 한도를 넘는 요청이 나가지 않는다. 올리면 빈
+    /// 자리만큼 기다리던 요청을 바로 배정하고, 내려도 이미 나간 요청은 그대로
+    /// 두어 끝나면서 새 한도로 줄어든다.
+    pub(crate) fn set_limits(&self, limit: usize, job_limit: usize) {
         let mut state = self.lock();
-        if state.limit == limit {
+        if state.limit == limit && state.job_limit == job_limit {
             return;
         }
         state.limit = limit;
+        state.job_limit = job_limit;
         self.dispatch_locked(&mut state);
     }
 
@@ -242,43 +244,54 @@ impl RequestSlots {
                 registration.armed = false;
                 return RequestSlotPermit {
                     slots: Arc::clone(self),
-                    cover: registration.side.is_cover(),
+                    side: registration.side.clone(),
                 };
             }
             entry.notify.notified().await;
         }
     }
 
-    /// 빈 자리가 있으면 차례가 된 쪽부터 하나씩 배정한다. 표지 상한에 막힌
-    /// 표지 쪽은 차례를 건너뛰어 다른 쪽이 자리를 쓸 수 있게 한다.
+    /// 빈 자리가 있으면 차례가 된 쪽부터 하나씩 배정한다. 표지 상한이나
+    /// 작업별 한도에 막힌 쪽은 차례를 건너뛰어 다른 쪽이 자리를 쓸 수 있게 한다.
     fn dispatch_locked(&self, state: &mut SlotState) {
         while state.active < state.limit {
             let mut granted = false;
             for _ in 0..state.rotation.len() {
-                let Some(side) = state.rotation.pop_front() else {
-                    break;
+                let side = state
+                    .rotation
+                    .pop_front()
+                    .expect("rotation only holds sides with queued waiters");
+                let blocked = match &side {
+                    RequestSide::Cover => state.active_covers >= MAX_CONCURRENT_COVER_REQUESTS,
+                    RequestSide::Job(job) => {
+                        state.active_jobs.get(job).copied().unwrap_or(0) >= state.job_limit
+                    }
+                    RequestSide::Listing(_) | RequestSide::Check => false,
                 };
-                let Some(queue) = state.queues.get_mut(&side) else {
-                    continue;
-                };
-                if queue.is_empty() {
-                    state.queues.remove(&side);
-                    continue;
-                }
-                if side.is_cover() && state.active_covers >= MAX_CONCURRENT_COVER_REQUESTS {
+                if blocked {
                     state.rotation.push_back(side);
                     continue;
                 }
-                let entry = queue
-                    .pop_front()
-                    .expect("a non-empty side queue has a waiter");
-                let side_has_more = !queue.is_empty();
+                let (entry, side_has_more) = {
+                    let queue = state
+                        .queues
+                        .get_mut(&side)
+                        .expect("rotation only holds sides with queued waiters");
+                    let entry = queue
+                        .pop_front()
+                        .expect("rotation only holds sides with queued waiters");
+                    (entry, !queue.is_empty())
+                };
                 if !side_has_more {
                     state.queues.remove(&side);
                 }
                 state.active += 1;
-                if side.is_cover() {
-                    state.active_covers += 1;
+                match &side {
+                    RequestSide::Cover => state.active_covers += 1,
+                    RequestSide::Job(job) => {
+                        *state.active_jobs.entry(job.clone()).or_insert(0) += 1;
+                    }
+                    RequestSide::Listing(_) | RequestSide::Check => {}
                 }
                 entry.granted.store(true, Ordering::Release);
                 entry.notify.notify_one();
@@ -294,10 +307,21 @@ impl RequestSlots {
         }
     }
 
-    fn release_locked(&self, state: &mut SlotState, cover: bool) {
-        state.active = state.active.saturating_sub(1);
-        if cover {
-            state.active_covers = state.active_covers.saturating_sub(1);
+    fn release_locked(&self, state: &mut SlotState, side: &RequestSide) {
+        state.active -= 1;
+        match side {
+            RequestSide::Cover => state.active_covers -= 1,
+            RequestSide::Job(job) => {
+                let active = state
+                    .active_jobs
+                    .get_mut(job)
+                    .expect("a released job must hold a seat");
+                *active -= 1;
+                if *active == 0 {
+                    state.active_jobs.remove(job);
+                }
+            }
+            RequestSide::Listing(_) | RequestSide::Check => {}
         }
     }
 }
@@ -330,7 +354,7 @@ impl Drop for WaitRegistration {
         }
         let mut state = self.slots.lock();
         if self.entry.granted.load(Ordering::Acquire) {
-            self.slots.release_locked(&mut state, self.side.is_cover());
+            self.slots.release_locked(&mut state, &self.side);
             self.slots.dispatch_locked(&mut state);
             return;
         }
@@ -352,13 +376,13 @@ impl Drop for WaitRegistration {
 /// 배정받은 요청 자리 하나. 버리면 자리를 놓고 다음 차례를 배정한다.
 pub(crate) struct RequestSlotPermit {
     slots: Arc<RequestSlots>,
-    cover: bool,
+    side: RequestSide,
 }
 
 impl Drop for RequestSlotPermit {
     fn drop(&mut self) {
         let mut state = self.slots.lock();
-        self.slots.release_locked(&mut state, self.cover);
+        self.slots.release_locked(&mut state, &self.side);
         self.slots.dispatch_locked(&mut state);
     }
 }

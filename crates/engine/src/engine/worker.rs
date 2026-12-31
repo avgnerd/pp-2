@@ -708,13 +708,15 @@ async fn execute_job(
     }
 }
 
-/// 남은 **Slide**를 설정된 수만큼 동시에 받아 파일로 쓰고 검증 기록을 남긴다.
+type SlideTaskOutcome = (String, Result<(usize, u64, u32), JobError>);
+
+/// 남은 **Slide**를 서버마다 설정된 수만큼 시작해 파일로 쓰고 검증 기록을 남긴다.
 ///
-/// 한 **Slide**는 요청을 준비할 때부터 파일 쓰기와 검증 기록을 마칠 때까지
-/// 한 자리를 쓴다. 한도를 올리면 다른 **Slide**가 끝나기를 기다리지 않고 바로
-/// 더 시작하고, 내리면 이미 시작한 **Slide**는 그대로 두고 끝나면서 새 한도로
-/// 줄어든다. 같은 서버로 가는 **Slide**는 Slide Sequence 순서대로 전송을
-/// 시작하고, 서버가 다르면 서로의 `429` 대기를 기다리지 않는다.
+/// 실제 동시 전송 수는 전송 계층의 자리 배정이 작업별 한도로 막는다. 자리나
+/// `429`를 기다리는 **Slide**는 전송 자리를 쓰지 않아 다른 서버의 **Slide**를
+/// 막지 않는다. 시작한 **Slide**는 파일 쓰기와 검증 기록을 마칠 때까지 시작
+/// 창에 남아 받아 둔 본문이 한없이 쌓이지 않는다. 같은 서버로 가는 **Slide**는
+/// Slide Sequence 순서대로 전송을 시작한다.
 ///
 /// 한 **Slide**가 실패하면 새 **Slide**를 시작하지 않고 이미 시작한 **Slide**의
 /// 요청만 중단한 뒤, 시작한 파일 쓰기와 검증 기록이 모두 끝날 때까지 기다려
@@ -727,8 +729,10 @@ async fn download_pending_slides(
     pending: Vec<(usize, u32, Url, String)>,
 ) -> Result<(), JobError> {
     let mut slide_limit = inner.slide_limit_tx.subscribe();
-    let mut tasks: JoinSet<Result<(usize, u64, u32), JobError>> = JoinSet::new();
-    let mut next_slide = 0usize;
+    let mut tasks: JoinSet<SlideTaskOutcome> = JoinSet::new();
+    let mut started = vec![false; pending.len()];
+    let mut remaining = pending.len();
+    let mut started_by_origin: HashMap<String, usize> = HashMap::new();
     // 같은 서버로 가는 Slide끼리 Slide Sequence 순서를 지킨다. 각 서버의
     // 차례 표는 그 요청이 실제로 전송 단계에 들어갈 때까지(또는 태스크가
     // 끝날 때까지) 유지되어, 자리 대기열에서 밀려났다 다시 들어가도 순서가
@@ -738,13 +742,24 @@ async fn download_pending_slides(
     loop {
         if first_error.is_none() && !attempt.is_stopped() {
             let limit = *slide_limit.borrow() as usize;
-            while tasks.len() < limit && next_slide < pending.len() {
-                let (position, index, url, filename) = pending[next_slide].clone();
-                next_slide += 1;
-                let origin = origin_key(&url);
+            for (pending_index, (position, index, url, filename)) in pending.iter().enumerate() {
+                if started[pending_index] {
+                    continue;
+                }
+                let origin = origin_key(url);
+                if started_by_origin.get(&origin).copied().unwrap_or(0) >= limit {
+                    continue;
+                }
+                started[pending_index] = true;
+                remaining -= 1;
+                *started_by_origin.entry(origin.clone()).or_insert(0) += 1;
+                let position = *position;
+                let index = *index;
+                let url = url.clone();
+                let filename = filename.clone();
                 let order = Arc::clone(
                     origin_orders
-                        .entry(origin)
+                        .entry(origin.clone())
                         .or_insert_with(FirstRequestOrder::new),
                 );
                 let ticket = order.register();
@@ -754,6 +769,7 @@ async fn download_pending_slides(
                 let staging_task = staging_folder.clone();
                 let job_id_task = attempt.job_id.clone();
                 let slide_task = inner.slide_tasks.enter();
+                let origin_task = origin;
                 tasks.spawn(async move {
                     let _slide_task = slide_task;
                     let _ticket_guard = ticket_guard;
@@ -796,7 +812,7 @@ async fn download_pending_slides(
                     if matches!(result, Err(JobError::Failed(_))) {
                         attempt_task.halt();
                     }
-                    result
+                    (origin_task, result)
                 });
             }
         }
@@ -807,17 +823,24 @@ async fn download_pending_slides(
             biased;
             joined = tasks.join_next() => {
                 match joined {
-                    Some(Ok(Ok((position, byte_count, crc32)))) => {
-                        // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
-                        slides[position].byte_count = Some(byte_count);
-                        slides[position].crc32 = Some(crc32);
-                    }
-                    Some(Ok(Err(error))) => {
-                        match (&first_error, &error) {
-                            // 처음 난 진짜 오류를 유지하고, 형제 중단으로 받은
-                            // Stopped가 먼저 왔더라도 뒤에 온 실패로 바꾼다.
-                            (Some(JobError::Failed(_)), _) => {}
-                            _ => first_error = Some(error),
+                    Some(Ok((origin, result))) => {
+                        *started_by_origin
+                            .get_mut(&origin)
+                            .expect("a finished Slide's origin was started") -= 1;
+                        match result {
+                            Ok((position, byte_count, crc32)) => {
+                                // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
+                                slides[position].byte_count = Some(byte_count);
+                                slides[position].crc32 = Some(crc32);
+                            }
+                            Err(error) => {
+                                match (&first_error, &error) {
+                                    // 처음 난 진짜 오류를 유지하고, 형제 중단으로 받은
+                                    // Stopped가 먼저 왔더라도 뒤에 온 실패로 바꾼다.
+                                    (Some(JobError::Failed(_)), _) => {}
+                                    _ => first_error = Some(error),
+                                }
+                            }
                         }
                     }
                     Some(Err(join_error)) if first_error.is_none() => {
@@ -833,7 +856,7 @@ async fn download_pending_slides(
             changed = slide_limit.changed(),
                 if first_error.is_none()
                     && !attempt.is_stopped()
-                    && next_slide < pending.len() =>
+                    && remaining > 0 =>
             {
                 let _ = changed;
             }

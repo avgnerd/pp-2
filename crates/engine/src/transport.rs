@@ -33,7 +33,7 @@ use url::Url;
 use crate::error::{TransportError, TransportInitError};
 use crate::request_slots::{FirstRequestTicket, RequestSide, RequestSlotPermit, RequestSlots};
 use crate::session::{ClearanceSession, SiteOrigin};
-use crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS;
+use crate::settings::{DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB};
 
 /// 세션이 없을 때 모든 요청에 쓰는 앱의 User-Agent.
 const APP_USER_AGENT: &str = concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION"));
@@ -509,9 +509,10 @@ pub trait SiteTransport: Send + Sync {
     /// 기본 구현은 보류 신호를 쓰지 않는다.
     fn set_hold_gate(&self, _hold: watch::Receiver<bool>) {}
 
-    /// 앱 전체 동시 요청 수 한도를 바꾼다. 올리면 자리를 기다리던 요청이 바로
-    /// 나가고, 내려도 이미 보낸 요청은 그대로 둔다. 기본 구현은 한도를 두지 않는다.
-    fn set_max_concurrent_requests(&self, _limit: u32) {}
+    /// 앱 전체 동시 요청 수와 한 작업의 동시 **Slide** 수 한도를 함께 바꾼다.
+    /// 올리면 자리를 기다리던 요청이 바로 나가고, 내려도 이미 보낸 요청은
+    /// 그대로 둔다. 기본 구현은 한도를 두지 않는다.
+    fn set_request_limits(&self, _max_requests: u32, _max_slides_per_job: u32) {}
 
     /// 요청 제한 대기 상태가 바뀔 때마다 새 값을 받는 구독. 대기 상태를
     /// 제공하지 않는 전송은 `None`이다.
@@ -754,7 +755,10 @@ impl ReqwestSiteTransport {
             connections: ConnectionCoordinator::default(),
             cover_connections: ConnectionCoordinator::default(),
             rate_limit_gate: RateLimitGate::new(),
-            request_slots: RequestSlots::new(DEFAULT_MAX_CONCURRENT_REQUESTS as usize),
+            request_slots: RequestSlots::new(
+                DEFAULT_MAX_CONCURRENT_REQUESTS as usize,
+                DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB as usize,
+            ),
         })
     }
 
@@ -1874,8 +1878,9 @@ impl SiteTransport for ReqwestSiteTransport {
         self.rate_limit_gate.set_hold(hold);
     }
 
-    fn set_max_concurrent_requests(&self, limit: u32) {
-        self.request_slots.set_limit(limit as usize);
+    fn set_request_limits(&self, max_requests: u32, max_slides_per_job: u32) {
+        self.request_slots
+            .set_limits(max_requests as usize, max_slides_per_job as usize);
     }
 
     fn rate_limit_changes(&self) -> Option<watch::Receiver<u64>> {

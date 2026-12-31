@@ -11,8 +11,9 @@ use tokio::task::JoinHandle;
 
 use crate::support::{
     article_url, publish_article, request_count, save_slide_limit, slide_facts, staging_folder,
-    submit_one_article, wait_for_condition, wait_for_hold, wait_for_terminal, EngineHarness,
-    ResponseGate, TestArticle, TestResponse, TestSite, VALID_WEBP,
+    submit_one_article, viewer_path, wait_for_condition, wait_for_hold, wait_for_job,
+    wait_for_terminal, EngineHarness, ResponseGate, TestArticle, TestResponse, TestSite,
+    VALID_WEBP,
 };
 
 fn staging_snapshot(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
@@ -173,8 +174,8 @@ async fn raising_and_lowering_the_slide_limit_applies_to_a_running_job() {
     harness.engine.shutdown().await;
 }
 
-/// 다른 서버로 가는 뒤 Slide는 앞 Slide가 그 서버의 `429`를 기다리는 동안에도
-/// 기다리지 않는다.
+/// 다른 서버로 가는 뒤 Slide는 앞의 네 Slide가 그 서버의 `429`를 기다리는
+/// 동안에도 기다리지 않는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slide_on_another_server_is_not_blocked_by_an_earlier_429_wait() {
     let harness = EngineHarness::start().await;
@@ -198,28 +199,334 @@ async fn a_slide_on_another_server_is_not_blocked_by_an_earlier_429_wait() {
         "the limited server must already be in its 429 wait: {:?}",
         prime.result
     );
-    limited.serve("/slide-1.webp", TestResponse::bytes(VALID_WEBP.to_vec()));
-    other.serve("/slide-2.webp", TestResponse::bytes(VALID_WEBP.to_vec()));
+    for number in 1..=4 {
+        limited.serve(
+            &format!("/slide-{number}.webp"),
+            TestResponse::bytes(VALID_WEBP.to_vec()),
+        );
+    }
+    other.serve("/slide-5.webp", TestResponse::bytes(VALID_WEBP.to_vec()));
     let mut article = TestArticle::new(article_id);
-    article.slide_urls = vec![limited.url("/slide-1.webp"), other.url("/slide-2.webp")];
+    article.slide_urls = (1..=4)
+        .map(|number| limited.url(&format!("/slide-{number}.webp")))
+        .chain(std::iter::once(other.url("/slide-5.webp")))
+        .collect();
     site.publish(&article);
 
     let _submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if request_count(&other, "/slide-2.webp") == 1 {
+        if request_count(&other, "/slide-5.webp") == 1 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "Slide 2 on another server waited behind Slide 1's 429 wait"
+            "Slide 5 on another server waited behind the first four Slides' 429 wait"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    for number in 1..=4 {
+        assert_eq!(
+            request_count(&limited, &format!("/slide-{number}.webp")),
+            0,
+            "Slide {number} must not be sent to its rate-limited server during the wait"
+        );
+    }
+    harness.engine.shutdown().await;
+}
+
+/// (가) 앱 전체 자리 일곱을 다른 요청이 채운 상태에서 Slide 한도 4인 작업을
+/// 시작하면 첫 Slide만 나간다. 한도를 1로 낮추고 일곱 자리를 풀어도 첫
+/// Slide가 응답을 붙잡고 있는 동안에는 다른 Slide가 나가지 않고, 첫 Slide를
+/// 풀면 나머지가 하나씩 이어져 작업이 완료된다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lowering_the_slide_limit_while_a_job_waits_blocks_slides_beyond_the_new_limit() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let site = harness.site.clone();
+    let held_paths = (0..7)
+        .map(|index| format!("/limit-drop-seat-{index}"))
+        .collect::<Vec<_>>();
+    let (doc_gates, doc_tasks) = spawn_held_documents(&site, &harness.transport, &held_paths);
+    wait_for_condition("seven held requests leave one free seat", || {
+        site.active_requests() == 7
+    })
+    .await;
+
+    let article_id = 9_950_090u64;
+    let paths = publish_article(&site, article_id, 5);
+    let mut gates: Vec<Option<ResponseGate>> = paths
+        .iter()
+        .map(|path| Some(site.hold_response(path)))
+        .collect();
+    let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
+    wait_for_condition("only the first Slide takes the one free seat", || {
+        request_count(&site, &paths[0]) == 1 && site.active_requests() == 8
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for path in &paths[1..] {
+        assert_eq!(request_count(&site, path), 0);
+    }
+
+    save_slide_limit(&harness.engine, 1).await;
+    for gate in doc_gates {
+        gate.release();
+    }
+    for task in doc_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("held request finishes");
+    }
+    wait_for_condition("the held documents free their seats", || {
+        site.active_requests() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(site.active_requests(), 1);
+    for path in &paths[1..] {
+        assert_eq!(
+            request_count(&site, path),
+            0,
+            "no Slide beyond the lowered per-job limit may start while the first is held"
+        );
+    }
+
+    for index in 0..paths.len() {
+        gates[index].take().expect("Slide gate").release();
+        if let Some(next) = paths.get(index + 1) {
+            wait_for_condition("the next Slide starts after the previous finishes", || {
+                request_count(&site, next) == 1
+            })
+            .await;
+            wait_for_condition("only the next Slide is in flight", || {
+                site.active_requests() == 1
+            })
+            .await;
+            for later in &paths[index + 2..] {
+                assert_eq!(
+                    request_count(&site, later),
+                    0,
+                    "Slides beyond the lowered limit must wait for their turn"
+                );
+            }
+        }
+    }
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(
-        request_count(&limited, "/slide-1.webp"),
-        0,
-        "Slide 1 must not be sent to its rate-limited server during the wait"
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    harness.engine.shutdown().await;
+}
+
+/// 앱 전체 한도를 올리면서 작업별 한도를 내리는 저장은 두 새 한도를 함께
+/// 적용한다. 첫 Slide 하나가 나간 채 남은 Slide가 자리를 기다리고 있을 때
+/// 저장해도 새 작업별 한도 1을 넘는 Slide가 나가지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raising_the_app_limit_while_lowering_the_slide_limit_respects_both_new_limits() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let site = harness.site.clone();
+    let held_paths = (0..7)
+        .map(|index| format!("/raise-lower-seat-{index}"))
+        .collect::<Vec<_>>();
+    let (doc_gates, doc_tasks) = spawn_held_documents(&site, &harness.transport, &held_paths);
+    wait_for_condition("seven held requests leave one free seat", || {
+        site.active_requests() == 7
+    })
+    .await;
+
+    let article_id = 9_950_091u64;
+    let paths = publish_article(&site, article_id, 5);
+    let gates: Vec<ResponseGate> = paths.iter().map(|path| site.hold_response(path)).collect();
+    let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
+    wait_for_condition("only the first Slide takes the one free seat", || {
+        request_count(&site, &paths[0]) == 1 && site.active_requests() == 8
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for path in &paths[1..] {
+        assert_eq!(request_count(&site, path), 0);
+    }
+
+    let current = harness.engine.settings();
+    harness
+        .engine
+        .update_settings(Settings {
+            max_concurrent_requests: 12,
+            max_concurrent_slides_per_job: 1,
+            ..current
+        })
+        .await
+        .expect("save the raised app limit and lowered Slide limit together");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        site.active_requests(),
+        8,
+        "the raised app limit must not start Slides beyond the lowered per-job limit"
+    );
+    for path in &paths[1..] {
+        assert_eq!(
+            request_count(&site, path),
+            0,
+            "no Slide beyond the lowered per-job limit may start"
+        );
+    }
+
+    for gate in doc_gates {
+        gate.release();
+    }
+    for task in doc_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("held request finishes");
+    }
+    for gate in gates {
+        gate.release();
+    }
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    for path in &paths[1..] {
+        assert_eq!(request_count(&site, path), 1);
+    }
+    harness.engine.shutdown().await;
+}
+
+/// 자리가 모자랄 때 Slide가 많은 작업과 작은 작업이 자리를 번갈아 쓴다.
+/// 큰 작업이 자리 여덟을 모두 채운 뒤 작은 작업을 추가하고, 붙잡힌 응답을
+/// 하나씩 풀면 작은 작업의 요청이 큰 작업의 다음 요청과 번갈아 도착한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_jobs_alternate_for_seats_when_the_larger_job_holds_every_seat() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let current = harness.engine.settings();
+    harness
+        .engine
+        .update_settings(Settings {
+            max_concurrent_slides_per_job: 10,
+            max_concurrent_requests: 8,
+            ..current
+        })
+        .await
+        .expect("save the test limits");
+    let site = harness.site.clone();
+    let big_id = 9_950_092u64;
+    let big_paths = publish_article(&site, big_id, 10);
+    let mut big_gates: Vec<Option<ResponseGate>> = big_paths
+        .iter()
+        .map(|path| Some(site.hold_response(path)))
+        .collect();
+    let small_id = 9_950_093u64;
+    let small_paths = publish_article(&site, small_id, 1);
+    let small_article_path = format!("/articles/{small_id}");
+    let small_viewer_path = viewer_path(small_id);
+    let mut small_article_gate = Some(site.hold_response(&small_article_path));
+    let mut small_viewer_gate = Some(site.hold_response(&small_viewer_path));
+    let small_slide_gate = site.hold_response(&small_paths[0]);
+
+    let big_submitted = submit_one_article(&harness.engine, &article_url(&site, big_id)).await;
+    wait_for_condition(
+        "the large job fills every seat and queues two more Slides",
+        || {
+            big_paths
+                .iter()
+                .map(|path| request_count(&site, path))
+                .sum::<usize>()
+                == 8
+                && site.active_requests() == 8
+        },
+    )
+    .await;
+    let small_submitted = submit_one_article(&harness.engine, &article_url(&site, small_id)).await;
+    wait_for_job(&harness.engine, &small_submitted.id, |job| {
+        job.status == JobStatus::Resolving
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(request_count(&site, &small_article_path), 0);
+    assert_eq!(site.active_requests(), 8);
+
+    let mut labels = Vec::new();
+    for _ in 0..16 {
+        if request_count(&site, &small_paths[0]) == 1 {
+            break;
+        }
+        let before = site.requests().len();
+        let small_before = request_count(&site, &small_article_path)
+            + request_count(&site, &small_viewer_path)
+            + request_count(&site, &small_paths[0]);
+        if request_count(&site, &small_article_path) == 1 && small_article_gate.is_some() {
+            small_article_gate.take().expect("article gate").release();
+        } else if request_count(&site, &small_viewer_path) == 1 && small_viewer_gate.is_some() {
+            small_viewer_gate.take().expect("viewer gate").release();
+        } else {
+            let index = big_paths
+                .iter()
+                .enumerate()
+                .position(|(index, path)| {
+                    big_gates[index].is_some() && request_count(&site, path) == 1
+                })
+                .expect("an active held Slide of the large job");
+            big_gates[index].take().expect("large Slide gate").release();
+        }
+        wait_for_condition("one more request arrives after a seat frees", || {
+            site.requests().len() == before + 1
+        })
+        .await;
+        let small_after = request_count(&site, &small_article_path)
+            + request_count(&site, &small_viewer_path)
+            + request_count(&site, &small_paths[0]);
+        labels.push(if small_after > small_before {
+            "small"
+        } else {
+            "large"
+        });
+    }
+    assert_eq!(
+        labels,
+        vec!["large", "small", "large", "small", "small"],
+        "the two jobs must alternate for freed seats until the small job's Slide arrives"
+    );
+    assert_eq!(
+        big_paths
+            .iter()
+            .map(|path| request_count(&site, path))
+            .sum::<usize>(),
+        10,
+        "the small job must finish its requests without pushing the large job aside"
+    );
+
+    if let Some(gate) = small_article_gate.take() {
+        gate.release();
+    }
+    if let Some(gate) = small_viewer_gate.take() {
+        gate.release();
+    }
+    small_slide_gate.release();
+    for gate in big_gates.into_iter().flatten() {
+        gate.release();
+    }
+    let big_completed = wait_for_terminal(&harness.engine, &big_submitted.id).await;
+    assert_eq!(
+        big_completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        big_completed.error
+    );
+    let small_completed = wait_for_terminal(&harness.engine, &small_submitted.id).await;
+    assert_eq!(
+        small_completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        small_completed.error
     );
     harness.engine.shutdown().await;
 }

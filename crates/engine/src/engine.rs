@@ -552,7 +552,10 @@ impl DownloaderEngine {
         let file_ops = ActiveDbOps::new();
         let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
         transport.set_hold_gate(hold_present_tx.subscribe());
-        transport.set_max_concurrent_requests(settings.max_concurrent_requests);
+        transport.set_request_limits(
+            settings.max_concurrent_requests,
+            settings.max_concurrent_slides_per_job,
+        );
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -977,8 +980,10 @@ impl Inner {
             }
         };
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
-        self.transport
-            .set_max_concurrent_requests(settings.max_concurrent_requests);
+        self.transport.set_request_limits(
+            settings.max_concurrent_requests,
+            settings.max_concurrent_slides_per_job,
+        );
         self.slide_limit_tx
             .send_replace(settings.max_concurrent_slides_per_job);
         Ok((settings, started))
