@@ -758,38 +758,45 @@ async fn download_pending_slides(
                     let _slide_task = slide_task;
                     let _ticket_guard = ticket_guard;
                     let label = format!("Slide {index} ({url})");
-                    let response = fetch_with_clearance(
-                        &inner_task,
-                        SiteRequest::slide(url.clone()),
-                        &label,
-                        Some(index),
-                        &attempt_task,
-                        RateLimitWaiter::Job(job_id_task.clone()),
-                        Some(ticket),
-                    )
-                    .await?;
-                    accept_slide_body(index, &url, &response.bytes)?;
-                    let bytes = response.bytes;
-                    // 파일 쓰기·sync·이름 바꾸기는 DB 연결 잠금이나 상태 잠금 없이
-                    // blocking thread에서 끝낸다. 이 작업이 끝날 때까지 한 Slide의
-                    // 자리를 쥐고 있어 받아 둔 본문이 한없이 쌓이지 않는다.
-                    let staging_for_write = staging_task;
-                    let written = inner_task
-                        .run_file_op(move || {
-                            staging_for_write.write_slide(index, &filename, &bytes)
-                        })
+                    let result: Result<(usize, u64, u32), JobError> = async {
+                        let response = fetch_with_clearance(
+                            &inner_task,
+                            SiteRequest::slide(url.clone()),
+                            &label,
+                            Some(index),
+                            &attempt_task,
+                            RateLimitWaiter::Job(job_id_task.clone()),
+                            Some(ticket),
+                        )
                         .await?;
-                    let byte_count = written.byte_count;
-                    let crc32 = written.crc32;
-                    record_verified_slide_for_attempt(
-                        &inner_task,
-                        &job_id_task,
-                        index,
-                        written,
-                        &attempt_task,
-                    )
-                    .await?;
-                    Ok((position, byte_count, crc32))
+                        accept_slide_body(index, &url, &response.bytes)?;
+                        let bytes = response.bytes;
+                        // 파일 쓰기·sync·이름 바꾸기는 DB 연결 잠금이나 상태 잠금 없이
+                        // blocking thread에서 끝낸다. 이 작업이 끝날 때까지 한 Slide의
+                        // 자리를 쥐고 있어 받아 둔 본문이 한없이 쌓이지 않는다.
+                        let staging_for_write = staging_task;
+                        let written = inner_task
+                            .run_file_op(move || {
+                                staging_for_write.write_slide(index, &filename, &bytes)
+                            })
+                            .await?;
+                        let byte_count = written.byte_count;
+                        let crc32 = written.crc32;
+                        record_verified_slide_for_attempt(
+                            &inner_task,
+                            &job_id_task,
+                            index,
+                            written,
+                            &attempt_task,
+                        )
+                        .await?;
+                        Ok((position, byte_count, crc32))
+                    }
+                    .await;
+                    if matches!(result, Err(JobError::Failed(_))) {
+                        attempt_task.halt();
+                    }
+                    result
                 });
             }
         }
@@ -806,11 +813,11 @@ async fn download_pending_slides(
                         slides[position].crc32 = Some(crc32);
                     }
                     Some(Ok(Err(error))) => {
-                        if first_error.is_none() {
-                            if matches!(error, JobError::Failed(_)) {
-                                attempt.halt();
-                            }
-                            first_error = Some(error);
+                        match (&first_error, &error) {
+                            // 처음 난 진짜 오류를 유지하고, 형제 중단으로 받은
+                            // Stopped가 먼저 왔더라도 뒤에 온 실패로 바꾼다.
+                            (Some(JobError::Failed(_)), _) => {}
+                            _ => first_error = Some(error),
                         }
                     }
                     Some(Err(join_error)) if first_error.is_none() => {
