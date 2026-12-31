@@ -212,15 +212,17 @@ export class MemoryBackend implements BackendAdapter {
     return this.#answer('loadListing', () => {
       const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
       const later = this.laterPages.get(url) ?? []
-      const articles = page === undefined ? this.pages.get(url) : later[page - 2]
+      const read = page ?? pageOf(url)
+      // `laterPages`가 없는 주소는 쪽 번호가 있어도 `pages`가 그 쪽이다.
+      const isLater = read !== null && read > 1 && (page !== undefined || later.length > 0)
+      const articles = isLater ? later[read - 2] : this.pages.get(url)
       const candidates = (articles ?? []).map((article) => ({
         ...article,
         completed: this.history.has(article.articleId),
         active: active.has(article.articleId),
       }))
       const { kind } = this.#listings.find((listing) => listing.url === url)!
-      const read = page ?? pageOf(url)
-      const hasNext = read !== null && later.length >= read
+      const hasNext = candidates.length > 0 && read !== null && later.length >= read
       return { kind, url, candidates, page: read, hasNext, snapshot: this.snapshot() }
     })
   }

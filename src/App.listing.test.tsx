@@ -108,7 +108,9 @@ describe('작품 고르기', () => {
     expect(box(11)).toBeEnabled()
     expect(box(11)).toHaveFocus()
     expect(inDialog().getByText('작품 4개 중 2개 선택')).toBeVisible()
-    expect(heard).toEqual(['목록을 불러왔습니다. 작품 4개 중 2개가 선택되었습니다.'])
+    expect(heard).toEqual([
+      '2페이지를 불러왔습니다. 작품 4개 중 2개가 선택되었습니다. 1페이지부터 또는 페이지 범위를 정해 더 불러올 수 있습니다.',
+    ])
     expect(document.getElementById('article-url-input')).toHaveValue('')
   })
 
@@ -157,7 +159,10 @@ describe('작품 고르기', () => {
     expect(checked()).toEqual([])
     expect(button('모두 해제')).toBeDisabled()
     expect(button('선택한 작품 추가')).toBeDisabled()
-    expect(heard).toEqual(['작품 4개 중 2개 선택됨.', '작품 4개 중 0개 선택됨.'])
+    expect(heard).toEqual([
+      '작품 4개 중 2개 선택됨.',
+      '작품 4개 중 0개 선택됨. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.',
+    ])
   })
 
   it('목록 전체가 Tab 정류장 하나이고, 화살표로 고를 수 있는 작품만 지나간다', async () => {
@@ -486,7 +491,7 @@ describe('읽기 실패와 보류', () => {
       `보안 인증 확인 실패: ${reason}`,
       '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요.',
       '목록을 이어서 불러오는 중입니다.',
-      '목록을 불러왔습니다. 작품 4개 중 4개가 선택되었습니다.',
+      '2페이지를 불러왔습니다. 작품 4개 중 4개가 선택되었습니다. 1페이지부터 또는 페이지 범위를 정해 더 불러올 수 있습니다.',
     ])
     await click(user, button('닫기', 1))
     expect(popover()).toBeNull()
@@ -593,7 +598,7 @@ describe('여러 목록', () => {
     expect(heard).toEqual([
       '목록을 불러왔습니다. 작품 1개 중 1개가 선택되었습니다.',
       '작품 1건을 추가했습니다. 다음 목록을 불러오는 중입니다. (2 / 3)',
-      '목록을 불러왔습니다. 작품 4개 중 4개가 선택되었습니다.',
+      '2페이지를 불러왔습니다. 작품 4개 중 4개가 선택되었습니다. 1페이지부터 또는 페이지 범위를 정해 더 불러올 수 있습니다.',
       '다음 목록을 불러오는 중입니다. (3 / 3)',
       '목록을 불러왔습니다. 작품 2개 중 2개가 선택되었습니다.',
       result,

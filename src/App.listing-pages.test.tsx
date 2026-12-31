@@ -1,4 +1,5 @@
 import { fireEvent, screen, within } from '@testing-library/react'
+import type { UserEvent } from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import type { EngineError } from './backend'
 import { button, click, listen, settle, start, summary, type, urlInput } from './test/app'
@@ -15,27 +16,28 @@ const articles = (ids: number[]) =>
     language: { kind: 'missing' } as const,
   }))
 
-/** 쪽마다 `pages`의 작품이 나오는 목록. 답은 `answer`를 부를 때마다 한 쪽씩 온다. */
+/** 쪽마다 `pages`의 작품이 나오는 목록. 주소에 쪽 번호 `at`을 붙인다. 답은 `answer`를 부를 때마다 한 쪽씩 온다. */
 async function collect(
   pages: number[][],
-  { batch = 10, urls = [url], prepare }: Options = {},
+  { batch = 10, at, urls, prepare }: Options = {},
 ) {
+  const submitted = at === undefined ? url : `${url}&page=${at}`
   const backend = new MemoryBackend({
     listings: [
-      { kind: 'search', url },
+      { kind: 'search', url: submitted },
       { kind: 'rank', url: other },
     ],
   })
   backend.settings = { ...backend.settings, listingBatchPages: batch }
   const [first = [], ...later] = pages.map(articles)
-  backend.pages.set(url, first)
-  backend.laterPages.set(url, later)
+  backend.pages.set(submitted, first)
+  backend.laterPages.set(submitted, later)
   prepare?.(backend)
   let release = backend.hold('loadListing')
   const user = await start(backend)
   const heard = listen()
   await click(user, urlInput())
-  await user.paste(urls.join('\n'))
+  await user.paste((urls ?? [submitted]).join('\n'))
   await type(user, '{Enter}')
   /** 지금 기다리는 답을 보낸다. 그 뒤의 요청은 다시 기다린다. */
   async function answer(times = 1) {
@@ -50,6 +52,7 @@ async function collect(
 }
 interface Options {
   batch?: number
+  at?: number | string
   urls?: string[]
   prepare?(backend: MemoryBackend): void
 }
@@ -384,5 +387,252 @@ describe('작품이 있는 채로 막히기', () => {
     await click(user, button('작품 2개 추가'))
     expect(dialog()).toBeNull()
     expect(backend.cancelledListings).toEqual([backend.listingRequests[2]!.requestId])
+  })
+})
+
+describe('쪽 번호가 붙은 주소', () => {
+  const all = '1페이지부터 불러오기'
+  const range = '페이지 범위'
+  const field = (name: string) => screen.getByRole<HTMLInputElement>('textbox', { name })
+  const alert = () => within(dialog()!).queryByRole('alert')
+
+  /** 범위를 넣고 `Enter`를 누른다. */
+  async function enterRange(user: UserEvent, from: string, to: string) {
+    await click(user, button(range))
+    await type(user, from)
+    await user.tab()
+    await type(user, `${to}{Enter}`)
+  }
+
+  it('그 쪽만 읽고, 첫 쪽부터 모으면 이미 읽은 쪽은 건너뛰고 묶음에도 세지 않는다', async () => {
+    const { user, heard, answer, requested } = await collect([[1], [2], [3], [4], [5], [6], [7]], {
+      at: 5,
+      batch: 3,
+    })
+    await answer()
+    says('5페이지만 불러옴')
+    expect(requested()).toEqual(['as submitted'])
+    expect(button(all)).toHaveAttribute(
+      'title',
+      '1페이지부터 최대 3페이지씩 불러옵니다. 이미 불러온 페이지와 작품 선택은 그대로 남습니다.',
+    )
+    button(all).focus()
+    await type(user, '{Enter}')
+    expect(button('불러오기 멈추기')).toHaveFocus()
+    await answer(2)
+    says('1~2, 5페이지 불러옴 · 3페이지 불러오는 중...')
+    await answer()
+    says('1~3, 5페이지 불러옴 · 이어서 불러올 수 있음')
+    await click(user, button('페이지 3개 더 불러오기'))
+    await answer(3)
+    expect(requested()).toEqual(['as submitted', 1, 2, 3, 4, 6, 7])
+    says('1~7페이지 불러옴 · 목록 끝')
+    expect(screen.queryByRole('button', { name: all })).toBeNull()
+    expect(shown()).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(heard).toEqual([
+      '5페이지를 불러왔습니다. 작품 1개 중 1개가 선택되었습니다. 1페이지부터 또는 페이지 범위를 정해 더 불러올 수 있습니다.',
+      '페이지를 더 불러오는 중입니다.',
+      '1~3, 5페이지를 불러왔습니다. 작품 4개 중 4개가 선택되었습니다. 다음 페이지를 더 불러올 수 있습니다.',
+      '페이지를 더 불러오는 중입니다.',
+      '목록의 끝까지 모두 불러왔습니다. 1~7페이지, 작품 7개 중 7개가 선택되었습니다.',
+    ])
+  })
+
+  it('범위를 모으다 실패하거나 멈춰도 같은 범위를 이어서 읽고, 다 읽은 범위는 요청하지 않는다', async () => {
+    const { backend, user, heard, answer, requested } = await collect(
+      Array.from({ length: 9 }, (_, index) => [index + 1]),
+      { at: 5, batch: 2 },
+    )
+    await answer()
+    heard.length = 0
+    await enterRange(user, '4', '8')
+    expect(button('불러오기 멈추기')).toHaveFocus()
+    says('5페이지 불러옴 (범위 4~8) · 4페이지 불러오는 중...')
+    await answer(2)
+    says('4~6페이지 불러옴 (범위 4~8) · 이어서 불러올 수 있음')
+    expect(button('페이지 2개 더 불러오기')).toHaveFocus()
+    expect(button(all)).toBeVisible()
+    expect(button(range)).toBeVisible()
+
+    backend.failNext('loadListing', { code: 'network_error', message: 'raw detail' })
+    await type(user, '{Enter}')
+    await answer()
+    expect(alert()).toHaveTextContent('7페이지 불러오기 실패')
+    await click(user, button('7페이지부터 다시 불러오기'))
+    await answer()
+    await click(user, button('불러오기 멈추기'))
+    says('4~7페이지 불러옴 (범위 4~8) · 불러오기 멈춤')
+    // 범위에 남은 쪽은 하나뿐이다.
+    await click(user, button('페이지 1개 더 불러오기'))
+    await answer(2)
+    says('4~8페이지 불러옴 · 지정 범위 완료')
+    expect(button(all)).toHaveFocus()
+    expect(requested()).toEqual(['as submitted', 4, 6, 7, 7, 8, 8])
+
+    heard.length = 0
+    await enterRange(user, '6', '7')
+    expect(requested()).toHaveLength(7)
+    expect(button(range)).toHaveFocus()
+    says('4~8페이지 불러옴 · 지정 범위 완료')
+    expect(heard).toEqual([
+      '지정한 페이지 범위를 모두 불러왔습니다. 4~8페이지, 작품 5개 중 5개가 선택되었습니다.',
+    ])
+  })
+
+  it('끝으로 확인된 쪽보다 뒤는 요청하지 않고, 앞쪽이 남았으면 이어서 모을 수 있다', async () => {
+    const { user, answer, requested } = await collect([[1], [2], [3], [4], [5]], { at: 5 })
+    await answer()
+    await enterRange(user, '7', '9')
+    expect(requested()).toEqual(['as submitted'])
+    says('5페이지 불러옴 · 목록 끝')
+    await click(user, button(all))
+    await answer(5)
+    expect(requested()).toEqual(['as submitted', 1, 2, 3, 4])
+    says('1~5페이지 불러옴 · 목록 끝')
+  })
+
+  it('먼저 읽은 뒤쪽에 모두 있던 쪽은 되풀이로 보지 않고, 앞쪽과 같은 쪽에서 끝낸다', async () => {
+    const { user, answer, requested } = await collect(
+      [[1], [2], [3], [4], [4, 5], [6], [6, 1], [8]],
+      { at: 5 },
+    )
+    await answer()
+    await click(user, button(all))
+    await answer(8)
+    expect(requested()).toEqual(['as submitted', 1, 2, 3, 4, 6, 7])
+    says('1~6페이지 불러옴 · 목록 끝')
+  })
+
+  it('앞쪽에 다시 나온 작품은 자리만 옮기고, 선택과 배지와 초점은 그대로 둔다', async () => {
+    const { backend, user, answer } = await collect([[1, 53, 52, 51], [2], [51, 52, 53, 54]], {
+      at: 3,
+      prepare: ({ history }) =>
+        history.set(53, {
+          articleId: 53,
+          title: '',
+          completedAt: '2026-12-28T12:30:00Z',
+          outputFolder: null,
+          outputArchive: null,
+        }),
+    })
+    await answer()
+    await click(user, box(52))
+    await click(user, box(53))
+    await click(user, box(51))
+    await click(user, box(51))
+    // 앞쪽을 읽기 전에 완료 기록이 바뀌어도, 처음 본 배지로 판정한다.
+    backend.history.delete(53)
+    button(all).focus()
+    await type(user, '{Enter}')
+    box(51).focus()
+    await answer()
+    expect(shown()).toEqual([1, 53, 52, 51, 54])
+    expect(checked()).toEqual([1, 53, 51, 54])
+    expect(box(51)).toHaveFocus()
+    expect(box(53)).toHaveAccessibleDescription('알 수 없음#53이미 받은 작품다시 받기')
+    await click(user, button('작품 4개 추가'))
+    expect(backend.selections[0]).toEqual([
+      { articleId: 1, redownload: false },
+      { articleId: 53, redownload: true },
+      { articleId: 51, redownload: false },
+      { articleId: 54, redownload: false },
+    ])
+  })
+
+  it('그 쪽에 작품이 없어도 앞쪽부터 모을 수 있고, 빈 쪽에서 끝난다', async () => {
+    const { user, heard, answer, requested } = await collect([[1], [2], []], { at: 3 })
+    await answer()
+    says('3페이지에 작품 없음')
+    expect(button('닫기', 1)).toHaveFocus()
+    expect(button(range)).toBeVisible()
+    await click(user, button(all))
+    says('목록을 불러오는 중...')
+    expect(dialog()).toHaveFocus()
+    await answer()
+    expect(box(1)).toHaveFocus()
+    await answer()
+    expect(requested()).toEqual(['as submitted', 1, 2])
+    says('1~2페이지 불러옴 · 목록 끝')
+    expect(heard).toEqual([
+      '표시할 작품이 없습니다.',
+      '페이지를 더 불러오는 중입니다.',
+      '목록을 불러오는 중입니다. 작품 1개 중 1개가 선택되었습니다. 나머지 페이지를 이어서 불러옵니다.',
+      '목록의 끝까지 모두 불러왔습니다. 1~2페이지, 작품 2개 중 2개가 선택되었습니다.',
+    ])
+  })
+
+  it.each([0, 'abc'])('번호를 쓸 수 없는 주소(%s)는 그 쪽만 읽고 더 모으지 않는다', async (at) => {
+    const { heard, answer } = await collect([[1], [2]], { at })
+    await answer()
+    expect(shown()).toEqual([1])
+    expect(document.querySelector('.listing-collection-bar')).toBeNull()
+    expect(heard).toEqual(['목록을 불러왔습니다. 작품 1개 중 1개가 선택되었습니다.'])
+  })
+
+  it.each([
+    ['', '9', '시작 페이지와 끝 페이지를 모두 입력해 주세요.', '시작 페이지'],
+    ['5', '', '시작 페이지와 끝 페이지를 모두 입력해 주세요.', '끝 페이지'],
+    ['0', '9', '페이지 번호는 1 이상의 숫자로 입력해 주세요.', '시작 페이지'],
+    ['5', '6.5', '페이지 번호는 1 이상의 숫자로 입력해 주세요.', '끝 페이지'],
+    ['5', '-6', '페이지 번호는 1 이상의 숫자로 입력해 주세요.', '끝 페이지'],
+    ['6', '5', '시작 페이지는 끝 페이지보다 클 수 없습니다.', '시작 페이지'],
+  ])('범위 "%s"~"%s"는 오류를 보여 주고 요청하지 않는다', async (from, to, message, wrong) => {
+    const { user, answer, requested } = await collect([[1], [2], [3]], { at: 2 })
+    await answer()
+    await click(user, button(range))
+    await user.clear(field('시작 페이지'))
+    if (from) await user.type(field('시작 페이지'), from)
+    if (to) await user.type(field('끝 페이지'), to)
+    expect(alert()).toBeNull()
+    await click(user, button('불러오기'))
+    expect(alert()).toHaveTextContent(message)
+    expect(field(wrong)).toHaveFocus()
+    expect(field(wrong)).toBeInvalid()
+    expect(field(wrong)).toHaveAccessibleDescription(message)
+    expect(requested()).toHaveLength(1)
+    await type(user, '7')
+    expect(alert()).toBeNull()
+    expect(field(wrong)).toBeValid()
+  })
+
+  it('범위 입력은 지금 쪽 번호를 골라 둔 채 열리고, 어디서든 Escape로 그것만 닫힌다', async () => {
+    const { user, answer, requested } = await collect([[1], [2], [3]], { at: 2 })
+    await answer()
+    button(range).focus()
+    await type(user, '{Enter}')
+    const start = field('시작 페이지')
+    expect(start).toHaveFocus()
+    expect(start).toHaveValue('2')
+    expect([start.selectionStart, start.selectionEnd]).toEqual([0, 1])
+
+    // 입력을 연 `Enter`를 계속 누르고 있거나 한글을 조합하는 중이면 아무 일도 없다.
+    fireEvent.keyDown(start, { key: 'Enter', repeat: true })
+    fireEvent.keyDown(start, { key: 'Enter', isComposing: true })
+    expect(alert()).toBeNull()
+    fireEvent.keyDown(start, { key: 'Escape', isComposing: true })
+    expect(start).toBeVisible()
+
+    await type(user, '{Escape}')
+    expect(button(range)).toHaveFocus()
+    await click(user, button(range))
+    box(2).focus()
+    await type(user, '{Escape}')
+    expect(button(range)).toHaveFocus()
+    await click(user, button(range))
+    await click(user, button('취소'))
+    expect(button(range)).toHaveFocus()
+    expect(requested()).toHaveLength(1)
+    await type(user, '{Escape}')
+    expect(dialog()).toBeNull()
+  })
+
+  it('끝 번호가 아주 커도 목록의 끝까지만 읽는다', async () => {
+    const { user, answer, requested } = await collect([[1], [2], [3], [4]], { at: 2 })
+    await answer()
+    await enterRange(user, '2', '9'.repeat(30))
+    await answer(3)
+    expect(requested()).toEqual(['as submitted', 3, 4])
+    says('2~4페이지 불러옴 · 목록 끝')
+    expect(button(all)).toHaveFocus()
   })
 })

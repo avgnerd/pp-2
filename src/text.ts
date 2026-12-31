@@ -221,9 +221,18 @@ export const text = {
   'listing.retry': '다시 시도',
   'listing.pages.collecting': (pages: string, next: number) =>
     `${pages}페이지 불러옴 · ${next}페이지 불러오는 중...`,
+  'listing.pages.collectingRange': (pages: string, from: number, to: number, next: number) =>
+    `${pages}페이지 불러옴 (범위 ${from}~${to}) · ${next}페이지 불러오는 중...`,
   'listing.pages.stopped': (pages: string) => `${pages}페이지 불러옴 · 불러오기 멈춤`,
+  'listing.pages.stoppedRange': (pages: string, from: number, to: number) =>
+    `${pages}페이지 불러옴 (범위 ${from}~${to}) · 불러오기 멈춤`,
   'listing.pages.batchPaused': (pages: string) => `${pages}페이지 불러옴 · 이어서 불러올 수 있음`,
+  'listing.pages.batchPausedRange': (pages: string, from: number, to: number) =>
+    `${pages}페이지 불러옴 (범위 ${from}~${to}) · 이어서 불러올 수 있음`,
   'listing.pages.complete': (pages: string) => `${pages}페이지 불러옴 · 목록 끝`,
+  'listing.pages.rangeComplete': (pages: string) => `${pages}페이지 불러옴 · 지정 범위 완료`,
+  'listing.pages.singlePage': (page: string) => `${page}페이지만 불러옴`,
+  'listing.pages.singlePageEmpty': (page: number) => `${page}페이지에 작품 없음`,
   'listing.pages.stop': '불러오기 멈추기',
   'listing.pages.stopTooltip':
     '지금 진행 중인 페이지 불러오기를 멈춥니다. 이미 불러온 작품과 선택은 그대로 남습니다.',
@@ -231,6 +240,21 @@ export const text = {
   'listing.pages.loadMoreTooltip': (count: number) =>
     `아직 불러오지 않은 페이지부터 최대 ${count}개를 이어서 불러옵니다.`,
   'listing.pages.retryFrom': (page: number) => `${page}페이지부터 다시 불러오기`,
+  'listing.pages.loadAll': '1페이지부터 불러오기',
+  'listing.pages.loadAllTooltip': (count: number) =>
+    `1페이지부터 최대 ${count}페이지씩 불러옵니다. 이미 불러온 페이지와 작품 선택은 그대로 남습니다.`,
+  'listing.pages.rangeToggle': '페이지 범위',
+  'listing.pages.rangeLabel': '페이지 범위',
+  'listing.pages.rangeStartAria': '시작 페이지',
+  'listing.pages.rangeEndAria': '끝 페이지',
+  'listing.pages.rangeStartPlaceholder': '시작',
+  'listing.pages.rangeEndPlaceholder': '끝',
+  'listing.pages.rangeUnit': '페이지',
+  'listing.pages.rangeSubmit': '불러오기',
+  'listing.pages.rangeCancel': '취소',
+  'listing.pages.rangeErrorEmpty': '시작 페이지와 끝 페이지를 모두 입력해 주세요.',
+  'listing.pages.rangeErrorInvalid': '페이지 번호는 1 이상의 숫자로 입력해 주세요.',
+  'listing.pages.rangeErrorOrder': '시작 페이지는 끝 페이지보다 클 수 없습니다.',
   'listing.pages.errorSummary': (page: number, message: string) =>
     `${page}페이지 불러오기 실패: ${message}`,
   'listing.pages.holdProgress': (pages: string, next: number) =>
@@ -486,6 +510,8 @@ export const text = {
     `작품 ${total}개 중 0개 선택됨. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.`,
   'sr.listingCollectingStarted': (total: number, selected: number) =>
     `목록을 불러오는 중입니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 나머지 페이지를 이어서 불러옵니다.`,
+  'sr.listingSinglePageLoaded': (page: string, total: number, selected: number) =>
+    `${page}페이지를 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 1페이지부터 또는 페이지 범위를 정해 더 불러올 수 있습니다.`,
   'sr.listingMoreStarted': '페이지를 더 불러오는 중입니다.',
   'sr.listingStopped': (pages: string, total: number, selected: number) =>
     `페이지 불러오기를 멈췄습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
@@ -493,6 +519,8 @@ export const text = {
     `${pages}페이지를 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 다음 페이지를 더 불러올 수 있습니다.`,
   'sr.listingCompleted': (pages: string, total: number, selected: number) =>
     `목록의 끝까지 모두 불러왔습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
+  'sr.listingRangeCompleted': (pages: string, total: number, selected: number) =>
+    `지정한 페이지 범위를 모두 불러왔습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
   'sr.listingAddedAndNext': (added: number, current: number, total: number) =>
     `작품 ${added}건을 추가했습니다. 다음 목록을 불러오는 중입니다. (${current} / ${total})`,
   'sr.listingNext': (current: number, total: number) =>

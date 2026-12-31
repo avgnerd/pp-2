@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { DownloadJob, Listing, ListingCandidate } from './backend'
 import { isUnfinished } from './job'
+import { inPageOrder } from './useListingPages'
 
 /** 지금 화면에 보여 줄 작품. `active`와 `completed`는 창이 열린 사이에도 바뀐다. */
 export interface Item extends ListingCandidate {
@@ -19,14 +20,17 @@ interface Choice {
   redownload: boolean
 }
 
-/** 처음 나온 쪽을 읽은 때의 작품. */
+/** 처음 보인 때의 작품. 나중에 더 앞쪽에서 또 나와도 바꾸지 않는다. */
 interface Found {
   candidate: ListingCandidate
   /** 그때 이미 완료되어 있던 작업들. */
   completedBefore: ReadonlySet<string>
 }
 
-/** **Listing**의 읽은 쪽들에서 고른 작품들. 여러 쪽에 나온 작품은 한 번만 둔다. */
+/**
+ * **Listing**의 읽은 쪽들에서 고른 작품들. `pages`는 읽은 순서이고 작품은 쪽 번호 순서다.
+ * 여러 쪽에 나온 작품은 가장 앞쪽에 한 번만 둔다.
+ */
 export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
   const [choices, setChoices] = useState<ReadonlyMap<number, Choice>>(new Map())
   /** 사용자가 바꾸지 않은 새 작품을 고른 것으로 친다. `모두 해제`를 누르면 꺼진다. */
@@ -42,7 +46,10 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
         byArticle.set(candidate.articleId, { candidate, completedBefore })
       }
     }
-    return [...byArticle.values()]
+    const order = inPageOrder(pages).flatMap(({ candidates }) =>
+      candidates.map(({ articleId }) => articleId),
+    )
+    return [...new Set(order)].map((articleId) => byArticle.get(articleId)!)
   }, [pages])
 
   const items = useMemo(() => {

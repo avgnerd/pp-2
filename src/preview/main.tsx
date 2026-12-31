@@ -409,18 +409,34 @@ const scenarios: Record<string, () => MemoryBackend> = {
       press(threeMore)
     }),
   /** 작품 400개. 더 불러오면 쪽마다 0.3초씩 걸린다. */
-  'listing-pages-many': () =>
-    collecting(
-      (backend) => {
-        const load = backend.loadListing.bind(backend)
-        backend.loadListing = async (...request) => {
-          await new Promise((resolve) => setTimeout(resolve, 300))
-          return load(...request)
-        }
-      },
-      10,
-      30,
-    ),
+  'listing-pages-many': () => collecting(slowDown, 10, 30),
+  // 3쪽이 붙은 주소. 여섯 쪽짜리 목록이다.
+  'listing-single': () => onThirdPage(),
+  'listing-single-empty'() {
+    const backend = onThirdPage()
+    backend.laterPages.set(listings[1]!.url, [[], []])
+    return backend
+  },
+  'listing-range-open': () => onThirdPage(() => press('페이지 범위')),
+  'listing-range-error': () =>
+    onThirdPage(() => {
+      press('페이지 범위')
+      press('불러오기')
+    }),
+  'listing-range-collecting': () =>
+    onThirdPage((backend) => {
+      backend.hold('loadListing')
+      readRange('2', '5')
+    }),
+  'listing-range-paused': () => onThirdPage(() => readRange('2', '6')),
+  'listing-range-complete': () => onThirdPage(() => readRange('2', '4')),
+  /** 쪽마다 0.3초씩 걸린다. 3쪽의 첫 작품과 셋째 작품이 2쪽에도 나온다. */
+  'listing-single-live'() {
+    const backend = onThirdPage(slowDown)
+    const [second, third] = backend.laterPages.get(listings[1]!.url)!
+    second!.splice(5, 0, third![0]!, third![2]!)
+    return backend
+  },
   'listing-adding'() {
     const backend = choosing(3)
     backend.hold('addListingSelection')
@@ -814,7 +830,20 @@ const threeMore = '페이지 3개 더 불러오기'
 
 /** `total`쪽짜리 목록을 `batch`쪽 읽은 뒤 `then`을 한다. */
 function collecting(then?: (backend: MemoryBackend) => void, batch = 3, total = 5) {
-  const { url } = listings[2]!
+  const backend = droppingPages(listings[2]!.url, batch, total)
+  if (then) whenShown(`#listing-item-${40 * Math.min(batch, total)}`, () => then(backend))
+  return backend
+}
+
+/** 3쪽이 붙은 주소에서 그 쪽을 읽은 뒤 `then`을 한다. 한 번에 두 쪽씩 읽는다. */
+function onThirdPage(then?: (backend: MemoryBackend) => void) {
+  const backend = droppingPages(listings[1]!.url, 2, 6)
+  if (then) whenShown('#listing-item-81', () => then(backend))
+  return backend
+}
+
+/** 쪽마다 작품 40개가 나오는 `total`쪽짜리 목록을 창에 놓는다. */
+function droppingPages(url: string, batch: number, total: number) {
   const backend = dropping(url)
   listItems(backend)
   const first = backend.pages.get(url)!
@@ -825,8 +854,23 @@ function collecting(then?: (backend: MemoryBackend) => void, batch = 3, total = 
     ),
   )
   backend.settings = { ...backend.settings, listingBatchPages: batch }
-  if (then) whenShown(`#listing-item-${40 * Math.min(batch, total)}`, () => then(backend))
   return backend
+}
+
+/** 이제부터 목록을 읽는 데 쪽마다 0.3초씩 걸린다. */
+function slowDown(backend: MemoryBackend) {
+  const load = backend.loadListing.bind(backend)
+  backend.loadListing = async (...request) => {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    return load(...request)
+  }
+}
+
+function readRange(from: string, to: string) {
+  press('페이지 범위')
+  type(document.querySelector<HTMLInputElement>('#listing-range-start')!, from)
+  type(document.querySelector<HTMLInputElement>('#listing-range-end')!, to)
+  press('불러오기')
 }
 
 function listItems(backend: MemoryBackend) {

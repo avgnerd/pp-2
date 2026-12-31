@@ -8,10 +8,8 @@ import {
   useRef,
   useState,
 } from 'react'
-import {
-  type BackendAdapter,
-  type DownloadJob,
-} from './backend'
+import { flushSync } from 'react-dom'
+import type { BackendAdapter, DownloadJob, Listing } from './backend'
 import { primaryButton, rowButton, secondaryButton } from './buttons'
 import { ClearanceIcon, explainCheck, OpenWindowButton } from './ClearanceBadge'
 import { Cover } from './Cover'
@@ -24,12 +22,13 @@ import { describeNotice } from './HoldBanner'
 import type { Notice } from './job'
 import { isComposing } from './keyboard'
 import { LanguagePill } from './LanguagePill'
+import { ListingRangeForm } from './ListingRangeForm'
 import { earliestResume, remainingText, useShownWait } from './rateLimit'
 import { listingAddErrorText, text } from './text'
 import type { Clearance } from './useClearance'
 import type { Downloader } from './useDownloader'
 import type { ListingTurn } from './useIntake'
-import { useListingPages } from './useListingPages'
+import { type PageRange, useListingPages } from './useListingPages'
 import { type Item, useListingSelection } from './useListingSelection'
 
 interface Props {
@@ -48,6 +47,11 @@ export function ListingDialog(props: Props) {
   /** 추가를 누른 때의 작업들. 답이 올 때까지 이것으로 그려, 고른 모습을 그대로 둔다. */
   const [jobsAtAdd, setJobsAtAdd] = useState<DownloadJob[] | null>(null)
   const adding = jobsAtAdd !== null
+  /** 쪽 범위 입력이 열려 있으면 그것만 닫는다. */
+  const closeRange = useRef<(() => void) | null>(null)
+  const close = () => {
+    if (!adding) turn.skip()
+  }
   return (
     <Dialog
       id="listing-dialog"
@@ -72,8 +76,10 @@ export function ListingDialog(props: Props) {
       describedBy="listing-dialog-source"
       closeLabel={text['listing.closeAria']}
       closeDisabled={adding}
-      onClose={() => {
-        if (!adding) turn.skip()
+      onClose={close}
+      onEscape={() => {
+        if (closeRange.current) closeRange.current()
+        else close()
       }}
     >
       {/* 다음 목록으로 넘어가면 선택과 스크롤과 오류가 모두 처음으로 돌아간다. */}
@@ -83,6 +89,7 @@ export function ListingDialog(props: Props) {
         jobs={jobsAtAdd ?? downloader.jobs}
         adding={adding}
         onAdding={(adding) => setJobsAtAdd(adding ? downloader.jobs : null)}
+        closeRange={closeRange}
       />
     </Dialog>
   )
@@ -98,12 +105,27 @@ function Contents({
   jobs,
   adding,
   onAdding,
-}: Props & { jobs: DownloadJob[]; adding: boolean; onAdding(adding: boolean): void }) {
+  closeRange,
+}: Props & {
+  jobs: DownloadJob[]
+  adding: boolean
+  onAdding(adding: boolean): void
+  closeRange: RefObject<(() => void) | null>
+}) {
   const { hold, rateLimit, tell } = downloader
-  const collection = useListingPages(backend, turn.url, ({ snapshot }) =>
-    downloader.applySnapshot(snapshot),
-  )
-  const { phase, reading, news } = collection
+  const body = useRef<HTMLDivElement>(null)
+  const place = useRef<Place | null>(null)
+  const collection = useListingPages(backend, turn.url, (listing, show) => {
+    const update = () => {
+      downloader.applySnapshot(listing.snapshot)
+      show()
+    }
+    const isInserted = collection.shown.some((page) => page > (listing.page ?? 0))
+    if (isInserted) {
+      place.current = keepPlace(body.current!, items, listing, place.current, update)
+    } else update()
+  })
+  const { phase, reading, news, hasUnread } = collection
 
   const reportReading = useEffectEvent(onReading)
   useLayoutEffect(() => {
@@ -124,7 +146,7 @@ function Contents({
   const redownloads = selected.filter(({ redownload }) => redownload).length
   const choosing = items.length > 0
 
-  const pages = pagesText(collection.pages.length)
+  const pages = pagesText(collection.shown)
   const report = useEffectEvent(() => {
     if (!news) return
     const { kind } = news
@@ -132,10 +154,7 @@ function Contents({
     else if (kind === 'loaded') tell(text['sr.listingLoaded'](items.length, selected.length))
     else if (kind === 'collecting') {
       tell(text['sr.listingCollectingStarted'](items.length, selected.length))
-    } else {
-      const said = kind === 'completed' ? 'sr.listingCompleted' : 'sr.listingBatchPaused'
-      tell(text[said](pages, items.length, selected.length))
-    }
+    } else tell(text[newsOfPages[kind]](pages, items.length, selected.length))
   })
   useEffect(() => report(), [news])
 
@@ -144,10 +163,25 @@ function Contents({
     tell(text['sr.listingStopped'](pages, items.length, selected.length))
   }
 
-  function readOn() {
-    collection.readOn()
-    tell(text['sr.listingMoreStarted'])
+  /** `isReading`이 거짓이면 모두 읽은 쪽이라 바로 끝난 것이고, 그 결과를 대신 알린다. */
+  function tellStarted(isReading: boolean) {
+    if (isReading) tell(text['sr.listingMoreStarted'])
   }
+
+  const [rangeOpen, setRangeOpen] = useState(false)
+
+  function hideRange() {
+    setRangeOpen(false)
+    barFocus.current = 'range'
+  }
+
+  function readRange(range: PageRange) {
+    hideRange()
+    tellStarted(collection.collectRange(range))
+  }
+  useLayoutEffect(() => {
+    closeRange.current = rangeOpen ? () => !adding && hideRange() : null
+  })
 
   const [addFailure, setAddFailure] = useState<Failure | null>(null)
   const addFailureCount = useRef(0)
@@ -182,20 +216,19 @@ function Contents({
   function deselectAll() {
     setAddFailure(null)
     selection.deselectAll()
-    const ended = phase === 'complete' || phase === 'single'
     tell(
-      ended
-        ? text['sr.listingSelectionChanged'](items.length, 0)
-        : text['sr.listingDeselectedAllMore'](items.length),
+      hasUnread
+        ? text['sr.listingDeselectedAllMore'](items.length)
+        : text['sr.listingSelectionChanged'](items.length, 0),
     )
   }
 
-  const body = useRef<HTMLDivElement>(null)
   const action = useRef<HTMLButtonElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
   const { stop } = selection
-  const focusItems = () => (stop ? checkboxOf(stop.articleId) : closeButton.current)?.focus()
+  const focusItems = (options?: FocusOptions) =>
+    (stop ? checkboxOf(stop.articleId) : closeButton.current)?.focus(options)
 
   /** 작품이 하나라도 있으면 그 뒤의 일은 도구 줄에서만 알린다. */
   const view = choosing
@@ -205,8 +238,8 @@ function Contents({
       : phase === 'failed'
         ? 'failed'
         : 'empty'
-  const focusFirst = useEffectEvent(() => {
-    if (view === 'ready') focusItems()
+  const focusFirst = useEffectEvent((options?: FocusOptions) => {
+    if (view === 'ready') focusItems(options)
     else if (view === 'empty') closeButton.current!.focus()
     else if (view === 'failed' || view === 'clearanceRequired') action.current!.focus()
     // 바깥의 `Dialog`는 아직 `ref`를 받지 못했을 수 있다.
@@ -215,13 +248,19 @@ function Contents({
   useLayoutEffect(() => focusFirst(), [view])
 
   const barAction = useRef<HTMLButtonElement>(null)
-  const barLostFocus = useRef(false)
+  const rangeButton = useRef<HTMLButtonElement>(null)
+  /** 도구 줄이 바뀌면 초점을 받을 버튼. `range`가 없으면 `action`이 받는다. */
+  const barFocus = useRef<'action' | 'range' | null>(null)
   // 도구 줄이 초점을 가진 채 바뀌었으면 새 도구 줄의 버튼이 이어받는다.
   useLayoutEffect(() => {
-    if (!barLostFocus.current) return
-    barLostFocus.current = false
-    if (barAction.current) barAction.current.focus()
-    else focusItems()
+    if (!barFocus.current) return
+    const range = barFocus.current === 'range' ? rangeButton.current : null
+    barFocus.current = null
+    if (range) return range.focus()
+    // 앞쪽이 끼어들어도 자리를 지켜 왔으면, 초점을 옮기느라 스크롤하지 않는다.
+    const options = { preventScroll: place.current !== null }
+    if (barAction.current) barAction.current.focus(options)
+    else focusFirst(options)
   })
 
   // 초점을 가진 채 쓸 수 없게 된 작품이나 버튼은 초점을 잃는다.
@@ -266,7 +305,7 @@ function Contents({
             </div>
           </div>
         )}
-        {choosing && phase !== 'single' && (
+        {(choosing ? phase !== 'single' || hasUnread : view === 'empty' && hasUnread) && (
           <CollectionBar
             key={notice?.kind ?? phase}
             collection={collection}
@@ -274,11 +313,17 @@ function Contents({
             notice={notice}
             clearance={clearance}
             action={barAction}
+            rangeButton={rangeButton}
+            rangeOpen={rangeOpen}
             disabled={adding}
             onStop={stopReading}
-            onReadOn={readOn}
+            onReadOn={() => tellStarted(collection.readOn())}
+            onReadAll={() => tellStarted(collection.collectAll())}
+            onOpenRange={() => setRangeOpen(true)}
+            onReadRange={readRange}
+            onCloseRange={hideRange}
             onFocusLost={() => {
-              barLostFocus.current = true
+              barFocus.current ??= 'action'
             }}
           />
         )}
@@ -403,8 +448,70 @@ function Contents({
   )
 }
 
-/** 첫 쪽부터 빠짐없이 읽은 쪽들. */
-const pagesText = (count: number) => (count === 1 ? '1' : `1~${count}`)
+const newsOfPages = {
+  single: 'sr.listingSinglePageLoaded',
+  batchPaused: 'sr.listingBatchPaused',
+  completed: 'sr.listingCompleted',
+  rangeCompleted: 'sr.listingRangeCompleted',
+} as const
+
+/** 작은 것부터 늘어놓은 쪽들. 이어진 것끼리 묶어 `1~2, 5`처럼 쓴다. */
+function pagesText(pages: number[]): string {
+  const runs: { from: number; to: number }[] = []
+  for (const page of pages) {
+    const run = runs.at(-1)
+    if (run?.to === page - 1) run.to = page
+    else runs.push({ from: page, to: page })
+  }
+  return runs.map(({ from, to }) => (from === to ? `${from}` : `${from}~${to}`)).join(', ')
+}
+
+/** 화면의 같은 자리에 둔 작품과 그 자리. */
+interface Place {
+  articleId: number
+  top: number
+}
+
+/**
+ * `update`가 `incoming`의 작품을 앞에 끼워 넣어도, 맨 위에 보이던 작품을 화면의 같은 자리에
+ * 둔다. `incoming`에도 있는 작품은 앞쪽으로 옮겨 가므로 되도록 기준으로 삼지 않는다.
+ *
+ * `last`는 지난번에 돌려준 것이다. 그 뒤로 스크롤하지 않았으면 계속 그 작품을 기준으로 한다.
+ * 그 위로 막 끼어든 작품이 보일 수 있는데, 그것은 사용자가 보고 있던 작품이 아니다.
+ */
+function keepPlace(
+  body: HTMLElement,
+  items: Item[],
+  incoming: Listing,
+  last: Place | null,
+  update: () => void,
+): Place | null {
+  // 낮은 창에서는 `body` 대신 도구 줄까지 담은 바깥 요소가 스크롤된다.
+  const scrollers = [body, body.parentElement!]
+  const edges = scrollers.map((element) => element.getBoundingClientRect())
+  const top = Math.max(...edges.map((edge) => edge.top))
+  const bottom = Math.min(...edges.map((edge) => edge.bottom))
+  const visible = items
+    .map(({ articleId }) => {
+      const row = checkboxOf(articleId)!.closest('li')!
+      return { articleId, row, edge: row.getBoundingClientRect() }
+    })
+    .filter(({ edge }) => edge.bottom > top && edge.top < bottom)
+  const kept = visible.findIndex(
+    ({ articleId, edge }) => articleId === last?.articleId && Math.abs(edge.top - last.top) < 1,
+  )
+  const watched = visible.slice(Math.max(0, kept))
+  const moving = new Set(incoming.candidates.map(({ articleId }) => articleId))
+  const anchor = watched.find(({ articleId }) => !moving.has(articleId)) ?? watched[0]
+  // 잰 뒤에 스크롤되기 전에 바로 그려야 한다.
+  flushSync(update)
+  if (!anchor) return null
+  const topNow = () => anchor.row.getBoundingClientRect().top
+  const moved = topNow() - anchor.edge.top
+  // 스크롤되지 않는 쪽에는 아무 일도 없다.
+  for (const element of scrollers) element.scrollTop += moved
+  return { articleId: anchor.articleId, top: topNow() }
+}
 
 /**
  * 어디까지 모았는지와, 멈추거나 이어서 모으는 버튼. 읽지 못했거나 기다리는 이유도 작품을
@@ -412,31 +519,100 @@ const pagesText = (count: number) => (count === 1 ? '1' : `1~${count}`)
  * 번째 클릭이 다음 버튼을 누르지 않는다.
  */
 function CollectionBar({
-  collection: { phase, failure, next, batch },
+  collection: {
+    phase,
+    failure,
+    next,
+    batch,
+    range,
+    shown,
+    last,
+    submittedPage,
+    hasUnread,
+    upcoming,
+  },
   pages,
   notice,
   clearance,
   action,
+  rangeButton,
+  rangeOpen,
   disabled,
   onStop,
   onReadOn,
+  onReadAll,
+  onOpenRange,
+  onReadRange,
+  onCloseRange,
   onFocusLost,
 }: {
   collection: ReturnType<typeof useListingPages>
   pages: string
   notice: Notice | null
   clearance: Clearance
-  /** 멈추거나 이어서 모으는 버튼. */
+  /** 멈추거나 이어서 모으는 버튼. 없으면 첫 쪽부터 모으는 버튼이다. */
   action: RefObject<HTMLButtonElement | null>
+  rangeButton: RefObject<HTMLButtonElement | null>
+  /** 쪽 범위 입력이 이 자리에 열려 있다. */
+  rangeOpen: boolean
   disabled: boolean
   onStop(): void
   onReadOn(): void
+  onReadAll(): void
+  onOpenRange(): void
+  onReadRange(range: PageRange): void
+  onCloseRange(): void
   /** 초점을 안에 둔 채 사라진다. */
   onFocusLost(): void
 }) {
   const bar = useRef<HTMLDivElement>(null)
   useFocusLoss(bar, onFocusLost)
   const described = notice && describeNotice(notice, clearance.status.state, 'listing.hold')
+  const isPaused = phase === 'stopped' || phase === 'batchPaused'
+  const canReadOn = phase === 'reading' || phase === 'failed' || isPaused
+  const canChoosePages =
+    phase === 'single' ||
+    phase === 'rangeComplete' ||
+    (phase === 'complete' && hasUnread) ||
+    (isPaused && range !== null)
+
+  function progress(): string {
+    // 작품이 하나도 없으면 `last` 다음이 빈 쪽이다.
+    if (shown.length === 0) return text['listing.pages.singlePageEmpty'](last + 1)
+    switch (phase) {
+      case 'reading':
+        return range
+          ? text['listing.pages.collectingRange'](pages, range.from, range.to, next!)
+          : text['listing.pages.collecting'](pages, next!)
+      case 'stopped':
+      case 'batchPaused':
+        return range
+          ? text[`listing.pages.${phase}Range`](pages, range.from, range.to)
+          : text[`listing.pages.${phase}`](pages)
+      case 'single':
+        return text['listing.pages.singlePage'](pages)
+      case 'rangeComplete':
+        return text['listing.pages.rangeComplete'](pages)
+      default:
+        return text['listing.pages.complete'](pages)
+    }
+  }
+
+  if (rangeOpen) {
+    return (
+      <div
+        ref={bar}
+        className="listing-collection-bar shrink-0 border-b border-divider bg-subtle px-4 py-1.5 text-meta"
+      >
+        <ListingRangeForm
+          initialStart={submittedPage!}
+          disabled={disabled}
+          onSubmit={onReadRange}
+          onCancel={onCloseRange}
+        />
+      </div>
+    )
+  }
 
   return (
     <div
@@ -450,11 +626,12 @@ function CollectionBar({
             : 'listing-collection-bar items-center border-divider bg-subtle py-1.5'
       }`}
     >
-      <div className="min-w-0 flex-[1_1_260px] text-secondary">
+      {/* 버튼이 둘 이상이면 문구가 짧을 때 줄이 바뀌지 않도록 문구의 폭만 차지한다. */}
+      <div className={`min-w-0 text-secondary ${canChoosePages ? 'flex-auto' : 'flex-[1_1_260px]'}`}>
         {failure ? (
           <div className="space-y-0.5">
             <p role="alert" className="font-medium text-failed-text">
-              {text['listing.pages.errorSummary'](next, failure.failure.message)}
+              {text['listing.pages.errorSummary'](next!, failure.failure.message)}
             </p>
             {failure.layoutChanged && <p>{text['listing.error.layoutHint']}</p>}
             {failure.failure.path && <ProblemPath path={failure.failure.path} />}
@@ -472,7 +649,7 @@ function CollectionBar({
                 <h3 className={`inline font-semibold ${described.tone.title}`}>
                   {described.title}
                 </h3>
-                <span> · {text['listing.pages.holdProgress'](pages, next)}</span>
+                <span> · {text['listing.pages.holdProgress'](pages, next!)}</span>
                 <p>{described.body}</p>
               </div>
             </div>
@@ -484,41 +661,61 @@ function CollectionBar({
         ) : (
           <p className="flex items-center gap-2 tabular-nums">
             {phase === 'reading' && <span aria-hidden="true" className="spinner shrink-0" />}
-            {phase === 'reading'
-              ? text['listing.pages.collecting'](pages, next)
-              : phase === 'stopped'
-                ? text['listing.pages.stopped'](pages)
-                : phase === 'batchPaused'
-                  ? text['listing.pages.batchPaused'](pages)
-                  : text['listing.pages.complete'](pages)}
+            {progress()}
           </p>
         )}
       </div>
-      {phase !== 'complete' && (
+      {(canReadOn || canChoosePages) && (
         <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
           {notice?.kind === 'clearanceRequired' && (
             <OpenWindowButton clearance={clearance} from="banner" rejected={notice.rejected} />
           )}
-          <button
-            ref={action}
-            type="button"
-            disabled={disabled}
-            title={
-              phase === 'reading'
-                ? text['listing.pages.stopTooltip']
+          {canReadOn && (
+            <button
+              ref={action}
+              type="button"
+              disabled={disabled}
+              title={
+                phase === 'reading'
+                  ? text['listing.pages.stopTooltip']
+                  : failure
+                    ? undefined
+                    : text['listing.pages.loadMoreTooltip'](upcoming)
+              }
+              onClick={phase === 'reading' ? onStop : onReadOn}
+              className={rowButton}
+            >
+              {phase === 'reading'
+                ? text['listing.pages.stop']
                 : failure
-                  ? undefined
-                  : text['listing.pages.loadMoreTooltip'](batch)
-            }
-            onClick={phase === 'reading' ? onStop : onReadOn}
-            className={rowButton}
-          >
-            {phase === 'reading'
-              ? text['listing.pages.stop']
-              : failure
-                ? text['listing.pages.retryFrom'](next)
-                : text['listing.pages.loadMore'](batch)}
-          </button>
+                  ? text['listing.pages.retryFrom'](next!)
+                  : text['listing.pages.loadMore'](upcoming)}
+            </button>
+          )}
+          {canChoosePages && (
+            <>
+              <button
+                ref={canReadOn ? undefined : action}
+                type="button"
+                disabled={disabled}
+                title={text['listing.pages.loadAllTooltip'](batch)}
+                onClick={onReadAll}
+                className={rowButton}
+              >
+                {text['listing.pages.loadAll']}
+              </button>
+              <button
+                ref={rangeButton}
+                type="button"
+                aria-expanded={false}
+                disabled={disabled}
+                onClick={onOpenRange}
+                className={rowButton}
+              >
+                {text['listing.pages.rangeToggle']}
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
