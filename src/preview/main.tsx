@@ -516,6 +516,21 @@ const scenarios: Record<string, () => MemoryBackend> = {
     })
     return backend
   },
+  'settings-listing': () => inSettings(showListingGroup),
+  /** 엔진이 거부한 한 번에 불러올 페이지 수. */
+  'settings-listing-refused'() {
+    const backend = inSettings(() => {
+      const checkbox = document.querySelector<HTMLElement>('#settings-metadata-sidecars-input')
+      flushSync(() => checkbox?.click())
+      press('저장')
+      whenShown('#settings-listing-batch-pages-error', showListingGroup)
+    })
+    backend.failNext('updateSettings', {
+      code: 'listing_batch_pages_out_of_range',
+      message: 'the number of listing pages per batch is out of range',
+    })
+    return backend
+  },
   /** 입력하는 중의 오류. 예시 경로 자리에 나온다. */
   'settings-template-error': () =>
     inSettings(() => typeTemplate('[{artist}] {unknown} ({id})')),
@@ -787,6 +802,10 @@ function heldListing(hold: QueueHold | null, state?: ClearanceState, error?: Eng
 
 function showConcurrency() {
   document.querySelector('[aria-labelledby="settings-group-concurrency"]')?.scrollIntoView()
+}
+
+function showListingGroup() {
+  document.querySelector('[aria-labelledby="settings-group-listing"]')?.scrollIntoView()
 }
 
 /** 버튼을 차례로 누르고, 완료 기록 묶음이 보이게 내린다. */

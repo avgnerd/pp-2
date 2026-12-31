@@ -90,6 +90,7 @@ const focusIds: Record<Exclude<FocusTarget, 'dialog'>, string> = {
   maxConcurrentJobs: 'settings-concurrency-jobs-input',
   maxConcurrentSlidesPerJob: 'settings-concurrency-slides-input',
   maxConcurrentRequests: 'settings-concurrency-requests-input',
+  listingBatchPages: 'settings-listing-batch-pages-input',
 }
 
 function Actions({ settings }: { settings: SettingsEditor }) {
@@ -183,6 +184,7 @@ function SettingsForm({ settings }: { settings: SettingsEditor }) {
     >
       <StorageGroup settings={settings} />
       <ConcurrencyGroup settings={settings} />
+      <ListingGroup settings={settings} />
       {settings.failure?.source === 'save' && (
         <div className="mt-4">
           <Callout id="settings-save-error" settings={settings} />
@@ -289,32 +291,18 @@ function ConcurrencyGroup({ settings }: { settings: SettingsEditor }) {
           // 묶음 안내는 묶음에 들어올 때 한 번만 읽는다.
           const help = key === 'jobs' ? `${id}-help settings-concurrency-scope-help` : `${id}-help`
           return (
-            <div key={key} className="flex items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <label htmlFor={`${id}-input`} className={controlLabel(busy)}>
-                  {text[`settings.concurrency.${key}.label`]}
-                </label>
-                <p id={`${id}-help`} className="mt-0.5 text-meta text-secondary">
-                  {text[`settings.concurrency.${key}.help`]}
-                </p>
-              </div>
-              <select
-                id={`${id}-input`}
-                aria-invalid={refused || undefined}
-                aria-describedby={refused ? `settings-concurrency-error ${help}` : help}
-                value={settings.limits[name]}
-                disabled={busy}
-                onChange={(event) => settings.setLimit(name, Number(event.target.value))}
-                onKeyDown={ignoreEnter}
-                className="h-9 min-w-[84px] shrink-0 rounded-md border border-control bg-card px-2.5 text-body text-primary hover:bg-hover disabled:border-divider disabled:bg-disabled disabled:text-disabled-text aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[9px]"
-              >
-                {values.map((value) => (
-                  <option key={value} value={value}>
-                    {value}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <SelectRow
+              key={key}
+              id={id}
+              label={text[`settings.concurrency.${key}.label`]}
+              help={text[`settings.concurrency.${key}.help`]}
+              values={values}
+              value={settings.limits[name]}
+              refused={refused}
+              describedBy={refused ? `settings-concurrency-error ${help}` : help}
+              disabled={busy}
+              onChange={(value) => settings.setLimit(name, value)}
+            />
           )
         })}
       </div>
@@ -324,6 +312,89 @@ function ConcurrencyGroup({ settings }: { settings: SettingsEditor }) {
         </div>
       )}
     </section>
+  )
+}
+
+const batchPages = Array.from({ length: 50 }, (_, index) => index + 1)
+
+function ListingGroup({ settings }: { settings: SettingsEditor }) {
+  const id = 'settings-listing-batch-pages'
+  const refused = settings.failure?.source === 'listingBatchPages'
+
+  return (
+    <section aria-labelledby="settings-group-listing" className="mt-5 border-t border-divider pt-5">
+      <h3 id="settings-group-listing" className="mb-3 text-row-title">
+        {text['settings.group.listing']}
+      </h3>
+      <SelectRow
+        id={id}
+        label={text['settings.listing.batchPages.label']}
+        help={text['settings.listing.batchPages.help']}
+        values={batchPages}
+        value={settings.listingBatchPages}
+        refused={refused}
+        describedBy={refused ? `${id}-error ${id}-help` : `${id}-help`}
+        disabled={settings.busy}
+        onChange={settings.setListingBatchPages}
+      />
+      {refused && (
+        <div className="mt-2">
+          <Callout id={`${id}-error`} settings={settings} />
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** 왼쪽에 레이블과 설명, 오른쪽에 숫자를 고르는 선택 상자가 있는 행. */
+function SelectRow({
+  id,
+  label,
+  help,
+  values,
+  value,
+  refused,
+  describedBy,
+  disabled,
+  onChange,
+}: {
+  id: string
+  label: string
+  help: string
+  values: number[]
+  value: number
+  refused: boolean
+  describedBy: string
+  disabled: boolean
+  onChange(value: number): void
+}) {
+  return (
+    <div className="flex items-start justify-between gap-3">
+      <div className="min-w-0 flex-1">
+        <label htmlFor={`${id}-input`} className={controlLabel(disabled)}>
+          {label}
+        </label>
+        <p id={`${id}-help`} className="mt-0.5 text-meta text-secondary">
+          {help}
+        </p>
+      </div>
+      <select
+        id={`${id}-input`}
+        aria-invalid={refused || undefined}
+        aria-describedby={describedBy}
+        value={value}
+        disabled={disabled}
+        onChange={(event) => onChange(Number(event.target.value))}
+        onKeyDown={ignoreEnter}
+        className="h-9 min-w-[84px] shrink-0 rounded-md border border-control bg-card px-2.5 text-body text-primary hover:bg-hover disabled:border-divider disabled:bg-disabled disabled:text-disabled-text aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[9px]"
+      >
+        {values.map((choice) => (
+          <option key={choice} value={choice}>
+            {choice}
+          </option>
+        ))}
+      </select>
+    </div>
   )
 }
 

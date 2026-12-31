@@ -130,6 +130,10 @@ export const text = {
   'settings.concurrency.requests.label': '앱 전체 동시 요청 수',
   'settings.concurrency.requests.help':
     '앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)',
+  'settings.group.listing': '목록',
+  'settings.listing.batchPages.label': '한 번에 불러올 페이지 수',
+  'settings.listing.batchPages.help':
+    '목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)',
   'settings.cancel': '취소',
   'settings.save': '저장',
   'settings.saving': '저장 중...',
@@ -522,6 +526,8 @@ export const text = {
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.concurrencyOutOfRange':
     '동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.',
+  'error.settings.listingBatchPagesOutOfRange':
+    '한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
   'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
   'error.settings.previewUnknown': '알 수 없는 오류로 예시 경로를 만들지 못했습니다.',
@@ -668,6 +674,7 @@ const errorTexts: Required<ErrorTexts> = {
   max_concurrent_jobs_out_of_range: text['error.settings.concurrencyOutOfRange'],
   max_concurrent_slides_per_job_out_of_range: text['error.settings.concurrencyOutOfRange'],
   max_concurrent_requests_out_of_range: text['error.settings.concurrencyOutOfRange'],
+  listing_batch_pages_out_of_range: text['error.settings.listingBatchPagesOutOfRange'],
   replacement_failed:
     "기존 파일을 새 파일로 바꾸지 못했습니다. 기존 파일은 원래 위치에 그대로 있습니다. 다른 프로그램이 파일을 사용 중이면 닫은 뒤 '재시도'를 눌러 주세요.",
   replacement_backup_remaining:
@@ -738,7 +745,8 @@ export function settingsErrorText(error: EngineError, fallback: string): string 
   const aboutField =
     downloadRootErrors.has(error.code) ||
     outputTemplateErrors.has(error.code) ||
-    concurrencyErrors.has(error.code)
+    concurrencyErrors.has(error.code) ||
+    error.code === 'listing_batch_pages_out_of_range'
   return aboutField ? errorText(error, fallback) : fallback
 }
 

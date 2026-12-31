@@ -41,6 +41,7 @@ export type ErrorCode =
   | 'max_concurrent_jobs_out_of_range'
   | 'max_concurrent_slides_per_job_out_of_range'
   | 'max_concurrent_requests_out_of_range'
+  | 'listing_batch_pages_out_of_range'
   /** 교체하지 못해 이전 결과물을 원래 자리로 되돌렸다. */
   | 'replacement_failed'
   /** 이전 결과물을 되돌리지도 못했다. `path`가 그 백업의 위치다. */
@@ -220,6 +221,8 @@ export interface Settings {
   maxConcurrentSlidesPerJob: number
   /** 앱 전체의 동시 요청 수. 8~12. */
   maxConcurrentRequests: number
+  /** **Listing**에서 한 번에 불러오는 최대 쪽 수. 1~50. */
+  listingBatchPages: number
 }
 
 /** 이미 추가한 작업에도 바로 적용되는 설정. */

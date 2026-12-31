@@ -76,7 +76,7 @@ describe('동시 다운로드 설정', () => {
     expect(button('저장')).toBeDisabled()
   })
 
-  it('폴더를 고르고 저장하는 동안 바꿀 수 없고, 일곱 값을 함께 저장한다', async () => {
+  it('폴더를 고르고 저장하는 동안 바꿀 수 없고, 여덟 값을 함께 저장한다', async () => {
     const backend = new MemoryBackend()
     backend.folderToPick = 'E:\\만화'
     const user = await startInSettings(backend)
@@ -107,6 +107,7 @@ describe('동시 다운로드 설정', () => {
       maxConcurrentJobs: 1,
       maxConcurrentSlidesPerJob: 10,
       maxConcurrentRequests: 12,
+      listingBatchPages: 10,
     })
 
     await user.click(settingsButton())
