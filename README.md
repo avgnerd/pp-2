@@ -5,10 +5,10 @@ React/TypeScript/Tailwind). 엔진은 `submit_text`로 아무 글이나 받아 �
 **Article**과 **Listing** URL을 모두 찾는다. `/viewer?articleId={id}`는
 `/articles/{id}`와 같은 **Article**로 다루고, 한 번의 제출과 끝나지 않은 작업
 안에서 중복된 **Article**을 걸러 낸다. **Listing**은 붙여 넣은 주소의 한 쪽을 읽어
-받을 작품을 고르게 한다. **Download Job**은 동시에 최대 두 개가 진행되며, 작품
-정보와 **Slide Sequence**를 확인한 뒤 모든 **Slide**를 받은 바이트 그대로 폴더나
-`.cbz`에 저장한다. **Download Job** 목록, 설정, **Completed History**는 데이터
-폴더의 SQLite에 남아 다시 시작해도 유지된다.
+받을 작품을 고르게 한다. **Download Job**은 설정한 수(기본 2, 1~5)까지 동시에
+진행되며, 작품 정보와 **Slide Sequence**를 확인한 뒤 모든 **Slide**를 받은 바이트
+그대로 폴더나 `.cbz`에 저장한다. **Download Job** 목록, 설정, **Completed History**는
+데이터 폴더의 SQLite에 남아 다시 시작해도 유지된다.
 
 Domain terms are defined in [`GLOSSARY.md`](GLOSSARY.md); transport governance is
 in [`docs/adr/0002-evidence-gated-site-transport.md`](docs/adr/0002-evidence-gated-site-transport.md).
@@ -253,8 +253,15 @@ URL로 중복을 없애고 나온 순서와 원래 쿼리의 순서를 지킨다
 
 `/viewer?articleId={숫자}`(`page`가 있거나 매개변수의 순서가 달라도 같다)와
 `/articles/{숫자}`는 같은 **Article**이며, 작업의 `sourceUrl`은 언제나
-`/articles/{id}`이다. 동시에 진행되는(`resolving`, `downloading`) 작업은 최대 두
-개이고, 나머지는 제출한 순서대로 `queued`에서 기다리다 자리가 나면 시작한다.
+`/articles/{id}`이다. 동시에 진행되는(`resolving`, `downloading`) **Download Job**은
+설정한 수(기본 2, 1~5)까지이며, 나머지는 제출한 순서대로 `queued`에서 기다리다
+자리가 나면 시작한다. 한 작업은 설정한 수(기본 4, 1~10)까지 **Slide**를 함께 받고,
+앱이 보내는 모든 요청(문서, **Slide**, 표지, **Listing**, 보안 인증 확인, 연결
+확인)은 합쳐 앱 전체 한도(기본 8, 8~12)를 넘지 않는다. 요청 자리가 모자라면 받고
+있는 작업들이 번갈아 쓰며, 같은 서버로 가는 **Slide**는 **Slide Sequence** 순서대로
+시작한다. 바꾼 설정값은 다시 켜지 않아도 이미 추가했거나 받고 있는 작업에
+적용되고, 값을 올리면 기다리던 요청이 바로 시작하며, 내려도 이미 보낸 요청은
+끊지 않고 진행 중인 것이 끝나면서 새 한도로 줄어든다.
 
 `EngineSnapshot = { revision: number, jobs: DownloadJob[], hold: QueueHold | null,
 rateLimit: RateLimitState | null }`. 스냅샷은 완전하고 순서가 있으며 발행된
@@ -316,11 +323,17 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
 안에 다시 요청하지 않는다.
 
 `Settings = { downloadRoot: string, metadataSidecars: boolean, outputTemplate:
-string, outputMode: 'folder' | 'cbz' | 'folderAndCbz' }` (camelCase).
+string, outputMode: 'folder' | 'cbz' | 'folderAndCbz', maxConcurrentJobs: number,
+maxConcurrentSlidesPerJob: number, maxConcurrentRequests: number }` (camelCase).
+`maxConcurrentJobs`는 1~5(기본 2), `maxConcurrentSlidesPerJob`은 1~10(기본 4),
+`maxConcurrentRequests`는 8~12(기본 8)이며, 범위를 벗어나면 각각
+`max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`,
+`max_concurrent_requests_out_of_range` 오류로 거부하고 이전 설정을 그대로 둔다.
 `outputMode`의 기본값은 `folder`이며, 설정을 바꿔도 이미 추가한 **Download
 Job**에는 추가할 때 캡처한 저장 폴더·이름 규칙·**Metadata Sidecar**·Output
 Mode가 재시작·재시도·처음부터 다시 받기 뒤에도 적용된다. 스키마 5 이하의
-DB를 열면 기존 설정과 작업·완료 기록은 `folder`로 이어진다.
+DB를 열면 기존 설정과 작업·완료 기록은 `folder`로 이어진다. 세 동시 한도 값은
+스키마 7 이하의 DB를 열면 기본값(2·4·8)이 된다.
 
 `DownloadJob`의 `outputFolder`와 `outputArchive`는 완료된 작업이 실제로 만든
 결과물의 경로만 담고, 만들지 않았거나 아직 완료되지 않은 작업에서는
@@ -370,17 +383,18 @@ There is one record per Article id; a later completion updates it.
 - **Journal mode**: `WAL` when the data root is on a local disk, `DELETE` when
   it is a UNC path or on a mapped network drive (`GetDriveTypeW` reports
   `DRIVE_REMOTE`).
-- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `6`)
+- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `8`)
   `crates/engine/src/storage.rs`의 순서 있는 트랜잭션 마이그레이션 목록으로만
   바꾼다. 더 새 버전(또는 음수·알 수 없는 버전)의 데이터베이스는 SQLite가
   쓰기용으로 열기 전에 분명한 시작 오류로 거부하고 바이트를 수정하지 않는다.
   checkpoint되지 않은 WAL에만 커밋된 버전은 격리된 복사본으로 확인해 원본
   파일을 복구하거나 checkpoint하지 않는다.
-- **Schema v6**: 현재 스키마의 테이블·열·제약은
+- **Schema v8**: 현재 스키마의 테이블·열·제약은
   `crates/engine/src/storage.rs`의 `MIGRATION_*`와 `CURRENT_SCHEMA_VERSION`을
   기준으로 한다. 스키마 1의 `jobs`·`settings`·`completed_history`는
-  마이그레이션 2–6에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
-  규칙·Output Mode·`outputArchive`·`job_slides`를 더한다.
+  마이그레이션 2–8에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
+  규칙·Output Mode·`outputArchive`·`job_slides`·**Force Re-download** 교체
+  작업과 백업 기록(`pending_cleanup` 포함)·동시 처리 한도 세 설정을 더한다.
 - **Write serialization and publication order**: 모든 내구성 변경은 단일 SQLite
   연결 뮤텍스를 먼저 잡고 끝까지 유지한다. 두 락을 함께 잡을 때는 항상 SQLite
   연결 뮤텍스가 먼저고 엔진 상태 뮤텍스가 나중이며, 상태 뮤텍스는 계획 단계와
@@ -426,10 +440,10 @@ There is one record per Article id; a later completion updates it.
   그대로 복원되며 다시 시작하지 않는다. `open`은 복구된 상태로 revision 0
   스냅샷을 만들고 자동 복구 패스를 한 번 예약한다. 그 패스가 호출자의 첫
   조회보다 먼저 클레임 스냅샷을 발행할 수 있으므로, 첫 스냅샷이 모두
-  `queued`인 revision 0일 수도 있고 앞쪽 최대 두 작업이
+  `queued`인 revision 0일 수도 있고 앞쪽 최대 `maxConcurrentJobs`개 작업이
   `resolving`/`downloading`인 더 뒤의 스냅샷일 수도 있다. 어느 경우에도 활성
-  작업은 최대 두 개이며, 복구 패스는 제출 순서대로 빈 슬롯과 Article당 하나
-  제한을 지키는 작업만 클레임한다. 모든 미완료 복구 작업은 `already_active`
+  작업은 최대 `maxConcurrentJobs`개이며, 복구 패스는 제출 순서대로 빈 슬롯과
+  Article당 하나 제한을 지키는 작업만 클레임한다. 모든 미완료 복구 작업은 `already_active`
   판단에서 활성으로 세고, completed/failed 작업은 같은 Article의 새 제출을
   막지 않는다. 저장된 Download Job이나 Settings의 download root가 빈
   문자열이거나 절대 경로가 아니면 작업을 시작하기 전에 `storage_error`로
@@ -455,12 +469,12 @@ There is one record per Article id; a later completion updates it.
 
 구현한 것: 글에서 URL 찾기와 비슷하지만 다른 주소의 거부, 뷰어 URL 정규화, 한 번의
 제출과 끝나지 않은 작업 안의 중복 제거, **Completed History** 중복 확인과 다시 받기,
-**Listing** 한 쪽을 읽어 작품을 골라 추가하기, 동시에 두 개까지 진행하는 고정
-스케줄러, SQLite 저장, 설정, **Completed History**, 위의 복구·종료 규칙을 따르는
-제출과 종료의 트랜잭션.
+**Listing** 한 쪽을 읽어 작품을 골라 추가하기, 설정한 수까지 **Download Job**과
+**Slide**를 함께 받고 앱 전체 요청 수를 제한하는 스케줄링, SQLite 저장, 설정,
+**Completed History**, 위의 복구·종료 규칙을 따르는 제출과 종료의 트랜잭션.
 
 아직 구현하지 않은 것: **Listing** 여러 쪽 모으기와 쪽 범위 선택(#17), 언어로 거르기와
-모르는 언어 알아보기(#18), 설정 가능한 스케줄링(#15), 시스템 트레이(#20).
+모르는 언어 알아보기(#18), 시스템 트레이(#20).
 
 작업은 `<캡처한 저장 폴더>\.hentaipaw-staging\<무작위 이름>`에 **Slide**를
 `.part`로 써서 검증한 뒤 이름을 바꾸고, 완료되면 캡처한 Output Mode에 따라
