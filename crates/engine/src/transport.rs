@@ -219,9 +219,6 @@ pub(crate) struct RequestTracking {
     /// 이 요청이 대기열 보류를 지켜야 하는지. 표지·인증 확인·연결 확인은
     /// 지키지 않는다.
     pub hold_gated: bool,
-    /// 표지 요청인지. 표지는 요청을 보내지 않고 기다려야 하는 서버의 `429`
-    /// 대기를 만나면 기다리지 않고 바로 거부한다.
-    pub cover: bool,
     /// 이 호출이 받을 `429`가 이 요청에서 몇 번째 응답인지(0부터).
     pub rate_limit_response_index: u32,
     /// 이 호출까지의 전체 응답 자동 재시도 순번(0부터). 짧은 `Retry-After`와
@@ -975,8 +972,7 @@ impl ReqwestSiteTransport {
         generation: &mut u64,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
-        let mut tracking = current_request_tracking();
-        tracking.cover = body.max_body_bytes.is_some();
+        let tracking = current_request_tracking();
         let side = if body.max_body_bytes.is_some() {
             RequestSide::Cover
         } else {
@@ -1144,6 +1140,7 @@ impl ReqwestSiteTransport {
         &self,
         url: &Url,
         tracking: &RequestTracking,
+        side: &RequestSide,
         budget: &Arc<BudgetSlot>,
         slot: &mut Option<RequestSlotPermit>,
     ) -> Result<(), TransportError> {
@@ -1177,7 +1174,7 @@ impl ReqwestSiteTransport {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                     let _ = slot.take();
-                    if tracking.cover {
+                    if matches!(side, RequestSide::Cover) {
                         return Err(TransportError::RateLimitUnsent {
                             retry_after: deadline.instant.saturating_duration_since(Instant::now()),
                         });
@@ -1359,8 +1356,9 @@ impl ReqwestSiteTransport {
 
     /// 서버별 `429` 대기와 보류가 풀렸는지 확인하고 앱 전체 자리를 얻는다. 자리를
     /// 기다리는 사이에 게이트나 보류가 시작되면 대기열에서 빠져 다시 게이트를
-    /// 기다리고, 보류라면 요청을 보내지 않는다. 표지 요청은 자리를 기다리는
-    /// 사이 그 서버의 `429` 대기가 시작되면 자리를 얻지 않고 바로 거부한다.
+    /// 기다리고, 보류라면 요청을 보내지 않는다. 관계없는 게이트 알림에는 같은
+    /// 대기 순서를 지키며 계속 기다린다. 표지 요청은 자리를 기다리는 사이 그
+    /// 서버의 `429` 대기가 시작되면 자리를 얻지 않고 바로 거부한다.
     async fn ensure_slot_and_gate(
         &self,
         url: &Url,
@@ -1371,7 +1369,8 @@ impl ReqwestSiteTransport {
     ) -> Result<(), TransportError> {
         let origin = origin_key(url);
         loop {
-            self.wait_for_gate(url, tracking, budget, slot).await?;
+            self.wait_for_gate(url, tracking, side, budget, slot)
+                .await?;
             if slot.is_some() {
                 return Ok(());
             }
@@ -1384,7 +1383,14 @@ impl ReqwestSiteTransport {
                     continue;
                 }
             }
-            if let Some(permit) = self.acquire_request_slot(side, &origin, tracking).await {
+            if let Some(permit) = self
+                .wait_for_gate_or_completion(
+                    &origin,
+                    tracking,
+                    self.request_slots.acquire(side.clone()),
+                )
+                .await
+            {
                 *slot = Some(permit);
             }
         }
@@ -1429,19 +1435,6 @@ impl ReqwestSiteTransport {
                 }
             }
         }
-    }
-
-    /// 자리를 기다리는 동안 그 서버의 `429` 대기나(보류를 지키는 요청이면)
-    /// 보류가 시작되면 대기열에서 빠진다. 관계없는 게이트 알림에는 같은 대기
-    /// 순서를 지키며 계속 기다린다.
-    async fn acquire_request_slot(
-        &self,
-        side: &RequestSide,
-        origin: &str,
-        tracking: &RequestTracking,
-    ) -> Option<RequestSlotPermit> {
-        self.wait_for_gate_or_completion(origin, tracking, self.request_slots.acquire(side.clone()))
-            .await
     }
 
     /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
@@ -3545,7 +3538,13 @@ mod tests {
                 let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
                 let mut slot = None;
                 let counted = PollCounter {
-                    inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget, &mut slot)),
+                    inner: Box::pin(transport.wait_for_gate(
+                        &url,
+                        &tracking,
+                        &RequestSide::Check,
+                        &budget,
+                        &mut slot,
+                    )),
                     polls,
                 };
                 counted.await
@@ -3560,7 +3559,13 @@ mod tests {
                 let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
                 let mut slot = None;
                 let counted = PollCounter {
-                    inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget, &mut slot)),
+                    inner: Box::pin(transport.wait_for_gate(
+                        &url,
+                        &tracking,
+                        &RequestSide::Check,
+                        &budget,
+                        &mut slot,
+                    )),
                     polls,
                 };
                 counted.await
@@ -3697,7 +3702,13 @@ mod tests {
         let polls = Arc::new(AtomicUsize::new(0));
         let started = Instant::now();
         let counted = PollCounter {
-            inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget, &mut slot)),
+            inner: Box::pin(transport.wait_for_gate(
+                &url,
+                &tracking,
+                &RequestSide::Check,
+                &budget,
+                &mut slot,
+            )),
             polls: Arc::clone(&polls),
         };
         counted.await.expect("rate-limit wait completes");
@@ -3721,7 +3732,8 @@ mod tests {
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
         let mut slot = None;
         let wake_tx = hold_tx.clone();
-        let wait = transport.wait_for_gate(&url, &tracking, &budget, &mut slot);
+        let wait =
+            transport.wait_for_gate(&url, &tracking, &RequestSide::Check, &budget, &mut slot);
         let wake = async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             wake_tx.send_replace(true);

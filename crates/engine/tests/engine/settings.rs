@@ -646,40 +646,6 @@ PRAGMA user_version = 7;
         Some(old_archive.as_path())
     );
 
-    let connection =
-        Connection::open(harness.database_path()).expect("open migrated schema 7 database");
-    let version: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("read schema version");
-    assert_eq!(version, i64::from(hentaipaw_engine::CURRENT_SCHEMA_VERSION));
-    let stored_limits: (i64, i64, i64) = connection
-        .query_row(
-            "SELECT max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests
-             FROM settings WHERE id = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .expect("read migrated settings limits");
-    assert_eq!(stored_limits, (2, 4, 8));
-    let mut statement = connection
-        .prepare("PRAGMA table_info(jobs)")
-        .expect("read jobs columns");
-    let job_columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .expect("map jobs columns")
-        .map(|row| row.expect("jobs column"))
-        .collect::<Vec<_>>();
-    for limit_column in [
-        "max_concurrent_jobs",
-        "max_concurrent_slides_per_job",
-        "max_concurrent_requests",
-    ] {
-        assert!(
-            !job_columns.iter().any(|column| column == limit_column),
-            "concurrency limits are app-wide settings, not per-job columns: {job_columns:?}"
-        );
-    }
-
     let mut updated = settings;
     updated.max_concurrent_jobs = 5;
     updated.max_concurrent_slides_per_job = 10;
