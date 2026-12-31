@@ -8,8 +8,9 @@ use url::Url;
 
 use super::cleanup::cleanup_staging;
 use super::rollback::{ended_replacement_error, rollback_replacement_for_job, RollbackOutcome};
+use super::worker::run_job;
 use super::{
-    configuration_error, run_job, shutting_down_error, Attempt, DownloaderEngine, Inner, JobEnding,
+    configuration_error, shutting_down_error, Attempt, DownloaderEngine, Inner, JobEnding,
     StartedAttempt, State,
 };
 use crate::error::{EngineError, ErrorCode};

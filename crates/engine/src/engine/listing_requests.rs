@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use url::Url;
 
+use super::requests::fetch_with_clearance;
 use super::{
-    decode_html, fetch_with_clearance, shutting_down_error, site_layout_job_error, Attempt,
-    DownloaderEngine, Inner, JobError,
+    decode_html, shutting_down_error, site_layout_job_error, Attempt, DownloaderEngine, Inner,
+    JobError,
 };
 use crate::error::{EngineError, ErrorCode};
 use crate::intake::recognized_listing;
