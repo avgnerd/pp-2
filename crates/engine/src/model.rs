@@ -216,11 +216,12 @@ pub enum EngineUpdate {
 ///
 /// `{ "downloadRoot": "...", "metadataSidecars": true, "outputTemplate": "...",
 /// "outputMode": "folder", "maxConcurrentJobs": 2,
-/// "maxConcurrentSlidesPerJob": 4, "maxConcurrentRequests": 8 }` JSON으로
-/// 직렬화한다. `metadataSidecars`의 기본값은 `true`, `outputTemplate`의 기본값은
-/// `[{artist}] {title} ({id})`, `outputMode`의 기본값은 `folder`다. 저장 폴더,
-/// 이름 규칙, **Output Mode**, **Metadata Sidecar**는 **Download Job**을 추가할
-/// 때 캡처하지만, 동시 처리 한도 세 값은 앱 전체의 현재 설정이다.
+/// "maxConcurrentSlidesPerJob": 4, "maxConcurrentRequests": 8,
+/// "listingBatchPages": 10 }` JSON으로 직렬화한다. `metadataSidecars`의 기본값은
+/// `true`, `outputTemplate`의 기본값은 `[{artist}] {title} ({id})`, `outputMode`의
+/// 기본값은 `folder`다. 저장 폴더, 이름 규칙, **Output Mode**, **Metadata
+/// Sidecar**는 **Download Job**을 추가할 때 캡처하지만, 동시 처리 한도 세 값과
+/// 한 묶음의 **Listing** 쪽 수는 앱 전체의 현재 설정이다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -231,6 +232,7 @@ pub struct Settings {
     pub max_concurrent_jobs: u32,
     pub max_concurrent_slides_per_job: u32,
     pub max_concurrent_requests: u32,
+    pub listing_batch_pages: u32,
 }
 
 /// **Download Job**을 추가할 때 캡처하는 Settings 네 항목.
@@ -342,16 +344,22 @@ pub struct ListingCandidate {
     pub active: bool,
 }
 
-/// `load_listing` 결과: 한 쪽 **Listing**의 후보 목록과 후보를 판정한 시점의
-/// 엔진 스냅샷.
+/// `load_listing` 결과: 한 쪽 **Listing**의 후보 목록, 읽은 쪽 번호, 다음 쪽
+/// 표시와 후보를 판정한 시점의 엔진 스냅샷.
 ///
 /// `snapshot`은 `completed`·`active`를 정한 바로 그 시점의 상태이며, 이 결과를
 /// 만들기 위해 새 스냅샷을 발행하거나 `revision`을 올리지 않는다.
+/// `page`는 요청한 쪽 번호이거나 제출한 주소에서 읽은 쪽 번호다. 쪽 번호가 없는
+/// 주소는 `1`이고, 주소의 `page` 값을 `u32`로 읽을 수 없거나 범위를 넘으면
+/// `None`이다. `has_next`는 이 격자에 붙은 쪽 이동의 다음 쪽 링크로 정하며,
+/// 빈 결과에는 다음 쪽이 없다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingPage {
     pub kind: ListingKind,
     pub url: String,
+    pub page: Option<u32>,
+    pub has_next: bool,
     pub candidates: Vec<ListingCandidate>,
     pub snapshot: EngineSnapshot,
 }

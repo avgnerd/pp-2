@@ -1,4 +1,4 @@
-//! **Listing** 읽기와 선택 추가(#16)의 엔진 통합 시험.
+//! **Listing** 읽기와 선택 추가(#16), 쪽 지정 읽기(#17)의 엔진 통합 시험.
 //!
 //! 구현 계약 1~6, 10~15의 엔진 확인 항목을 로컬 시험 서버와 실제 SQLite로
 //! 검증한다. 실제 사이트에는 요청하지 않는다.
@@ -32,6 +32,10 @@ const SEARCH_EMPTY_FIXTURE: &str =
 
 fn pagination_nav() -> &'static str {
     "<nav role=\"navigation\" aria-label=\"pagination\" class=\"mx-auto flex w-full justify-center container mt-6\"><ul class=\"flex flex-row items-center gap-1 w-fit\"><li><a href=\"/?page=1\">1</a></li><li><a href=\"/?page=2\">2</a></li><li><a href=\"/?page=3\">3</a></li></ul></nav>"
+}
+
+fn pagination_nav_with_next() -> &'static str {
+    "<nav role=\"navigation\" aria-label=\"pagination\" class=\"mx-auto flex w-full justify-center container mt-6\"><ul class=\"flex flex-row items-center gap-1 w-fit\"><li><a href=\"/?page=1\">1</a></li><li><a aria-label=\"next page\" href=\"/?page=2\">Next</a></li></ul></nav>"
 }
 
 fn page_with_cards_and_nav(cards: &[String], nav: &str) -> String {
@@ -300,7 +304,7 @@ async fn load_listing_accepts_every_supported_kind_and_preserves_query() {
         let request_count_before = site.request_paths().len();
         let page = harness
             .engine
-            .load_listing(&url, &format!("kind-{index}"))
+            .load_listing(&url, &format!("kind-{index}"), None)
             .await
             .unwrap_or_else(|error| panic!("{label}: load_listing failed: {error:?}"));
         assert_eq!(page.kind, kind, "{label}: Listing kind");
@@ -345,7 +349,7 @@ async fn load_listing_accepts_every_supported_kind_and_preserves_query() {
     for (index, (label, url)) in rejected.into_iter().enumerate() {
         let error = match harness
             .engine
-            .load_listing(&url, &format!("rejected-{index}"))
+            .load_listing(&url, &format!("rejected-{index}"), None)
             .await
         {
             Ok(page) => panic!("{label}: {url} must be rejected, got {page:?}"),
@@ -429,7 +433,7 @@ async fn load_listing_reads_only_the_requested_page_in_order_and_deduplicates_ca
 
     let page = harness
         .engine
-        .load_listing(&url, "page-2")
+        .load_listing(&url, "page-2", None)
         .await
         .expect("listing page");
     assert_eq!(page.kind, ListingKind::Artist);
@@ -478,7 +482,7 @@ async fn home_listing_first_page_skips_daily_ranking_and_a_beyond_page_is_empty(
     site.serve_url(&first_url, TestResponse::html(HOME_FIXTURE));
     let page = harness
         .engine
-        .load_listing(&first_url, "home-first")
+        .load_listing(&first_url, "home-first", None)
         .await
         .expect("home first page");
     assert_eq!(page.snapshot, harness.engine.snapshot());
@@ -504,7 +508,7 @@ async fn home_listing_first_page_skips_daily_ranking_and_a_beyond_page_is_empty(
     site.serve_url(&beyond_url, TestResponse::html(HOME_BEYOND_FIXTURE));
     let beyond = harness
         .engine
-        .load_listing(&beyond_url, "home-beyond")
+        .load_listing(&beyond_url, "home-beyond", None)
         .await
         .expect("a page beyond the range is a normal empty result");
     assert_eq!(
@@ -539,7 +543,7 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
     site.serve_url(&artist_url, TestResponse::html(ARTIST_FIXTURE));
     let artist = harness
         .engine
-        .load_listing(&artist_url, "fixture-artist")
+        .load_listing(&artist_url, "fixture-artist", None)
         .await
         .expect("artist fixture");
     assert_eq!(artist.kind, ListingKind::Artist);
@@ -558,7 +562,7 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
     site.serve_url(&rank_url, TestResponse::html(RANK_FIXTURE));
     let rank = harness
         .engine
-        .load_listing(&rank_url, "fixture-rank")
+        .load_listing(&rank_url, "fixture-rank", None)
         .await
         .expect("rank fixture");
     assert_eq!(rank.kind, ListingKind::Rank);
@@ -578,7 +582,7 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
     site.serve_url(&search_url, TestResponse::html(SEARCH_FIXTURE));
     let search = harness
         .engine
-        .load_listing(&search_url, "fixture-search")
+        .load_listing(&search_url, "fixture-search", None)
         .await
         .expect("search fixture");
     assert_eq!(search.kind, ListingKind::Search);
@@ -597,7 +601,7 @@ async fn saved_listing_fixtures_keep_order_titles_and_languages_and_empty_search
     site.serve_url(&empty_url, TestResponse::html(SEARCH_EMPTY_FIXTURE));
     let empty = harness
         .engine
-        .load_listing(&empty_url, "fixture-search-empty")
+        .load_listing(&empty_url, "fixture-search-empty", None)
         .await
         .expect("a search without results is not a layout error");
     assert_eq!(empty.kind, ListingKind::Search);
@@ -672,7 +676,7 @@ async fn listing_cards_without_cover_or_flag_remain_visible_and_covering_works_w
 
     let page: ListingPage = harness
         .engine
-        .load_listing(&url, "covers-listing")
+        .load_listing(&url, "covers-listing", None)
         .await
         .expect("listing read");
     assert_eq!(page.kind, ListingKind::Artist);
@@ -836,7 +840,7 @@ async fn load_listing_reports_layout_changes_for_missing_grid_ids_or_titles() {
     for (index, (label, _)) in pages.iter().enumerate() {
         let error = match harness
             .engine
-            .load_listing(&url, &format!("layout-{index}"))
+            .load_listing(&url, &format!("layout-{index}"), None)
             .await
         {
             Ok(page) => panic!("{label}: malformed listing must be rejected, got {page:?}"),
@@ -872,7 +876,7 @@ async fn no_results_heading_is_empty_only_without_a_card_grid() {
 
     let page = harness
         .engine
-        .load_listing(&url, "no-results-with-cards")
+        .load_listing(&url, "no-results-with-cards", None)
         .await
         .expect("a card grid must be read even with a No results found heading");
     assert_eq!(page.kind, ListingKind::Search);
@@ -919,7 +923,7 @@ async fn card_title_is_read_only_from_the_title_element() {
 
     let error = match harness
         .engine
-        .load_listing(&url, "title-on-other-element")
+        .load_listing(&url, "title-on-other-element", None)
         .await
     {
         Ok(page) => {
@@ -953,7 +957,7 @@ async fn card_links_must_be_exactly_an_article_path() {
     );
     let page = harness
         .engine
-        .load_listing(&url, "exact-article-path")
+        .load_listing(&url, "exact-article-path", None)
         .await
         .expect("an exact /articles/{id} card link is accepted");
     assert_eq!(
@@ -989,7 +993,7 @@ async fn card_links_must_be_exactly_an_article_path() {
     for (index, (label, href)) in bad_hrefs.iter().enumerate() {
         let error = match harness
             .engine
-            .load_listing(&url, &format!("bad-article-path-{index}"))
+            .load_listing(&url, &format!("bad-article-path-{index}"), None)
             .await
         {
             Ok(page) => panic!("{label} ({href}) must be rejected, got {page:?}"),
@@ -1001,6 +1005,291 @@ async fn card_links_must_be_exactly_an_article_path() {
             "{label} ({href}) must be a layout change"
         );
     }
+    harness.engine.shutdown().await;
+}
+
+/// 계약 1과 16: 쪽 번호를 주면 제출한 **Listing** 주소의 경로와 다른 쿼리는
+/// 그대로 두고 쪽 번호만 바꿔 요청한다. 쪽 번호가 없던 주소, 이미 있던 주소,
+/// 홈, 쿼리가 없는 주소 모두 같은 규칙이며, 인식하지 않는 주소는 여전히
+/// 요청하지 않는다.
+#[tokio::test]
+async fn load_listing_with_page_replaces_only_page_and_preserves_query() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let origin = site.url("/");
+
+    let search_submitted = format!("{origin}articles/search?keyword=full color 한글&type=popular");
+    let search_requested =
+        "/articles/search?keyword=full%20color%20%ED%95%9C%EA%B8%80&type=popular&page=3";
+    site.serve(
+        search_requested,
+        TestResponse::html(page_with_cards_and_nav(
+            &[card(9_110_001, "Search Card", Some("us"), None)],
+            pagination_nav_with_next(),
+        )),
+    );
+    let search = harness
+        .engine
+        .load_listing(&search_submitted, "page-search", Some(3))
+        .await
+        .expect("page selected on a search URL without page");
+    assert_eq!(search.kind, ListingKind::Search);
+    assert_eq!(
+        search.url,
+        format!("{origin}articles/search?keyword=full%20color%20%ED%95%9C%EA%B8%80&type=popular"),
+        "답의 URL은 제출한 주소를 정규화한 Listing 주소다"
+    );
+    assert_eq!(search.page, Some(3));
+    assert!(search.has_next, "붙은 쪽 이동에 다음 쪽 링크가 있다");
+    assert_eq!(search.snapshot, harness.engine.snapshot());
+
+    let rank_submitted = format!("{origin}articles/rank?t=daily&page=2&keyword=%EB%84%A4%EC%BD%94");
+    let rank_requested = "/articles/rank?t=daily&page=5&keyword=%EB%84%A4%EC%BD%94";
+    site.serve(
+        rank_requested,
+        TestResponse::html(page_with_cards(&[card(
+            9_110_002,
+            "Rank Card",
+            Some("jp"),
+            None,
+        )])),
+    );
+    let rank = harness
+        .engine
+        .load_listing(&rank_submitted, "page-rank", Some(5))
+        .await
+        .expect("page selected on a URL that already has a page");
+    assert_eq!(rank.kind, ListingKind::Rank);
+    assert_eq!(rank.page, Some(5));
+    assert!(
+        !rank.has_next,
+        "쪽 번호만 있는 쪽 이동은 다음 쪽 링크가 아니다"
+    );
+
+    let home_requested = "/?page=2";
+    site.serve(
+        home_requested,
+        TestResponse::html(page_with_cards_and_nav(
+            &[card(9_110_003, "Home Card", Some("cn"), None)],
+            pagination_nav_with_next(),
+        )),
+    );
+    let home = harness
+        .engine
+        .load_listing(&site.url("/?page=1"), "page-home", Some(2))
+        .await
+        .expect("page selected on the home Listing");
+    assert_eq!(home.kind, ListingKind::Home);
+    assert_eq!(home.page, Some(2));
+    assert!(home.has_next);
+
+    let artist_requested = "/artists/100001?page=4";
+    site.serve(
+        artist_requested,
+        TestResponse::html(page_with_cards_and_nav(
+            &[card(9_110_004, "Artist Card", None, None)],
+            "",
+        )),
+    );
+    let artist = harness
+        .engine
+        .load_listing(&site.url("/artists/100001"), "page-artist", Some(4))
+        .await
+        .expect("page selected on a URL without a query");
+    assert_eq!(artist.kind, ListingKind::Artist);
+    assert_eq!(artist.page, Some(4));
+    assert!(!artist.has_next, "쪽 이동이 없는 목록에는 다음 쪽이 없다");
+
+    assert_eq!(
+        site.request_paths(),
+        vec![
+            search_requested.to_string(),
+            rank_requested.to_string(),
+            home_requested.to_string(),
+            artist_requested.to_string(),
+        ],
+        "서버는 쪽 번호만 바뀐 고정 주소를 받는다"
+    );
+
+    let before = harness.engine.snapshot();
+    let request_count_before = site.request_paths().len();
+    for (label, url) in [
+        (
+            "another site origin",
+            "https://example.test/artists/100001?page=2".to_string(),
+        ),
+        ("Article URL", site.url("/articles/9100001")),
+        ("bare home without page", site.url("/")),
+        ("tag without identifier", site.url("/tags/")),
+    ] {
+        let error = harness
+            .engine
+            .load_listing(&url, &format!("page-rejected-{label}"), Some(2))
+            .await
+            .expect_err("쪽을 지정해도 인식하지 않는 주소는 거부한다");
+        assert_eq!(
+            error.code,
+            ErrorCode::InternalError,
+            "{label}: unexpected error code for {url}"
+        );
+    }
+    assert_eq!(
+        site.request_paths().len(),
+        request_count_before,
+        "거부한 주소는 쪽을 지정해도 서버에 요청하지 않는다"
+    );
+    assert_eq!(harness.engine.snapshot(), before);
+    harness.engine.shutdown().await;
+}
+
+/// 계약 4: 답의 쪽 번호와 다음 쪽 여부를 저장된 실제 자료와 빈 결과로
+/// 확인한다. 작가 자료는 다음 쪽 링크가 없고, 범위를 넘은 빈 결과와 결과 없는
+/// 검색에는 다음 쪽이 없다.
+#[tokio::test]
+async fn listing_page_reports_page_number_and_next_from_saved_fixtures() {
+    let harness = EngineHarness::start_loopback_override().await;
+    let site = &harness.site;
+
+    let cases = [
+        (
+            "artist",
+            "/artists/100001?page=2",
+            ARTIST_FIXTURE,
+            Some(2),
+            false,
+            false,
+        ),
+        (
+            "rank",
+            "/articles/rank?t=daily&page=2",
+            RANK_FIXTURE,
+            Some(2),
+            true,
+            false,
+        ),
+        (
+            "search",
+            "/articles/search?keyword=full+color&type=popular&page=2",
+            SEARCH_FIXTURE,
+            Some(2),
+            true,
+            false,
+        ),
+        (
+            "empty search",
+            "/articles/search?keyword=sample+keyword",
+            SEARCH_EMPTY_FIXTURE,
+            Some(1),
+            false,
+            true,
+        ),
+        ("home", "/?page=1", HOME_FIXTURE, Some(1), true, false),
+        (
+            "home beyond range",
+            "/?page=999999",
+            HOME_BEYOND_FIXTURE,
+            Some(999999),
+            false,
+            true,
+        ),
+    ];
+    for (index, (label, path, html, expected_page, expected_next, expected_empty)) in
+        cases.into_iter().enumerate()
+    {
+        let url = site.url(path);
+        site.serve_url(&url, TestResponse::html(html));
+        let page = harness
+            .engine
+            .load_listing(&url, &format!("fixture-page-{index}"), None)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: load_listing failed: {error:?}"));
+        assert_eq!(page.page, expected_page, "{label}: page number");
+        assert_eq!(page.has_next, expected_next, "{label}: next page");
+        assert_eq!(
+            page.candidates.is_empty(),
+            expected_empty,
+            "{label}: candidate presence"
+        );
+    }
+    assert_eq!(
+        site.request_paths(),
+        vec![
+            "/artists/100001?page=2".to_string(),
+            "/articles/rank?t=daily&page=2".to_string(),
+            "/articles/search?keyword=full+color&type=popular&page=2".to_string(),
+            "/articles/search?keyword=sample+keyword".to_string(),
+            "/?page=1".to_string(),
+            "/?page=999999".to_string(),
+        ],
+        "쪽 번호를 주지 않으면 제출한 주소만 한 번씩 요청한다"
+    );
+    harness.engine.shutdown().await;
+}
+
+/// 계약 1과 16: 제출한 주소의 쪽 번호를 읽을 수 없거나 정수 범위를 넘어도
+/// 패닉하지 않는다. 이때 답의 `page`는 `None`이고 제출한 주소를 그대로 읽으며,
+/// 쪽 번호를 주면 그 값으로 고쳐 읽는다.
+#[tokio::test]
+async fn load_listing_reports_unreadable_or_out_of_range_page_as_null() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let cards = [card(9_120_001, "Page Card", Some("us"), None)];
+
+    let unreadable_path = "/artists/100001?page=abc";
+    site.serve(unreadable_path, TestResponse::html(page_with_cards(&cards)));
+    let unreadable = harness
+        .engine
+        .load_listing(&site.url(unreadable_path), "unreadable-page", None)
+        .await
+        .expect("읽을 수 없는 쪽 번호도 문서를 그대로 읽는다");
+    assert_eq!(unreadable.page, None);
+    assert!(!unreadable.has_next);
+
+    let overflow_path = "/artists/100001?page=4294967296";
+    site.serve(
+        overflow_path,
+        TestResponse::html(page_with_cards_and_nav(&cards, pagination_nav_with_next())),
+    );
+    let overflow = harness
+        .engine
+        .load_listing(&site.url(overflow_path), "overflow-page", None)
+        .await
+        .expect("u32 범위를 넘은 쪽 번호도 문서를 그대로 읽는다");
+    assert_eq!(overflow.page, None);
+    assert!(overflow.has_next);
+
+    let home_overflow_path = "/?page=4294967296";
+    site.serve(
+        home_overflow_path,
+        TestResponse::html(page_with_cards(&cards)),
+    );
+    let home_overflow = harness
+        .engine
+        .load_listing(&site.url(home_overflow_path), "home-overflow-page", None)
+        .await
+        .expect("범위를 넘은 홈 쪽 번호도 문서를 그대로 읽는다");
+    assert_eq!(home_overflow.kind, ListingKind::Home);
+    assert_eq!(home_overflow.page, None);
+
+    let replaced_path = "/artists/100001?page=7";
+    site.serve(replaced_path, TestResponse::html(page_with_cards(&cards)));
+    let replaced = harness
+        .engine
+        .load_listing(&site.url(unreadable_path), "replaced-page", Some(7))
+        .await
+        .expect("쪽 번호를 주면 읽을 수 없던 주소의 쪽을 고쳐 읽는다");
+    assert_eq!(replaced.page, Some(7));
+
+    assert_eq!(
+        site.request_paths(),
+        vec![
+            unreadable_path.to_string(),
+            overflow_path.to_string(),
+            home_overflow_path.to_string(),
+            replaced_path.to_string(),
+        ],
+        "쪽 번호를 주지 않으면 제출한 주소를 그대로 요청한다"
+    );
     harness.engine.shutdown().await;
 }
 
@@ -1049,7 +1338,7 @@ async fn listing_selection_adds_jobs_in_order_with_replacement_and_history_handl
     site.serve_url(&url, TestResponse::html(page_with_cards(&cards)));
     let page = harness
         .engine
-        .load_listing(&url, "listing-10")
+        .load_listing(&url, "listing-10", None)
         .await
         .expect("load listing");
     assert_eq!(page.kind, ListingKind::Artist);
@@ -1088,6 +1377,7 @@ async fn listing_selection_adds_jobs_in_order_with_replacement_and_history_handl
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save listing settings");
@@ -1310,7 +1600,7 @@ async fn listing_selection_reports_items_that_became_active_or_completed_after_l
     site.serve_url(&url, TestResponse::html(page_with_cards(&cards)));
     let initial = harness
         .engine
-        .load_listing(&url, "before-changes")
+        .load_listing(&url, "before-changes", None)
         .await
         .expect("initial listing");
     assert_eq!(initial.candidates.len(), 3);
@@ -1360,7 +1650,7 @@ async fn listing_selection_reports_items_that_became_active_or_completed_after_l
     let before_refresh = harness.engine.snapshot();
     let refreshed = harness
         .engine
-        .load_listing(&url, "after-changes")
+        .load_listing(&url, "after-changes", None)
         .await
         .expect("refreshed listing");
     assert_eq!(
@@ -1607,7 +1897,7 @@ async fn a_challenged_listing_uses_the_shared_hold_and_resumes_after_verificatio
     let engine = harness.engine.clone();
     let listing_url = url.clone();
     let mut request =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "challenge-1").await });
+        tokio::spawn(async move { engine.load_listing(&listing_url, "challenge-1", None).await });
     let held = wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::ClearanceRequired { rejected: false })
     })
@@ -1673,7 +1963,7 @@ async fn cancelling_a_listing_waiting_on_a_clearance_hold_rejects_immediately() 
     let engine = harness.engine.clone();
     let listing_url = url.clone();
     let mut task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "cancel-hold").await });
+        tokio::spawn(async move { engine.load_listing(&listing_url, "cancel-hold", None).await });
     wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::ClearanceRequired { rejected: false })
     })
@@ -1729,7 +2019,9 @@ async fn cancelling_a_listing_before_registration_rejects_without_request_or_hol
     harness.engine.cancel_listing("cancel-before-register");
     let result = tokio::time::timeout(
         Duration::from_millis(500),
-        harness.engine.load_listing(&url, "cancel-before-register"),
+        harness
+            .engine
+            .load_listing(&url, "cancel-before-register", None),
     )
     .await
     .expect("a cancellation received before registration must reject immediately");
@@ -1781,8 +2073,11 @@ async fn an_unreachable_listing_uses_the_network_hold_and_resumes_after_probes()
 
     let engine = harness.engine.clone();
     let listing_url = url.clone();
-    let mut task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "network-hold").await });
+    let mut task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, "network-hold", None)
+            .await
+    });
     let held = wait_for_hold(&harness.engine, |hold| {
         hold == Some(QueueHold::NetworkBlocked)
     })
@@ -1855,8 +2150,11 @@ async fn cancelling_a_held_listing_response_rejects_immediately_and_ignores_the_
 
     let engine = harness.engine.clone();
     let listing_url = url.clone();
-    let mut task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "held-response").await });
+    let mut task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, "held-response", None)
+            .await
+    });
     wait_for_condition("the held listing request reaches the server", || {
         request_count(site, path) == 1
     })
@@ -1940,10 +2238,11 @@ async fn shutdown_does_not_wait_for_a_held_listing_response_or_a_clearance_hold(
         let gate = site.hold_response(path);
         let engine = harness.engine.clone();
         let listing_url = url.clone();
-        let mut task =
-            tokio::spawn(
-                async move { engine.load_listing(&listing_url, "shutdown-response").await },
-            );
+        let mut task = tokio::spawn(async move {
+            engine
+                .load_listing(&listing_url, "shutdown-response", None)
+                .await
+        });
         wait_for_condition("the held listing request reaches the server", || {
             request_count(site, path) == 1
         })
@@ -1981,8 +2280,11 @@ async fn shutdown_does_not_wait_for_a_held_listing_response_or_a_clearance_hold(
         site.challenge_path_next(path, 1);
         let engine = harness.engine.clone();
         let listing_url = url.clone();
-        let mut task =
-            tokio::spawn(async move { engine.load_listing(&listing_url, "shutdown-hold").await });
+        let mut task = tokio::spawn(async move {
+            engine
+                .load_listing(&listing_url, "shutdown-hold", None)
+                .await
+        });
         wait_for_hold(&harness.engine, |hold| {
             matches!(hold, Some(QueueHold::ClearanceRequired { .. }))
         })
@@ -2042,7 +2344,7 @@ async fn listing_success_failure_and_cancellation_leave_a_downloading_job_untouc
     );
     let page = harness
         .engine
-        .load_listing(&success_url, "listing-success")
+        .load_listing(&success_url, "listing-success", None)
         .await
         .expect("listing success");
     assert_eq!(page.candidates.len(), 1);
@@ -2062,7 +2364,7 @@ async fn listing_success_failure_and_cancellation_leave_a_downloading_job_untouc
     site.serve(failure_path, TestResponse::status(404));
     let error = harness
         .engine
-        .load_listing(&failure_url, "listing-failure")
+        .load_listing(&failure_url, "listing-failure", None)
         .await
         .expect_err("listing failure");
     assert_eq!(error.code, ErrorCode::NotFound);
@@ -2089,7 +2391,7 @@ async fn listing_success_failure_and_cancellation_leave_a_downloading_job_untouc
     let cancel_listing_url = cancel_url.clone();
     let mut task = tokio::spawn(async move {
         engine
-            .load_listing(&cancel_listing_url, "listing-cancel")
+            .load_listing(&cancel_listing_url, "listing-cancel", None)
             .await
     });
     wait_for_condition("the cancelled listing request reaches the server", || {

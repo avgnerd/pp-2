@@ -40,15 +40,17 @@ pub async fn force_redownload(
 /// 화면이 넘긴 **Listing** 주소 한 쪽을 읽어 **Listing Candidate**를 돌려준다.
 ///
 /// 주소 인식, 사이트 요청, 보류와 취소는 엔진이 맡는다. `request_id`는 화면이
-/// 정하며, 같은 요청을 그만둘 때 `cancel_listing`에 그대로 넘긴다.
+/// 정하며, 같은 요청을 그만둘 때 `cancel_listing`에 그대로 넘긴다. `page`를
+/// 주면 그 쪽 번호로 읽고, 주지 않으면 제출한 주소를 그대로 읽는다.
 #[tauri::command]
 pub async fn load_listing(
     state: State<'_, AppState>,
     url: String,
     request_id: String,
+    page: Option<u32>,
 ) -> Result<ListingPage, EngineError> {
     let engine = state.engine.clone();
-    engine.load_listing(&url, &request_id).await
+    engine.load_listing(&url, &request_id, page).await
 }
 
 /// 진행 중이거나 보류를 기다리는 **Listing** 요청을 그만둔다. 아직 등록되지
@@ -387,6 +389,7 @@ mod tests {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         };
         let preview = preview_output_path(settings).expect("the example preview resolves");
         let root_text = root.to_string_lossy();
@@ -405,6 +408,7 @@ mod tests {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         };
         let folder = preview_output_path(settings(hentaipaw_engine::OutputMode::Folder))
             .expect("folder preview resolves");
@@ -427,6 +431,7 @@ mod tests {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         };
 
         let error = preview_output_path(settings(PathBuf::new(), "{id}")).expect_err("empty root");

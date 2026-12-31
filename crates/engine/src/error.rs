@@ -137,6 +137,8 @@ pub enum ErrorCode {
     MaxConcurrentSlidesPerJobOutOfRange,
     /// 앱 전체의 동시 요청 수가 허용 범위(8~12)를 벗어났다.
     MaxConcurrentRequestsOutOfRange,
+    /// 한 묶음의 **Listing** 쪽 수가 허용 범위(1~50)를 벗어났다.
+    ListingBatchPagesOutOfRange,
     /// SQLite 저장이나 휴지통 기록 파일 쓰기에 실패했다. 위치를 알 수 있으면 `path`를 싣는다.
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.

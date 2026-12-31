@@ -28,6 +28,12 @@ pub(crate) struct ParsedCandidate {
     pub cover_url: Option<Url>,
 }
 
+/// 한 쪽 **Listing** 문서에서 읽은 후보와 그 격자에 붙은 다음 쪽 표시.
+pub(crate) struct ParsedListing {
+    pub candidates: Vec<ParsedCandidate>,
+    pub has_next: bool,
+}
+
 /// 한 쪽 **Listing** 문서를 읽어 사이트 순서대로 후보를 돌려준다.
 ///
 /// 같은 작품 번호의 카드가 여러 번 나오면 처음 카드만 남긴다.
@@ -35,11 +41,14 @@ pub(crate) fn parse_listing(
     html: &str,
     document_url: &Url,
     kind: ListingKind,
-) -> Result<Vec<ParsedCandidate>, SiteLayoutError> {
+) -> Result<ParsedListing, SiteLayoutError> {
     let document = Html::parse_document(html);
     let all_grids = document.select(&selector("div.grid")).collect::<Vec<_>>();
     if all_grids.is_empty() && has_no_results_heading(&document) {
-        return Ok(Vec::new());
+        return Ok(ParsedListing {
+            candidates: Vec::new(),
+            has_next: false,
+        });
     }
 
     let grids = all_grids
@@ -50,12 +59,16 @@ pub(crate) fn parse_listing(
     let cards = grid.child_elements().collect::<Vec<_>>();
     if cards.is_empty() {
         if has_pagination_near(grid) {
-            return Ok(Vec::new());
+            return Ok(ParsedListing {
+                candidates: Vec::new(),
+                has_next: false,
+            });
         }
         return Err(SiteLayoutError::new(
             "The Listing card grid is empty and has no pagination",
         ));
     }
+    let has_next = has_next_page_near(grid);
 
     let mut seen = HashSet::new();
     let mut candidates = Vec::with_capacity(cards.len());
@@ -86,7 +99,10 @@ pub(crate) fn parse_listing(
             });
         }
     }
-    Ok(candidates)
+    Ok(ParsedListing {
+        candidates,
+        has_next,
+    })
 }
 
 fn has_no_results_heading(document: &Html) -> bool {
@@ -140,17 +156,31 @@ fn select_grid<'a>(
 
 /// 쪽 이동 표시가 이 격자와 같은 목록 묶음에 붙어 있는지 본다.
 fn has_pagination_near(grid: ElementRef<'_>) -> bool {
+    !pagination_navs_near(grid).is_empty()
+}
+
+/// 이 격자에 붙은 쪽 이동에 다음 쪽 링크가 있는지 본다.
+fn has_next_page_near(grid: ElementRef<'_>) -> bool {
+    let next_page = selector(r#"a[aria-label="next page"]"#);
+    pagination_navs_near(grid)
+        .into_iter()
+        .any(|nav| nav.select(&next_page).next().is_some())
+}
+
+/// 이 격자와 같은 목록 묶음에 붙은 쪽 이동 표시들을 찾는다.
+fn pagination_navs_near<'a>(grid: ElementRef<'a>) -> Vec<ElementRef<'a>> {
     let pagination = selector(r#"nav[aria-label="pagination"]"#);
     let Some(container) = grid.parent().and_then(ElementRef::wrap) else {
-        return false;
+        return Vec::new();
     };
-    if container.select(&pagination).next().is_some() {
-        return true;
-    }
-    container
-        .next_siblings()
-        .filter_map(ElementRef::wrap)
-        .any(|sibling| is_pagination_nav(sibling))
+    let mut navs = container.select(&pagination).collect::<Vec<_>>();
+    navs.extend(
+        container
+            .next_siblings()
+            .filter_map(ElementRef::wrap)
+            .filter(|sibling| is_pagination_nav(*sibling)),
+    );
+    navs
 }
 
 fn is_pagination_nav(element: ElementRef<'_>) -> bool {

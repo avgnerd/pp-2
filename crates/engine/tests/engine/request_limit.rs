@@ -482,7 +482,7 @@ async fn app_wide_request_limit_caps_all_kinds_and_counts_until_the_body_is_read
     let listing_url = site.url(listing_path);
     let listing_task = tokio::spawn(async move {
         engine
-            .load_listing(&listing_url, "listing-request-limit")
+            .load_listing(&listing_url, "listing-request-limit", None)
             .await
     });
     wait_for_condition("the held Listing request occupies the eighth seat", || {
@@ -990,8 +990,11 @@ async fn slot_wait_does_not_show_rate_limit_and_a_started_429_removes_the_waiter
     site.serve(listing_path, TestResponse::html(ARTIST_FIXTURE));
     let engine = harness.engine.clone();
     let listing_url = site.url(listing_path);
-    let listing_task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "listing-slot-gate").await });
+    let listing_task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, "listing-slot-gate", None)
+            .await
+    });
 
     let transport = harness.transport.clone();
     let b_url = url_for(&other, "/b-queued");
@@ -1359,7 +1362,7 @@ async fn pausing_or_cancelling_waiting_requests_frees_their_seat_turn() {
     let listing_url = site.url(listing_path);
     let listing_task = tokio::spawn(async move {
         engine
-            .load_listing(&listing_url, "listing-cancel-wait")
+            .load_listing(&listing_url, "listing-cancel-wait", None)
             .await
     });
     // 대기 요청들이 자리 대기열에 들어가도록 잠시 둔다.

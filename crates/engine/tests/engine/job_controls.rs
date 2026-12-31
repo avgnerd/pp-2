@@ -554,6 +554,7 @@ impl BlockedFinalMove {
                 max_concurrent_jobs: 2,
                 max_concurrent_slides_per_job: 4,
                 max_concurrent_requests: 8,
+                listing_batch_pages: 10,
             })
             .await
             .expect("save the nested output template");
@@ -959,6 +960,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             // Slide 순서 변경과 이어받기만 보는 시험이라 한 번에 한 Slide만 받는다.
             max_concurrent_slides_per_job: 1,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save captured settings");
@@ -1110,6 +1112,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("change current settings");
