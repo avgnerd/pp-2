@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use tokio::sync::watch;
 use url::Url;
 
 use super::cleanup::cleanup_staging;
@@ -19,6 +18,7 @@ use crate::model::{
     AddedJob, AlreadyDownloadedArticle, DownloadJob, DuplicateArticle, DuplicateReason,
     EngineSnapshot, JobProgress, JobSettings, JobStatus, ListingSelection, SubmissionResult,
 };
+use crate::request_slots::FirstRequestGuard;
 use crate::storage::{self, EndingOutcome, EndingPersistence};
 
 /// 대기열 후보 하나. `running`은 이 작업의 이전 시도가 아직 완전히 멈추지 않았다는 뜻이다.
@@ -977,17 +977,23 @@ impl Inner {
     /// worker로 넘긴다.
     fn register_attempt_locked(state: &mut State, job_id: &str) -> StartedAttempt {
         let (attempt, worker_done) = Attempt::new(job_id, false);
+        let first_request = FirstRequestGuard::new(state.first_requests.register());
         state
             .running
             .insert(job_id.to_string(), Arc::clone(&attempt));
-        (attempt, worker_done)
+        StartedAttempt {
+            attempt,
+            worker_done,
+            first_request,
+        }
     }
 
-    fn spawn_attempt(
-        self: &Arc<Self>,
-        attempt: Arc<Attempt>,
-        worker_done: watch::Receiver<()>,
-    ) -> bool {
+    fn spawn_attempt(self: &Arc<Self>, started: StartedAttempt) -> bool {
+        let StartedAttempt {
+            attempt,
+            worker_done,
+            first_request,
+        } = started;
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         if self.shutdown_requested.load(Ordering::SeqCst)
             || self.shutting_down.load(Ordering::SeqCst)
@@ -998,6 +1004,7 @@ impl Inner {
             Arc::clone(self),
             attempt,
             worker_done,
+            first_request,
         ));
         tasks.retain(|task| !task.is_finished());
         tasks.push(handle);
@@ -1011,8 +1018,8 @@ impl Inner {
         self: &Arc<Self>,
         attempts: impl IntoIterator<Item = StartedAttempt>,
     ) {
-        for (attempt, worker_done) in attempts {
-            if !self.spawn_attempt(attempt, worker_done) {
+        for started in attempts {
+            if !self.spawn_attempt(started) {
                 break;
             }
         }

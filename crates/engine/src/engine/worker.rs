@@ -24,6 +24,7 @@ use crate::error::{EngineError, ErrorCode};
 use crate::model::{JobStatus, OutputMode};
 use crate::naming;
 use crate::replacement::{self, ReplacementBackups};
+use crate::request_slots::FirstRequestGuard;
 use crate::sidecar;
 use crate::staging::{
     self, ArchiveMove, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
@@ -58,6 +59,7 @@ pub(super) async fn run_job(
     inner: Arc<Inner>,
     attempt: Arc<Attempt>,
     _worker_done: watch::Receiver<()>,
+    first_request: FirstRequestGuard,
 ) {
     let job_id = attempt.job_id.clone();
     if let Err(error) = roll_back_replacement_before_attempt(&inner, &job_id).await {
@@ -65,12 +67,13 @@ pub(super) async fn run_job(
             "HentaiPaw Downloader: could not roll back the unfinished replacement Download Job {job_id} before starting it: {}",
             error.message
         );
+        drop(first_request);
         inner
             .finish_job(attempt, Some(JobEnding::Failed(error)))
             .await;
         return;
     }
-    match execute_job(&inner, &attempt).await {
+    match execute_job(&inner, &attempt, first_request).await {
         Ok(completed) => {
             // 종료 기록이 보이기 전에 표시를 세워, 방금 끝난 작업을 정리하려는
             // 명령이 worker의 백업·staging 정리와 겹치지 않게 한다.
@@ -142,6 +145,7 @@ pub(super) async fn run_job(
 async fn execute_job(
     inner: &Arc<Inner>,
     attempt: &Arc<Attempt>,
+    first_request: FirstRequestGuard,
 ) -> Result<CompletedDownload, JobError> {
     let job_id = attempt.job_id.as_str();
     let Some(current) = inner.job(job_id) else {
@@ -184,10 +188,19 @@ async fn execute_job(
     };
     let prepared = match record {
         storage::StoredRecord::Absent => {
-            prepare_fresh_download(inner, job_id, current, article_id, &download_root, attempt)
-                .await?
+            prepare_fresh_download(
+                inner,
+                job_id,
+                current,
+                article_id,
+                &download_root,
+                attempt,
+                first_request.ticket(),
+            )
+            .await?
         }
         storage::StoredRecord::Valid(sequence) => {
+            first_request.release();
             prepare_resumed_download(
                 inner,
                 job_id,
@@ -247,6 +260,7 @@ async fn execute_job(
             Some(index),
             attempt,
             RateLimitWaiter::Job(attempt.job_id.clone()),
+            None,
         )
         .await?;
         accept_slide_body(index, &url, &response.bytes)?;

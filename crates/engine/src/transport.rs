@@ -31,7 +31,7 @@ use tower_service::Service;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
-use crate::request_slots::{RequestSide, RequestSlotPermit, RequestSlots};
+use crate::request_slots::{FirstRequestTicket, RequestSide, RequestSlotPermit, RequestSlots};
 use crate::session::{ClearanceSession, SiteOrigin};
 use crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS;
 
@@ -224,6 +224,9 @@ pub(crate) struct RequestTracking {
     pub response_retry_index: usize,
     /// 인증 확인이 이번 확인에서 요청 제한 대기를 실제로 했는지 기록하는 깃발.
     pub rate_limit_waited: Option<Arc<AtomicBool>>,
+    /// 처음 시작하는 작업의 첫 요청이면 그 차례 표. 자리를 얻기 전에 이
+    /// 티켓의 차례를 기다리고, 요청이 전송 단계에 들어가면 차례를 넘긴다.
+    pub first_request: Option<Arc<FirstRequestTicket>>,
 }
 
 tokio::task_local! {
@@ -1254,7 +1257,13 @@ impl ReqwestSiteTransport {
             let request = self.build_request(url, kind, session.as_ref())?;
             *generation = sent_generation;
             match self
-                .send_in_connection_context(&origin, &budget, retry_delay, request.send())
+                .send_in_connection_context(
+                    &origin,
+                    &budget,
+                    retry_delay,
+                    request.send(),
+                    send.tracking.first_request.clone(),
+                )
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -1288,6 +1297,7 @@ impl ReqwestSiteTransport {
         budget: &Arc<BudgetSlot>,
         retry_delay: Duration,
         send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+        first_request: Option<Arc<FirstRequestTicket>>,
     ) -> Result<reqwest::Response, SendFailure> {
         let header = HeaderDeadline::new(self.read_timeout);
         let deadlines = header.subscribe();
@@ -1297,7 +1307,12 @@ impl ReqwestSiteTransport {
             attempt_timeout: self.retry.attempt_timeout,
             budget_duration: self.retry.budget,
             retry_delay,
+            header: Arc::clone(&header),
+        };
+        let send = FirstRequestSendRelease {
+            inner: Box::pin(send),
             header,
+            ticket: first_request,
         };
         wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await
     }
@@ -1319,21 +1334,33 @@ impl ReqwestSiteTransport {
             if slot.is_some() {
                 return Ok(());
             }
+            if let Some(ticket) = &tracking.first_request {
+                if self
+                    .wait_for_gate_or_completion(&origin, tracking, ticket.wait_turn())
+                    .await
+                    .is_none()
+                {
+                    continue;
+                }
+            }
             if let Some(permit) = self.acquire_request_slot(side, &origin, tracking).await {
                 *slot = Some(permit);
             }
         }
     }
 
-    /// 자리를 기다리는 동안 그 서버의 `429` 대기나(보류를 지키는 요청이면)
-    /// 보류가 시작되면 대기열에서 빠진다. 관계없는 게이트 알림에는 같은 대기
-    /// 순서를 지키며 계속 기다린다.
-    async fn acquire_request_slot(
+    /// 자리나 첫 요청 차례를 기다리는 동안 그 서버의 `429` 대기나(보류를 지키는
+    /// 요청이면) 보류가 시작되면 기다리기를 그만두고 `None`을 돌려준다.
+    /// 관계없는 게이트 알림에는 같은 기다리기를 이어 간다.
+    async fn wait_for_gate_or_completion<F, T>(
         &self,
-        side: &RequestSide,
         origin: &str,
         tracking: &RequestTracking,
-    ) -> Option<RequestSlotPermit> {
+        wait: F,
+    ) -> Option<T>
+    where
+        F: Future<Output = T>,
+    {
         let mut gate_changes = self.rate_limit_gate.subscribe();
         let _ = gate_changes.borrow_and_update();
         let mut hold_rx = if tracking.hold_gated {
@@ -1341,14 +1368,13 @@ impl ReqwestSiteTransport {
         } else {
             None
         };
-        let acquire = self.request_slots.acquire(side.clone());
-        tokio::pin!(acquire);
+        tokio::pin!(wait);
         loop {
             if self.gate_block(origin, tracking.hold_gated).is_some() {
                 return None;
             }
             tokio::select! {
-                permit = &mut acquire => return Some(permit),
+                value = &mut wait => return Some(value),
                 _ = gate_changes.changed() => {}
                 hold_closed = async {
                     match hold_rx.as_mut() {
@@ -1362,6 +1388,19 @@ impl ReqwestSiteTransport {
                 }
             }
         }
+    }
+
+    /// 자리를 기다리는 동안 그 서버의 `429` 대기나(보류를 지키는 요청이면)
+    /// 보류가 시작되면 대기열에서 빠진다. 관계없는 게이트 알림에는 같은 대기
+    /// 순서를 지키며 계속 기다린다.
+    async fn acquire_request_slot(
+        &self,
+        side: &RequestSide,
+        origin: &str,
+        tracking: &RequestTracking,
+    ) -> Option<RequestSlotPermit> {
+        self.wait_for_gate_or_completion(origin, tracking, self.request_slots.acquire(side.clone()))
+            .await
     }
 
     /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
@@ -1616,6 +1655,30 @@ impl HeaderDeadline {
     }
 }
 
+/// 첫 요청의 차례 표를 요청이 전송 단계에 들어가면 넘긴다. 새 연결을 기다리는
+/// 동안에는 차례를 쥐고, 연결이 준비됐거나 이미 있는 연결로 요청을 보내기
+/// 시작하면 넘긴다. 응답 헤더가 오기를 기다리지 않는다.
+struct FirstRequestSendRelease<F> {
+    inner: Pin<Box<F>>,
+    header: Arc<HeaderDeadline>,
+    ticket: Option<Arc<FirstRequestTicket>>,
+}
+
+impl<F: Future> Future for FirstRequestSendRelease<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = self.inner.as_mut().poll(cx);
+        let release = matches!(&result, Poll::Ready(_)) || self.header.deadline.borrow().is_some();
+        if release {
+            if let Some(ticket) = &self.ticket {
+                ticket.release();
+            }
+        }
+        result
+    }
+}
+
 /// 커넥터 호출 future. 폴링될 때마다 아직 `send()`를 부른 태스크 안인지
 /// 확인한다. 풀 체크아웃 경합에서 이기면 hyper-util이 커넥터 호출을 별도
 /// 태스크로 넘기므로 task-local이 사라진 것으로 그 경로를 알아챈다.
@@ -1823,7 +1886,7 @@ impl SiteTransport for ReqwestSiteTransport {
             Err(_) => return false,
         };
         match self
-            .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send())
+            .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send(), None)
             .await
         {
             Ok(response) => {
@@ -3030,17 +3093,51 @@ mod tests {
         );
         let url = Url::parse(&format!("https://127.0.0.1:{}/slow", server.port)).expect("slow URL");
         let started = Instant::now();
-        let response = transport
-            .fetch(SiteRequest::document(url))
+        let order = crate::request_slots::FirstRequestOrder::new();
+        let ticket = order.register();
+        let follower = order.register();
+        let (released_tx, mut released_rx) = tokio::sync::oneshot::channel();
+        let watcher = tokio::spawn(async move {
+            follower.wait_turn().await;
+            let _ = released_tx.send(Instant::now());
+        });
+        let tracking = RequestTracking {
+            first_request: Some(Arc::clone(&ticket)),
+            ..RequestTracking::default()
+        };
+        let fetch = tokio::spawn(async move {
+            let result =
+                with_request_tracking(tracking, transport.fetch(SiteRequest::document(url)))
+                    .await
+                    .result;
+            ticket.release();
+            result
+        });
+        while server.accepts.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut released_rx)
+                .await
+                .is_err(),
+            "the next first request must wait while the previous request is still connecting"
+        );
+        let response = fetch
             .await
-            .result
+            .expect("join request")
             .expect("connection establishment must not shorten the header wait");
         assert_eq!(response.bytes, b"cleared");
+        tokio::time::timeout(Duration::from_secs(1), released_rx)
+            .await
+            .expect("the next first request is released after the connection is ready")
+            .expect("the first-request release is recorded");
         assert!(
             started.elapsed() >= handshake + slow,
             "the request really spent that long connecting and waiting for headers: {:?}",
             started.elapsed()
         );
+        watcher.await.expect("join first-request release watcher");
     }
 
     /// 커넥터가 새 연결을 시작했지만 그사이 풀의 연결이 준비되어 요청이 그
@@ -3064,6 +3161,14 @@ mod tests {
             Url::parse(&format!("https://127.0.0.1:{}/keep", server.port)).expect("keep URL");
         let stall_url =
             Url::parse(&format!("https://127.0.0.1:{}/stall", server.port)).expect("stall URL");
+        let order = crate::request_slots::FirstRequestOrder::new();
+        let raced_ticket = order.register();
+        let follower_ticket = order.register();
+        let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+        let watcher = tokio::spawn(async move {
+            follower_ticket.wait_turn().await;
+            let _ = released_tx.send(Instant::now());
+        });
         let first = async {
             transport
                 .fetch(SiteRequest::document(keep_url.clone()))
@@ -3089,17 +3194,31 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            transport
-                .fetch(SiteRequest::document(stall_url.clone()))
-                .await
-                .result
+            let tracking = RequestTracking {
+                first_request: Some(Arc::clone(&raced_ticket)),
+                ..RequestTracking::default()
+            };
+            let result = with_request_tracking(
+                tracking,
+                transport.fetch(SiteRequest::document(stall_url.clone())),
+            )
+            .await
+            .result;
+            let finished = Instant::now();
+            raced_ticket.release();
+            (result, finished)
         };
-        let (first_result, competing_result, raced_result) =
+        let (first_result, competing_result, (raced_result, raced_finished)) =
             tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(first, competing, raced)
             })
             .await
             .expect("the checkout race must finish");
+        let released_at = tokio::time::timeout(Duration::from_secs(2), released_rx)
+            .await
+            .expect("the first-request follower must be released")
+            .expect("the first-request release is recorded");
+        watcher.await.expect("join first-request release watcher");
         assert_eq!(
             first_result.expect("the first request completes").bytes,
             b"cleared"
@@ -3117,6 +3236,10 @@ mod tests {
         assert!(
             matches!(raced_result, Err(TransportError::ResponseTimeout(_))),
             "the request served by the pooled connection must keep its header timeout: {raced_result:?}"
+        );
+        assert!(
+            raced_finished.saturating_duration_since(released_at) >= Duration::from_millis(150),
+            "the pool-served request must release its first-request turn before its response timeout: released={released_at:?}, finished={raced_finished:?}"
         );
     }
 

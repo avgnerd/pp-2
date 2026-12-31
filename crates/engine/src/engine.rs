@@ -31,6 +31,7 @@ use crate::model::{
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::output::{self, OutputOpener};
+use crate::request_slots::{FirstRequestGuard, FirstRequestOrder};
 use crate::session::SiteOrigin;
 use crate::storage::{self, Database, LoadedJob};
 use crate::transport::SiteTransport;
@@ -95,8 +96,13 @@ impl Attempt {
     }
 }
 
-/// 새 시도와 worker가 끝까지 쥘 완료 신호 수신자.
-type StartedAttempt = (Arc<Attempt>, watch::Receiver<()>);
+/// 새 시도와 worker가 끝까지 쥘 완료 신호 수신자, 아직 첫 요청 차례를 쥔 표.
+/// worker로 넘기지 못하고 버리면 표도 함께 풀린다.
+struct StartedAttempt {
+    attempt: Arc<Attempt>,
+    worker_done: watch::Receiver<()>,
+    first_request: FirstRequestGuard,
+}
 
 /// worker가 멈추라고 요청받았거나 오류로 끝났다.
 enum JobError {
@@ -387,6 +393,8 @@ struct State {
     /// **Listing** 카드에서 읽은 작품별 표지 주소. 아직 작업이 없는 작품도
     /// `get_cover`·`get_stored_cover`가 작품 번호만으로 표지를 찾게 한다.
     listing_covers: HashMap<u64, Url>,
+    /// 새로 시작한 시도의 첫 요청 차례. 시도를 등록한 순서대로 티켓이 쌓인다.
+    first_requests: Arc<FirstRequestOrder>,
 }
 
 impl DownloaderEngine {
@@ -525,6 +533,7 @@ impl DownloaderEngine {
                 speed: HashMap::new(),
                 published_progress,
                 listing_covers: HashMap::new(),
+                first_requests: FirstRequestOrder::new(),
             }),
             snapshot_tx,
             updates_tx,

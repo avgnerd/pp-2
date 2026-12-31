@@ -9,6 +9,7 @@
 //! 상태가 바뀔 때마다 깨우는 것은 자리를 실제로 배정받은 요청뿐이다.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -60,6 +61,137 @@ struct SlotState {
 /// 앱 전체 동시 요청 자리.
 pub(crate) struct RequestSlots {
     state: Mutex<SlotState>,
+}
+
+/// 처음 시작하는 작업들의 첫 요청 차례.
+///
+/// 시도를 등록한 순서대로 티켓을 만들고, 맨 앞 티켓만 요청 자리를 기다릴 수
+/// 있다. 맨 앞 요청이 나가거나 그 시도가 요청 전에 끝나면 티켓을 빼고 다음
+/// 티켓을 깨운다. 뒤에 선 티켓이 먼저 끝나면 자기 자리만 빼고 순서는 그대로
+/// 둔다.
+pub(crate) struct FirstRequestOrder {
+    state: Mutex<FirstRequestOrderState>,
+}
+
+struct FirstRequestOrderState {
+    next_ticket: u64,
+    queue: VecDeque<Arc<FirstRequestTicket>>,
+}
+
+/// 이 시도의 첫 요청에 붙은 차례 표와 완료 신호.
+pub(crate) struct FirstRequestTicket {
+    order: Arc<FirstRequestOrder>,
+    id: u64,
+    ready: AtomicBool,
+    released: AtomicBool,
+    notify: Notify,
+}
+
+impl fmt::Debug for FirstRequestTicket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FirstRequestTicket")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl FirstRequestOrder {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(FirstRequestOrderState {
+                next_ticket: 0,
+                queue: VecDeque::new(),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FirstRequestOrderState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 새 시도의 티켓을 대기열 끝에 넣는다. 대기열이 비어 있으면 바로 맨
+    /// 앞이 된다.
+    pub(crate) fn register(self: &Arc<Self>) -> Arc<FirstRequestTicket> {
+        let mut state = self.lock();
+        let id = state.next_ticket;
+        state.next_ticket += 1;
+        let ready = state.queue.is_empty();
+        let ticket = Arc::new(FirstRequestTicket {
+            order: Arc::clone(self),
+            id,
+            ready: AtomicBool::new(ready),
+            released: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        state.queue.push_back(Arc::clone(&ticket));
+        ticket
+    }
+
+    fn release(&self, ticket: &FirstRequestTicket) {
+        if ticket.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut state = self.lock();
+        let Some(position) = state.queue.iter().position(|queued| queued.id == ticket.id) else {
+            return;
+        };
+        let was_front = position == 0;
+        state.queue.remove(position);
+        if was_front {
+            if let Some(next) = state.queue.front() {
+                if !next.ready.swap(true, Ordering::AcqRel) {
+                    next.notify.notify_one();
+                }
+            }
+        }
+    }
+}
+
+impl FirstRequestTicket {
+    /// 이 티켓의 차례가 될 때까지 기다린다.
+    pub(crate) async fn wait_turn(&self) {
+        loop {
+            if self.ready.load(Ordering::Acquire) {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    /// 이 시도의 첫 요청이 나갔거나 더 이상 나가지 않는다. 한 번만 대기열을
+    /// 바꾼다.
+    pub(crate) fn release(&self) {
+        self.order.release(self);
+    }
+}
+
+/// 시도 하나가 첫 요청 차례를 놓치지 않게 쥐는 표. 버리면 남아 있는 티켓을
+/// 바로 풀어 다음 시도가 막히지 않게 한다.
+pub(crate) struct FirstRequestGuard {
+    ticket: Arc<FirstRequestTicket>,
+}
+
+impl FirstRequestGuard {
+    pub(crate) fn new(ticket: Arc<FirstRequestTicket>) -> Self {
+        Self { ticket }
+    }
+
+    pub(crate) fn ticket(&self) -> Arc<FirstRequestTicket> {
+        Arc::clone(&self.ticket)
+    }
+
+    pub(crate) fn release(&self) {
+        self.ticket.release();
+    }
+}
+
+impl Drop for FirstRequestGuard {
+    fn drop(&mut self) {
+        self.ticket.release();
+    }
 }
 
 impl RequestSlots {

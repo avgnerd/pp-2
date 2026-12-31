@@ -7,6 +7,7 @@ use url::Url;
 use super::{wait_unless_cancelled, Attempt, Inner, JobError, State};
 use crate::error::{EngineError, TransportError};
 use crate::model::QueueHold;
+use crate::request_slots::FirstRequestTicket;
 use crate::transport::{
     with_request_tracking, RateLimitWaiter, RequestTracking, ResourceKind, SiteRequest,
     SiteResponse, SiteTransport,
@@ -284,6 +285,7 @@ async fn wait_for_hold_clear(
                     rate_limit_response_index: 0,
                     response_retry_index: 0,
                     rate_limit_waited: None,
+                    first_request: None,
                 };
                 let connected = tokio::select! {
                     biased;
@@ -361,6 +363,7 @@ pub(super) async fn fetch_with_clearance(
     slide_index: Option<u32>,
     attempt: &Arc<Attempt>,
     waiter: RateLimitWaiter,
+    first_request: Option<Arc<FirstRequestTicket>>,
 ) -> Result<SiteResponse, JobError> {
     // 이 요청이 마지막으로 챌린지를 받은 세대.
     let mut challenged_generation: Option<u64> = None;
@@ -384,6 +387,7 @@ pub(super) async fn fetch_with_clearance(
             rate_limit_response_index: rate_limit_responses,
             response_retry_index: response_retries,
             rate_limit_waited: None,
+            first_request: first_request.clone(),
         };
         let fetched = wait_unless_cancelled(
             attempt,
@@ -406,6 +410,11 @@ pub(super) async fn fetch_with_clearance(
             }),
         )
         .await?;
+        if let Some(ticket) = &first_request {
+            if !matches!(&fetched.result, Err(TransportError::HoldBlocked)) {
+                ticket.release();
+            }
+        }
         let generation = fetched.generation;
         match fetched.result {
             Ok(response) => {

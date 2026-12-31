@@ -5,16 +5,16 @@ use std::time::Duration;
 
 use hentaipaw_engine::{
     ClearanceSession, DownloaderEngine, EngineConfig, EngineSnapshot, FetchOutcome, JobStatus,
-    QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin, SiteRequest, SiteTransport,
-    TransportError, Url,
+    ListingSelection, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin,
+    SiteRequest, SiteTransport, TransportError, Url,
 };
 use tokio::task::JoinHandle;
 
 use crate::support::{
-    article_url, fast_response_retry_policy, publish_article, request_count, track_snapshots,
-    wait_for_condition, wait_for_hold, wait_for_job, wait_for_terminal, EngineHarness,
-    ResponseGate, TestClearanceProvider, TestResponse, TestSite, STALL_TIMEOUT, VALID_PNG,
-    VALID_WEBP,
+    article_url, fast_response_retry_policy, publish_article, request_arrivals, request_count,
+    submit_one_article, track_snapshots, verified_test_session, wait_for_condition, wait_for_hold,
+    wait_for_job, wait_for_terminal, EngineHarness, ResponseGate, TestClearanceProvider,
+    TestResponse, TestSite, STALL_TIMEOUT, VALID_PNG, VALID_WEBP,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -29,6 +29,329 @@ async fn save_limits(engine: &DownloaderEngine, jobs: u32, requests: u32) {
         })
         .await
         .expect("save concurrency limits");
+}
+
+fn first_request_order(site: &TestSite, expected_ids: &[u64]) -> Vec<u64> {
+    let mut arrivals = expected_ids
+        .iter()
+        .map(|&article_id| {
+            let path = format!("/articles/{article_id}");
+            let arrivals = request_arrivals(site, &path);
+            assert_eq!(
+                arrivals.len(),
+                1,
+                "Article {article_id} must make exactly one first request"
+            );
+            (arrivals[0], article_id)
+        })
+        .collect::<Vec<_>>();
+    arrivals.sort_by_key(|(arrived_at, _)| *arrived_at);
+    arrivals
+        .into_iter()
+        .map(|(_, article_id)| article_id)
+        .collect()
+}
+
+/// 계약 8: 함께 추가해 함께 시작한 새 작업들의 첫 요청은 대기열 순서대로
+/// 서버에 도착한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newly_started_jobs_send_their_first_requests_in_queue_order() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    save_limits(&harness.engine, 5, 8).await;
+    let site = harness.site.clone();
+    let held_paths = (0..7)
+        .map(|index| format!("/order-seat-{index}"))
+        .collect::<Vec<_>>();
+    let (gates, hold_tasks) = spawn_held_documents(&site, &harness.transport, &held_paths);
+    wait_for_condition("seven held requests leave one free seat", || {
+        site.active_requests() == 7
+    })
+    .await;
+    let mut mismatches = Vec::new();
+    let rounds = 6;
+    for round in 0..rounds {
+        let expected = (0..5u64)
+            .map(|offset| 9_910_000 + round * 10 + offset)
+            .collect::<Vec<_>>();
+        for &article_id in &expected {
+            publish_article(&site, article_id, 1);
+        }
+        let selections = expected
+            .iter()
+            .map(|&article_id| ListingSelection {
+                article_id,
+                redownload: false,
+            })
+            .collect::<Vec<_>>();
+        let result = harness
+            .engine
+            .add_listing_selection(&selections)
+            .await
+            .expect("add five new articles together");
+        assert_eq!(result.added.len(), expected.len());
+        for added in &result.added {
+            let job = wait_for_terminal(&harness.engine, &added.job_id).await;
+            assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+        }
+        let observed = first_request_order(&site, &expected);
+        if observed != expected {
+            mismatches.push(format!(
+                "round {round}: expected {expected:?}, got {observed:?}"
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {rounds} rounds did not send first requests in queue order:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+    for gate in gates {
+        gate.release();
+    }
+    for task in hold_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("held request finishes");
+    }
+    harness.engine.shutdown().await;
+}
+
+/// 계약 8·14: 보류 중에 추가한 새 작업들의 첫 요청은 보류가 풀리면 대기열
+/// 순서대로 서버에 도착한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_added_during_a_hold_send_their_first_requests_in_queue_order_after_it_clears() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    save_limits(&harness.engine, 5, 8).await;
+    let site = harness.site.clone();
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    let held_paths = (0..7)
+        .map(|index| format!("/hold-order-seat-{index}"))
+        .collect::<Vec<_>>();
+    let (gates, hold_tasks) = spawn_held_documents(&site, &harness.transport, &held_paths);
+    wait_for_condition("seven held requests leave one free seat", || {
+        site.active_requests() == 7
+    })
+    .await;
+    let mut mismatches = Vec::new();
+    let rounds = 6;
+    for round in 0..rounds {
+        let trigger_id = 9_920_000 + round * 10;
+        publish_article(&site, trigger_id, 1);
+        let trigger_path = format!("/articles/{trigger_id}");
+        site.challenge_path_next(&trigger_path, 1);
+        let trigger = submit_one_article(&harness.engine, &article_url(&site, trigger_id)).await;
+        wait_for_hold(&harness.engine, |hold| {
+            hold == Some(QueueHold::ClearanceRequired { rejected: false })
+        })
+        .await;
+        let cancelled = harness
+            .engine
+            .cancel_job(&trigger.id)
+            .await
+            .expect("cancel the job that established the hold");
+        assert_eq!(
+            crate::support::snapshot_job(&cancelled, &trigger.id).status,
+            JobStatus::Cancelled
+        );
+
+        let expected = (1..=5u64)
+            .map(|offset| trigger_id + offset)
+            .collect::<Vec<_>>();
+        for &article_id in &expected {
+            publish_article(&site, article_id, 1);
+        }
+        let selections = expected
+            .iter()
+            .map(|&article_id| ListingSelection {
+                article_id,
+                redownload: false,
+            })
+            .collect::<Vec<_>>();
+        let result = harness
+            .engine
+            .add_listing_selection(&selections)
+            .await
+            .expect("add five new articles during the hold");
+        assert_eq!(result.added.len(), expected.len());
+        for added in &result.added {
+            wait_for_job(&harness.engine, &added.job_id, |job| {
+                job.status == JobStatus::Resolving
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for &article_id in &expected {
+            assert_eq!(
+                request_count(&site, &format!("/articles/{article_id}")),
+                0,
+                "no new job may send while the hold is active"
+            );
+        }
+
+        let prepared = verified_test_session(
+            &harness.transport,
+            &site.url("/verify-ok"),
+            &format!("hold-order-{round}"),
+        )
+        .await;
+        harness
+            .transport
+            .install_session(prepared)
+            .expect("install the session that clears the hold");
+        for added in &result.added {
+            let job = wait_for_terminal(&harness.engine, &added.job_id).await;
+            assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+        }
+        let observed = first_request_order(&site, &expected);
+        if observed != expected {
+            mismatches.push(format!(
+                "round {round}: expected {expected:?}, got {observed:?}"
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {rounds} rounds did not send first requests in queue order after the hold cleared:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+    for gate in gates {
+        gate.release();
+    }
+    for task in hold_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("held request finishes");
+    }
+    harness.engine.shutdown().await;
+}
+
+/// 계약 8: 앞 작업의 첫 요청이 나가면 뒤 작업은 그 응답을 기다리지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_new_job_sends_its_first_request_while_the_previous_response_is_held() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    save_limits(&harness.engine, 5, 8).await;
+    let site = harness.site.clone();
+    let expected = [9_930_001u64, 9_930_002];
+    for &article_id in &expected {
+        publish_article(&site, article_id, 1);
+    }
+    let first_path = format!("/articles/{}", expected[0]);
+    let gate = site.hold_response(&first_path);
+    let added = harness
+        .engine
+        .add_listing_selection(
+            &expected
+                .iter()
+                .map(|&article_id| ListingSelection {
+                    article_id,
+                    redownload: false,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("add two new articles together");
+    assert_eq!(added.added.len(), expected.len());
+    wait_for_condition("the first job's first request is held", || {
+        request_count(&site, &first_path) == 1
+    })
+    .await;
+    wait_for_condition(
+        "the second job sends its first request while the first response is held",
+        || request_count(&site, &format!("/articles/{}", expected[1])) == 1,
+    )
+    .await;
+    gate.release();
+    for added in &added.added {
+        let job = wait_for_terminal(&harness.engine, &added.job_id).await;
+        assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+    }
+    harness.engine.shutdown().await;
+}
+
+/// 계약 8: 앞 작업이 첫 요청 전에 일시정지돼도 뒤 작업은 계속 나간다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_the_front_job_before_its_first_request_lets_the_next_job_send() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    save_limits(&harness.engine, 2, 8).await;
+    let site = harness.site.clone();
+    let paths = (0..8)
+        .map(|index| format!("/pause-seat-{index}"))
+        .collect::<Vec<_>>();
+    let (mut gates, hold_tasks) = spawn_held_documents(&site, &harness.transport, &paths);
+    wait_for_condition("eight held requests fill every seat", || {
+        site.active_requests() == 8
+    })
+    .await;
+
+    let expected = [9_931_001u64, 9_931_002];
+    for &article_id in &expected {
+        publish_article(&site, article_id, 1);
+    }
+    let added = harness
+        .engine
+        .add_listing_selection(
+            &expected
+                .iter()
+                .map(|&article_id| ListingSelection {
+                    article_id,
+                    redownload: false,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("add two new articles together");
+    assert_eq!(added.added.len(), expected.len());
+    for job in &added.added {
+        wait_for_job(&harness.engine, &job.job_id, |job| {
+            job.status == JobStatus::Resolving
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let first_path = format!("/articles/{}", expected[0]);
+    let second_path = format!("/articles/{}", expected[1]);
+    assert_eq!(request_count(&site, &first_path), 0);
+    assert_eq!(request_count(&site, &second_path), 0);
+
+    let paused = harness
+        .engine
+        .pause_job(&added.added[0].job_id)
+        .await
+        .expect("pause the front job before its first request");
+    assert_eq!(
+        crate::support::snapshot_job(&paused, &added.added[0].job_id).status,
+        JobStatus::Paused
+    );
+    gates.remove(0).release();
+    wait_for_condition("the next job sends after the front job is paused", || {
+        request_count(&site, &second_path) == 1
+    })
+    .await;
+    assert_eq!(request_count(&site, &first_path), 0);
+
+    for gate in gates {
+        gate.release();
+    }
+    for task in hold_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("held request finishes");
+    }
+    let completed = wait_for_terminal(&harness.engine, &added.added[1].job_id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(request_count(&site, &first_path), 0);
+    harness.engine.shutdown().await;
 }
 
 fn job_resume_at(snapshot: &EngineSnapshot, job_id: &str) -> Option<time::OffsetDateTime> {
@@ -444,15 +767,34 @@ async fn slot_wait_does_not_show_rate_limit_and_a_started_429_removes_the_waiter
     })
     .await;
 
-    let article_id = 9_903_001u64;
-    publish_article(&site, article_id, 1);
-    let job_path = format!("/articles/{article_id}");
-    let job =
-        crate::support::submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
-    wait_for_job(&harness.engine, &job.id, |job| {
-        job.status == JobStatus::Resolving
-    })
-    .await;
+    let article_ids = [9_903_001u64, 9_903_002];
+    for &article_id in &article_ids {
+        publish_article(&site, article_id, 1);
+    }
+    let job_paths = article_ids
+        .iter()
+        .map(|article_id| format!("/articles/{article_id}"))
+        .collect::<Vec<_>>();
+    let added = harness
+        .engine
+        .add_listing_selection(
+            &article_ids
+                .iter()
+                .map(|&article_id| ListingSelection {
+                    article_id,
+                    redownload: false,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("add two new articles together");
+    assert_eq!(added.added.len(), 2);
+    for job in &added.added {
+        wait_for_job(&harness.engine, &job.job_id, |job| {
+            job.status == JobStatus::Resolving
+        })
+        .await;
+    }
 
     let listing_path = "/artists/100001";
     site.serve(listing_path, TestResponse::html(ARTIST_FIXTURE));
@@ -467,11 +809,13 @@ async fn slot_wait_does_not_show_rate_limit_and_a_started_429_removes_the_waiter
 
     // 자리 대기열에 들어가도록 잠시 둔다. 서버에는 도달하지 않아야 한다.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        request_count(&site, &job_path),
-        0,
-        "a job waiting for a seat must not reach the server"
-    );
+    for job_path in &job_paths {
+        assert_eq!(
+            request_count(&site, job_path),
+            0,
+            "a job waiting for a seat must not reach the server"
+        );
+    }
     assert_eq!(
         request_count(&site, listing_path),
         0,
@@ -505,18 +849,24 @@ async fn slot_wait_does_not_show_rate_limit_and_a_started_429_removes_the_waiter
     gates.remove(7).release();
     let waiting = wait_for_snapshot(
         &harness.engine,
-        "job and Listing waits after the 429 starts during their seat wait",
+        "both jobs and the Listing wait after the 429 starts during their seat wait",
         |snapshot| {
-            job_resume_at(snapshot, &job.id).is_some()
+            added
+                .added
+                .iter()
+                .all(|job| job_resume_at(snapshot, &job.job_id).is_some())
                 && listing_resume_at(snapshot, "listing-slot-gate").is_some()
         },
     )
     .await;
-    assert_eq!(
-        job_resume_at(&waiting, &job.id),
-        listing_resume_at(&waiting, "listing-slot-gate"),
-        "a request that was waiting for a seat shows the same 429 wait as another waiter"
-    );
+    let listing_resume = listing_resume_at(&waiting, "listing-slot-gate");
+    for job in &added.added {
+        assert_eq!(
+            job_resume_at(&waiting, &job.job_id),
+            listing_resume,
+            "a request that was waiting for a seat shows the same 429 wait as another waiter"
+        );
+    }
     let b = tokio::time::timeout(Duration::from_secs(2), b_task)
         .await
         .expect("the other server's request uses the freed seat")
@@ -524,11 +874,13 @@ async fn slot_wait_does_not_show_rate_limit_and_a_started_429_removes_the_waiter
         .result
         .expect("other server response");
     assert_eq!(b.bytes, b"b");
-    assert_eq!(
-        request_count(&site, &job_path),
-        0,
-        "the job must not be sent from its seat wait while its server is rate-limited"
-    );
+    for job_path in &job_paths {
+        assert_eq!(
+            request_count(&site, job_path),
+            0,
+            "the job must not be sent from its seat wait while its server is rate-limited"
+        );
+    }
     assert_eq!(
         request_count(&site, listing_path),
         0,

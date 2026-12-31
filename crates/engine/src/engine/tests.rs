@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use crate::error::TransportError;
 use crate::model::ArticleMetadata;
+use crate::request_slots::FirstRequestOrder;
 use crate::storage::EndingOutcome;
 use crate::transport::{SiteRequest, SiteResponse};
 
@@ -122,6 +123,7 @@ async fn test_inner_with_running(
             speed: HashMap::new(),
             published_progress: HashMap::new(),
             listing_covers: HashMap::new(),
+            first_requests: FirstRequestOrder::new(),
         }),
         snapshot_tx,
         updates_tx,

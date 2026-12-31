@@ -14,6 +14,7 @@ use crate::article::parse_article_metadata;
 use crate::error::{EngineError, ErrorCode, SiteLayoutError};
 use crate::model::{ArticleMetadata, DownloadJob, JobProgress, JobSettings, JobStatus};
 use crate::naming;
+use crate::request_slots::FirstRequestTicket;
 use crate::sidecar;
 use crate::staging::{
     self, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord, WrittenSlide,
@@ -292,6 +293,7 @@ pub(super) async fn prepare_fresh_download(
     article_id: u64,
     download_root: &Path,
     attempt: &Arc<Attempt>,
+    first_request: Arc<FirstRequestTicket>,
 ) -> Result<PreparedDownload, JobError> {
     current.status = JobStatus::Resolving;
     current.error = None;
@@ -306,6 +308,7 @@ pub(super) async fn prepare_fresh_download(
         None,
         attempt,
         RateLimitWaiter::Job(attempt.job_id.clone()),
+        Some(first_request),
     )
     .await?;
     let article_html = decode_html(&article_response.bytes, "Article page")?;
@@ -393,6 +396,7 @@ async fn fetch_viewer_slide_sequence(
         None,
         attempt,
         RateLimitWaiter::Job(attempt.job_id.clone()),
+        None,
     )
     .await?;
     let viewer_html = decode_html(&viewer_response.bytes, "viewer document")?;
