@@ -245,12 +245,23 @@ function identify(language: Language): Found['known'] {
   return name ? { key: `name:${name}`, name } : null
 }
 
-/** `reached`나, 고를 수 없게 되었으면 그 뒤와 앞에서 가장 가까운 고를 수 있는 작품. */
+/**
+ * `reached`나, 고를 수 없게 되었으면 보이는 행으로 세어 가장 가까운 고를 수 있는 작품. 뒤와
+ * 앞이 똑같이 가까우면 뒤의 것이다.
+ */
 function nearestOpen(items: Item[], reached: number | null): Item | null {
   const at = Math.max(
     0,
     items.findIndex(({ articleId }) => articleId === reached),
   )
-  const isOpen = ({ active, hidden }: Item) => !active && !hidden
-  return items.slice(at).find(isOpen) ?? items.slice(0, at).findLast(isOpen) ?? null
+  const isVisible = ({ hidden }: Item) => !hidden
+  const isOpen = ({ active }: Item) => !active
+  const after = items.slice(at).filter(isVisible)
+  const before = items.slice(0, at).filter(isVisible).reverse()
+  const next = after.findIndex(isOpen)
+  const previous = before.findIndex(isOpen)
+  // `reached`가 보이면 `after`의 첫 행은 바로 그 작품이라 거리가 0이다.
+  const nextDistance = next + (items[at]?.hidden ? 1 : 0)
+  const isPreviousNearer = previous >= 0 && (next < 0 || previous + 1 < nextDistance)
+  return (isPreviousNearer ? before[previous] : after[next]) ?? null
 }

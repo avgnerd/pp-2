@@ -431,6 +431,29 @@ describe('모르는 언어 확인', () => {
     expect(checked()).toEqual([1, 2, 3, 4, 7, 8])
   })
 
+  it('초점을 둔 작품이 숨으면 화면에서 가장 가까운 고를 수 있는 작품이 받는다', async () => {
+    const waiting = [3, 4, 5, 6]
+    const { backend, user } = await open(
+      [[[1, ko], [2, none], ...waiting.map((id): [number, Language] => [id, ko]), [7, ko], [8, none], [9, ko]]],
+      {
+        prepare(backend) {
+          for (const articleId of waiting) backend.addJob({ articleId, status: 'paused' })
+        },
+      },
+    )
+    await click(user, button('한국어 7개'))
+    await click(user, button('언어 확인 (2)'))
+    // 뒤쪽은 고를 수 없는 행 네 개를 지나야 하고, 앞쪽은 바로 옆이다.
+    box(2).focus()
+    await find(backend, 2, ja)
+    expect(shown()).toEqual([1, 3, 4, 5, 6, 7, 8, 9])
+    expect(document.activeElement).toBe(box(1))
+    // 양쪽이 똑같이 가까우면 뒤쪽이 받는다.
+    box(8).focus()
+    await find(backend, 8, ja)
+    expect(document.activeElement).toBe(box(9))
+  })
+
   it('취소하면 새로 요청하지 않고 늦게 온 답을 버리며, 다시 누르면 남은 것만 확인한다', async () => {
     const { backend, user, heard } = await open([page])
     await click(user, button('언어 확인 (6)'))
