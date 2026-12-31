@@ -320,6 +320,10 @@ export interface BackendAdapter {
    * 작품의 표지. `<img src>`에 그대로 쓰는 `data:` URL이다. 엔진이 저장해 두었으면
    * 네트워크 없이 준다. 작품 정보를 아직 모르거나, 받지 못했거나, 받지 못한 지 1분이
    * 지나지 않았으면 거부된다.
+   *
+   * 그 서버의 요청 제한이 풀리기를 기다려야 하면 요청을 보내지 않고 바로 `rate_limited`로
+   * 거부된다. 이때 `retryAfterSeconds`는 남은 시간(1 이상)이고 `status`는 없다. 요청을
+   * 보내서 받은 `429`에는 `status`가 있으며, 받지 못한 것이다.
    */
   getCover(articleId: number): Promise<string>
   /**
