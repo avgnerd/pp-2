@@ -308,6 +308,56 @@ function Contents({
     setFilterNews({ kind: 'selection' })
   }
 
+  const bars = useRef<HTMLDivElement>(null)
+  const barsHeight = useRef(0)
+  /** 고정이 풀린 동안의 스크롤 위치. 도구 줄이 바뀐 뒤에 재면 브라우저가 이미 옮겼을 수 있다. */
+  const flowingTop = useRef(0)
+  /**
+   * 목록에 남는 높이가 모자라면 도구 줄의 고정을 풀어 목록과 함께 스크롤한다. 고정을 풀거나
+   * 다시 고정해도, `keepsRows`이면 고정한 채 도구 줄의 높이가 바뀌어도, 보던 작품을 화면의
+   * 같은 자리에 둔다. 고정이 풀려 있는 동안에는 브라우저가 스스로 그렇게 한다.
+   */
+  function fitBars(keepsRows: boolean) {
+    const list = body.current!
+    const outer = list.parentElement!
+    const wasFlowing = outer.hasAttribute('data-flowing')
+    const scrollTop = wasFlowing ? flowingTop.current : list.scrollTop
+    const room = outer.clientHeight - bars.current!.offsetHeight
+    // 작품이 적으면 다 보일 만큼만 있으면 된다. 높이는 1px까지 반올림되어 있다.
+    const needed = Math.min(leastListHeight, list.firstElementChild!.scrollHeight)
+    const isFlowing = room + 1 < needed
+    outer.toggleAttribute('data-flowing', isFlowing)
+    // 고정을 풀면 스크롤바만큼 좁아져 높이가 또 바뀔 수 있다.
+    const height = bars.current!.offsetHeight
+    const growth = height - barsHeight.current
+    barsHeight.current = height
+    if (isFlowing !== wasFlowing || (keepsRows && !isFlowing)) {
+      const scroller = isFlowing ? outer : list
+      // 브라우저처럼, 맨 위에 있으면 그대로 둔다.
+      scroller.scrollTop = scrollTop > 0 ? scrollTop + growth : 0
+    }
+    flowingTop.current = outer.scrollTop
+  }
+
+  // 언어를 확인하는 동안 기다리는 이유가 도구 줄에 나타나거나 사라져도 보던 작품을 지킨다.
+  // 아래에서 초점을 옮기며 스크롤하기 전에 맞춘다.
+  const waitBefore = useRef({ resolving, waiting: '' })
+  useLayoutEffect(() => {
+    const waiting = [notice?.kind, languageNotice?.kind, clearance.status.state].join()
+    const last = waitBefore.current
+    waitBefore.current = { resolving, waiting }
+    fitBars(resolving && last.resolving && waiting !== last.waiting)
+  })
+  // 창의 크기나 남은 시간의 글은 이 컴포넌트를 다시 그리지 않고도 바뀐다.
+  const refit = useEffectEvent(() => fitBars(false))
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(() => refit())
+    observer.observe(bars.current!)
+    // 스크롤바가 생기고 없어져도 폭이 그대로인 바깥 요소를 본다.
+    observer.observe(bars.current!.parentElement!.parentElement!)
+    return () => observer.disconnect()
+  }, [])
+
   const action = useRef<HTMLButtonElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
@@ -372,20 +422,6 @@ function Contents({
     else focusItems(options)
   })
 
-  // 언어를 확인하는 동안 기다리는 이유가 도구 줄에 나타나거나 사라져도, 보던 작품을 화면의 같은
-  // 자리에 둔다. 도구 줄까지 스크롤되는 낮은 창에서는 브라우저가 스스로 그렇게 한다.
-  const barsBefore = useRef({ resolving, waiting: '', height: 0 })
-  useLayoutEffect(() => {
-    const list = body.current!
-    const waiting = [notice?.kind, languageNotice?.kind, clearance.status.state].join()
-    const last = barsBefore.current
-    const height = list.offsetTop
-    barsBefore.current = { resolving, waiting, height }
-    if (!resolving || !last.resolving || waiting === last.waiting) return
-    // 브라우저처럼, 맨 위에 있으면 그대로 둔다.
-    if (list.scrollTop > 0) list.scrollTop += height - last.height
-  })
-
   // 초점을 가진 채 쓸 수 없게 된 작품이나 버튼은 초점을 잃는다.
   useLayoutEffect(() => {
     if (!adding && document.activeElement?.matches('#listing-dialog-contents :disabled')) {
@@ -403,81 +439,88 @@ function Contents({
 
   return (
     <div id="listing-dialog-contents" className="flex min-h-0 flex-col">
-      <div className={`listing-scroll flex min-h-0 flex-1 flex-col ${gutter}`}>
-        {choosing && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-divider bg-subtle px-4 py-2">
-            <SelectionSummary
-              shown={visible.length}
-              selected={selected.length}
-              redownloads={redownloads}
-              hidden={filtering ? items.length - visible.length : null}
-            />
-            <div className="flex gap-2">
-              <button
-                type="button"
-                title={text[filtering ? 'listing.selectNewFilteredTooltip' : 'listing.selectNewTooltip']}
-                disabled={adding || !selection.canSelectNew}
-                onClick={selectNew}
-                className={rowButton}
-              >
-                {text['listing.selectNew']}
-              </button>
-              <button
-                type="button"
-                title={
-                  text[filtering ? 'listing.deselectAllFilteredTooltip' : 'listing.deselectAllTooltip']
-                }
-                disabled={adding || !selection.canDeselect}
-                onClick={deselectAll}
-                className={rowButton}
-              >
-                {text['listing.deselectAll']}
-              </button>
+      <div
+        onScroll={({ currentTarget }) => {
+          flowingTop.current = currentTarget.scrollTop
+        }}
+        className={`listing-scroll flex min-h-0 flex-1 flex-col ${gutter}`}
+      >
+        <div ref={bars} className="shrink-0">
+          {choosing && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-divider bg-subtle px-4 py-2">
+              <SelectionSummary
+                shown={visible.length}
+                selected={selected.length}
+                redownloads={redownloads}
+                hidden={filtering ? items.length - visible.length : null}
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  title={text[filtering ? 'listing.selectNewFilteredTooltip' : 'listing.selectNewTooltip']}
+                  disabled={adding || !selection.canSelectNew}
+                  onClick={selectNew}
+                  className={rowButton}
+                >
+                  {text['listing.selectNew']}
+                </button>
+                <button
+                  type="button"
+                  title={
+                    text[filtering ? 'listing.deselectAllFilteredTooltip' : 'listing.deselectAllTooltip']
+                  }
+                  disabled={adding || !selection.canDeselect}
+                  onClick={deselectAll}
+                  className={rowButton}
+                >
+                  {text['listing.deselectAll']}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
-        {(choosing ? phase !== 'single' || hasUnread : view === 'empty' && hasUnread) && (
-          <CollectionBar
-            key={notice?.kind ?? phase}
-            collection={collection}
-            pages={pages}
-            notice={notice}
-            clearance={clearance}
-            action={barAction}
-            rangeButton={rangeButton}
-            rangeOpen={rangeOpen}
-            disabled={adding}
-            onStop={stopReading}
-            onReadOn={() => tellStarted(collection.readOn())}
-            onReadAll={() => tellStarted(collection.collectAll())}
-            onOpenRange={() => setRangeOpen(true)}
-            onReadRange={readRange}
-            onCloseRange={hideRange}
-            onFocusLost={() => {
-              barFocus.current ??= 'action'
-            }}
-          />
-        )}
-        {choosing && (
-          <LanguageBar
-            selection={selection}
-            all={everyLanguage}
-            disabled={adding}
-            onToggle={toggleLanguage}
-            onClear={clearFilter}
-            onIncludeUnknown={includeUnknown}
-            resolving={resolving}
-            waiting={languageNotice !== null}
-            notice={notice ? null : languageNotice}
-            clearance={clearance}
-            action={languageAction}
-            onResolve={resolveLanguages}
-            onCancel={cancelLanguages}
-            onFocusLost={() => {
-              lostFocus.current = 'language'
-            }}
-          />
-        )}
+          )}
+          {(choosing ? phase !== 'single' || hasUnread : view === 'empty' && hasUnread) && (
+            <CollectionBar
+              key={notice?.kind ?? phase}
+              collection={collection}
+              pages={pages}
+              notice={notice}
+              clearance={clearance}
+              action={barAction}
+              rangeButton={rangeButton}
+              rangeOpen={rangeOpen}
+              disabled={adding}
+              onStop={stopReading}
+              onReadOn={() => tellStarted(collection.readOn())}
+              onReadAll={() => tellStarted(collection.collectAll())}
+              onOpenRange={() => setRangeOpen(true)}
+              onReadRange={readRange}
+              onCloseRange={hideRange}
+              onFocusLost={() => {
+                barFocus.current ??= 'action'
+              }}
+            />
+          )}
+          {choosing && (
+            <LanguageBar
+              selection={selection}
+              all={everyLanguage}
+              disabled={adding}
+              onToggle={toggleLanguage}
+              onClear={clearFilter}
+              onIncludeUnknown={includeUnknown}
+              resolving={resolving}
+              waiting={languageNotice !== null}
+              notice={notice ? null : languageNotice}
+              clearance={clearance}
+              action={languageAction}
+              onResolve={resolveLanguages}
+              onCancel={cancelLanguages}
+              onFocusLost={() => {
+                lostFocus.current = 'language'
+              }}
+            />
+          )}
+        </div>
         <div ref={body} className={`listing-body min-h-0 flex-1 overflow-y-auto ${gutter}`}>
           {choosing ? (
             <ItemList
@@ -626,6 +669,9 @@ function pagesText(pages: number[]): string {
   return runs.map(({ from, to }) => (from === to ? `${from}` : `${from}~${to}`)).join(', ')
 }
 
+/** 도구 줄을 고정해 두는 가장 낮은 목록 높이. 두 줄 제목의 작품이 하나 반 넘게 보인다. */
+const leastListHeight = 160
+
 /** 화면의 같은 자리에 둔 작품과 그 자리. */
 interface Place {
   articleId: number
@@ -646,7 +692,7 @@ function keepPlace(
   last: Place | null,
   update: () => void,
 ): Place | null {
-  // 낮은 창에서는 `body` 대신 도구 줄까지 담은 바깥 요소가 스크롤된다.
+  // 도구 줄의 고정이 풀리면 `body` 대신 도구 줄까지 담은 바깥 요소가 스크롤된다.
   const scrollers = [body, body.parentElement!]
   const edges = scrollers.map((element) => element.getBoundingClientRect())
   const top = Math.max(...edges.map((edge) => edge.top))

@@ -666,6 +666,30 @@ describe('쪽 번호가 붙은 주소', () => {
   })
 })
 
+it('도구 줄이 길어져 목록에 남는 높이가 모자라면 함께 스크롤하고, 보던 위치를 지킨다', async () => {
+  const outer = () => document.querySelector('.listing-scroll')!
+  const body = () => document.querySelector('.listing-body')!
+  const { backend, user, answer } = await collect([[1, 2, 3], [4]], { batch: 1 })
+  await answer()
+  // jsdom에는 배치가 없으므로 흉내 낸다. 보이는 영역은 500이고, 도구 줄은 보통 100이다.
+  let barsHeight = 100
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(500)
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(10_000)
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(() => barsHeight)
+  await click(user, button('페이지 1개 더 불러오기'))
+  body().scrollTop = 50
+  await settle(() => {
+    barsHeight = 400
+    backend.setQueueHold({ kind: 'networkBlocked' })
+  })
+  expect(outer().scrollTop).toBe(350)
+  await settle(() => {
+    barsHeight = 100
+    backend.setQueueHold(null)
+  })
+  expect(body().scrollTop).toBe(50)
+})
+
 describe.each([
   ['보통 창', false],
   ['도구 줄까지 스크롤되는 낮은 창', true],
