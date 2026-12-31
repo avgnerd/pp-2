@@ -773,6 +773,8 @@ async fn pause_and_cancel_waiting_for_the_final_move_do_not_block_shutdown() {
 #[tokio::test]
 async fn pause_then_immediate_resume_never_runs_the_same_job_twice() {
     let harness = id_harness().await;
+    // 첫 Slide 쓰기 중에 일시정지하므로 두 번째 Slide가 함께 요청되지 않게 한 번에 한 Slide만 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let article_id = 9_800_601u64;
     let paths = publish_article(&harness.site, article_id, 2);
     let gate = harness.site.hold_response(&paths[0]);

@@ -747,6 +747,8 @@ async fn concurrent_jobs_emit_bounded_progress_updates_and_converge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progress_ticks() {
     let harness = EngineHarness::start().await;
+    // B 28장·C 8장이 진행률 tick 뒤에도 받는 중이라고 보는 계산이 한 번에 한 Slide를 받는다는 전제에 기댄다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let (a_article, b_article, c_article) = (9_940_200u64, 9_940_201u64, 9_940_202u64);
     let slide_bytes = large_webp(16 * 1024);
