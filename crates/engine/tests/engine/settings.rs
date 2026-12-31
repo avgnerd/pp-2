@@ -32,6 +32,7 @@ fn settings_for(path: &Path) -> Settings {
         max_concurrent_jobs: 2,
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
+        listing_batch_pages: 10,
     }
 }
 
@@ -288,6 +289,7 @@ async fn settings_default_to_the_configured_download_root() {
     assert_eq!(settings.max_concurrent_jobs, 2);
     assert_eq!(settings.max_concurrent_slides_per_job, 4);
     assert_eq!(settings.max_concurrent_requests, 8);
+    assert_eq!(settings.listing_batch_pages, 10);
     assert_eq!(
         serde_json::to_value(&settings).expect("serialize Settings"),
         json!({
@@ -298,8 +300,9 @@ async fn settings_default_to_the_configured_download_root() {
             "maxConcurrentJobs": 2,
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
+            "listingBatchPages": 10,
         }),
-        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate, outputMode, maxConcurrentJobs, maxConcurrentSlidesPerJob and maxConcurrentRequests"
+        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate, outputMode, maxConcurrentJobs, maxConcurrentSlidesPerJob, maxConcurrentRequests and listingBatchPages"
     );
     let parsed: Settings = serde_json::from_value(json!({
         "downloadRoot": r"C:\chosen\folder",
@@ -309,6 +312,7 @@ async fn settings_default_to_the_configured_download_root() {
         "maxConcurrentJobs": 3,
         "maxConcurrentSlidesPerJob": 6,
         "maxConcurrentRequests": 10,
+        "listingBatchPages": 25,
     }))
     .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
@@ -318,6 +322,7 @@ async fn settings_default_to_the_configured_download_root() {
     assert_eq!(parsed.max_concurrent_jobs, 3);
     assert_eq!(parsed.max_concurrent_slides_per_job, 6);
     assert_eq!(parsed.max_concurrent_requests, 10);
+    assert_eq!(parsed.listing_batch_pages, 25);
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"
@@ -335,6 +340,7 @@ async fn concurrency_limits_reject_out_of_range_values_with_distinct_codes_and_k
     minimum.max_concurrent_jobs = 1;
     minimum.max_concurrent_slides_per_job = 1;
     minimum.max_concurrent_requests = 8;
+    minimum.listing_batch_pages = 1;
     assert_eq!(
         harness
             .engine()
@@ -343,11 +349,18 @@ async fn concurrency_limits_reject_out_of_range_values_with_distinct_codes_and_k
             .expect("save the minimum allowed concurrency limits"),
         minimum
     );
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings(),
+        minimum,
+        "the minimum Listing batch size must survive restart"
+    );
 
     let mut previous = minimum;
     previous.max_concurrent_jobs = 5;
     previous.max_concurrent_slides_per_job = 10;
     previous.max_concurrent_requests = 12;
+    previous.listing_batch_pages = 50;
     assert_eq!(
         harness
             .engine()
@@ -373,6 +386,16 @@ async fn concurrency_limits_reject_out_of_range_values_with_distinct_codes_and_k
         let mut invalid = previous.clone();
         invalid.max_concurrent_jobs = value;
         cases.push((invalid, code, label));
+    }
+    for (value, label) in [
+        (0, "listing_batch_pages below minimum"),
+        (51, "listing_batch_pages above maximum"),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.listing_batch_pages = value;
+        invalid.metadata_sidecars = !previous.metadata_sidecars;
+        invalid.output_template = "{title}".to_string();
+        cases.push((invalid, ErrorCode::ListingBatchPagesOutOfRange, label));
     }
     for (value, code, label) in [
         (
@@ -449,16 +472,22 @@ fn preview_output_path_does_not_depend_on_concurrency_limits() {
     let expected_preview =
         DownloaderEngine::preview_output_path(&settings).expect("preview resolves");
 
-    for (jobs, slides, requests) in [(1, 1, 8), (5, 10, 12), (0, 0, 0), (99, 99, 99)] {
+    for (jobs, slides, requests, pages) in [
+        (1, 1, 8, 1),
+        (5, 10, 12, 50),
+        (0, 0, 0, 0),
+        (99, 99, 99, 51),
+    ] {
         let mut changed = settings.clone();
         changed.max_concurrent_jobs = jobs;
         changed.max_concurrent_slides_per_job = slides;
         changed.max_concurrent_requests = requests;
+        changed.listing_batch_pages = pages;
         assert_eq!(
             DownloaderEngine::preview_output_path(&changed)
                 .expect("preview ignores concurrency limits"),
             expected_preview,
-            "limits ({jobs}, {slides}, {requests}) must not change the preview result"
+            "limits ({jobs}, {slides}, {requests}, {pages}) must not change the preview result"
         );
     }
 
@@ -472,6 +501,7 @@ fn preview_output_path_does_not_depend_on_concurrency_limits() {
         invalid.max_concurrent_jobs = 0;
         invalid.max_concurrent_slides_per_job = 0;
         invalid.max_concurrent_requests = 0;
+        invalid.listing_batch_pages = 0;
         assert_eq!(
             DownloaderEngine::preview_output_path(&invalid)
                 .expect_err("preview still rejects invalid output settings"),
@@ -610,6 +640,7 @@ PRAGMA user_version = 7;
     assert_eq!(settings.max_concurrent_jobs, 2);
     assert_eq!(settings.max_concurrent_slides_per_job, 4);
     assert_eq!(settings.max_concurrent_requests, 8);
+    assert_eq!(settings.listing_batch_pages, 10);
 
     let snapshot = harness.engine().snapshot();
     assert_eq!(snapshot.jobs.len(), 2);
@@ -650,6 +681,7 @@ PRAGMA user_version = 7;
     updated.max_concurrent_jobs = 5;
     updated.max_concurrent_slides_per_job = 10;
     updated.max_concurrent_requests = 12;
+    updated.listing_batch_pages = 20;
     assert_eq!(
         harness
             .engine()
@@ -676,6 +708,208 @@ PRAGMA user_version = 7;
             .expect("read Completed History after saving limits"),
         history
     );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn opening_a_schema_eight_database_adds_default_listing_batch_pages_and_keeps_existing_data()
+{
+    const SCHEMA_V8: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'paused', 'completed', 'failed', 'cancelled')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL,
+    staging_folder TEXT,
+    final_folder TEXT,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '{id}',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    output_archive TEXT,
+    is_replacement INTEGER NOT NULL DEFAULT 0 CHECK (is_replacement IN (0, 1)),
+    replacement_backup_folder TEXT,
+    replacement_backup_archive TEXT
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+CREATE TABLE job_slides (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    slide_index INTEGER NOT NULL CHECK (slide_index >= 1),
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    byte_count INTEGER CHECK (byte_count IS NULL OR byte_count >= 0),
+    crc32 INTEGER CHECK (crc32 IS NULL OR (crc32 >= 0 AND crc32 <= 4294967295)),
+    PRIMARY KEY (job_id, slide_index)
+);
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '[{artist}] {title} ({id})',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    max_concurrent_jobs INTEGER NOT NULL DEFAULT 2
+        CHECK (max_concurrent_jobs BETWEEN 1 AND 5),
+    max_concurrent_slides_per_job INTEGER NOT NULL DEFAULT 4
+        CHECK (max_concurrent_slides_per_job BETWEEN 1 AND 10),
+    max_concurrent_requests INTEGER NOT NULL DEFAULT 8
+        CHECK (max_concurrent_requests BETWEEN 8 AND 12)
+);
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT,
+    output_archive TEXT,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+CREATE TABLE pending_cleanup (
+    path TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    download_root TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('backup_folder', 'backup_archive', 'staging_folder'))
+);
+PRAGMA user_version = 8;
+"#;
+    let mut harness = DurableHarness::start_pristine().await;
+    let root = harness.default_download_root.clone();
+    let article_id = 9_420_001u64;
+    let completed_article_id = 9_420_002u64;
+    let completed_folder = root.join("9420002");
+    let staging = root.join(".hentaipaw-staging").join("job-1-schema8");
+    std::fs::create_dir_all(&staging).expect("create schema 8 staging folder");
+    std::fs::write(staging.join("001.webp"), VALID_WEBP).expect("write verified schema 8 Slide");
+    let metadata_json = json!({
+        "articleId": article_id,
+        "title": "Schema 8 Paused",
+        "artists": [{"id": 1, "name": "작가"}],
+        "groups": [],
+        "parodies": [],
+        "characters": [],
+        "tags": [],
+        "language": {"kind": "missing"},
+        "category": null,
+        "coverUrl": harness.site.url(&format!("/covers/{article_id}.webp")),
+    })
+    .to_string();
+    {
+        std::fs::create_dir_all(&harness.data_root).expect("create data root for schema 8");
+        let connection =
+            Connection::open(harness.database_path()).expect("create schema 8 database");
+        connection
+            .execute_batch(SCHEMA_V8)
+            .expect("apply schema 8 SQL");
+        connection
+            .execute(
+                "INSERT INTO settings
+                     (id, download_root, metadata_sidecars, output_template, output_mode,
+                      max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests)
+                 VALUES (1, ?1, 0, '{title}', 'folderAndCbz', 4, 7, 11)",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 8 settings");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode, is_replacement,
+                                    replacement_backup_folder, replacement_backup_archive)
+                 VALUES ('job-1', ?1, 'https://hentaipaw.com/articles/9420001', 'paused', 1, 2,
+                         ?2, NULL, NULL, NULL, ?3, ?4, NULL, 0, '{title}', 'folderAndCbz', 0,
+                         NULL, NULL)",
+                rusqlite::params![
+                    article_id as i64,
+                    metadata_json,
+                    root.to_string_lossy().into_owned(),
+                    staging.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert schema 8 paused job");
+        connection
+            .execute(
+                "INSERT INTO job_slides (job_id, slide_index, url, filename, byte_count, crc32)
+                 VALUES ('job-1', 1, 'https://cdn.example.invalid/9420001/1.webp', '001.webp', ?1, ?2),
+                        ('job-1', 2, 'https://cdn.example.invalid/9420001/2.webp', '002.webp', NULL, NULL)",
+                rusqlite::params![
+                    VALID_WEBP.len() as i64,
+                    i64::from(crc32fast::hash(VALID_WEBP)),
+                ],
+            )
+            .expect("insert schema 8 Slide records");
+        connection
+            .execute(
+                "INSERT INTO completed_history
+                     (article_id, title, source_url, output_folder, output_archive,
+                      slide_count, completed_at)
+                 VALUES (?1, 'Schema 8 Completed', 'https://hentaipaw.com/articles/9420002',
+                         ?2, NULL, 3, '2026-02-03T04:05:06Z')",
+                rusqlite::params![
+                    completed_article_id as i64,
+                    completed_folder.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert schema 8 history");
+    }
+
+    harness.open().await;
+    let settings = harness.engine().settings();
+    assert_eq!(settings.download_root, root);
+    assert!(!settings.metadata_sidecars);
+    assert_eq!(settings.output_template, "{title}");
+    assert_eq!(settings.output_mode, OutputMode::FolderAndCbz);
+    assert_eq!(settings.max_concurrent_jobs, 4);
+    assert_eq!(settings.max_concurrent_slides_per_job, 7);
+    assert_eq!(settings.max_concurrent_requests, 11);
+    assert_eq!(
+        settings.listing_batch_pages, 10,
+        "schema 8 settings use the default Listing batch size"
+    );
+
+    let snapshot = harness.engine().snapshot();
+    assert_eq!(snapshot.jobs.len(), 1);
+    let job = &snapshot.jobs[0];
+    assert_eq!(job.id, "job-1");
+    assert_eq!(job.article_id, article_id);
+    assert_eq!(job.status, JobStatus::Paused);
+    assert_eq!(job.progress.completed, 1);
+    assert_eq!(job.progress.total, Some(2));
+    assert_eq!(
+        job.metadata
+            .as_ref()
+            .map(|metadata| metadata.title.as_str()),
+        Some("Schema 8 Paused")
+    );
+
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read schema 8 Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].article_id, completed_article_id);
+    assert_eq!(history[0].title, "Schema 8 Completed");
+    assert_eq!(
+        history[0].output_folder.as_deref(),
+        Some(completed_folder.as_path())
+    );
+    assert_eq!(history[0].slide_count, 3);
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read migrated schema version");
+        assert_eq!(version, 9, "schema 8 database migrates to schema 9");
+    }
     harness.close().await;
 }
 

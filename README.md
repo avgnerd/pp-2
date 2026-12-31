@@ -324,16 +324,20 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
 
 `Settings = { downloadRoot: string, metadataSidecars: boolean, outputTemplate:
 string, outputMode: 'folder' | 'cbz' | 'folderAndCbz', maxConcurrentJobs: number,
-maxConcurrentSlidesPerJob: number, maxConcurrentRequests: number }` (camelCase).
+maxConcurrentSlidesPerJob: number, maxConcurrentRequests: number,
+listingBatchPages: number }` (camelCase).
 `maxConcurrentJobs`는 1~5(기본 2), `maxConcurrentSlidesPerJob`은 1~10(기본 4),
-`maxConcurrentRequests`는 8~12(기본 8)이며, 범위를 벗어나면 각각
+`maxConcurrentRequests`는 8~12(기본 8), `listingBatchPages`는 1~50(기본 10)이며,
+범위를 벗어나면 각각
 `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`,
-`max_concurrent_requests_out_of_range` 오류로 거부하고 이전 설정을 그대로 둔다.
+`max_concurrent_requests_out_of_range`, `listing_batch_pages_out_of_range` 오류로
+거부하고 이전 설정을 그대로 둔다.
 `outputMode`의 기본값은 `folder`이며, 설정을 바꿔도 이미 추가한 **Download
 Job**에는 추가할 때 캡처한 저장 폴더·이름 규칙·**Metadata Sidecar**·Output
 Mode가 재시작·재시도·처음부터 다시 받기 뒤에도 적용된다. 스키마 5 이하의
 DB를 열면 기존 설정과 작업·완료 기록은 `folder`로 이어진다. 세 동시 한도 값은
-스키마 7 이하의 DB를 열면 기본값(2·4·8)이 된다.
+스키마 7 이하의 DB를 열면 기본값(2·4·8)이 되고, `listingBatchPages`는 스키마 8
+이하의 DB를 열면 기본값 10이 된다.
 
 `DownloadJob`의 `outputFolder`와 `outputArchive`는 완료된 작업이 실제로 만든
 결과물의 경로만 담고, 만들지 않았거나 아직 완료되지 않은 작업에서는
@@ -383,18 +387,19 @@ There is one record per Article id; a later completion updates it.
 - **Journal mode**: `WAL` when the data root is on a local disk, `DELETE` when
   it is a UNC path or on a mapped network drive (`GetDriveTypeW` reports
   `DRIVE_REMOTE`).
-- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `8`)
+- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `9`)
   `crates/engine/src/storage.rs`의 순서 있는 트랜잭션 마이그레이션 목록으로만
   바꾼다. 더 새 버전(또는 음수·알 수 없는 버전)의 데이터베이스는 SQLite가
   쓰기용으로 열기 전에 분명한 시작 오류로 거부하고 바이트를 수정하지 않는다.
   checkpoint되지 않은 WAL에만 커밋된 버전은 격리된 복사본으로 확인해 원본
   파일을 복구하거나 checkpoint하지 않는다.
-- **Schema v8**: 현재 스키마의 테이블·열·제약은
+- **Schema v9**: 현재 스키마의 테이블·열·제약은
   `crates/engine/src/storage.rs`의 `MIGRATION_*`와 `CURRENT_SCHEMA_VERSION`을
   기준으로 한다. 스키마 1의 `jobs`·`settings`·`completed_history`는
-  마이그레이션 2–8에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
+  마이그레이션 2–9에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
   규칙·Output Mode·`outputArchive`·`job_slides`·**Force Re-download** 교체
-  작업과 백업 기록(`pending_cleanup` 포함)·동시 처리 한도 세 설정을 더한다.
+  작업과 백업 기록(`pending_cleanup` 포함)·동시 처리 한도 세 설정·한 묶음의
+  **Listing** 쪽 수 설정을 더한다.
 - **Write serialization and publication order**: 모든 내구성 변경은 단일 SQLite
   연결 뮤텍스를 먼저 잡고 끝까지 유지한다. 두 락을 함께 잡을 때는 항상 SQLite
   연결 뮤텍스가 먼저고 엔진 상태 뮤텍스가 나중이며, 상태 뮤텍스는 계획 단계와

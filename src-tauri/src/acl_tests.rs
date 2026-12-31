@@ -67,7 +67,8 @@ fn preview_request() -> InvokeRequest {
             "outputTemplate": "[{artist}] {title} ({id})",
             "maxConcurrentJobs": 2,
             "maxConcurrentSlidesPerJob": 4,
-            "maxConcurrentRequests": 8
+            "maxConcurrentRequests": 8,
+            "listingBatchPages": 10
         }
     }));
     request

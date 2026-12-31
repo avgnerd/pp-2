@@ -322,6 +322,10 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
             ErrorCode::MaxConcurrentRequestsOutOfRange,
             "max_concurrent_requests_out_of_range",
         ),
+        (
+            ErrorCode::ListingBatchPagesOutOfRange,
+            "listing_batch_pages_out_of_range",
+        ),
         (ErrorCode::StorageError, "storage_error"),
         (ErrorCode::InternalError, "internal_error"),
         (
@@ -664,6 +668,7 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
         max_concurrent_jobs: 2,
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
+        listing_batch_pages: 10,
     };
     let settings_json = serde_json::to_value(&settings).expect("serialize Settings");
     assert_eq!(
@@ -676,6 +681,7 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
             "maxConcurrentJobs": 2,
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
+            "listingBatchPages": 10,
         })
     );
     let parsed: Settings = serde_json::from_value(settings_json).expect("deserialize Settings");
@@ -688,6 +694,7 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
             "maxConcurrentJobs": 2,
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
+            "listingBatchPages": 10,
         }))
         .is_err(),
         "outputMode is part of the Settings payload; a missing value must be rejected"
@@ -700,9 +707,23 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
             "outputMode": "folderAndCbz",
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
+            "listingBatchPages": 10,
         }))
         .is_err(),
         "maxConcurrentJobs is part of the Settings payload; a missing value must be rejected"
+    );
+    assert!(
+        serde_json::from_value::<Settings>(json!({
+            "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+            "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})",
+            "outputMode": "folderAndCbz",
+            "maxConcurrentJobs": 2,
+            "maxConcurrentSlidesPerJob": 4,
+            "maxConcurrentRequests": 8,
+        }))
+        .is_err(),
+        "listingBatchPages is part of the Settings payload; a missing value must be rejected"
     );
 
     let record =

@@ -216,11 +216,12 @@ pub enum EngineUpdate {
 ///
 /// `{ "downloadRoot": "...", "metadataSidecars": true, "outputTemplate": "...",
 /// "outputMode": "folder", "maxConcurrentJobs": 2,
-/// "maxConcurrentSlidesPerJob": 4, "maxConcurrentRequests": 8 }` JSON으로
-/// 직렬화한다. `metadataSidecars`의 기본값은 `true`, `outputTemplate`의 기본값은
-/// `[{artist}] {title} ({id})`, `outputMode`의 기본값은 `folder`다. 저장 폴더,
-/// 이름 규칙, **Output Mode**, **Metadata Sidecar**는 **Download Job**을 추가할
-/// 때 캡처하지만, 동시 처리 한도 세 값은 앱 전체의 현재 설정이다.
+/// "maxConcurrentSlidesPerJob": 4, "maxConcurrentRequests": 8,
+/// "listingBatchPages": 10 }` JSON으로 직렬화한다. `metadataSidecars`의 기본값은
+/// `true`, `outputTemplate`의 기본값은 `[{artist}] {title} ({id})`, `outputMode`의
+/// 기본값은 `folder`다. 저장 폴더, 이름 규칙, **Output Mode**, **Metadata
+/// Sidecar**는 **Download Job**을 추가할 때 캡처하지만, 동시 처리 한도 세 값과
+/// 한 묶음의 **Listing** 쪽 수는 앱 전체의 현재 설정이다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -231,6 +232,7 @@ pub struct Settings {
     pub max_concurrent_jobs: u32,
     pub max_concurrent_slides_per_job: u32,
     pub max_concurrent_requests: u32,
+    pub listing_batch_pages: u32,
 }
 
 /// **Download Job**을 추가할 때 캡처하는 Settings 네 항목.

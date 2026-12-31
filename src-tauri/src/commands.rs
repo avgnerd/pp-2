@@ -389,6 +389,7 @@ mod tests {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         };
         let preview = preview_output_path(settings).expect("the example preview resolves");
         let root_text = root.to_string_lossy();
@@ -407,6 +408,7 @@ mod tests {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         };
         let folder = preview_output_path(settings(hentaipaw_engine::OutputMode::Folder))
             .expect("folder preview resolves");
@@ -429,6 +431,7 @@ mod tests {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         };
 
         let error = preview_output_path(settings(PathBuf::new(), "{id}")).expect_err("empty root");

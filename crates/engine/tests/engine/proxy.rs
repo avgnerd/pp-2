@@ -78,6 +78,7 @@ async fn run_child_download(case: &str) {
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save child output template");

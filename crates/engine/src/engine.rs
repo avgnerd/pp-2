@@ -752,10 +752,11 @@ impl DownloaderEngine {
 
     /// Settings를 검사하고 저장한다.
     ///
-    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 동시 처리 한도 세 값이
-    /// 범위를 벗어나면 저장하지 않는다. 통과한 뒤에만 blocking thread에서 저장
-    /// 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값이나 저장에 실패한
-    /// 값은 이전 설정과 작업 배정을 바꾸지 않는다.
+    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 동시 처리 한도 세 값이나
+    /// 한 묶음의 **Listing** 쪽 수가 범위를 벗어나면 저장하지 않는다. 통과한
+    /// 뒤에만 blocking thread에서 저장 폴더를 만들거나 probe 파일을 쓰고
+    /// 지운다. 거부한 값이나 저장에 실패한 값은 이전 설정과 작업 배정을 바꾸지
+    /// 않는다.
     ///
     /// 저장에 성공하면 새 한도를 현재 대기열과 앱 전체 요청 자리에 바로
     /// 적용한다. 작업 수 한도가 늘어 빈 슬롯이 생기면 대기열 순서대로 기다리던
@@ -964,6 +965,7 @@ impl Inner {
     ) -> Result<(Settings, Vec<StartedAttempt>), EngineError> {
         crate::settings::validate_output_settings(&settings)?;
         crate::settings::validate_concurrency_settings(&settings)?;
+        crate::settings::validate_listing_batch_pages(&settings)?;
         crate::settings::validate_download_root(&settings.download_root)?;
         let mut connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
@@ -1077,6 +1079,7 @@ fn load_startup_state(
         max_concurrent_jobs: crate::settings::DEFAULT_MAX_CONCURRENT_JOBS,
         max_concurrent_slides_per_job: crate::settings::DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB,
         max_concurrent_requests: crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS,
+        listing_batch_pages: crate::settings::DEFAULT_LISTING_BATCH_PAGES,
     });
     recover_unfinished_replacements_at_startup(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;

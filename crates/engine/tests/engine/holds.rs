@@ -965,6 +965,7 @@ async fn an_exhausted_connection_budget_holds_the_queue_and_recovers_through_pro
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save test settings");
@@ -1063,6 +1064,7 @@ async fn concurrent_slide_connection_exhaustion_shares_one_hold_and_one_probe() 
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save test settings");
@@ -1179,6 +1181,7 @@ async fn pausing_the_probing_job_hands_the_connection_check_to_another_waiting_j
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save test settings");
@@ -1314,6 +1317,7 @@ impl ScriptedEngine {
                 max_concurrent_jobs: 2,
                 max_concurrent_slides_per_job: 4,
                 max_concurrent_requests: 8,
+                listing_batch_pages: 10,
             })
             .await
             .expect("save test settings");
