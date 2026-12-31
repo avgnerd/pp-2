@@ -501,6 +501,21 @@ const scenarios: Record<string, () => MemoryBackend> = {
     })
     return backend
   },
+  'settings-concurrency': () => inSettings(showConcurrency),
+  /** 엔진이 거부한 동시 다운로드 값. */
+  'settings-concurrency-refused'() {
+    const backend = inSettings(() => {
+      const checkbox = document.querySelector<HTMLElement>('#settings-metadata-sidecars-input')
+      flushSync(() => checkbox?.click())
+      press('저장')
+      whenShown('#settings-concurrency-error', showConcurrency)
+    })
+    backend.failNext('updateSettings', {
+      code: 'max_concurrent_jobs_out_of_range',
+      message: 'the number of concurrent jobs is out of range',
+    })
+    return backend
+  },
   /** 입력하는 중의 오류. 예시 경로 자리에 나온다. */
   'settings-template-error': () =>
     inSettings(() => typeTemplate('[{artist}] {unknown} ({id})')),
@@ -768,6 +783,10 @@ function heldListing(hold: QueueHold | null, state?: ClearanceState, error?: Eng
   if (state) backend.setClearance(state, error)
   whenReady(() => dispatchDrag('drop', listings[0]!.url))
   return backend
+}
+
+function showConcurrency() {
+  document.querySelector('[aria-labelledby="settings-group-concurrency"]')?.scrollIntoView()
 }
 
 /** 버튼을 차례로 누르고, 완료 기록 묶음이 보이게 내린다. */

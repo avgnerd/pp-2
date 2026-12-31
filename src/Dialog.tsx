@@ -104,7 +104,9 @@ export function Dialog({
  */
 function keepTabInside(dialog: HTMLElement, event: globalThis.KeyboardEvent) {
   const stops = [
-    ...dialog.querySelectorAll<HTMLElement>(':is(button, input):enabled:not([tabindex="-1"])'),
+    ...dialog.querySelectorAll<HTMLElement>(
+      ':is(button, input, select):enabled:not([tabindex="-1"])',
+    ),
   ]
   const focused = document.activeElement
   const atEnd = focused === (event.shiftKey ? stops[0] : stops.at(-1))

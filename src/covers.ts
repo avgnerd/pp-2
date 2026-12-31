@@ -1,4 +1,4 @@
-import type { BackendAdapter } from './backend'
+import { type BackendAdapter, isEngineError } from './backend'
 
 /** 저장된 표지를 한꺼번에 읽는 수. 빠르게 스크롤해도 지나간 행의 것이 쌓이지 않게 한다. */
 const READS = 4
@@ -11,6 +11,8 @@ const DOWNLOADS = 2
 const KEPT_LENGTH = 64 * 1024 * 1024
 /** 화면에서 이만큼 벗어난 행까지 곧 보일 행으로 친다. 행 서너 개의 높이다. */
 const NEAR = '400px'
+/** `setTimeout`이 담는 가장 긴 시간(밀리초). 넘으면 기다리지 않고 바로 실행한다. */
+const LONGEST_TIMER = 2 ** 31 - 1
 
 /** 화면에 있는 행의 표지를 받아 두고 나눠 준다. */
 export interface Covers {
@@ -25,9 +27,10 @@ export interface Covers {
 
 /**
  * 들고 있지 않은 표지가 어디까지 왔는지. 없으면 아직 알아보지 않았다. `absent`는 저장된
- * 것이 없어 받아야 한다는 뜻이고, `failed`는 그 행이 다시 나타나면 잊는다.
+ * 것이 없어 받아야 한다는 뜻이고, `failed`는 그 행이 다시 나타나면 잊는다. `retryAt`은
+ * 요청 제한이 풀리는 때(`performance.now()`)이며, 그때부터 `absent`와 같다.
  */
-type Stage = 'reading' | 'absent' | 'downloading' | 'failed'
+type Stage = 'reading' | 'absent' | 'downloading' | 'failed' | { retryAt: number }
 
 export function createCovers(
   backend: Pick<BackendAdapter, 'getStoredCover' | 'getCover'>,
@@ -76,7 +79,9 @@ export function createCovers(
       const stage = stages.get(articleId)
       if (stage === undefined && reads < READS) void read(articleId)
       if (stage === undefined || stage === 'reading') known = false
-      if (stage === 'absent' && known && downloads < DOWNLOADS) void download(articleId)
+      const wanted =
+        typeof stage === 'object' ? stage.retryAt <= performance.now() : stage === 'absent'
+      if (wanted && known && downloads < DOWNLOADS) void download(articleId)
     }
   }
 
@@ -94,11 +99,31 @@ export function createCovers(
     stages.set(articleId, 'downloading')
     downloads += 1
     // 거부된 이유와 관계없이 대체 그림이 남는다.
-    const cover = await backend.getCover(articleId).catch(() => null)
+    const cover = await backend.getCover(articleId).catch((reason: unknown) => {
+      refuse(articleId, reason)
+      return null
+    })
     downloads -= 1
-    if (cover === null) stages.set(articleId, 'failed')
-    else keep(articleId, cover)
+    if (cover !== null) keep(articleId, cover)
     requestNext()
+  }
+
+  function refuse(articleId: number, reason: unknown) {
+    const wait = rateLimitWait(reason)
+    if (wait === null) {
+      stages.set(articleId, 'failed')
+      return
+    }
+    const retryAt = performance.now() + wait
+    stages.set(articleId, { retryAt })
+    requestAt(retryAt)
+  }
+
+  /** `time`이 되면 그때 화면에 있는 행의 표지를 요청한다. */
+  function requestAt(time: number) {
+    const left = time - performance.now()
+    if (left <= 0) requestNext()
+    else setTimeout(() => requestAt(time), Math.min(left, LONGEST_TIMER))
   }
 
   function keep(articleId: number, cover: string) {
@@ -140,4 +165,15 @@ export function createCovers(
       }
     },
   }
+}
+
+/**
+ * 요청 제한 때문에 요청을 보내지 않고 거부했으면 기다릴 시간(밀리초). `status`가 있으면
+ * 요청을 보내서 받은 응답이므로 받지 못한 것이다.
+ */
+function rateLimitWait(reason: unknown): number | null {
+  if (!isEngineError(reason) || reason.code !== 'rate_limited') return null
+  const { status, retryAfterSeconds } = reason
+  if (status !== undefined || retryAfterSeconds === undefined) return null
+  return retryAfterSeconds * 1_000
 }

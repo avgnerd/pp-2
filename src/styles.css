@@ -367,18 +367,21 @@
   textarea,
   /* 체크 상자와 라디오는 시스템이 그리는 모양을 그대로 둔다. */
   input:not([type='checkbox'], [type='radio']),
+  select,
   button,
   .pill,
   .progress {
     border: 1px solid ButtonText;
   }
   button:disabled,
+  select:disabled,
   button[aria-disabled='true'] {
     border-color: GrayText;
     color: GrayText;
   }
   textarea[aria-invalid='true'],
-  input[aria-invalid='true'] {
+  input[aria-invalid='true'],
+  select[aria-invalid='true'] {
     border-width: 2px;
   }
   .summary,

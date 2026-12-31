@@ -64,6 +64,7 @@ export const templateInput = () =>
   screen.getByRole<HTMLInputElement>('textbox', { name: '저장 경로 이름 규칙' })
 export const sidecarsCheckbox = () =>
   screen.getByRole('checkbox', { name: '메타데이터 파일 저장' })
+export const limitSelect = (name: string) => screen.getByRole<HTMLSelectElement>('combobox', { name })
 export const modeRadio = (name: string) => screen.getByRole('radio', { name })
 /** 이름이 같은 버튼이 여럿이면 `at`번째(0부터)를 찾는다. */
 export const button = (name: string, at?: number) =>
