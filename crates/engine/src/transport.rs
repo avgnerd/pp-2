@@ -219,6 +219,9 @@ pub(crate) struct RequestTracking {
     /// 이 요청이 대기열 보류를 지켜야 하는지. 표지·인증 확인·연결 확인은
     /// 지키지 않는다.
     pub hold_gated: bool,
+    /// 표지 요청인지. 표지는 요청을 보내지 않고 기다려야 하는 서버의 `429`
+    /// 대기를 만나면 기다리지 않고 바로 거부한다.
+    pub cover: bool,
     /// 이 호출이 받을 `429`가 이 요청에서 몇 번째 응답인지(0부터).
     pub rate_limit_response_index: u32,
     /// 이 호출까지의 전체 응답 자동 재시도 순번(0부터). 짧은 `Retry-After`와
@@ -480,7 +483,9 @@ pub trait SiteTransport: Send + Sync {
     /// 기본 구현은 [`Self::fetch`]에 위임한다. 운영 전송은 본문을 받는 도중
     /// 크기 제한을 적용하고, 같은 호스트의 다운로드 요청과 연결 차례·재시도
     /// 예산을 공유하지 않는다. 표지 요청은 세션 확인이나 대기열 보류로 이어지지
-    /// 않는다.
+    /// 않는다. 요청을 보내지 않고 기다려야 하는 서버의 `429` 대기를 만나면
+    /// 기다리지 않고 [`TransportError::RateLimitUnsent`]로 바로 거부한다.
+    /// 요청을 보낸 뒤 응답으로 받은 `429`는 [`TransportError::RateLimited`]다.
     async fn fetch_cover(&self, request: SiteRequest, max_body_bytes: usize) -> FetchOutcome {
         let _ = max_body_bytes;
         self.fetch(request).await
@@ -970,7 +975,8 @@ impl ReqwestSiteTransport {
         generation: &mut u64,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
-        let tracking = current_request_tracking();
+        let mut tracking = current_request_tracking();
+        tracking.cover = body.max_body_bytes.is_some();
         let side = if body.max_body_bytes.is_some() {
             RequestSide::Cover
         } else {
@@ -1129,9 +1135,11 @@ impl ReqwestSiteTransport {
     }
 
     /// 이 서버가 `429` 대기 중이거나 지켜야 할 보류가 있으면 풀릴 때까지
-    /// 기다린다. 잠금을 쥔 채 기다리지 않으며, 막히면 이 요청이 들고 있던 앱
-    /// 전체 요청 자리와 공유 연결 예산을 놓아 대기 시간이 자리·예산에 들지
-    /// 않게 한다. 막히지 않았으면 기다리지 않고 바로 돌아온다.
+    /// 기다린다. 표지 요청은 `429` 대기 중인 서버로 보내지 않고 기다리지도
+    /// 않으며 바로 `RateLimitUnsent`로 거부한다. 잠금을 쥔 채 기다리지 않으며,
+    /// 막히면 이 요청이 들고 있던 앱 전체 요청 자리와 공유 연결 예산을 놓아
+    /// 대기 시간이 자리·예산에 들지 않게 한다. 막히지 않았으면 기다리지 않고
+    /// 바로 돌아온다.
     async fn wait_for_gate(
         &self,
         url: &Url,
@@ -1169,6 +1177,11 @@ impl ReqwestSiteTransport {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                     let _ = slot.take();
+                    if tracking.cover {
+                        return Err(TransportError::RateLimitUnsent {
+                            retry_after: deadline.instant.saturating_duration_since(Instant::now()),
+                        });
+                    }
                     if let Some(waited) = &tracking.rate_limit_waited {
                         waited.store(true, Ordering::SeqCst);
                     }
@@ -1346,7 +1359,8 @@ impl ReqwestSiteTransport {
 
     /// 서버별 `429` 대기와 보류가 풀렸는지 확인하고 앱 전체 자리를 얻는다. 자리를
     /// 기다리는 사이에 게이트나 보류가 시작되면 대기열에서 빠져 다시 게이트를
-    /// 기다리고, 보류라면 요청을 보내지 않는다.
+    /// 기다리고, 보류라면 요청을 보내지 않는다. 표지 요청은 자리를 기다리는
+    /// 사이 그 서버의 `429` 대기가 시작되면 자리를 얻지 않고 바로 거부한다.
     async fn ensure_slot_and_gate(
         &self,
         url: &Url,

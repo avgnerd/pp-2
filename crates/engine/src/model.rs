@@ -155,10 +155,10 @@ pub struct RateLimitListingWait {
 
 /// 요청 제한으로 기다리는 **Download Job**과 **Listing** 읽기.
 ///
-/// 표지만 요청 제한을 기다리면 스냅샷의 `rateLimit`은 `null`이다. 대기 중인
-/// 요청이 없어지거나 대기가 끝나면 `null`이 된다. 남은 시간은 줄어드는 중에도
-/// 값이 바뀌지 않으며, 대기 시작·종료·재개 시각 변경 때만 스냅샷 `revision`이
-/// 커진다.
+/// 표지 요청은 요청 제한 대기를 기다리지 않고 바로 거부하므로 `rateLimit`에
+/// 실리지 않는다. 대기 중인 요청이 없어지거나 대기가 끝나면 `null`이 된다.
+/// 남은 시간은 줄어드는 중에도 값이 바뀌지 않으며, 대기 시작·종료·재개 시각
+/// 변경 때만 스냅샷 `revision`이 커진다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitState {

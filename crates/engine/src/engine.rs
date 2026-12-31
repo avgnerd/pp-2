@@ -646,11 +646,19 @@ impl DownloaderEngine {
     /// 저장된 파일이 있으면 네트워크 없이 그대로 읽는다. 없으면 요청을 받아
     /// 검증한 뒤 데이터 루트 아래에 저장하고 돌려준다. 표지 요청 실패는
     /// **Download Job**과 대기열 보류를 바꾸지 않는다.
+    ///
+    /// 요청을 보내지 않고 그 서버의 `429` 대기를 기다려야 하면 기다리지 않고
+    /// `rate_limited`로 바로 거부한다. 이 오류에는 `status`가 없고 남은 시간을
+    /// 초로 올림한 `retryAfterSeconds`(1 이상)가 있다. 보내지 않은 요청은 받지
+    /// 못한 표지로 세지 않으므로 대기가 끝난 뒤 다시 부르면 바로 받는다. 요청을
+    /// 보낸 뒤 응답이 `429`이면 `status`가 429이고 받지 못한 표지로 센다.
     pub async fn cover(&self, article_id: u64, cover_url: &Url) -> Result<CoverImage, EngineError> {
         self.inner.covers.get(article_id, cover_url).await
     }
 
     /// 저장된 작업 메타데이터의 표지 주소로 그 작품의 표지를 읽거나 받는다.
+    ///
+    /// 받기와 `429` 처리 규칙은 [`Self::cover`]와 같다.
     ///
     /// 작품 정보가 아직 없으면 받기 실패로 세지 않고 `not_found`로 거부한다.
     pub async fn cover_for_article(&self, article_id: u64) -> Result<CoverImage, EngineError> {

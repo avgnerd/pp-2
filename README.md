@@ -265,8 +265,8 @@ revision의 스냅샷은 무시해야 한다.
 `RateLimitState = { jobs: { jobId: string, resumeAt: string }[],
 listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의 HTTP
 `429` 대기 때문에 지금 요청을 시작하지 못하고 기다리는 **Download Job**과
-**Listing** 읽기만 싣는다. 표지 요청만 기다릴 때는 `null`이고 이 때문에 스냅샷
-`revision`이 커지지 않는다. `resumeAt`은 그 요청이 다시 요청을 보낼 수 있는 절대
+**Listing** 읽기만 싣는다. 표지 요청은 요청 제한 대기를 기다리지 않고 바로
+거부하므로 `rateLimit`에 실리지 않는다. `resumeAt`은 그 요청이 다시 요청을 보낼 수 있는 절대
 시각이다(UTC, RFC 3339). 남은 시간이 줄 때마다 갱신을 보내지 않으며, 대기 시작과
 종료, 재개 시각이 뒤로 밀림, 기다리던 작업·**Listing**이 일시정지·취소·종료로
 사라질 때만 값이 바뀌고 `revision`이 커진다. 보류(`hold`)와 겹치면 화면은
@@ -308,7 +308,12 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
 헤더가 없거나 읽을 수 없으면 약 10·20·40초로 늘려 가며 기다린다. 다른 서버로
 가는 요청과 이미 보낸 요청(연결을 기다리기 시작한 요청 포함)은 기다리지 않으며,
 연결을 다시 시도할 때는 대기와 보류를 다시 확인한다. 대기한 시간은 연결 수립
-예산과 응답 읽기 제한에 들어가지 않는다.
+예산과 응답 읽기 제한에 들어가지 않는다. 표지 요청을 보내지 않고 그 서버의
+`429` 대기를 기다려야 하면(요청 자리를 기다리던 사이 시작된 대기와 리디렉션된
+서버의 대기 포함) 기다리지 않고 `status` 없는 `rate_limited`와 남은 시간을
+초로 올림한 `retryAfterSeconds`로 바로 거부하며, 받지 못한 표지로 세지 않는다.
+요청을 보낸 뒤 응답으로 받은 표지의 `429`는 지금처럼 `status`가 429이고 1분
+안에 다시 요청하지 않는다.
 
 `Settings = { downloadRoot: string, metadataSidecars: boolean, outputTemplate:
 string, outputMode: 'folder' | 'cbz' | 'folderAndCbz' }` (camelCase).

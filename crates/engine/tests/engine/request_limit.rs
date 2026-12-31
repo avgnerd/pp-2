@@ -1,12 +1,12 @@
 //! 앱 전체 동시 요청 자리(#15)의 통합 시험.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hentaipaw_engine::{
-    ClearanceSession, DownloaderEngine, EngineConfig, EngineSnapshot, FetchOutcome, JobStatus,
-    ListingSelection, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings, SiteOrigin,
-    SiteRequest, SiteTransport, TransportError, Url,
+    ClearanceSession, DownloaderEngine, EngineConfig, EngineSnapshot, ErrorCode, FetchOutcome,
+    JobStatus, ListingSelection, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings,
+    SiteOrigin, SiteRequest, SiteTransport, TransportError, Url,
 };
 use tokio::task::JoinHandle;
 
@@ -614,17 +614,19 @@ async fn app_wide_request_limit_caps_all_kinds_and_counts_until_the_body_is_read
     harness.engine.shutdown().await;
 }
 
-/// 동작 2: 서버 A의 429를 기다리는 표지는 표지 2개 상한과 앱 전체 자리를
-/// 차지하지 않아 서버 B의 표지는 나가고, 표지 상한 2개는 그대로다.
+/// 서버 A의 `429` 대기 중에는 A로 갈 표지를 보내지 않고 바로 거부하며, 받지
+/// 못한 표지로 세지 않는다. A 표지는 표지 2개 상한과 앱 전체 자리를 차지하지
+/// 않아 B의 표지는 나가고, A의 대기가 끝나면 바로 다시 받는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn covers_waiting_for_one_server_429_leave_the_two_cover_slots_for_another_server() {
+async fn covers_for_a_rate_limited_server_are_rejected_and_leave_the_cover_slots_to_another_server()
+{
     let harness = EngineHarness::start().await;
     let other = TestSite::start().await;
     let site = harness.site.clone();
 
     site.serve(
         "/limited",
-        TestResponse::status(429).with_header("retry-after", "61"),
+        TestResponse::status(429).with_header("retry-after", "3"),
     );
     let limited = harness
         .transport
@@ -635,18 +637,32 @@ async fn covers_waiting_for_one_server_429_leave_the_two_cover_slots_for_another
         Err(TransportError::RateLimited { .. })
     ));
 
-    let mut waiting_a = Vec::new();
-    for offset in 0..3u64 {
-        let path = format!("/cover-a-{offset}");
-        site.serve(&path, TestResponse::bytes(VALID_PNG.to_vec()));
-        let engine = harness.engine.clone();
-        let url = url_for(&site, &path);
-        waiting_a.push(tokio::spawn(async move {
-            engine.cover(9_901_100 + offset, &url).await
-        }));
-    }
-    // A 표지들이 429 대기에 들어가게 둔다.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cover_a = "/cover-a";
+    site.serve(cover_a, TestResponse::bytes(VALID_PNG.to_vec()));
+    let cover_a_url = url_for(&site, cover_a);
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        harness.engine.cover(9_901_100, &cover_a_url),
+    )
+    .await
+    .expect("a cover for a rate-limited server must be rejected without waiting")
+    .expect_err("a cover for a rate-limited server must not be sent");
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert_eq!(error.status, None);
+    let retry_after = error
+        .retry_after_seconds
+        .expect("remaining seconds for the rejected cover");
+    assert!(
+        (1..=3).contains(&retry_after),
+        "remaining seconds must be the rounded-up 3-second wait: {retry_after}"
+    );
+    let retry_wait = Duration::from_secs(retry_after);
+    let rejected_at = Instant::now();
+    assert_eq!(
+        request_count(&site, cover_a),
+        0,
+        "a cover for server A must not be sent while A is rate-limited"
+    );
 
     let mut gates_b = Vec::new();
     let mut tasks_b = Vec::new();
@@ -671,7 +687,7 @@ async fn covers_waiting_for_one_server_429_leave_the_two_cover_slots_for_another
     .await;
     assert!(
         started_b.is_ok(),
-        "server B covers must not wait behind covers waiting for server A's 429: b0={}, b1={}",
+        "server B covers must not wait behind server A's 429: b0={}, b1={}",
         request_count(&other, "/cover-b-0"),
         request_count(&other, "/cover-b-1")
     );
@@ -687,11 +703,6 @@ async fn covers_waiting_for_one_server_429_leave_the_two_cover_slots_for_another
         request_count(&other, third_path),
         0,
         "a third cover must wait while two covers are active"
-    );
-    assert_eq!(
-        request_count(&site, "/cover-a-0"),
-        0,
-        "a cover waiting for server A's 429 must not be sent"
     );
 
     for gate in gates_b {
@@ -712,10 +723,189 @@ async fn covers_waiting_for_one_server_429_leave_the_two_cover_slots_for_another
         .expect("third cover loads");
     assert_eq!(third.format, hentaipaw_engine::CoverFormat::WebP);
 
-    harness.engine.shutdown().await;
-    for task in waiting_a {
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let remaining = retry_wait.saturating_sub(rejected_at.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
     }
+    let image = tokio::time::timeout(STALL_TIMEOUT, harness.engine.cover(9_901_100, &cover_a_url))
+        .await
+        .expect("the cover for server A is fetched after the wait")
+        .expect("the unsent cover must not start the one-minute failure delay");
+    assert_eq!(image.bytes, VALID_PNG);
+    assert_eq!(request_count(&site, cover_a), 1);
+    harness.engine.shutdown().await;
+}
+
+/// 앱 전체 요청 자리를 기다리던 표지도 그 서버의 `429` 대기가 그 사이
+/// 시작되면 자리를 받지 않고 바로 거부되며, 받지 못한 표지로 세지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cover_waiting_for_a_request_slot_is_rejected_when_its_server_starts_a_wait() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    save_limits(&harness.engine, 2, 8).await;
+    let site = harness.site.clone();
+
+    let held_paths: Vec<String> = (0..7)
+        .map(|index| format!("/slot-cover-hold-{index}"))
+        .collect();
+    let (gates, hold_tasks) = spawn_held_documents(&site, &harness.transport, &held_paths);
+    let rate_path = "/slot-cover-rate-start";
+    site.serve(
+        rate_path,
+        TestResponse::status(429).with_header("retry-after", "3"),
+    );
+    let rate_gate = site.hold_response(rate_path);
+    let transport = harness.transport.clone();
+    let rate_url = url_for(&site, rate_path);
+    let rate_task =
+        tokio::spawn(async move { transport.fetch(SiteRequest::document(rate_url)).await });
+    wait_for_condition("eight held requests occupy every seat", || {
+        site.active_requests() == 8
+            && request_count(&site, rate_path) == 1
+            && (0..7).all(|index| request_count(&site, &format!("/slot-cover-hold-{index}")) == 1)
+    })
+    .await;
+
+    let cover_path = "/slot-cover-waiting";
+    site.serve(cover_path, TestResponse::bytes(VALID_PNG.to_vec()));
+    let cover_url = url_for(&site, cover_path);
+    let queued_url = cover_url.clone();
+    let engine = harness.engine.clone();
+    let cover_task = tokio::spawn(async move { engine.cover(9_903_100, &queued_url).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        request_count(&site, cover_path),
+        0,
+        "the cover must wait for a request seat while every seat is full"
+    );
+    assert!(
+        !cover_task.is_finished(),
+        "the cover must still be waiting for a request seat before the 429 starts"
+    );
+
+    rate_gate.release();
+    let rate_outcome = tokio::time::timeout(Duration::from_secs(2), rate_task)
+        .await
+        .expect("the triggering request finishes")
+        .expect("join triggering request");
+    assert!(matches!(
+        rate_outcome.result,
+        Err(TransportError::RateLimited { .. })
+    ));
+
+    let error = tokio::time::timeout(Duration::from_secs(1), cover_task)
+        .await
+        .expect("the queued cover must be rejected as soon as its server's wait starts")
+        .expect("join queued cover")
+        .expect_err("the queued cover must not be sent while its server is rate-limited");
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert_eq!(error.status, None);
+    let retry_after = error
+        .retry_after_seconds
+        .expect("remaining seconds for the rejected cover");
+    assert!(
+        (1..=3).contains(&retry_after),
+        "remaining seconds must be the rounded-up 3-second wait: {retry_after}"
+    );
+    let retry_wait = Duration::from_secs(retry_after);
+    let rejected_at = Instant::now();
+    assert_eq!(
+        request_count(&site, cover_path),
+        0,
+        "the queued cover must not use the freed seat while its server is rate-limited"
+    );
+
+    for gate in gates {
+        gate.release();
+    }
+    for task in hold_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("held request finishes");
+    }
+    let remaining = retry_wait.saturating_sub(rejected_at.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    let image = tokio::time::timeout(STALL_TIMEOUT, harness.engine.cover(9_903_100, &cover_url))
+        .await
+        .expect("the cover is fetched after the wait")
+        .expect("the unsent cover must not start the one-minute failure delay");
+    assert_eq!(image.bytes, VALID_PNG);
+    assert_eq!(request_count(&site, cover_path), 1);
+    harness.engine.shutdown().await;
+}
+
+/// 표지가 리디렉션된 곳의 서버가 `429` 대기 중이면 그 서버로 요청을 보내지
+/// 않고 바로 거부하며, 대기가 끝난 뒤 다시 부르면 받는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cover_redirected_to_a_rate_limited_server_is_rejected_before_contacting_it() {
+    let harness = EngineHarness::start().await;
+    let other = TestSite::start().await;
+    let site = harness.site.clone();
+
+    other.serve(
+        "/limited",
+        TestResponse::status(429).with_header("retry-after", "3"),
+    );
+    let limited = harness
+        .transport
+        .fetch(SiteRequest::document(url_for(&other, "/limited")))
+        .await;
+    assert!(matches!(
+        limited.result,
+        Err(TransportError::RateLimited { .. })
+    ));
+
+    let redirect_path = "/cover-redirect";
+    let target_path = "/cover-target";
+    let target_url = other.url(target_path);
+    site.serve(
+        redirect_path,
+        TestResponse::status(302).with_header("location", &target_url),
+    );
+    other.serve(target_path, TestResponse::bytes(VALID_WEBP.to_vec()));
+    let redirect_url = url_for(&site, redirect_path);
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        harness.engine.cover(9_904_100, &redirect_url),
+    )
+    .await
+    .expect("a cover redirected to a rate-limited server must be rejected without waiting")
+    .expect_err("the redirect target must not be contacted while rate-limited");
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert_eq!(error.status, None);
+    let retry_after = error
+        .retry_after_seconds
+        .expect("remaining seconds for the rejected cover");
+    assert!(
+        (1..=3).contains(&retry_after),
+        "remaining seconds must be the rounded-up 3-second wait: {retry_after}"
+    );
+    let retry_wait = Duration::from_secs(retry_after);
+    let rejected_at = Instant::now();
+    assert_eq!(request_count(&site, redirect_path), 1);
+    assert_eq!(
+        request_count(&other, target_path),
+        0,
+        "the rate-limited redirect target must not receive the cover request"
+    );
+
+    let remaining = retry_wait.saturating_sub(rejected_at.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    let image = tokio::time::timeout(
+        STALL_TIMEOUT,
+        harness.engine.cover(9_904_100, &redirect_url),
+    )
+    .await
+    .expect("the redirected cover is fetched after the wait")
+    .expect("the unsent cover must not start the one-minute failure delay");
+    assert_eq!(image.bytes, VALID_WEBP);
+    assert_eq!(request_count(&site, redirect_path), 2);
+    assert_eq!(request_count(&other, target_path), 1);
+    harness.engine.shutdown().await;
 }
 
 /// 동작 4: 자리만 기다리는 요청은 429 대기로 표시하지 않는다. 자리를 기다리는

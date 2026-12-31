@@ -33,6 +33,11 @@ pub enum TransportError {
     /// The site answered HTTP 429.
     #[error("the site rate-limited the request (HTTP 429)")]
     RateLimited { retry_after: Option<Duration> },
+    /// 표지 요청을 보내지 않았다. 그 서버가 `429` 대기 중이어서 표지는 기다리지
+    /// 않고 바로 거부한다. 응답을 받은 것이 아니므로 엔진 오류에 HTTP 상태를
+    /// 싣지 않는다.
+    #[error("the cover request was not sent while the server is rate-limited")]
+    RateLimitUnsent { retry_after: Duration },
     /// The requested resource does not exist.
     #[error("the requested resource was not found (HTTP 404)")]
     NotFound,
@@ -58,6 +63,7 @@ impl fmt::Debug for TransportError {
             Self::ConnectionResetExhausted => f.write_str("ConnectionResetExhausted"),
             Self::HoldBlocked => f.write_str("HoldBlocked"),
             Self::RateLimited { retry_after } => write!(f, "RateLimited({retry_after:?})"),
+            Self::RateLimitUnsent { retry_after } => write!(f, "RateLimitUnsent({retry_after:?})"),
             Self::NotFound => f.write_str("NotFound"),
             Self::UnexpectedContent(detail) => write!(f, "UnexpectedContent({detail:?})"),
             Self::HttpError { status } => write!(f, "HttpError {{ status: {status} }}"),
@@ -83,7 +89,10 @@ pub enum ErrorCode {
     NotFound,
     /// HTTP 403 without `cf-mitigated: challenge`.
     AccessDenied,
-    /// HTTP 429. Carries `status` (429) and, when the header is numeric seconds, `retryAfterSeconds`.
+    /// HTTP 429 응답이거나, 요청을 보내지 않고 거부한 표지 요청의 서버 `429` 대기.
+    /// 응답을 받았으면 `status`(429)와, 헤더가 숫자 초면 `retryAfterSeconds`를 싣는다.
+    /// 보내지 않고 거부했으면 `status`가 없고 남은 시간을 초로 올림한 `retryAfterSeconds`
+    /// (1 이상)를 싣는다.
     RateLimited,
     /// Any other non-success HTTP status. Carries `status`.
     HttpError,
@@ -162,7 +171,8 @@ pub enum ErrorCode {
 ///
 /// - `status`: HTTP response status, for HTTP-derived codes
 /// - `path`: file-system path, for `io_error`
-/// - `retryAfterSeconds`: numeric `Retry-After` hint, for `rate_limited`
+/// - `retryAfterSeconds`: numeric `Retry-After` hint, or the rounded-up remaining seconds
+///   for a cover request rejected before sending, for `rate_limited`
 /// - `slideIndex`: 1-based position in the Slide Sequence when the error concerns a specific Slide
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{message}")]
@@ -270,6 +280,19 @@ impl TransportError {
                     None => error,
                 }
             }
+            TransportError::RateLimitUnsent { retry_after } => {
+                let seconds = retry_after
+                    .as_secs()
+                    .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+                    .max(1);
+                EngineError::new(
+                    ErrorCode::RateLimited,
+                    format!(
+                        "The request for the {subject} was not sent because the site is rate-limited; retry after {seconds}s."
+                    ),
+                )
+                .with_retry_after_seconds(seconds)
+            }
             TransportError::NotFound => EngineError::new(
                 ErrorCode::NotFound,
                 format!("The {subject} was not found (HTTP 404)."),
@@ -363,6 +386,32 @@ mod tests {
         assert_eq!(limited_without_hint.status, Some(429));
         assert_eq!(limited_without_hint.retry_after_seconds, None);
 
+        let unsent = TransportError::RateLimitUnsent {
+            retry_after: Duration::from_millis(1),
+        }
+        .into_engine_error(SUBJECT);
+        assert_eq!(unsent.code, ErrorCode::RateLimited);
+        assert_eq!(unsent.status, None);
+        assert_eq!(unsent.retry_after_seconds, Some(1));
+        assert!(
+            unsent.message.contains("retry after 1s"),
+            "{}",
+            unsent.message
+        );
+
+        let unsent_rounded = TransportError::RateLimitUnsent {
+            retry_after: Duration::from_millis(1_500),
+        }
+        .into_engine_error(SUBJECT);
+        assert_eq!(unsent_rounded.code, ErrorCode::RateLimited);
+        assert_eq!(unsent_rounded.status, None);
+        assert_eq!(unsent_rounded.retry_after_seconds, Some(2));
+        assert!(
+            unsent_rounded.message.contains("retry after 2s"),
+            "{}",
+            unsent_rounded.message
+        );
+
         let not_found = TransportError::NotFound.into_engine_error(SUBJECT);
         assert_eq!(not_found.code, ErrorCode::NotFound);
         assert_eq!(not_found.status, Some(404));
@@ -396,6 +445,8 @@ mod tests {
             exhausted,
             limited,
             limited_without_hint,
+            unsent,
+            unsent_rounded,
             not_found,
             unexpected,
             http,
@@ -423,6 +474,9 @@ mod tests {
                 retry_after: Some(Duration::from_secs(7)),
             },
             TransportError::RateLimited { retry_after: None },
+            TransportError::RateLimitUnsent {
+                retry_after: Duration::from_millis(1_500),
+            },
             TransportError::NotFound,
             TransportError::UnexpectedContent("the body was not HTML".to_string()),
             TransportError::HttpError { status: 502 },
@@ -492,6 +546,14 @@ mod tests {
                 .into_engine_error(SUBJECT)
                 .message,
             "The site rate-limited the request for the clearance verification (HTTP 429)."
+        );
+        assert_eq!(
+            TransportError::RateLimitUnsent {
+                retry_after: Duration::from_millis(1_500),
+            }
+            .into_engine_error(SUBJECT)
+            .message,
+            "The request for the clearance verification was not sent because the site is rate-limited; retry after 2s."
         );
         assert_eq!(
             TransportError::HttpError { status: 503 }

@@ -7,10 +7,12 @@
 //!
 //! 저장된 파일 읽기는 네트워크 요청 자리를 쓰지 않으므로 느린 표지 두 개를 받는
 //! 중에도 곧바로 끝난다. 네트워크 요청 자리와 표지 2개 상한은 전송 계층이
-//! 맡으며, `429` 대기나 보류를 기다리는 동안에는 자리를 차지하지 않는다. 같은
-//! 작품의 진행 중 요청은 하나로 합쳐진다. 받기 작업은 기다리던 쪽이 사라져도
-//! 스스로 끝까지 받아 저장하고 진행 중 상태와 요청 자리를 정리하며, 엔진이
-//! 종료될 때만 취소된다.
+//! 맡으며, 자리를 기다리는 동안에는 자리를 차지하지 않는다. 표지 요청을 보내지
+//! 않고 그 서버의 `429` 대기를 기다려야 하면 기다리지 않고 상태 없는
+//! `rate_limited`로 바로 거부하며, 받지 못한 표지로 세지 않는다. 같은 작품의
+//! 진행 중 요청은 하나로 합쳐진다. 받기 작업은 기다리던 쪽이 사라져도 스스로
+//! 끝까지 받아 저장하고 진행 중 상태와 요청 자리를 정리하며, 엔진이 종료될 때만
+//! 취소된다.
 
 use std::collections::HashMap;
 use std::fs;
@@ -315,10 +317,14 @@ async fn run_flight(
     let outcome = service.fetch_and_store(article_id, &cover_url).await;
     {
         let mut state = service.lock_state();
-        if outcome.is_ok() {
-            state.failures.remove(&article_id);
-        } else {
-            state.failures.insert(article_id, Instant::now());
+        match &outcome {
+            Ok(_) => {
+                state.failures.remove(&article_id);
+            }
+            Err(error) if error.code == ErrorCode::RateLimited && error.status.is_none() => {}
+            Err(_) => {
+                state.failures.insert(article_id, Instant::now());
+            }
         }
         if state
             .in_flight
