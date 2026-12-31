@@ -739,12 +739,6 @@ impl DownloaderEngine {
             .clone()
     }
 
-    /// 유효 시간 시험에서만 **Article** 메타데이터 캐시의 시계를 앞당긴다.
-    #[doc(hidden)]
-    pub fn advance_article_cache_clock_for_test(&self, elapsed: std::time::Duration) {
-        self.inner.article_cache.advance_clock(elapsed);
-    }
-
     /// 저장 폴더와 템플릿으로 예시 작품의 최종 결과물 절대 경로를 계산한다.
     ///
     /// `.cbz`만 만드는 모드면 `<이름>.cbz`, 나머지는 폴더 경로다. 실제 저장과
