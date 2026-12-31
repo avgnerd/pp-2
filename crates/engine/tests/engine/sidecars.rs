@@ -376,6 +376,9 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
             metadata_sidecars: false,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("turn Metadata Sidecars off");
@@ -409,6 +412,9 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("turn Metadata Sidecars back on");

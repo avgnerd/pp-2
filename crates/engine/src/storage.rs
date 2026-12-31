@@ -14,8 +14,8 @@ use url::Url;
 
 use crate::error::{EngineError, ErrorCode};
 use crate::model::{
-    ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobStatus, OutputMode,
-    Settings,
+    ArticleMetadata, CompletedHistoryRecord, DownloadJob, JobProgress, JobSettings, JobStatus,
+    OutputMode, Settings,
 };
 use crate::naming;
 use crate::replacement::ReplacementBackups;
@@ -29,7 +29,7 @@ pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 
 /// Latest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRIVE_REMOTE: u32 = 4;
@@ -436,6 +436,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (5, MIGRATION_5),
     (6, MIGRATION_6),
     (7, MIGRATION_7),
+    (8, MIGRATION_8),
 ];
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
@@ -624,6 +625,19 @@ CREATE TABLE pending_cleanup (
 );
 "#;
 
+/// 앱 전체의 현재 동시 처리 한도 세 값을 설정에 더한다.
+///
+/// 기존 설정 행은 기본값으로 이어지고 다른 설정·작업·진행률·완료 기록은 그대로
+/// 둔다. 작업 행에는 한도를 저장하지 않는다.
+const MIGRATION_8: &str = r#"
+ALTER TABLE settings ADD COLUMN max_concurrent_jobs INTEGER NOT NULL DEFAULT 2
+    CHECK (max_concurrent_jobs BETWEEN 1 AND 5);
+ALTER TABLE settings ADD COLUMN max_concurrent_slides_per_job INTEGER NOT NULL DEFAULT 4
+    CHECK (max_concurrent_slides_per_job BETWEEN 1 AND 10);
+ALTER TABLE settings ADD COLUMN max_concurrent_requests INTEGER NOT NULL DEFAULT 8
+    CHECK (max_concurrent_requests BETWEEN 8 AND 12);
+"#;
+
 /// 완료 트랜잭션이 끝난 뒤 정리해야 할 경로의 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingCleanupKind {
@@ -660,10 +674,10 @@ pub(crate) struct PendingCleanup {
     pub(crate) kind: PendingCleanupKind,
 }
 
-/// 저장된 Download Job 하나와 만들 때 캡처한 Settings.
+/// 저장된 Download Job 하나와 만들 때 캡처한 저장 설정.
 pub(crate) struct LoadedJob {
     pub(crate) job: DownloadJob,
-    pub(crate) settings: Settings,
+    pub(crate) settings: JobSettings,
     pub(crate) backups: ReplacementBackups,
     pub(crate) final_folder: Option<PathBuf>,
 }
@@ -982,7 +996,7 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             error,
             is_replacement: raw.is_replacement,
         },
-        settings: Settings {
+        settings: JobSettings {
             download_root,
             metadata_sidecars: raw.metadata_sidecars,
             output_template: raw.output_template,
@@ -1249,7 +1263,7 @@ fn insert_job_row(
     article_id: u64,
     source_url: &Url,
     status: JobStatus,
-    settings: &Settings,
+    settings: &JobSettings,
     is_replacement: bool,
 ) -> Result<DownloadJob, EngineError> {
     let article_id_sql = i64::try_from(article_id).map_err(|_| {
@@ -1316,7 +1330,7 @@ pub(crate) struct NewJobSpec {
 pub(crate) fn persist_submission_jobs(
     conn: &mut Connection,
     db_path: &Path,
-    settings: &Settings,
+    settings: &JobSettings,
     claimed_existing: &[DownloadJob],
     new_jobs: &[NewJobSpec],
 ) -> Result<Vec<DownloadJob>, EngineError> {
@@ -2209,7 +2223,8 @@ pub(crate) fn load_settings(
 ) -> Result<Option<Settings>, EngineError> {
     let saved = conn
         .query_row(
-            "SELECT download_root, metadata_sidecars, output_template, output_mode
+            "SELECT download_root, metadata_sidecars, output_template, output_mode,
+                    max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -2218,6 +2233,9 @@ pub(crate) fn load_settings(
                     row.get::<_, bool>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, u32>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, u32>(6)?,
                 ))
             },
         )
@@ -2225,7 +2243,15 @@ pub(crate) fn load_settings(
         .map_err(|error| path_error(db_path, "read Settings from", error))?;
     match saved {
         None => Ok(None),
-        Some((raw, metadata_sidecars, output_template, raw_output_mode)) => {
+        Some((
+            raw,
+            metadata_sidecars,
+            output_template,
+            raw_output_mode,
+            max_concurrent_jobs,
+            max_concurrent_slides_per_job,
+            max_concurrent_requests,
+        )) => {
             let output_mode = parse_output_mode(&raw_output_mode).ok_or_else(|| {
                 storage_error(format!(
                     "The stored Settings Output Mode in {} is unknown (stored value: {raw_output_mode:?}).",
@@ -2239,6 +2265,9 @@ pub(crate) fn load_settings(
                     metadata_sidecars,
                     output_template,
                     output_mode,
+                    max_concurrent_jobs,
+                    max_concurrent_slides_per_job,
+                    max_concurrent_requests,
                 })),
                 None => Err(storage_error(format!(
                     "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
@@ -2257,18 +2286,26 @@ pub(crate) fn save_settings(
 ) -> Result<(), EngineError> {
     let saved = settings.download_root.to_string_lossy().into_owned();
     conn.execute(
-        "INSERT INTO settings (id, download_root, metadata_sidecars, output_template, output_mode)
-         VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO settings
+             (id, download_root, metadata_sidecars, output_template, output_mode,
+              max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
              download_root = excluded.download_root,
              metadata_sidecars = excluded.metadata_sidecars,
              output_template = excluded.output_template,
-             output_mode = excluded.output_mode",
+             output_mode = excluded.output_mode,
+             max_concurrent_jobs = excluded.max_concurrent_jobs,
+             max_concurrent_slides_per_job = excluded.max_concurrent_slides_per_job,
+             max_concurrent_requests = excluded.max_concurrent_requests",
         rusqlite::params![
             saved,
             settings.metadata_sidecars,
             settings.output_template,
             output_mode_as_str(settings.output_mode),
+            settings.max_concurrent_jobs,
+            settings.max_concurrent_slides_per_job,
+            settings.max_concurrent_requests,
         ],
     )
     .map_err(|error| path_error(db_path, "save Settings to", error))?;

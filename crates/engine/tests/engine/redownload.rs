@@ -29,6 +29,9 @@ pub(crate) async fn settings_for(
             metadata_sidecars: sidecars,
             output_template: template.to_string(),
             output_mode: mode,
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save test Settings");
@@ -42,6 +45,9 @@ async fn use_settings(harness: &EngineHarness, template: &str, mode: OutputMode,
             metadata_sidecars: sidecars,
             output_template: template.to_string(),
             output_mode: mode,
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save test Settings");

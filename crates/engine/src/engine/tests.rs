@@ -82,6 +82,9 @@ async fn test_inner_with_running(
         metadata_sidecars: true,
         output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
         output_mode: OutputMode::Folder,
+        max_concurrent_jobs: 2,
+        max_concurrent_slides_per_job: 4,
+        max_concurrent_requests: 8,
     };
     let (snapshot_tx, _snapshot_rx) = watch::channel(EngineSnapshot {
         revision: 0,
@@ -272,7 +275,12 @@ fn listing_reads_cannot_miss_a_completion_committed_between_history_and_state() 
     let created = storage::persist_submission_jobs(
         &mut connection,
         inner.db.path(),
-        &settings,
+        &crate::model::JobSettings {
+            download_root: settings.download_root.clone(),
+            metadata_sidecars: settings.metadata_sidecars,
+            output_template: settings.output_template.clone(),
+            output_mode: settings.output_mode,
+        },
         &[],
         &[storage::NewJobSpec {
             article_id,

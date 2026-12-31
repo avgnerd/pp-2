@@ -17,7 +17,7 @@ use crate::error::{EngineError, ErrorCode};
 use crate::intake::{extract_intake, Listing};
 use crate::model::{
     AddedJob, AlreadyDownloadedArticle, DownloadJob, DuplicateArticle, DuplicateReason,
-    EngineSnapshot, JobProgress, JobStatus, ListingSelection, Settings, SubmissionResult,
+    EngineSnapshot, JobProgress, JobSettings, JobStatus, ListingSelection, SubmissionResult,
 };
 use crate::storage::{self, EndingOutcome, EndingPersistence};
 
@@ -170,7 +170,7 @@ struct SubmissionPlan {
     already_downloaded: Vec<AlreadyDownloadedArticle>,
     new_specs: Vec<storage::NewJobSpec>,
     claimed_existing: Vec<DownloadJob>,
-    settings: Settings,
+    settings: JobSettings,
 }
 
 impl DownloaderEngine {
@@ -486,7 +486,12 @@ impl Inner {
                 already_downloaded,
                 new_specs,
                 claimed_existing,
-                settings: state.settings.clone(),
+                settings: JobSettings {
+                    download_root: state.settings.download_root.clone(),
+                    metadata_sidecars: state.settings.metadata_sidecars,
+                    output_template: state.settings.output_template.clone(),
+                    output_mode: state.settings.output_mode,
+                },
             }
         };
 

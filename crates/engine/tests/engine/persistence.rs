@@ -820,6 +820,9 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect_err("Settings updates must be rejected after shutdown");
@@ -935,6 +938,9 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         }),
     )
     .await

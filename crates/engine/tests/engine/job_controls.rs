@@ -547,6 +547,9 @@ impl BlockedFinalMove {
                 metadata_sidecars: true,
                 output_template: "nested/{id}".to_string(),
                 output_mode: Default::default(),
+                max_concurrent_jobs: 2,
+                max_concurrent_slides_per_job: 4,
+                max_concurrent_requests: 8,
             })
             .await
             .expect("save the nested output template");
@@ -946,6 +949,9 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             metadata_sidecars: true,
             output_template: captured_template.to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save captured settings");
@@ -1094,6 +1100,9 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             metadata_sidecars: false,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("change current settings");

@@ -822,6 +822,9 @@ async fn an_exhausted_connection_budget_holds_the_queue_and_recovers_through_pro
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save test settings");
@@ -915,6 +918,9 @@ async fn pausing_the_probing_job_hands_the_connection_check_to_another_waiting_j
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save test settings");
@@ -1047,6 +1053,9 @@ impl ScriptedEngine {
                 metadata_sidecars: true,
                 output_template: "{id}".to_string(),
                 output_mode: Default::default(),
+                max_concurrent_jobs: 2,
+                max_concurrent_slides_per_job: 4,
+                max_concurrent_requests: 8,
             })
             .await
             .expect("save test settings");

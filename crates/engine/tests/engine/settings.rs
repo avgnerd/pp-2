@@ -9,7 +9,7 @@ use crate::support::{
     list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_job,
     wait_for_terminal, DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
-use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, Settings};
+use hentaipaw_engine::{DownloaderEngine, ErrorCode, JobStatus, OutputMode, Settings};
 
 fn temp_root(harness: &DurableHarness) -> PathBuf {
     harness
@@ -25,6 +25,9 @@ fn settings_for(path: &Path) -> Settings {
         metadata_sidecars: true,
         output_template: "{id}".to_string(),
         output_mode: Default::default(),
+        max_concurrent_jobs: 2,
+        max_concurrent_slides_per_job: 4,
+        max_concurrent_requests: 8,
     }
 }
 
@@ -206,6 +209,9 @@ async fn settings_default_to_the_configured_download_root() {
 
     let settings = harness.engine().settings();
     assert_eq!(settings.download_root, harness.default_download_root);
+    assert_eq!(settings.max_concurrent_jobs, 2);
+    assert_eq!(settings.max_concurrent_slides_per_job, 4);
+    assert_eq!(settings.max_concurrent_requests, 8);
     assert_eq!(
         serde_json::to_value(&settings).expect("serialize Settings"),
         json!({
@@ -213,23 +219,420 @@ async fn settings_default_to_the_configured_download_root() {
             "metadataSidecars": true,
             "outputMode": "folder",
             "outputTemplate": "[{artist}] {title} ({id})",
+            "maxConcurrentJobs": 2,
+            "maxConcurrentSlidesPerJob": 4,
+            "maxConcurrentRequests": 8,
         }),
-        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate and outputMode"
+        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate, outputMode, maxConcurrentJobs, maxConcurrentSlidesPerJob and maxConcurrentRequests"
     );
     let parsed: Settings = serde_json::from_value(json!({
         "downloadRoot": r"C:\chosen\folder",
         "metadataSidecars": false,
         "outputTemplate": "{title}",
         "outputMode": "folder",
+        "maxConcurrentJobs": 3,
+        "maxConcurrentSlidesPerJob": 6,
+        "maxConcurrentRequests": 10,
     }))
     .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
     assert!(!parsed.metadata_sidecars);
     assert_eq!(parsed.output_template, "{title}");
     assert_eq!(parsed.output_mode, OutputMode::Folder);
+    assert_eq!(parsed.max_concurrent_jobs, 3);
+    assert_eq!(parsed.max_concurrent_slides_per_job, 6);
+    assert_eq!(parsed.max_concurrent_requests, 10);
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn concurrency_limits_reject_out_of_range_values_with_distinct_codes_and_keep_settings() {
+    let mut harness = DurableHarness::start_pristine().await;
+    harness.open().await;
+    let root = temp_root(&harness).join("limits-root");
+
+    let mut minimum = settings_for(&root);
+    minimum.max_concurrent_jobs = 1;
+    minimum.max_concurrent_slides_per_job = 1;
+    minimum.max_concurrent_requests = 8;
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(minimum.clone())
+            .await
+            .expect("save the minimum allowed concurrency limits"),
+        minimum
+    );
+
+    let mut previous = minimum;
+    previous.max_concurrent_jobs = 5;
+    previous.max_concurrent_slides_per_job = 10;
+    previous.max_concurrent_requests = 12;
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(previous.clone())
+            .await
+            .expect("save the maximum allowed concurrency limits"),
+        previous
+    );
+
+    let mut cases = Vec::new();
+    for (value, code, label) in [
+        (
+            0,
+            ErrorCode::MaxConcurrentJobsOutOfRange,
+            "max_concurrent_jobs below minimum",
+        ),
+        (
+            6,
+            ErrorCode::MaxConcurrentJobsOutOfRange,
+            "max_concurrent_jobs above maximum",
+        ),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.max_concurrent_jobs = value;
+        cases.push((invalid, code, label));
+    }
+    for (value, code, label) in [
+        (
+            0,
+            ErrorCode::MaxConcurrentSlidesPerJobOutOfRange,
+            "max_concurrent_slides_per_job below minimum",
+        ),
+        (
+            11,
+            ErrorCode::MaxConcurrentSlidesPerJobOutOfRange,
+            "max_concurrent_slides_per_job above maximum",
+        ),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.max_concurrent_slides_per_job = value;
+        cases.push((invalid, code, label));
+    }
+    for (value, code, label) in [
+        (
+            7,
+            ErrorCode::MaxConcurrentRequestsOutOfRange,
+            "max_concurrent_requests below minimum",
+        ),
+        (
+            13,
+            ErrorCode::MaxConcurrentRequestsOutOfRange,
+            "max_concurrent_requests above maximum",
+        ),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.max_concurrent_requests = value;
+        cases.push((invalid, code, label));
+    }
+    let rejected_root = temp_root(&harness).join("limits-must-not-create-root");
+    for (invalid, _, _) in &mut cases {
+        invalid.download_root = rejected_root.clone();
+    }
+
+    for (invalid, expected_code, label) in cases {
+        let error = harness
+            .engine()
+            .update_settings(invalid)
+            .await
+            .expect_err("an out-of-range concurrency limit must be rejected");
+        assert_eq!(error.code, expected_code, "{label}: {error:?}");
+        assert!(
+            !error.message.is_empty(),
+            "{label}: rejection must explain the invalid limit"
+        );
+        assert_eq!(
+            harness.engine().settings(),
+            previous,
+            "{label}: a rejected save must leave the active settings untouched"
+        );
+    }
+    assert!(
+        !rejected_root.exists(),
+        "a save rejected for an out-of-range limit must not create its download folder"
+    );
+
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings(),
+        previous,
+        "rejected saves must leave the persisted settings untouched"
+    );
+    harness.close().await;
+}
+
+#[test]
+fn preview_output_path_does_not_depend_on_concurrency_limits() {
+    let root = std::env::temp_dir().join("hentaipaw-preview-concurrency-limits");
+    let settings = settings_for(&root);
+    let expected_preview =
+        DownloaderEngine::preview_output_path(&settings).expect("preview resolves");
+
+    for (jobs, slides, requests) in [(1, 1, 8), (5, 10, 12), (0, 0, 0), (99, 99, 99)] {
+        let mut changed = settings.clone();
+        changed.max_concurrent_jobs = jobs;
+        changed.max_concurrent_slides_per_job = slides;
+        changed.max_concurrent_requests = requests;
+        assert_eq!(
+            DownloaderEngine::preview_output_path(&changed)
+                .expect("preview ignores concurrency limits"),
+            expected_preview,
+            "limits ({jobs}, {slides}, {requests}) must not change the preview result"
+        );
+    }
+
+    let mut invalid_template = settings.clone();
+    invalid_template.output_template = "{unknown}".to_string();
+    let mut relative_root = settings.clone();
+    relative_root.download_root = PathBuf::from(r"relative\downloads");
+    for mut invalid in [invalid_template, relative_root] {
+        let expected_error = DownloaderEngine::preview_output_path(&invalid)
+            .expect_err("preview rejects invalid output settings");
+        invalid.max_concurrent_jobs = 0;
+        invalid.max_concurrent_slides_per_job = 0;
+        invalid.max_concurrent_requests = 0;
+        assert_eq!(
+            DownloaderEngine::preview_output_path(&invalid)
+                .expect_err("preview still rejects invalid output settings"),
+            expected_error,
+            "concurrency limits must not change preview errors"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opening_a_schema_seven_database_adds_default_limits_and_keeps_existing_data() {
+    const SCHEMA_V7: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'paused', 'completed', 'failed', 'cancelled')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL,
+    staging_folder TEXT,
+    final_folder TEXT,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '{id}',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    output_archive TEXT,
+    is_replacement INTEGER NOT NULL DEFAULT 0 CHECK (is_replacement IN (0, 1)),
+    replacement_backup_folder TEXT,
+    replacement_backup_archive TEXT
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+CREATE TABLE job_slides (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    slide_index INTEGER NOT NULL CHECK (slide_index >= 1),
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    byte_count INTEGER CHECK (byte_count IS NULL OR byte_count >= 0),
+    crc32 INTEGER CHECK (crc32 IS NULL OR (crc32 >= 0 AND crc32 <= 4294967295)),
+    PRIMARY KEY (job_id, slide_index)
+);
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '[{artist}] {title} ({id})',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz'))
+);
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT,
+    output_archive TEXT,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+CREATE TABLE pending_cleanup (
+    path TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    download_root TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('backup_folder', 'backup_archive', 'staging_folder'))
+);
+PRAGMA user_version = 7;
+"#;
+    let mut harness = DurableHarness::start_pristine().await;
+    let root = harness.default_download_root.clone();
+    let old_archive = root.join("9410001.cbz");
+    std::fs::create_dir_all(&root).expect("create download root");
+    std::fs::write(&old_archive, b"old archive bytes").expect("write old archive");
+    {
+        std::fs::create_dir_all(&harness.data_root).expect("create data root");
+        let connection =
+            Connection::open(harness.database_path()).expect("create schema 7 database");
+        connection
+            .execute_batch(SCHEMA_V7)
+            .expect("apply schema 7 SQL");
+        connection
+            .execute(
+                "INSERT INTO settings
+                     (id, download_root, metadata_sidecars, output_template, output_mode)
+                 VALUES (1, ?1, 0, '{title}', 'cbz')",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 7 settings");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode)
+                 VALUES ('job-1', 9410001, 'https://hentaipaw.com/articles/9410001', 'completed',
+                         2, 2, NULL, NULL, ?2, NULL, ?1, NULL, NULL, 0, '{title}', 'cbz')",
+                rusqlite::params![
+                    root.to_string_lossy().into_owned(),
+                    old_archive.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert completed schema 7 job");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode)
+                 VALUES ('job-2', 9410002, 'https://hentaipaw.com/articles/9410002', 'failed',
+                         1, 3, NULL, NULL, NULL,
+                         '{\"code\":\"network_error\",\"message\":\"old failure\"}',
+                         ?1, NULL, NULL, 0, '{title}', 'cbz')",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert failed schema 7 job");
+        connection
+            .execute(
+                "INSERT INTO completed_history
+                     (article_id, title, source_url, output_folder, output_archive,
+                      slide_count, completed_at)
+                 VALUES (9410001, 'Old Archive', 'https://hentaipaw.com/articles/9410001',
+                         NULL, ?1, 2, '2026-01-02T03:04:05Z')",
+                [old_archive.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 7 history");
+    }
+
+    harness.open().await;
+    let settings = harness.engine().settings();
+    assert_eq!(settings.download_root, root);
+    assert!(!settings.metadata_sidecars);
+    assert_eq!(settings.output_template, "{title}");
+    assert_eq!(settings.output_mode, OutputMode::Cbz);
+    assert_eq!(settings.max_concurrent_jobs, 2);
+    assert_eq!(settings.max_concurrent_slides_per_job, 4);
+    assert_eq!(settings.max_concurrent_requests, 8);
+
+    let snapshot = harness.engine().snapshot();
+    assert_eq!(snapshot.jobs.len(), 2);
+    let completed = &snapshot.jobs[0];
+    assert_eq!(completed.id, "job-1");
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(completed.progress.completed, 2);
+    assert_eq!(completed.progress.total, Some(2));
+    assert_eq!(
+        completed.output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+    assert_eq!(completed.output_folder, None);
+    let failed = &snapshot.jobs[1];
+    assert_eq!(failed.id, "job-2");
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(failed.progress.completed, 1);
+    assert_eq!(failed.progress.total, Some(3));
+    assert_eq!(
+        failed.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NetworkError)
+    );
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read migrated Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].article_id, 9_410_001);
+    assert_eq!(history[0].title, "Old Archive");
+    assert_eq!(history[0].slide_count, 2);
+    assert_eq!(
+        history[0].output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+
+    let connection =
+        Connection::open(harness.database_path()).expect("open migrated schema 7 database");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read schema version");
+    assert_eq!(version, i64::from(hentaipaw_engine::CURRENT_SCHEMA_VERSION));
+    let stored_limits: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests
+             FROM settings WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read migrated settings limits");
+    assert_eq!(stored_limits, (2, 4, 8));
+    let mut statement = connection
+        .prepare("PRAGMA table_info(jobs)")
+        .expect("read jobs columns");
+    let job_columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("map jobs columns")
+        .map(|row| row.expect("jobs column"))
+        .collect::<Vec<_>>();
+    for limit_column in [
+        "max_concurrent_jobs",
+        "max_concurrent_slides_per_job",
+        "max_concurrent_requests",
+    ] {
+        assert!(
+            !job_columns.iter().any(|column| column == limit_column),
+            "concurrency limits are app-wide settings, not per-job columns: {job_columns:?}"
+        );
+    }
+
+    let mut updated = settings;
+    updated.max_concurrent_jobs = 5;
+    updated.max_concurrent_slides_per_job = 10;
+    updated.max_concurrent_requests = 12;
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(updated.clone())
+            .await
+            .expect("save new limits after migration"),
+        updated
+    );
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings(),
+        updated,
+        "saved concurrency limits must survive restart"
+    );
+    let reopened = harness.engine().snapshot();
+    assert_eq!(reopened.jobs.len(), 2);
+    assert_eq!(reopened.jobs[0].progress.completed, 2);
+    assert_eq!(reopened.jobs[1].progress.total, Some(3));
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read Completed History after saving limits"),
+        history
     );
     harness.close().await;
 }

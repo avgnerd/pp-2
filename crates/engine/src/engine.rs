@@ -26,8 +26,8 @@ use crate::clearance::ClearanceProvider;
 use crate::cover::{CoverImage, CoverService};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError};
 use crate::model::{
-    CompletedHistoryRecord, DownloadJob, EngineSnapshot, EngineUpdate, JobProgress, JobStatus,
-    OutputMode, RateLimitState, Settings,
+    CompletedHistoryRecord, DownloadJob, EngineSnapshot, EngineUpdate, JobProgress, JobSettings,
+    JobStatus, OutputMode, RateLimitState, Settings,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::output::{self, OutputOpener};
@@ -351,9 +351,10 @@ impl Drop for ActiveDbOpGuard {
 struct State {
     revision: u64,
     jobs: Vec<DownloadJob>,
-    /// 작업을 추가할 때 캡처한 Settings. `DownloadJob`의 UI 계약에는 넣지 않고
-    /// 여기서만 추적한다.
-    job_settings: HashMap<String, Settings>,
+    /// 작업을 추가할 때 캡처한 저장 설정 네 항목. `DownloadJob`의 UI 계약에는
+    /// 넣지 않고 여기서만 추적한다. 앱 전체의 현재 동시 처리 한도는 여기에
+    /// 넣지 않는다.
+    job_settings: HashMap<String, JobSettings>,
     settings: Settings,
     /// 이전 시도가 아직 완전히 멈추지 않은 작업. 시도를 등록할 때 넣고,
     /// worker가 끝나 종료를 기록할 때 지운다.
@@ -874,6 +875,7 @@ impl Inner {
 
     fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
         crate::settings::validate_output_settings(&settings)?;
+        crate::settings::validate_concurrency_settings(&settings)?;
         crate::settings::validate_download_root(&settings.download_root)?;
         let connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
@@ -902,7 +904,7 @@ impl Inner {
             .cloned()
     }
 
-    fn job_settings(&self, job_id: &str) -> Option<Settings> {
+    fn job_settings(&self, job_id: &str) -> Option<JobSettings> {
         self.state
             .lock()
             .expect("engine state mutex poisoned")
@@ -952,7 +954,7 @@ impl Inner {
 
 struct StartupState {
     jobs: Vec<DownloadJob>,
-    job_settings: HashMap<String, Settings>,
+    job_settings: HashMap<String, JobSettings>,
     settings: Settings,
 }
 
@@ -967,6 +969,9 @@ fn load_startup_state(
         metadata_sidecars: true,
         output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
         output_mode: OutputMode::Folder,
+        max_concurrent_jobs: crate::settings::DEFAULT_MAX_CONCURRENT_JOBS,
+        max_concurrent_slides_per_job: crate::settings::DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB,
+        max_concurrent_requests: crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS,
     });
     recover_unfinished_replacements_at_startup(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;

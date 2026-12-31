@@ -403,6 +403,9 @@ impl LocalFixtureEngine {
                 metadata_sidecars: true,
                 output_template: "{id}".to_string(),
                 output_mode: Default::default(),
+                max_concurrent_jobs: 2,
+                max_concurrent_slides_per_job: 4,
+                max_concurrent_requests: 8,
             })
             .await
             .expect("save fixture output template");

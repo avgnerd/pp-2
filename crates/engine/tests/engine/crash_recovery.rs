@@ -111,6 +111,9 @@ async fn run_crash_child(case: &str) {
                     metadata_sidecars: true,
                     output_template,
                     output_mode,
+                    max_concurrent_jobs: 2,
+                    max_concurrent_slides_per_job: 4,
+                    max_concurrent_requests: 8,
                 })
                 .await
                 .expect("save child output template");
@@ -1741,6 +1744,9 @@ async fn seed_old_redownload_output(
             metadata_sidecars: true,
             output_template: "{id}".to_string(),
             output_mode: mode,
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save redownload test settings");

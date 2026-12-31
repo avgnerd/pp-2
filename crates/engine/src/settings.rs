@@ -18,6 +18,45 @@ use crate::naming;
 const PROBE_FILE_PREFIX: &str = ".hentaipaw-download-root-probe-";
 static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const DEFAULT_MAX_CONCURRENT_JOBS: u32 = 2;
+pub(crate) const DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB: u32 = 4;
+pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: u32 = 8;
+
+/// 앱 전체의 현재 동시 처리 한도 세 값을 검사한다.
+///
+/// 화면은 오류 코드만으로 어느 값이 거부됐는지 구분하므로 값마다 다른 코드를
+/// 돌려준다. 이 검사는 저장 경로 미리보기에는 쓰지 않는다.
+pub(crate) fn validate_concurrency_settings(settings: &Settings) -> Result<(), EngineError> {
+    if !(1..=5).contains(&settings.max_concurrent_jobs) {
+        return Err(EngineError::new(
+            ErrorCode::MaxConcurrentJobsOutOfRange,
+            format!(
+                "The maximum number of concurrent Download Jobs must be between 1 and 5 (got {}).",
+                settings.max_concurrent_jobs
+            ),
+        ));
+    }
+    if !(1..=10).contains(&settings.max_concurrent_slides_per_job) {
+        return Err(EngineError::new(
+            ErrorCode::MaxConcurrentSlidesPerJobOutOfRange,
+            format!(
+                "The maximum number of concurrent Slides per Download Job must be between 1 and 10 (got {}).",
+                settings.max_concurrent_slides_per_job
+            ),
+        ));
+    }
+    if !(8..=12).contains(&settings.max_concurrent_requests) {
+        return Err(EngineError::new(
+            ErrorCode::MaxConcurrentRequestsOutOfRange,
+            format!(
+                "The maximum number of concurrent requests must be between 8 and 12 (got {}).",
+                settings.max_concurrent_requests
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 저장과 미리보기에 공통인 출력 설정 검사.
 ///
 /// 템플릿 문법, 다운로드 루트 절대 경로, 경로 길이 예산을 디스크를 건드리지

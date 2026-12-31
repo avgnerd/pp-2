@@ -12,7 +12,7 @@ use super::{
 use crate::archive::{self, ArchiveEntry, ArchiveMatch};
 use crate::article::parse_article_metadata;
 use crate::error::{EngineError, ErrorCode, SiteLayoutError};
-use crate::model::{ArticleMetadata, DownloadJob, JobProgress, JobStatus, Settings};
+use crate::model::{ArticleMetadata, DownloadJob, JobProgress, JobSettings, JobStatus};
 use crate::naming;
 use crate::sidecar;
 use crate::staging::{
@@ -443,7 +443,7 @@ async fn reread_saved_slide_sequence(
 /// **Slide Sequence**를 비교한다. 다르면 `article_changed`로 끝나며 받아 둔
 /// 파일과 기록은 그대로 남는다. 같으면 새로 읽은 URL로 남은 **Slide**를 받는다.
 pub(super) struct ResumedOutputContext<'a> {
-    pub(super) captured: &'a Settings,
+    pub(super) captured: &'a JobSettings,
     pub(super) metadata: Option<&'a ArticleMetadata>,
     pub(super) source_url: &'a Url,
 }

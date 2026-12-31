@@ -384,6 +384,9 @@ mod tests {
             metadata_sidecars: true,
             output_template: "[{artist}] {title} ({id})".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         };
         let preview = preview_output_path(settings).expect("the example preview resolves");
         let root_text = root.to_string_lossy();
@@ -399,6 +402,9 @@ mod tests {
             metadata_sidecars: true,
             output_template: "[{artist}] {title} ({id})".to_string(),
             output_mode,
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         };
         let folder = preview_output_path(settings(hentaipaw_engine::OutputMode::Folder))
             .expect("folder preview resolves");
@@ -418,6 +424,9 @@ mod tests {
             metadata_sidecars: true,
             output_template: output_template.to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         };
 
         let error = preview_output_path(settings(PathBuf::new(), "{id}")).expect_err("empty root");
