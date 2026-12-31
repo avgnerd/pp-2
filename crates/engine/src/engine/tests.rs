@@ -136,6 +136,7 @@ async fn test_inner_with_running(
         lifecycle: Arc::new(tokio::sync::RwLock::new(())),
         db_ops: ActiveDbOps::new(),
         file_ops,
+        slide_tasks: ActiveDbOps::new(),
         archive_turn: tokio::sync::Mutex::new(()),
         cleanup_turn: tokio::sync::Mutex::new(()),
         deletion_gate: tokio::sync::Mutex::new(()),

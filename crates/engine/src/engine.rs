@@ -319,6 +319,10 @@ struct Inner {
     /// 추적한다. worker task가 abort되어도 큐에 있거나 실행 중인 파일 작업은
     /// 계속될 수 있고, 다음 `open`이 그것과 겹치면 안 된다.
     file_ops: Arc<ActiveDbOps>,
+    /// 작업 worker가 띄운 **Slide** 자식 태스크를 추적한다. 부모 worker가
+    /// abort되면 `JoinSet`이 버려져 자식에게 중단 신호는 가지만, 자식 future가
+    /// 실제로 사라졌는지는 별도로 기다려야 한다.
+    slide_tasks: Arc<ActiveDbOps>,
     /// 앱 전체에 하나뿐인 `.cbz` 만들기·검증 차례. 다른 작업의 슬라이드
     /// 다운로드는 이 잠금을 기다리지 않는다.
     archive_turn: tokio::sync::Mutex<()>,
@@ -583,6 +587,7 @@ impl DownloaderEngine {
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
             file_ops,
+            slide_tasks: ActiveDbOps::new(),
             archive_turn: tokio::sync::Mutex::new(()),
             cleanup_turn: tokio::sync::Mutex::new(()),
             deletion_gate: tokio::sync::Mutex::new(()),
@@ -848,6 +853,11 @@ impl DownloaderEngine {
         for handle in handles {
             let _ = handle.await;
         }
+        // 부모 worker가 사라지며 버린 `JoinSet`의 자식 태스크가 아직 실행
+        // 중이면 그 안에서 새 파일·DB 작업이 시작될 수 있다. 자식이 모두
+        // 사라진 뒤에만 아래의 작업 추적기를 기다려야 마지막 작업을 빠뜨리지
+        // 않는다.
+        self.inner.slide_tasks.wait_idle().await;
         // A task aborted while a blocking database write was queued could
         // still run it. Wait for every tracked database closure to finish
         // before the caller may reopen the same data root.

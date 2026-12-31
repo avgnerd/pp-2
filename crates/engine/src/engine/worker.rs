@@ -753,7 +753,9 @@ async fn download_pending_slides(
                 let attempt_task = Arc::clone(attempt);
                 let staging_task = staging_folder.clone();
                 let job_id_task = attempt.job_id.clone();
+                let slide_task = inner.slide_tasks.enter();
                 tasks.spawn(async move {
+                    let _slide_task = slide_task;
                     let _ticket_guard = ticket_guard;
                     let label = format!("Slide {index} ({url})");
                     let response = fetch_with_clearance(
