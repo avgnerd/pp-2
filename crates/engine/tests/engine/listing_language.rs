@@ -540,6 +540,145 @@ async fn start_over_ignores_metadata_read_before_it_and_reuses_metadata_read_aft
     harness.engine.shutdown().await;
 }
 
+/// 계약 14·16: 보류 중에 시작한 언어 확인의 첫 요청이 Start over 뒤에 나가면
+/// 그 요청이 읽은 메타데이터를 저장하고, 대기 중인 작업은 다시 요청하지 않는다.
+#[tokio::test]
+async fn start_over_during_hold_reuses_metadata_from_request_sent_after_hold_release() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let current = harness.engine.settings();
+    harness
+        .engine
+        .update_settings(Settings {
+            max_concurrent_jobs: 1,
+            ..current
+        })
+        .await
+        .expect("limit concurrent Download Jobs to one");
+    let site = harness.site.clone();
+
+    let article_id = 9_952_031u64;
+    let article_path = format!("/articles/{article_id}");
+    let viewer_path = format!("/viewer?articleId={article_id}&page=1");
+    let old_article = article_with_slide(&site, article_id, "Held Before Start Over", "日本語");
+    let new_article = article_with_slide(&site, article_id, "Held After Start Over", "한국어");
+    site.serve_html(&article_path, old_article.article_html());
+    site.serve(&viewer_path, TestResponse::status(404));
+    let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
+    let failed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(request_count(&site, &article_path), 1);
+
+    site.serve_html(&article_path, new_article.article_html());
+    site.serve_html(&viewer_path, new_article.viewer_html());
+
+    // 작업 자리를 붙잡아 Start over한 작업이 확인보다 먼저 시작하지 않게 한다.
+    let blocker_id = 9_952_032u64;
+    let blocker = article_with_slide(&site, blocker_id, "Hold Slot Blocker", "中文");
+    site.publish(&blocker);
+    let blocker_viewer = format!("/viewer?articleId={blocker_id}&page=1");
+    let blocker_gate = site.hold_response(&blocker_viewer);
+    let blocker_job = submit_one_article(&harness.engine, &article_url(&site, blocker_id)).await;
+    wait_for_condition("the blocker holds the only Download Job slot", || {
+        request_count(&site, &blocker_viewer) == 1
+    })
+    .await;
+
+    // 다른 확인이 챌린지를 받아 앱 전체 보류를 만든다.
+    let hold_id = 9_952_033u64;
+    publish_with_language(&site, hold_id, "中文");
+    let hold_path = format!("/articles/{hold_id}");
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    site.challenge_path_next(&hold_path, 1);
+    let engine = harness.engine.clone();
+    let mut hold_task =
+        tokio::spawn(async move { engine.resolve_language(hold_id, "hold-trigger").await });
+    wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+
+    // 보류 중에 확인을 시작하고, 그 작품을 Start over한다.
+    let engine = harness.engine.clone();
+    let mut held_resolution = tokio::spawn(async move {
+        engine
+            .resolve_language(article_id, "held-before-start-over")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        request_count(&site, &article_path),
+        1,
+        "the held language request must not reach the server before the hold clears"
+    );
+
+    harness
+        .engine
+        .start_over_job(&submitted.id)
+        .await
+        .expect("start over the failed job during the hold");
+    let snapshot = harness.engine.snapshot();
+    let waiting = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("restarted job in snapshot");
+    assert_eq!(
+        waiting.status,
+        JobStatus::Queued,
+        "Start over must wait for the occupied slot"
+    );
+    assert_eq!(
+        request_count(&site, &article_path),
+        1,
+        "the held request has not been sent yet"
+    );
+
+    install_verified_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
+    let language = tokio::time::timeout(Duration::from_secs(5), &mut held_resolution)
+        .await
+        .expect("the held language resolution finishes after the hold clears")
+        .expect("join held language request")
+        .expect("language resolution after hold release");
+    assert_eq!(language, mapped_language("한국어", "ko"));
+    assert_eq!(
+        request_count(&site, &article_path),
+        2,
+        "the language request must be sent once after Start over"
+    );
+    let hold_language = tokio::time::timeout(Duration::from_secs(5), &mut hold_task)
+        .await
+        .expect("the hold-triggering resolution finishes")
+        .expect("join hold-triggering language request")
+        .expect("hold-triggering resolution");
+    assert_eq!(hold_language, mapped_language("中文", "zh"));
+
+    blocker_gate.release();
+    let blocker_done = wait_for_terminal(&harness.engine, &blocker_job.id).await;
+    assert_eq!(
+        blocker_done.status,
+        JobStatus::Completed,
+        "{:?}",
+        blocker_done.error
+    );
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(
+        request_count(&site, &article_path),
+        2,
+        "the queued job must reuse metadata read by a language request sent after Start over"
+    );
+    let metadata = completed.metadata.expect("completed metadata");
+    assert_eq!(metadata.title, "Held After Start Over");
+    assert_eq!(metadata.language, mapped_language("한국어", "ko"));
+    harness.engine.shutdown().await;
+}
+
 /// 계약 1·9: 문서에 언어가 없으면 실패가 아니라 `missing`이고, 한 작품을
 /// 알아보지 못해도 다른 작품의 알아보기는 계속된다.
 #[tokio::test]

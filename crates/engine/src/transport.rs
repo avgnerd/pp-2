@@ -26,6 +26,7 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tokio::time::Instant as TokioInstant;
 use tower_layer::Layer;
 use tower_service::Service;
 use url::Url;
@@ -184,6 +185,8 @@ impl SiteRequest {
 pub struct SiteResponse {
     pub bytes: Vec<u8>,
     pub final_url: Url,
+    /// 이 응답을 준 마지막 요청이 서버로 나간 시각.
+    pub sent_at: TokioInstant,
 }
 
 /// 한 번의 `fetch` 결과와 그 요청에 실제로 쓴 세션의 세대.
@@ -1001,7 +1004,7 @@ impl ReqwestSiteTransport {
         let mut redirects_followed = 0usize;
         loop {
             self.check_url(&url, false)?;
-            let response = self
+            let (response, sent_at) = self
                 .send_with_retry(&url, request.kind, session_source, &mut send, generation)
                 .await?;
             let status = response.status();
@@ -1087,7 +1090,11 @@ impl ReqwestSiteTransport {
             let bytes = self
                 .read_response_body(response, body.on_body_bytes, body.max_body_bytes)
                 .await?;
-            return Ok(SiteResponse { bytes, final_url });
+            return Ok(SiteResponse {
+                bytes,
+                final_url,
+                sent_at,
+            });
         }
     }
 
@@ -1288,7 +1295,7 @@ impl ReqwestSiteTransport {
         session_source: SessionSource<'_>,
         send: &mut SendState<'_>,
         generation: &mut u64,
-    ) -> Result<reqwest::Response, TransportError> {
+    ) -> Result<(reqwest::Response, TokioInstant), TransportError> {
         let origin = send.connections.origin(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
@@ -1346,7 +1353,7 @@ impl ReqwestSiteTransport {
         retry_delay: Duration,
         send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
         first_request: Option<Arc<FirstRequestTicket>>,
-    ) -> Result<reqwest::Response, SendFailure> {
+    ) -> Result<(reqwest::Response, TokioInstant), SendFailure> {
         let header = HeaderDeadline::new(self.read_timeout);
         let deadlines = header.subscribe();
         let context = ConnectionContext {
@@ -1359,10 +1366,11 @@ impl ReqwestSiteTransport {
         };
         let send = FirstRequestSendRelease {
             inner: Box::pin(send),
-            header,
+            header: Arc::clone(&header),
             ticket: first_request,
         };
-        wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await
+        let result = wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await;
+        result.map(|response| (response, header.sent_at()))
     }
 
     /// 서버별 `429` 대기와 보류가 풀렸는지 확인하고 앱 전체 자리를 얻는다. 자리를
@@ -1660,6 +1668,9 @@ struct HeaderDeadline {
     read_timeout: Duration,
     deadline: watch::Sender<Option<Instant>>,
     detached: AtomicBool,
+    /// 이 전송 시도가 서버로 나간 시각. 나간 때를 정확히 알 수 없으면
+    /// 이 전송 시도를 시작한 때로 둔다.
+    sent_at: StdMutex<TokioInstant>,
 }
 
 impl HeaderDeadline {
@@ -1669,11 +1680,26 @@ impl HeaderDeadline {
             read_timeout,
             deadline,
             detached: AtomicBool::new(false),
+            sent_at: StdMutex::new(TokioInstant::now()),
         })
     }
 
     fn subscribe(&self) -> watch::Receiver<Option<Instant>> {
         self.deadline.subscribe()
+    }
+
+    fn record_sent(&self, sent_at: TokioInstant) {
+        *self
+            .sent_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sent_at;
+    }
+
+    fn sent_at(&self) -> TokioInstant {
+        *self
+            .sent_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 커넥터가 새 연결을 만들기 시작했다. 연결이 준비될 때까지 응답 제한을 푼다.
@@ -1688,6 +1714,7 @@ impl HeaderDeadline {
         if !self.detached.load(Ordering::SeqCst) {
             self.deadline
                 .send_replace(Some(Instant::now() + self.read_timeout));
+            self.record_sent(TokioInstant::now());
         }
     }
 
@@ -1696,6 +1723,7 @@ impl HeaderDeadline {
         if !self.detached.swap(true, Ordering::SeqCst) {
             self.deadline
                 .send_replace(Some(Instant::now() + self.read_timeout));
+            self.record_sent(TokioInstant::now());
         }
     }
 }
@@ -1939,7 +1967,7 @@ impl SiteTransport for ReqwestSiteTransport {
             .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send(), None)
             .await
         {
-            Ok(response) => {
+            Ok((response, _)) => {
                 if response.status() == StatusCode::TOO_MANY_REQUESTS {
                     let retry_after = parse_retry_after(response.headers());
                     self.note_rate_limit(&request.url, retry_after, 0, 0);

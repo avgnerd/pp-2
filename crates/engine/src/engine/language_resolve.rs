@@ -81,7 +81,6 @@ impl DownloaderEngine {
             .inner
             .article_url(article_id)
             .map_err(configuration_error)?;
-        let requested_at = tokio::time::Instant::now();
         let response = fetch_with_clearance(
             &self.inner,
             SiteRequest::document(article_url),
@@ -101,7 +100,7 @@ impl DownloaderEngine {
         }
         let language = metadata.language.clone();
         let cache = &self.inner.article_cache;
-        cache.insert(article_id, metadata, requested_at);
+        cache.insert(article_id, metadata, response.sent_at);
         Ok(language)
     }
 
