@@ -12,8 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hentaipaw_engine::{
     DownloadJob, DownloaderEngine, EngineConfig, EngineUpdate, ErrorCode, FetchOutcome, JobStatus,
-    QueueHold, ReqwestSiteTransport, RetryPolicy, SiteOrigin, SiteRequest, SiteTransport,
-    TransportError, VerifiedSession,
+    QueueHold, ReqwestSiteTransport, ResourceKind, RetryPolicy, SiteOrigin, SiteRequest,
+    SiteTransport, TransportError, VerifiedSession,
 };
 use tokio::sync::watch;
 
@@ -116,6 +116,99 @@ async fn concurrent_challenges_share_one_clearance_flow_and_one_hold() {
     );
     assert_eq!(request_count(site, &second_article), 2);
     assert_eq!(harness.clearance.calls(), 1);
+    assert_eq!(harness.engine.snapshot().hold, None);
+    harness.engine.shutdown().await;
+}
+
+/// 한 작업의 여러 Slide가 함께 챌린지를 받아도 인증 흐름과 보류는 하나다(계약 14).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_slide_challenges_share_one_clearance_flow_and_one_hold() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let site = &harness.site;
+    let article_id = 9_823_001u64;
+    let paths = publish_article(site, article_id, 5);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    for path in &paths[..4] {
+        site.challenge_path_next(path, 1);
+    }
+    // 네 Slide 요청을 모두 서버에 붙잡아 두었다가 함께 챌린지로 돌려준다.
+    let gates: Vec<_> = paths[..4]
+        .iter()
+        .map(|path| site.hold_response(path))
+        .collect();
+
+    let submitted = submit_one_article(&harness.engine, &article_url(site, article_id)).await;
+    wait_for_condition("all four Slide requests are in flight", || {
+        paths[..4].iter().all(|path| request_count(site, path) == 1)
+    })
+    .await;
+    assert_eq!(
+        request_count(site, &paths[4]),
+        0,
+        "작업별 한도를 넘는 다섯 번째 Slide는 나가지 않는다"
+    );
+    for gate in gates {
+        gate.release();
+    }
+
+    let held = wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::ClearanceRequired { rejected: false })
+    })
+    .await;
+    let waiting = held
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert!(matches!(
+        waiting.status,
+        JobStatus::Resolving | JobStatus::Downloading
+    ));
+    assert!(waiting.error.is_none(), "보류 중 작업은 실패하지 않는다");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        harness.clearance.calls(),
+        1,
+        "여러 Slide가 함께 챌린지를 받아도 인증 요청은 한 번이다"
+    );
+    assert_eq!(harness.clearance.rejecteds(), vec![false]);
+    for path in &paths[..4] {
+        assert_eq!(
+            request_count(site, path),
+            1,
+            "보류 중에는 막힌 Slide를 다시 보내지 않는다"
+        );
+    }
+    assert_eq!(
+        request_count(site, &paths[4]),
+        0,
+        "보류 중에는 다음 Slide를 보내지 않는다"
+    );
+
+    install_verified_session(&harness.transport, &site.url("/verify-ok"), "renewed").await;
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.progress.completed, 5);
+    for path in &paths[..4] {
+        assert_eq!(
+            request_count(site, path),
+            2,
+            "챌린지 뒤 막혔던 Slide는 한 번만 다시 받는다"
+        );
+    }
+    assert_eq!(
+        request_count(site, &paths[4]),
+        1,
+        "다섯 번째 Slide는 한 번만 받는다"
+    );
+    assert_eq!(harness.clearance.calls(), 1, "인증 요청은 끝까지 한 번이다");
     assert_eq!(harness.engine.snapshot().hold, None);
     harness.engine.shutdown().await;
 }
@@ -673,6 +766,10 @@ async fn shutdown_is_immediate_during_a_clearance_hold() {
 pub(crate) struct NetworkGate {
     inner: Arc<ReqwestSiteTransport>,
     down: AtomicBool,
+    /// 켜면 보류 중에도 문서 요청은 실제 서버로 통과시킨다.
+    pass_documents: AtomicBool,
+    /// 예산 소진을 돌려주기 전에 모든 Slide 요청이 모일 때까지 기다리는 문.
+    slide_exhaustion_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     pub(crate) fetches: AtomicUsize,
     pub(crate) probes: AtomicUsize,
     probe_paths: Mutex<Vec<String>>,
@@ -684,6 +781,8 @@ impl NetworkGate {
         Arc::new(Self {
             inner,
             down: AtomicBool::new(true),
+            pass_documents: AtomicBool::new(false),
+            slide_exhaustion_barrier: Mutex::new(None),
             fetches: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             probe_paths: Mutex::new(Vec::new()),
@@ -693,6 +792,19 @@ impl NetworkGate {
 
     pub(crate) fn recover(&self) {
         self.down.store(false, Ordering::SeqCst);
+    }
+
+    /// 문서 요청은 통과시키고 Slide 요청만 예산 소진으로 막는다.
+    pub(crate) fn exhaust_slides_only(&self) {
+        self.pass_documents.store(true, Ordering::SeqCst);
+    }
+
+    /// 다음 예산 소진 Slide 요청 `count`개가 모두 도착해야 함께 돌려준다.
+    pub(crate) fn gather_exhausted_slides(&self, count: usize) {
+        *self
+            .slide_exhaustion_barrier
+            .lock()
+            .expect("slide barrier lock") = Some(Arc::new(tokio::sync::Barrier::new(count)));
     }
 
     fn probe_paths(&self) -> Vec<String> {
@@ -713,8 +825,28 @@ impl SiteTransport for NetworkGate {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         self.fetches.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
+            if !self.pass_documents.load(Ordering::SeqCst) {
+                return FetchOutcome {
+                    generation: self.inner.session_generation(),
+                    result: Err(TransportError::ConnectionResetExhausted),
+                };
+            }
+            if request.kind == ResourceKind::Document {
+                return self.inner.fetch(request).await;
+            }
+            // 실제 전송의 차례 표와 요청 자리를 지나 서버까지 도착하게 한 뒤
+            // 네 Slide 요청이 모두 모이면 결과만 예산 소진으로 돌려준다.
+            let outcome = self.inner.fetch(request).await;
+            let barrier = self
+                .slide_exhaustion_barrier
+                .lock()
+                .expect("slide barrier lock")
+                .clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
             return FetchOutcome {
-                generation: self.inner.session_generation(),
+                generation: outcome.generation,
                 result: Err(TransportError::ConnectionResetExhausted),
             };
         }
@@ -749,6 +881,10 @@ impl SiteTransport for NetworkGate {
         }
         if self.down.load(Ordering::SeqCst) {
             return false;
+        }
+        if self.pass_documents.load(Ordering::SeqCst) {
+            // 이 모드의 확인은 서버에 새 Slide 요청을 만들지 않고 회복만 알린다.
+            return true;
         }
         self.inner.probe(request).await
     }
@@ -908,6 +1044,124 @@ async fn an_exhausted_connection_budget_holds_the_queue_and_recovers_through_pro
     assert_eq!(request_count(&harness.site, &paths[0]), 1);
     assert_eq!(request_count(&harness.site, &paths[2]), 1);
     assert!(harness.gate.probes.load(Ordering::SeqCst) >= 2);
+    harness.engine.shutdown().await;
+}
+
+/// 한 작업의 여러 Slide가 함께 연결 예산을 다 써도 보류와 확인은 하나다(계약 14).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_slide_connection_exhaustion_shares_one_hold_and_one_probe() {
+    let harness = GateHarness::start(Duration::from_millis(30)).await;
+    harness.gate.exhaust_slides_only();
+    harness.gate.gather_exhausted_slides(4);
+    harness
+        .engine
+        .update_settings(hentaipaw_engine::Settings {
+            download_root: harness.download_root(),
+            metadata_sidecars: true,
+            output_template: "{id}".to_string(),
+            output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
+        })
+        .await
+        .expect("save test settings");
+    let article_id = 9_823_101u64;
+    let paths = publish_article(&harness.site, article_id, 5);
+    let probe_gate = Arc::new(tokio::sync::Notify::new());
+    harness.gate.hold_probes(Arc::clone(&probe_gate));
+
+    let submitted =
+        submit_one_article(&harness.engine, &article_url(&harness.site, article_id)).await;
+    let held = wait_for_hold(&harness.engine, |hold| {
+        hold == Some(QueueHold::NetworkBlocked)
+    })
+    .await;
+    let waiting = held
+        .jobs
+        .iter()
+        .find(|job| job.id == submitted.id)
+        .expect("submitted job");
+    assert!(
+        matches!(
+            waiting.status,
+            JobStatus::Resolving | JobStatus::Downloading
+        ),
+        "보류 중 작업은 실패하지 않는다: {:?}",
+        waiting.status
+    );
+    assert!(waiting.error.is_none());
+    assert_eq!(
+        harness.clearance.calls(),
+        0,
+        "네트워크 보류는 인증 흐름을 부르지 않는다"
+    );
+    for path in &paths[..4] {
+        assert_eq!(
+            request_count(&harness.site, path),
+            1,
+            "막히기 전 네 Slide 요청은 서버에 한 번씩 도착한다"
+        );
+    }
+    assert_eq!(
+        request_count(&harness.site, &paths[4]),
+        0,
+        "다섯 번째 Slide는 나가지 않는다"
+    );
+
+    wait_for_condition("the first probe is in flight", || {
+        harness.gate.probes.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    let fetches_at_hold = harness.gate.fetches.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        harness.gate.probes.load(Ordering::SeqCst),
+        1,
+        "연결 확인 요청은 동시에 둘 이상 나가지 않는다"
+    );
+    assert_eq!(
+        harness.gate.fetches.load(Ordering::SeqCst),
+        fetches_at_hold,
+        "보류 중에는 새 Slide 요청을 보내지 않는다"
+    );
+    for path in &paths[..4] {
+        assert_eq!(
+            request_count(&harness.site, path),
+            1,
+            "보류 중에는 막힌 Slide의 요청 수가 늘지 않는다"
+        );
+    }
+    assert_eq!(request_count(&harness.site, &paths[4]), 0);
+    assert_eq!(
+        harness.engine.snapshot().hold,
+        Some(QueueHold::NetworkBlocked)
+    );
+
+    harness.gate.recover();
+    harness.gate.release_probes();
+    probe_gate.notify_one();
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.progress.completed, 5);
+    assert_eq!(harness.engine.snapshot().hold, None);
+    for path in &paths[..4] {
+        assert_eq!(
+            request_count(&harness.site, path),
+            2,
+            "막힌 Slide는 막히기 전과 회복 뒤 한 번씩 받는다"
+        );
+    }
+    assert_eq!(
+        request_count(&harness.site, &paths[4]),
+        1,
+        "다섯 번째 Slide는 한 번만 받는다"
+    );
     harness.engine.shutdown().await;
 }
 
