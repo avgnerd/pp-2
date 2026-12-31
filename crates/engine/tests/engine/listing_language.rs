@@ -4,16 +4,16 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hentaipaw_engine::{
-    ArticleMetadata, DownloaderEngine, EngineSnapshot, ErrorCode, JobStatus, Language,
-    ListingSelection, QueueHold, RetryPolicy, SiteRequest, SiteTransport, TagRef, Url,
+    ArticleMetadata, DownloaderEngine, EngineSnapshot, ErrorCode, FetchOutcome, JobStatus,
+    Language, ListingSelection, QueueHold, RetryPolicy, SiteRequest, SiteTransport, TagRef, Url,
 };
 
 use crate::holds::GateHarness;
 use crate::support::{
     article_url, fast_response_retry_policy, install_verified_session, publish_article,
     request_arrivals, request_count, submit_one_article, track_snapshots, wait_for_condition,
-    wait_for_hold, wait_for_terminal, EngineHarness, TestArticle, TestResponse, TestSite,
-    STALL_TIMEOUT, VALID_WEBP,
+    wait_for_hold, wait_for_terminal, EngineHarness, ResponseGate, TestArticle, TestResponse,
+    TestSite, STALL_TIMEOUT, VALID_WEBP,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -41,71 +41,46 @@ where
     }
 }
 
-/// 계약 7: 여러 작품을 각각 알아보라고 불러도 서버가 동시에 받는 알아보기
-/// 요청은 2개를 넘지 않는다.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resolving_many_articles_keeps_at_most_two_requests_at_the_server() {
-    let harness = EngineHarness::start().await;
-    let site = harness.site.clone();
-    let article_ids = [9_950_001u64, 9_950_002, 9_950_003, 9_950_004];
-    let mut gates = Vec::new();
-    for &article_id in &article_ids {
-        let mut article = TestArticle::new(article_id);
-        article.language = Some("日本語".to_string());
-        site.publish(&article);
-        let path = format!("/articles/{article_id}");
-        gates.push(site.hold_response(&path));
+fn mapped_language(name: &str, code: &str) -> Language {
+    Language::Mapped {
+        name: name.to_string(),
+        code: code.to_string(),
     }
+}
 
+fn publish_with_language(site: &TestSite, article_id: u64, language: &str) -> TestArticle {
+    let mut article = TestArticle::new(article_id);
+    article.language = Some(language.to_string());
+    site.publish(&article);
+    article
+}
+
+/// 앱 전체 요청 자리 일곱 개를 붙잡아 두어 다른 요청이 쓸 자리 하나만 남긴다.
+async fn fill_seven_app_wide_slots(
+    harness: &EngineHarness,
+    site: &TestSite,
+    path_prefix: &str,
+) -> (
+    Vec<ResponseGate>,
+    Vec<tokio::task::JoinHandle<FetchOutcome>>,
+) {
+    let mut gates = Vec::new();
     let mut tasks = Vec::new();
-    for (index, &article_id) in article_ids.iter().enumerate() {
-        let engine = harness.engine.clone();
-        let request_id = format!("resolve-limit-{index}");
+    for index in 0..7 {
+        let path = format!("{path_prefix}-{index}");
+        site.serve(&path, TestResponse::bytes(b"hold".to_vec()));
+        gates.push(site.hold_response(&path));
+        let transport = harness.transport.clone();
+        let url = Url::parse(&site.url(&path)).expect("valid held URL");
         tasks.push(tokio::spawn(async move {
-            engine.resolve_language(article_id, &request_id).await
+            transport.fetch(SiteRequest::document(url)).await
         }));
     }
-    wait_for_condition("two language requests reach the server", || {
-        site.active_requests() >= 2
+    wait_for_condition("seven held requests leave one free seat", || {
+        site.active_requests() == 7
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let active_at_server = site.max_active_requests();
-    let requested = article_ids
-        .iter()
-        .filter(|article_id| request_count(&site, &format!("/articles/{article_id}")) == 1)
-        .count();
-
-    for gate in gates {
-        gate.release();
-    }
-    let mut languages = Vec::new();
-    for task in tasks {
-        languages.push(
-            tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .expect("language request finishes after the gates release")
-                .expect("join language request")
-                .expect("resolve language"),
-        );
-    }
-    let expected = Language::Mapped {
-        name: "日本語".to_string(),
-        code: "ja".to_string(),
-    };
-    assert!(
-        languages.iter().all(|language| language == &expected),
-        "every resolve returns the Article's language: {languages:?}"
-    );
-    assert_eq!(
-        requested, 2,
-        "only two language requests may reach the server while both are held"
-    );
-    assert_eq!(
-        active_at_server, 2,
-        "the server must not see more than two simultaneous language requests"
-    );
-    harness.engine.shutdown().await;
+    (gates, tasks)
 }
 
 /// 계약 15·#15 계약 8: 캐시를 쓰는 작업과 쓰지 않는 작업이 함께 시작해도
@@ -124,13 +99,7 @@ async fn cache_skipping_job_and_fetching_job_send_first_requests_in_queue_order(
         .resolve_language(cached_id, "warm-cache-first")
         .await
         .expect("resolve cached Article");
-    assert_eq!(
-        cached_language,
-        Language::Mapped {
-            name: "中文".to_string(),
-            code: "zh".to_string(),
-        }
-    );
+    assert_eq!(cached_language, mapped_language("中文", "zh"));
     let cached_viewer = format!("/viewer?articleId={cached_id}&page=1");
     let cached_viewer_gate = site.hold_response(&cached_viewer);
     let fetching_id = 9_951_002u64;
@@ -191,22 +160,7 @@ async fn cache_skipping_job_and_fetching_job_send_first_requests_in_queue_order(
         .resolve_language(cached_second_id, "warm-cache-second")
         .await
         .expect("resolve the second Article");
-    let mut seat_gates = Vec::new();
-    let mut seat_tasks = Vec::new();
-    for index in 0..7 {
-        let path = format!("/order-seat-{index}");
-        site.serve(&path, TestResponse::bytes(b"hold".to_vec()));
-        seat_gates.push(site.hold_response(&path));
-        let transport = harness.transport.clone();
-        let url = Url::parse(&site.url(&path)).expect("valid seat URL");
-        seat_tasks.push(tokio::spawn(async move {
-            transport.fetch(SiteRequest::document(url)).await
-        }));
-    }
-    wait_for_condition("seven held requests leave one free seat", || {
-        site.active_requests() == 7
-    })
-    .await;
+    let (seat_gates, seat_tasks) = fill_seven_app_wide_slots(&harness, &site, "/order-seat").await;
     let first_article = format!("/articles/{first_id}");
     let second_viewer = format!("/viewer?articleId={cached_second_id}&page=1");
     let added = harness
@@ -271,13 +225,7 @@ async fn start_over_refetches_article_metadata_instead_of_using_cache() {
         .resolve_language(article_id, "cache-before-start-over")
         .await
         .expect("resolve language into cache");
-    assert_eq!(
-        resolved,
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
-    );
+    assert_eq!(resolved, mapped_language("日本語", "ja"));
     assert_eq!(request_count(&site, &article_path), 1);
 
     // 캐시가 남아 있는 동안 사이트의 Article 문서를 바꾸고 첫 시도를 viewer에서 실패시킨다.
@@ -327,10 +275,7 @@ async fn start_over_refetches_article_metadata_instead_of_using_cache() {
     );
     assert_eq!(
         completed.metadata.expect("completed metadata").language,
-        Language::Mapped {
-            name: "한국어".to_string(),
-            code: "ko".to_string(),
-        }
+        mapped_language("한국어", "ko")
     );
     harness.engine.shutdown().await;
 }
@@ -371,19 +316,14 @@ async fn missing_language_is_a_result_and_one_failure_does_not_stop_other_resolu
     assert_eq!(error.code, ErrorCode::SiteLayoutChanged, "{error:?}");
 
     let good_id = 9_953_003u64;
-    let mut good = TestArticle::new(good_id);
-    good.language = Some("English".to_string());
-    site.publish(&good);
+    publish_with_language(&site, good_id, "English");
     assert_eq!(
         harness
             .engine
             .resolve_language(good_id, "good-language")
             .await
             .expect("another resolution still succeeds after a failure"),
-        Language::Mapped {
-            name: "English".to_string(),
-            code: "en".to_string(),
-        }
+        mapped_language("English", "en")
     );
     harness.engine.shutdown().await;
 }
@@ -397,9 +337,7 @@ async fn cancelling_language_resolution_before_registration_or_during_response_r
     let harness = EngineHarness::start().await;
     let site = harness.site.clone();
     let article_id = 9_954_001u64;
-    let mut article = TestArticle::new(article_id);
-    article.language = Some("日本語".to_string());
-    site.publish(&article);
+    publish_with_language(&site, article_id, "日本語");
     let path = format!("/articles/{article_id}");
 
     harness
@@ -469,13 +407,7 @@ async fn cancelling_language_resolution_before_registration_or_during_response_r
         .resolve_language(article_id, "after-cancelled-language")
         .await
         .expect("resolve after cancellation");
-    assert_eq!(
-        language,
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
-    );
+    assert_eq!(language, mapped_language("日本語", "ja"));
     assert_eq!(
         request_count(&site, &path),
         2,
@@ -491,9 +423,7 @@ async fn a_challenged_language_resolution_uses_the_shared_hold_and_resumes_after
     let harness = EngineHarness::start().await;
     let site = harness.site.clone();
     let article_id = 9_955_001u64;
-    let mut article = TestArticle::new(article_id);
-    article.language = Some("日本語".to_string());
-    site.publish(&article);
+    publish_with_language(&site, article_id, "日本語");
     let path = format!("/articles/{article_id}");
     site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
     site.challenge_path_next(&path, 1);
@@ -529,13 +459,7 @@ async fn a_challenged_language_resolution_uses_the_shared_hold_and_resumes_after
         .expect("the language resolution must resume after the session is installed")
         .expect("join language request")
         .expect("resumed language resolution");
-    assert_eq!(
-        language,
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
-    );
+    assert_eq!(language, mapped_language("日本語", "ja"));
     assert_eq!(request_count(&site, &path), 2);
     assert_eq!(harness.engine.snapshot().hold, None);
     harness.engine.shutdown().await;
@@ -550,9 +474,7 @@ async fn cancelling_a_language_resolution_waiting_on_a_hold_and_shutdown_are_imm
         let harness = EngineHarness::start().await;
         let site = harness.site.clone();
         let article_id = 9_955_011u64;
-        let mut article = TestArticle::new(article_id);
-        article.language = Some("日本語".to_string());
-        site.publish(&article);
+        publish_with_language(&site, article_id, "日本語");
         let path = format!("/articles/{article_id}");
         site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
         site.challenge_path_next(&path, 1);
@@ -598,9 +520,7 @@ async fn cancelling_a_language_resolution_waiting_on_a_hold_and_shutdown_are_imm
         let harness = EngineHarness::start().await;
         let site = harness.site.clone();
         let article_id = 9_955_012u64;
-        let mut article = TestArticle::new(article_id);
-        article.language = Some("日本語".to_string());
-        site.publish(&article);
+        publish_with_language(&site, article_id, "日本語");
         let path = format!("/articles/{article_id}");
         let gate = site.hold_response(&path);
         let engine = harness.engine.clone();
@@ -642,31 +562,15 @@ async fn a_rate_limited_language_resolution_shows_its_request_id_retries_and_rel
     let site = harness.site.clone();
     let other = TestSite::start().await;
     let article_id = 9_956_001u64;
-    let mut article = TestArticle::new(article_id);
-    article.language = Some("日本語".to_string());
-    site.publish(&article);
+    publish_with_language(&site, article_id, "日本語");
     let path = format!("/articles/{article_id}");
     site.serve_sequence(
         &path,
         vec![TestResponse::status(429).with_header("retry-after", "1")],
     );
 
-    let mut gates = Vec::new();
-    let mut hold_tasks = Vec::new();
-    for index in 0..7 {
-        let held_path = format!("/language-slot-hold-{index}");
-        site.serve(&held_path, TestResponse::bytes(b"hold".to_vec()));
-        gates.push(site.hold_response(&held_path));
-        let transport = harness.transport.clone();
-        let url = Url::parse(&site.url(&held_path)).expect("valid held URL");
-        hold_tasks.push(tokio::spawn(async move {
-            transport.fetch(SiteRequest::document(url)).await
-        }));
-    }
-    wait_for_condition("seven held requests leave one free seat", || {
-        site.active_requests() == 7
-    })
-    .await;
+    let (gates, hold_tasks) =
+        fill_seven_app_wide_slots(&harness, &site, "/language-slot-hold").await;
 
     let engine = harness.engine.clone();
     let mut resolve_task = tokio::spawn(async move {
@@ -718,13 +622,7 @@ async fn a_rate_limited_language_resolution_shows_its_request_id_retries_and_rel
         .expect("the language request resumes after the 429 wait")
         .expect("join language request")
         .expect("rate-limited language resolution");
-    assert_eq!(
-        language,
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
-    );
+    assert_eq!(language, mapped_language("日本語", "ja"));
     assert_eq!(
         request_count(&site, &path),
         2,
@@ -751,9 +649,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
 
     // 다시 알아보기의 유효 시간과 만료 뒤 새 요청.
     let validity_id = 9_957_001u64;
-    let mut validity = TestArticle::new(validity_id);
-    validity.language = Some("中文".to_string());
-    site.publish(&validity);
+    let mut validity = publish_with_language(&site, validity_id, "中文");
     let validity_path = format!("/articles/{validity_id}");
     assert_eq!(
         harness
@@ -761,10 +657,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             .resolve_language(validity_id, "cache-window-1")
             .await
             .expect("resolve before the hour"),
-        Language::Mapped {
-            name: "中文".to_string(),
-            code: "zh".to_string(),
-        }
+        mapped_language("中文", "zh")
     );
     harness
         .engine
@@ -775,10 +668,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             .resolve_language(validity_id, "cache-window-2")
             .await
             .expect("resolve within the hour"),
-        Language::Mapped {
-            name: "中文".to_string(),
-            code: "zh".to_string(),
-        }
+        mapped_language("中文", "zh")
     );
     assert_eq!(
         request_count(&site, &validity_path),
@@ -796,10 +686,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             .resolve_language(validity_id, "cache-window-3")
             .await
             .expect("resolve after the hour"),
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
+        mapped_language("日本語", "ja")
     );
     assert_eq!(
         request_count(&site, &validity_path),
@@ -826,10 +713,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             .resolve_language(cached_id, "cache-job-warm")
             .await
             .expect("resolve the cached Article"),
-        Language::Mapped {
-            name: "Español".to_string(),
-            code: "es".to_string(),
-        }
+        mapped_language("Español", "es")
     );
     harness
         .engine
@@ -861,10 +745,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             id: 22,
             name: "Cache Tag".to_string(),
         }],
-        language: Language::Mapped {
-            name: "Español".to_string(),
-            code: "es".to_string(),
-        },
+        language: mapped_language("Español", "es"),
         category: Some(TagRef {
             id: 33,
             name: "Cache Category".to_string(),
@@ -940,10 +821,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
     );
     assert_eq!(
         completed.metadata.expect("completed metadata").language,
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
+        mapped_language("日本語", "ja")
     );
     harness.engine.shutdown().await;
 }
@@ -954,9 +832,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
 async fn an_unreachable_language_resolution_uses_the_network_hold_and_resumes_after_probes() {
     let harness = GateHarness::start(Duration::from_millis(30)).await;
     let article_id = 9_959_001u64;
-    let mut article = TestArticle::new(article_id);
-    article.language = Some("日本語".to_string());
-    harness.site.publish(&article);
+    publish_with_language(&harness.site, article_id, "日本語");
     let path = format!("/articles/{article_id}");
 
     let engine = harness.engine.clone();
@@ -990,13 +866,7 @@ async fn an_unreachable_language_resolution_uses_the_network_hold_and_resumes_af
         .expect("the language resolution must resume after the connection recovers")
         .expect("join language request")
         .expect("resumed language resolution");
-    assert_eq!(
-        language,
-        Language::Mapped {
-            name: "日本語".to_string(),
-            code: "ja".to_string(),
-        }
-    );
+    assert_eq!(language, mapped_language("日本語", "ja"));
     assert_eq!(harness.engine.snapshot().hold, None);
     let paths = harness.site.request_paths();
     assert!(
@@ -1006,8 +876,9 @@ async fn an_unreachable_language_resolution_uses_the_network_hold_and_resumes_af
     harness.engine.shutdown().await;
 }
 
-/// 계약 7·#15 계약 4·9: 언어 알아보기도 앱 전체 요청 자리에 들고, 기다리는
-/// 알아보기가 여럿 있어도 다른 종류의 요청이 자리를 얻는다.
+/// 계약 7·#15 계약 4·9: 여러 작품을 각각 알아보라고 불러도 서버가 동시에 받는
+/// 알아보기 요청은 2개를 넘지 않는다. 언어 알아보기도 앱 전체 요청 자리에 들고,
+/// 기다리는 알아보기가 여럿 있어도 다른 종류의 요청이 자리를 얻는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn language_resolutions_share_app_wide_slots_without_starving_other_requests() {
     let harness = EngineHarness::start().await;
@@ -1024,9 +895,7 @@ async fn language_resolutions_share_app_wide_slots_without_starving_other_reques
         9_958_006,
     ];
     for &article_id in &resolve_ids {
-        let mut article = TestArticle::new(article_id);
-        article.language = Some("日本語".to_string());
-        site.publish(&article);
+        publish_with_language(&site, article_id, "日本語");
         resolve_gates.push(site.hold_response(&format!("/articles/{article_id}")));
     }
     let mut resolve_tasks = Vec::new();
@@ -1041,7 +910,7 @@ async fn language_resolutions_share_app_wide_slots_without_starving_other_reques
         site.active_requests() == 2
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let language_requests = |site: &TestSite| {
         site.request_paths()
             .into_iter()
@@ -1052,6 +921,19 @@ async fn language_resolutions_share_app_wide_slots_without_starving_other_reques
         language_requests(&site),
         2,
         "only two language requests may run while six are waiting"
+    );
+    let active_at_server = site.max_active_requests();
+    let requested = resolve_ids
+        .iter()
+        .filter(|article_id| request_count(&site, &format!("/articles/{article_id}")) == 1)
+        .count();
+    assert_eq!(
+        requested, 2,
+        "only two language requests may reach the server while both are held"
+    );
+    assert_eq!(
+        active_at_server, 2,
+        "the server must not see more than two simultaneous language requests"
     );
 
     // 남은 여섯 자리를 다른 요청으로 채우면 앱 전체 한도에 언어 알아보기가 포함된다.
@@ -1108,13 +990,21 @@ async fn language_resolutions_share_app_wide_slots_without_starving_other_reques
     for gate in filler_gates {
         gate.release();
     }
+    let mut languages = Vec::new();
     for task in resolve_tasks {
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("language request finishes after the gates release")
-            .expect("join language request")
-            .expect("resolve language");
+        languages.push(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("language request finishes after the gates release")
+                .expect("join language request")
+                .expect("resolve language"),
+        );
     }
+    let expected = mapped_language("日本語", "ja");
+    assert!(
+        languages.iter().all(|language| language == &expected),
+        "every resolve returns the Article's language: {languages:?}"
+    );
     tokio::time::timeout(Duration::from_secs(5), listing_task)
         .await
         .expect("Listing finishes")
