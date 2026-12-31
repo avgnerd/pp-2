@@ -1142,6 +1142,37 @@ async fn load_listing_with_page_replaces_only_page_and_preserves_query() {
     harness.engine.shutdown().await;
 }
 
+/// 계약 1: 인코딩된 `page` 키는 디코딩해서 쪽 번호 키로 알아보고, 다른
+/// 쿼리는 순서와 인코딩을 원문 그대로 둔 채 쪽 번호만 하나로 바꾼다.
+#[tokio::test]
+async fn load_listing_with_page_replaces_percent_encoded_page_key() {
+    let harness = EngineHarness::start().await;
+    let site = &harness.site;
+    let submitted = site.url("/?%70age=1&mypage=keep&page2=stay&keyword=a%20b");
+    let requested = "/?page=2&mypage=keep&page2=stay&keyword=a%20b";
+    site.serve(
+        requested,
+        TestResponse::html(page_with_cards_and_nav(
+            &[card(9_110_005, "Encoded Card", None, None)],
+            pagination_nav_with_next(),
+        )),
+    );
+
+    let result = harness
+        .engine
+        .load_listing(&submitted, "page-encoded", Some(2))
+        .await;
+    assert_eq!(
+        site.request_paths(),
+        vec![requested.to_string()],
+        "인코딩된 page 키 하나만 쪽 번호로 바꿔 요청한다"
+    );
+    let encoded = result.expect("page selected on a URL whose page key is percent-encoded");
+    assert_eq!(encoded.kind, ListingKind::Home);
+    assert_eq!(encoded.page, Some(2));
+    harness.engine.shutdown().await;
+}
+
 /// 계약 4: 답의 쪽 번호와 다음 쪽 여부를 저장된 실제 자료와 빈 결과로
 /// 확인한다. 작가 자료는 다음 쪽 링크가 없고, 범위를 넘은 빈 결과와 결과 없는
 /// 검색에는 다음 쪽이 없다.

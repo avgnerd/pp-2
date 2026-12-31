@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use url::Url;
+use url::{form_urlencoded, Url};
 
 use super::requests::fetch_with_clearance;
 use super::{
@@ -304,19 +304,17 @@ fn submitted_page_number(url: &str) -> Option<u32> {
 }
 
 /// 제출한 **Listing** 주소의 경로와 다른 쿼리는 그대로 두고 쪽 번호만 바꾼다.
+/// `page` 키는 [`submitted_page_number`]처럼 인코딩을 풀어서 알아본다.
 fn listing_url_with_page(url: &str, page: u32) -> String {
     let page_parameter = format!("page={page}");
     let Some((base, query)) = url.split_once('?') else {
         return format!("{url}?{page_parameter}");
     };
-    if query.is_empty() {
-        return format!("{base}?{page_parameter}");
-    }
     let mut replaced = false;
     let parameters = query
         .split('&')
         .map(|parameter| {
-            if parameter.split_once('=').map_or(parameter, |(key, _)| key) == "page" {
+            if is_page_parameter(parameter) {
                 replaced = true;
                 page_parameter.as_str()
             } else {
@@ -329,6 +327,13 @@ fn listing_url_with_page(url: &str, page: u32) -> String {
     } else {
         format!("{base}?{query}&{page_parameter}")
     }
+}
+
+fn is_page_parameter(parameter: &str) -> bool {
+    let key = parameter.split_once('=').map_or(parameter, |(key, _)| key);
+    form_urlencoded::parse(key.as_bytes())
+        .next()
+        .is_some_and(|(key, _)| key == "page")
 }
 
 fn listing_url_error() -> EngineError {
