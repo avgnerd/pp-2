@@ -33,11 +33,14 @@ function lookOf(hold: QueueHold, state: ClearanceState): Exclude<keyof typeof lo
   return state === 'failed' ? 'clearanceFailed' : 'clearance'
 }
 
-/** 기다리는 이유를 보여 주는 모양과 글. `place`는 메인 창의 배너인지 목록 선택 창인지다. */
+/** 메인 창의 배너인지, 목록 선택 창에서 목록이나 언어를 읽는 자리인지. */
+type Place = 'hold' | 'listing.hold' | 'listing.resolveHold'
+
+/** 기다리는 이유를 보여 주는 모양과 글. */
 export function describeNotice(
   notice: Notice,
   state: ClearanceState,
-  place: 'hold' | 'listing.hold',
+  place: Place,
 ) {
   let look: keyof typeof looks
   let body: ReactNode
@@ -46,12 +49,15 @@ export function describeNotice(
     body = <Countdown resumeAt={notice.resumeAt} place={place} />
   } else {
     look = lookOf(notice, state)
-    body = text[`${place}.${look}.body`]
+    body =
+      look === 'clearanceFailed'
+        ? text[`${place === 'hold' ? 'hold' : 'listing.hold'}.clearanceFailed.body`]
+        : text[`${place}.${look}.body`]
   }
   return { look, title: text[`hold.${look}.title`], body, ...looks[look] }
 }
 
-function Countdown({ resumeAt, place }: { resumeAt: number; place: 'hold' | 'listing.hold' }) {
+function Countdown({ resumeAt, place }: { resumeAt: number; place: Place }) {
   const remaining = useRemaining(resumeAt)
   return remaining
     ? text[`${place}.rateLimit.body`](remaining)

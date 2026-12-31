@@ -2,6 +2,8 @@ import {
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
+  memo,
+  useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -9,7 +11,7 @@ import {
   useState,
 } from 'react'
 import { flushSync } from 'react-dom'
-import type { BackendAdapter, DownloadJob, Listing } from './backend'
+import type { BackendAdapter, DownloadJob } from './backend'
 import { chipButton, chipOnButton, primaryButton, rowButton, secondaryButton } from './buttons'
 import { ClearanceIcon, explainCheck, OpenWindowButton } from './ClearanceBadge'
 import { Cover } from './Cover'
@@ -29,6 +31,7 @@ import type { Clearance } from './useClearance'
 import type { Downloader } from './useDownloader'
 import type { ListingTurn } from './useIntake'
 import { type PageRange, useListingPages } from './useListingPages'
+import { type Lookup, useLanguageLookups } from './useLanguageLookups'
 import { type Item, useListingSelection } from './useListingSelection'
 
 interface Props {
@@ -37,7 +40,7 @@ interface Props {
   turn: ListingTurn
   downloader: Pick<Downloader, 'jobs' | 'hold' | 'rateLimit' | 'tell' | 'applySnapshot'>
   clearance: Clearance
-  /** 목록의 답을 기다리는지가 바뀌었다. */
+  /** 목록이나 작품의 언어를 읽고 있는지가 바뀌었다. */
   onReading(reading: boolean): void
 }
 
@@ -122,26 +125,51 @@ function Contents({
     }
     const isInserted = collection.shown.some((page) => page > (listing.page ?? 0))
     if (isInserted) {
-      place.current = keepPlace(body.current!, visible, listing, place.current, update)
+      const moving = listing.candidates.map(({ articleId }) => articleId)
+      place.current = keepPlace(body.current!, visible, moving, place.current, update)
     } else update()
   })
   const { phase, reading, news, hasUnread } = collection
+  const languages = useLanguageLookups(backend, {
+    onAnswered(articleId, lookup, show) {
+      // 그 작품이 숨거나, 새 언어의 버튼 때문에 도구 줄이 높아질 수 있다.
+      keepPlace(body.current!, visible, [articleId], null, () => {
+        if (lookup.kind === 'found') selection.keepIfChosen(articleId, lookup.language)
+        show()
+      })
+    },
+    onFinished: (found, missed) => tell(text['sr.listingResolveCompleted'](found, missed)),
+  })
+  const { resolving } = languages
 
   const reportReading = useEffectEvent(onReading)
+  const busy = reading || resolving
   useLayoutEffect(() => {
-    reportReading(reading)
+    reportReading(busy)
     return () => reportReading(false)
-  }, [reading])
-  const waits =
-    rateLimit?.listings.filter(({ requestId }) => requestId === collection.request) ?? []
-  // 보류에 가려진 동안에는 보이지 않는 것이므로, 풀리면 보여 줄지 다시 따진다.
-  const resumeAt = useShownWait(reading && !hold ? earliestResume(waits) : null)
-  const notice: Notice | null = !reading
-    ? null
-    : (hold ?? (resumeAt === null ? null : { kind: 'rateLimit', resumeAt }))
-  useNoticeNews(reading, notice, tell)
+  }, [busy])
+  const pageWait = reading
+    ? earliestResume(
+        rateLimit?.listings.filter(({ requestId }) => requestId === collection.request) ?? [],
+      )
+    : null
+  const languageWait = resolving
+    ? earliestResume(
+        rateLimit?.resolves.filter(({ requestId }) => languages.requests.has(requestId)) ?? [],
+      )
+    : null
+  // 보류에 가려진 동안에는 보이지 않는 것이므로, 풀리면 보여 줄지 다시 따진다. 한쪽을 멈춰도
+  // 이미 보이던 이유가 사라지지 않도록 둘을 함께 따진다.
+  const showsWait = useShownWait(hold ? null : (pageWait ?? languageWait)) !== null
+  const noticeOf = (isBusy: boolean, resumeAt: number | null): Notice | null => {
+    if (!isBusy) return null
+    return hold ?? (showsWait && resumeAt !== null ? { kind: 'rateLimit', resumeAt } : null)
+  }
+  const notice = noticeOf(reading, pageWait)
+  const languageNotice = noticeOf(resolving, languageWait)
+  useNoticeNews({ reading, resolving, notice, languageNotice, tell })
 
-  const selection = useListingSelection(collection.pages, jobs)
+  const selection = useListingSelection(collection.pages, jobs, languages.lookups)
   const { items, visible, selected, filtering } = selection
   const redownloads = selected.filter(({ redownload }) => redownload).length
   const choosing = items.length > 0
@@ -166,7 +194,6 @@ function Contents({
     if (filterNews.kind === 'selection') {
       tell(text['sr.listingFilteredSelectionChanged'](visible.length, selected.length))
     } else if (!filtering) tell(text['sr.listingFilterCleared'](items.length, selected.length))
-    else if (visible.length === 0) tell(text['sr.listingFilterEmpty'](hidden))
     else tell(text['sr.listingFilterApplied'](visible.length, selected.length, hidden))
   })
   useEffect(() => reportFilter(), [filterNews])
@@ -179,6 +206,22 @@ function Contents({
   /** `isReading`이 거짓이면 모두 읽은 쪽이라 바로 끝난 것이고, 그 결과를 대신 알린다. */
   function tellStarted(isReading: boolean) {
     if (isReading) tell(text['sr.listingMoreStarted'])
+  }
+
+  /** 사용자가 언어 확인을 막 시작하거나 취소했다. */
+  const askedLanguages = useRef(false)
+
+  function resolveLanguages(articleIds: number[]) {
+    setAddFailure(null)
+    languages.start(articleIds)
+    askedLanguages.current = true
+    tell(text['sr.listingResolveStarted'](articleIds.length))
+  }
+
+  function cancelLanguages() {
+    const { found, left } = languages.cancel()
+    askedLanguages.current = true
+    tell(text['sr.listingResolveCancelled'](found, left))
   }
 
   const [rangeOpen, setRangeOpen] = useState(false)
@@ -201,6 +244,7 @@ function Contents({
 
   async function add() {
     if (reading) collection.stop()
+    if (resolving) languages.cancel()
     onAdding(true)
     setAddFailure(null)
     try {
@@ -311,6 +355,37 @@ function Contents({
     else focusFirst(options)
   })
 
+  const languageAction = useRef<HTMLButtonElement>(null)
+  /** 초점을 가진 채 사라진 것. 언어 줄에 있던 것이거나, 다른 언어로 밝혀진 작품이다. */
+  const lostFocus = useRef<'language' | 'item' | null>(null)
+  useLayoutEffect(() => {
+    const lost = lostFocus.current
+    // 확인한 결과 때문에 옮기는 것이면 보던 위치를 그대로 둔다.
+    const options = { preventScroll: !askedLanguages.current }
+    lostFocus.current = null
+    askedLanguages.current = false
+    if (!lost) return
+    const next =
+      lost === 'language' ? languageAction.current : stop && checkboxOf(stop.articleId)
+    const target = next ?? everyLanguage.current
+    if (target) target.focus(options)
+    else focusItems(options)
+  })
+
+  // 언어를 확인하는 동안 기다리는 이유가 도구 줄에 나타나거나 사라져도, 보던 작품을 화면의 같은
+  // 자리에 둔다. 도구 줄까지 스크롤되는 낮은 창에서는 브라우저가 스스로 그렇게 한다.
+  const barsBefore = useRef({ resolving, waiting: '', height: 0 })
+  useLayoutEffect(() => {
+    const list = body.current!
+    const waiting = [notice?.kind, languageNotice?.kind, clearance.status.state].join()
+    const last = barsBefore.current
+    const height = list.offsetTop
+    barsBefore.current = { resolving, waiting, height }
+    if (!resolving || !last.resolving || waiting === last.waiting) return
+    // 브라우저처럼, 맨 위에 있으면 그대로 둔다.
+    if (list.scrollTop > 0) list.scrollTop += height - last.height
+  })
+
   // 초점을 가진 채 쓸 수 없게 된 작품이나 버튼은 초점을 잃는다.
   useLayoutEffect(() => {
     if (!adding && document.activeElement?.matches('#listing-dialog-contents :disabled')) {
@@ -391,26 +466,20 @@ function Contents({
             onToggle={toggleLanguage}
             onClear={clearFilter}
             onIncludeUnknown={includeUnknown}
+            resolving={resolving}
+            waiting={languageNotice !== null}
+            notice={notice ? null : languageNotice}
+            clearance={clearance}
+            action={languageAction}
+            onResolve={resolveLanguages}
+            onCancel={cancelLanguages}
+            onFocusLost={() => {
+              lostFocus.current = 'language'
+            }}
           />
         )}
         <div ref={body} className={`listing-body min-h-0 flex-1 overflow-y-auto ${gutter}`}>
-          {choosing && visible.length === 0 ? (
-            <div className="px-4 py-10 text-center">
-              <p className="text-row-title">{text['listing.lang.emptyTitle']}</p>
-              <button
-                type="button"
-                disabled={adding}
-                onClick={() => {
-                  // 이 버튼은 곧 사라진다.
-                  everyLanguage.current!.focus()
-                  clearFilter()
-                }}
-                className={`${rowButton} mt-3`}
-              >
-                {text['listing.lang.clearFilter']}
-              </button>
-            </div>
-          ) : choosing ? (
+          {choosing ? (
             <ItemList
               items={visible}
               stop={stop}
@@ -418,6 +487,9 @@ function Contents({
               disabled={adding}
               onCheck={check}
               onReach={selection.reach}
+              onFocusLost={() => {
+                lostFocus.current = 'item'
+              }}
             />
           ) : collection.failure ? (
             <div className="space-y-3 p-4">
@@ -508,8 +580,14 @@ function Contents({
                 aria-busy={adding || undefined}
                 aria-describedby={redownloads > 0 ? 'listing-redownload-notice' : undefined}
                 title={
-                  reading && selected.length > 0
-                    ? text['listing.addWhileCollectingTooltip']
+                  busy && selected.length > 0
+                    ? text[
+                        !resolving
+                          ? 'listing.addWhileCollectingTooltip'
+                          : reading
+                            ? 'listing.addWhileBusyTooltip'
+                            : 'listing.addWhileResolvingTooltip'
+                      ]
                     : undefined
                 }
                 onClick={adding ? undefined : add}
@@ -555,8 +633,8 @@ interface Place {
 }
 
 /**
- * `update`가 `incoming`의 작품을 앞에 끼워 넣어도, 맨 위에 보이던 작품을 화면의 같은 자리에
- * 둔다. `incoming`에도 있는 작품은 앞쪽으로 옮겨 가므로 되도록 기준으로 삼지 않는다.
+ * `update`가 앞에 작품을 끼워 넣거나 숨겨도, 맨 위에 보이던 작품을 화면의 같은 자리에 둔다.
+ * `movingIds`의 작품은 앞쪽으로 옮겨 가거나 숨으므로 되도록 기준으로 삼지 않는다.
  *
  * `last`는 지난번에 돌려준 것이다. 그 뒤로 스크롤하지 않았으면 계속 그 작품을 기준으로 한다.
  * 그 위로 막 끼어든 작품이 보일 수 있는데, 그것은 사용자가 보고 있던 작품이 아니다.
@@ -564,7 +642,7 @@ interface Place {
 function keepPlace(
   body: HTMLElement,
   items: Item[],
-  incoming: Listing,
+  movingIds: number[],
   last: Place | null,
   update: () => void,
 ): Place | null {
@@ -583,11 +661,12 @@ function keepPlace(
     ({ articleId, edge }) => articleId === last?.articleId && Math.abs(edge.top - last.top) < 1,
   )
   const watched = visible.slice(Math.max(0, kept))
-  const moving = new Set(incoming.candidates.map(({ articleId }) => articleId))
+  const moving = new Set(movingIds)
   const anchor = watched.find(({ articleId }) => !moving.has(articleId)) ?? watched[0]
   // 잰 뒤에 스크롤되기 전에 바로 그려야 한다.
   flushSync(update)
-  if (!anchor) return null
+  // 보이던 작품이 하나뿐이었고 그것이 숨었으면, 다음 작품이 그 자리로 온다.
+  if (!anchor?.row.isConnected) return null
   const topNow = () => anchor.row.getBoundingClientRect().top
   const moved = topNow() - anchor.edge.top
   // 스크롤되지 않는 쪽에는 아무 일도 없다.
@@ -722,24 +801,11 @@ function CollectionBar({
             )}
           </div>
         ) : described ? (
-          <>
-            <div className="flex items-start gap-2">
-              <span className={`mt-0.5 shrink-0 ${described.tone.title}`}>
-                <ClearanceIcon name={described.icon} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <h3 className={`inline font-semibold ${described.tone.title}`}>
-                  {described.title}
-                </h3>
-                <span> · {text['listing.pages.holdProgress'](pages, next!)}</span>
-                <p>{described.body}</p>
-              </div>
-            </div>
-            {described.look === 'clearanceFailed' && (
-              <CheckFailure clearance={clearance} spacing="mt-2" />
-            )}
-            <OpenFailure clearance={clearance} spacing="mt-2" />
-          </>
+          <BarHold
+            described={described}
+            progress={text['listing.pages.holdProgress'](pages, next!)}
+            clearance={clearance}
+          />
         ) : (
           <p className="flex items-center gap-2 tabular-nums">
             {phase === 'reading' && <span aria-hidden="true" className="spinner shrink-0" />}
@@ -804,29 +870,95 @@ function CollectionBar({
   )
 }
 
-/** 읽는 동안 기다리는 이유가 생기고 바뀌고 없어지는 것을 알린다. 남은 시간은 처음에만 읽는다. */
-function useNoticeNews(reading: boolean, notice: Notice | null, tell: (message: string) => void) {
-  const news = notice && newsOf(notice)
-  const told = useRef<typeof news>(null)
-  const report = useEffectEvent(() => {
-    if (news === told.current) return
-    if (notice?.kind === 'rateLimit') {
-      const remaining = remainingText(notice.resumeAt, Date.now())
-      if (remaining) tell(text['sr.listingHoldRateLimit'](remaining))
-    } else if (news !== 'rateLimit' && (news || reading)) {
-      // 읽기까지 끝났으면 그 결과가 대신 알린다.
-      tell(text[news ?? 'sr.listingHoldCleared'])
-    }
-    told.current = news
-  })
-  useEffect(() => report(), [news])
+/** 도구 줄에 나오는, 기다리는 이유와 그때까지 한 일. */
+function BarHold({
+  described: { look, title, body, icon, tone },
+  progress,
+  clearance,
+}: {
+  described: ReturnType<typeof describeNotice>
+  progress: string
+  clearance: Clearance
+}) {
+  return (
+    <>
+      <div className="flex items-start gap-2">
+        <span className={`mt-0.5 shrink-0 ${tone.title}`}>
+          <ClearanceIcon name={icon} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h3 className={`inline font-semibold ${tone.title}`}>{title}</h3>
+          <span> · {progress}</span>
+          <p>{body}</p>
+        </div>
+      </div>
+      {look === 'clearanceFailed' && <CheckFailure clearance={clearance} spacing="mt-2" />}
+      <OpenFailure clearance={clearance} spacing="mt-2" />
+    </>
+  )
 }
 
-function newsOf(notice: Notice) {
-  if (notice.kind === 'rateLimit') return 'rateLimit'
-  if (notice.kind === 'networkBlocked') return 'sr.listingHoldNetwork'
-  return notice.rejected ? 'sr.listingHoldClearanceRejected' : 'sr.listingHoldClearance'
+/**
+ * 읽는 동안 기다리는 이유가 생기고 바뀌고 없어지는 것을 알린다. 남은 시간은 처음에만 읽는다.
+ * 목록과 언어가 함께 기다리면 목록의 것으로 한 번만 알리고, 이미 알린 이유는 그 뒤에 한쪽을
+ * 시작하거나 멈춰도 다시 알리지 않는다.
+ */
+function useNoticeNews({
+  reading,
+  resolving,
+  notice,
+  languageNotice,
+  tell,
+}: {
+  reading: boolean
+  resolving: boolean
+  /** 목록이 기다리는 이유. */
+  notice: Notice | null
+  /** 언어 확인이 기다리는 이유. */
+  languageNotice: Notice | null
+  tell(message: string): void
+}) {
+  const shown = notice ?? languageNotice
+  const reason = shown && reasonOf(shown)
+  /** 바로 앞에 그린 때에 기다리던 것. 함께 기다렸으면 목록이다. */
+  const waited = useRef<'pages' | 'languages' | null>(null)
+  const report = useEffectEvent(() => {
+    const words = newsOf[notice ? 'pages' : 'languages']
+    if (shown?.kind === 'rateLimit') {
+      const remaining = remainingText(shown.resumeAt, Date.now())
+      if (remaining) tell(text[words.rateLimit](remaining))
+    } else if (reason && reason !== 'rateLimit') tell(text[words[reason]])
+    // 읽기까지 끝났으면 그 결과가 대신 알린다.
+    else if (waited.current === 'pages' && reading) tell(text['sr.listingHoldCleared'])
+    else if (waited.current === 'languages' && resolving) {
+      tell(text['sr.listingResolveHoldCleared'])
+    }
+  })
+  useEffect(() => report(), [reason])
+  useEffect(() => {
+    waited.current = notice ? 'pages' : languageNotice ? 'languages' : null
+  })
 }
+
+function reasonOf(notice: Notice) {
+  if (notice.kind === 'clearanceRequired' && notice.rejected) return 'clearanceRejected'
+  return notice.kind
+}
+
+const newsOf = {
+  pages: {
+    clearanceRequired: 'sr.listingHoldClearance',
+    clearanceRejected: 'sr.listingHoldClearanceRejected',
+    networkBlocked: 'sr.listingHoldNetwork',
+    rateLimit: 'sr.listingHoldRateLimit',
+  },
+  languages: {
+    clearanceRequired: 'sr.listingResolveHoldClearance',
+    clearanceRejected: 'sr.listingHoldClearanceRejected',
+    networkBlocked: 'sr.listingResolveHoldNetwork',
+    rateLimit: 'sr.listingResolveHoldRateLimit',
+  },
+} as const
 
 /** 목록을 읽지 못하고 기다리는 이유. 배너는 가려져 있으므로 할 수 있는 일도 여기에 둔다. */
 function HoldBox({
@@ -905,8 +1037,8 @@ function OpenFailure({
 }
 
 /**
- * 언어로 거르는 버튼들. 언어를 모르는 작품이 있으면 상태마다의 건수와, 거르는 동안 그런
- * 작품도 고를지를 아래에 더한다.
+ * 언어로 거르는 버튼들. 언어를 모르는 작품이 있거나 언어를 확인해 보았으면, 상태마다의
+ * 건수와 언어를 확인하는 버튼을 아래에 더한다. 언어 확인만 기다리면 그 자리에 이유가 나온다.
  */
 function LanguageBar({
   selection: { items, languages, filter, filtering, includesUnknown },
@@ -915,6 +1047,14 @@ function LanguageBar({
   onToggle,
   onClear,
   onIncludeUnknown,
+  resolving,
+  waiting,
+  notice,
+  clearance,
+  action,
+  onResolve,
+  onCancel,
+  onFocusLost,
 }: {
   selection: ReturnType<typeof useListingSelection>
   /** 필터를 푸는 버튼. */
@@ -923,9 +1063,47 @@ function LanguageBar({
   onToggle(key: string): void
   onClear(): void
   onIncludeUnknown(included: boolean): void
+  /** 언어를 확인하고 있다. */
+  resolving: boolean
+  /** 언어 확인이 보류되었거나 요청 제한을 기다린다. */
+  waiting: boolean
+  /** 여기에서 보여 줄, 언어 확인이 기다리는 이유. 위의 줄에 이미 나왔으면 `null`이다. */
+  notice: Notice | null
+  clearance: Clearance
+  /** 확인을 취소하는 버튼. 확인하고 있지 않으면 시작하는 첫 버튼이다. */
+  action: RefObject<HTMLButtonElement | null>
+  onResolve(articleIds: number[]): void
+  onCancel(): void
+  /** 언어 필터 아래에서 초점을 가진 것이 사라진다. */
+  onFocusLost(): void
 }) {
-  const unknown = items.filter(({ languageKey }) => languageKey === null).length
-  const known = items.length - unknown
+  const missing = items.filter(({ languageKey }) => languageKey === null)
+  const known = items.length - missing.length
+  const idsOf = (kind?: Lookup['kind']) =>
+    missing.filter(({ lookup }) => lookup?.kind === kind).map(({ articleId }) => articleId)
+  const unknown = idsOf()
+  const failed = idsOf('failed')
+  const unavailable = failed.length + idsOf('none').length
+  const states = [
+    waiting && text['listing.resolveHold.waiting'],
+    known > 0 && text['listing.lang.stateKnown'](known),
+    unknown.length > 0 && text['listing.lang.stateUnknown'](unknown.length),
+    resolving && text['listing.lang.stateResolving'](idsOf('resolving').length),
+    unavailable > 0 && text['listing.lang.stateUnavailable'](unavailable),
+  ]
+  const looked = items.some(({ lookup }) => lookup)
+  const cancel = (
+    <button
+      ref={action}
+      type="button"
+      title={text['listing.lang.cancelResolveTooltip']}
+      disabled={disabled}
+      onClick={onCancel}
+      className={rowButton}
+    >
+      {text['listing.lang.cancelResolve']}
+    </button>
+  )
   const chip = (isOn: boolean) => `listing-lang-chip ${isOn ? chipOnButton : chipButton}`
   return (
     <div className="listing-language-bar shrink-0 border-b border-divider bg-subtle text-meta text-secondary">
@@ -974,33 +1152,145 @@ function LanguageBar({
           </div>
         </div>
       )}
-      {unknown > 0 && (
-        <div
-          className={`flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 ${known > 0 ? 'border-t border-divider' : ''}`}
-        >
-          <p className="tabular-nums">
-            {known > 0 && `${text['listing.lang.stateKnown'](known)} · `}
-            {text['listing.lang.stateUnknown'](unknown)}
-          </p>
-          {filtering && (
-            <label
-              title={text['listing.lang.includeUnknownTooltip']}
-              className="flex items-center gap-1.5"
+      {notice ? (
+        <LanguageHold
+          key={notice.kind}
+          notice={notice}
+          clearance={clearance}
+          cancel={cancel}
+          below={known > 0}
+          onFocusLost={onFocusLost}
+        />
+      ) : (
+        (missing.length > 0 || looked) && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 py-1.5 ${known > 0 ? 'border-t border-divider' : ''}`}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+              <p className="flex items-center gap-2 tabular-nums">
+                {resolving && !waiting && (
+                  <span aria-hidden="true" className="spinner shrink-0" />
+                )}
+                {states.filter(Boolean).join(' · ')}
+              </p>
+              {filtering && missing.length > 0 && (
+                <Leaving onFocusLost={onFocusLost} className="flex">
+                  <label
+                    title={text['listing.lang.includeUnknownTooltip']}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      id="listing-include-unknown"
+                      type="checkbox"
+                      checked={includesUnknown}
+                      disabled={disabled}
+                      onChange={(event) => onIncludeUnknown(event.target.checked)}
+                      className="size-4 shrink-0 accent-accent"
+                    />
+                    {text['listing.lang.includeUnknown']}
+                  </label>
+                </Leaving>
+              )}
+            </div>
+            <Leaving
+              key={resolving ? 'cancel' : 'start'}
+              onFocusLost={onFocusLost}
+              className="ml-auto flex flex-wrap items-center gap-2"
             >
-              <input
-                id="listing-include-unknown"
-                type="checkbox"
-                checked={includesUnknown}
-                disabled={disabled}
-                onChange={(event) => onIncludeUnknown(event.target.checked)}
-                className="size-4 shrink-0 accent-accent"
-              />
-              {text['listing.lang.includeUnknown']}
-            </label>
-          )}
-        </div>
+              {resolving ? (
+                cancel
+              ) : (
+                <>
+                  {unknown.length > 0 && (
+                    <button
+                      ref={action}
+                      type="button"
+                      title={text['listing.lang.resolveTooltip'](unknown.length)}
+                      disabled={disabled}
+                      onClick={() => onResolve(unknown)}
+                      className={rowButton}
+                    >
+                      {text['listing.lang.resolve'](unknown.length)}
+                    </button>
+                  )}
+                  {failed.length > 0 && (
+                    <button
+                      ref={unknown.length > 0 ? undefined : action}
+                      type="button"
+                      title={text['listing.lang.retryFailedTooltip'](failed.length)}
+                      disabled={disabled}
+                      onClick={() => onResolve(failed)}
+                      className={rowButton}
+                    >
+                      {text['listing.lang.retryFailed'](failed.length)}
+                    </button>
+                  )}
+                </>
+              )}
+            </Leaving>
+          </div>
+        )
       )}
     </div>
+  )
+}
+
+/** 안에 초점을 둔 채 사라지면 알린다. */
+function Leaving({
+  onFocusLost,
+  className,
+  children,
+}: {
+  onFocusLost(): void
+  className: string
+  children: ReactNode
+}) {
+  const element = useRef<HTMLDivElement>(null)
+  useFocusLoss(element, onFocusLost)
+  return (
+    <div ref={element} className={className}>
+      {children}
+    </div>
+  )
+}
+
+/** 언어 확인만 기다리는 이유. 모양은 쪽을 모으다 기다릴 때와 같다. */
+function LanguageHold({
+  notice,
+  clearance,
+  cancel,
+  below,
+  onFocusLost,
+}: {
+  notice: Notice
+  clearance: Clearance
+  /** 확인을 취소하는 버튼. */
+  cancel: ReactNode
+  /** 언어 버튼들의 아래에 있다. */
+  below: boolean
+  onFocusLost(): void
+}) {
+  const described = describeNotice(notice, clearance.status.state, 'listing.resolveHold')
+  return (
+    <Leaving
+      onFocusLost={onFocusLost}
+      // 바깥의 아래 테두리를 덮는다.
+      className={`listing-resolve-hold -mb-px flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b px-4 py-2 ${below ? 'border-t' : ''} ${described.tone.banner}`}
+    >
+      <div className="min-w-0 flex-[1_1_260px]">
+        <BarHold
+          described={described}
+          progress={text['listing.resolveHold.waiting']}
+          clearance={clearance}
+        />
+      </div>
+      <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+        {notice.kind === 'clearanceRequired' && (
+          <OpenWindowButton clearance={clearance} from="banner" rejected={notice.rejected} />
+        )}
+        {cancel}
+      </div>
+    </Leaving>
   )
 }
 
@@ -1046,6 +1336,7 @@ function ItemList({
   disabled,
   onCheck,
   onReach,
+  onFocusLost,
 }: {
   items: Item[]
   /** `Tab`으로 들어오면 초점을 받는 작품. */
@@ -1055,6 +1346,8 @@ function ItemList({
   onCheck(articleId: number, checked: boolean): void
   /** 초점이 옮겨 왔다. */
   onReach(articleId: number): void
+  /** 초점을 가진 작품이 사라진다. */
+  onFocusLost(): void
 }) {
   function move(event: KeyboardEvent) {
     if (isComposing(event.nativeEvent)) return
@@ -1075,6 +1368,14 @@ function ItemList({
     checkbox?.closest('li')!.scrollIntoView({ block: 'nearest' })
   }
 
+  const latest = useRef({ onCheck, onReach, onFocusLost })
+  useLayoutEffect(() => {
+    latest.current = { onCheck, onReach, onFocusLost }
+  })
+  const check = useCallback((id: number, on: boolean) => latest.current.onCheck(id, on), [])
+  const reach = useCallback((id: number) => latest.current.onReach(id), [])
+  const loseFocus = useCallback(() => latest.current.onFocusLost(), [])
+
   return (
     <ul
       role="list"
@@ -1085,36 +1386,49 @@ function ItemList({
       {items.map((item) => (
         <ItemRow
           key={item.articleId}
-          item={item}
+          {...item}
           isStop={item === stop}
           covers={covers}
           disabled={disabled || item.active}
-          onCheck={onCheck}
-          onReach={onReach}
+          onCheck={check}
+          onReach={reach}
+          onFocusLost={loseFocus}
         />
       ))}
     </ul>
   )
 }
 
-function ItemRow({
-  item: { articleId, title, language, languageKey, active, completed, selected, redownload },
+/** 언어를 하나 알아낼 때마다 작품 수백 개를 다시 그리지 않도록, 바뀐 작품만 그린다. */
+const ItemRow = memo(function ItemRow({
+  articleId,
+  title,
+  language,
+  languageKey,
+  lookup,
+  kept,
+  active,
+  completed,
+  selected,
+  redownload,
   isStop,
   covers,
   disabled,
   onCheck,
   onReach,
-}: {
-  item: Item
+  onFocusLost,
+}: Item & {
   isStop: boolean
   covers: Covers
   disabled: boolean
   onCheck(articleId: number, checked: boolean): void
   onReach(articleId: number): void
+  onFocusLost(): void
 }) {
-  const badge = 'pill rounded-sm px-1.5 text-badge whitespace-nowrap'
+  const row = useRef<HTMLLIElement>(null)
+  useFocusLoss(row, onFocusLost)
   return (
-    <li>
+    <li ref={row}>
       <label
         className={`flex items-start gap-3 px-4 py-2.5 ${disabled ? 'cursor-default' : 'hover:bg-hover'}`}
       >
@@ -1146,13 +1460,7 @@ function ItemRow({
             className="flex flex-wrap items-center gap-1.5 text-meta"
           >
             {languageKey === null ? (
-              <span
-                title={text['listing.badge.langUnknownTooltip']}
-                aria-label={text['listing.badge.langUnknownAria']}
-                className={`${badge} border border-control bg-subtle text-secondary`}
-              >
-                {text['listing.badge.langUnknown']}
-              </span>
+              <MissingLanguage lookup={lookup} />
             ) : (
               <LanguagePill language={language} />
             )}
@@ -1177,9 +1485,73 @@ function ItemRow({
             {redownload && (
               <span className={`${badge} bg-warn text-warn-text`}>{text['row.replaceBadge']}</span>
             )}
+            {kept && (
+              <span
+                title={text['listing.badge.otherLanguageTooltip']}
+                className={`${badge} bg-warn text-warn-text`}
+              >
+                {text['listing.badge.otherLanguage']}
+              </span>
+            )}
           </div>
         </div>
       </label>
     </li>
   )
+})
+
+const badge = 'pill rounded-sm px-1.5 text-badge whitespace-nowrap'
+
+/** 작품의 언어를 왜 모르는지. */
+function MissingLanguage({ lookup }: { lookup?: Lookup }) {
+  switch (lookup?.kind) {
+    case 'resolving':
+      return (
+        <span
+          title={text['listing.badge.langResolvingTooltip']}
+          aria-label={text['listing.badge.langResolvingAria']}
+          className={`${badge} inline-flex items-center gap-1 border border-accent bg-active text-active-text`}
+        >
+          {/* 수백 개가 함께 돌면 화면이 느려지므로, 보이는 행의 것만 돌린다. */}
+          <span aria-hidden="true" className="size-3 [content-visibility:auto]">
+            <span className="spinner block" />
+          </span>
+          {text['listing.badge.langResolving']}
+        </span>
+      )
+    case 'none':
+      return (
+        <span
+          title={text['listing.badge.langNoneTooltip']}
+          aria-label={text['listing.badge.langNoneAria']}
+          className={`${badge} border border-divider bg-subtle text-muted`}
+        >
+          {text['listing.badge.langNone']}
+        </span>
+      )
+    case 'failed':
+      return (
+        <span
+          title={
+            lookup.message
+              ? text['listing.badge.langFailedReasonTooltip'](lookup.message)
+              : text['listing.badge.langFailedTooltip']
+          }
+          aria-label={text['listing.badge.langFailedAria']}
+          className={`${badge} border border-failed-border bg-failed text-failed-text`}
+        >
+          {text['listing.badge.langFailed']}
+        </span>
+      )
+    default:
+      return (
+        <span
+          title={text['listing.badge.langUnknownTooltip']}
+          aria-label={text['listing.badge.langUnknownAria']}
+          className={`${badge} border border-control bg-subtle text-secondary`}
+        >
+          {text['listing.badge.langUnknown']}
+        </span>
+      )
+  }
 }

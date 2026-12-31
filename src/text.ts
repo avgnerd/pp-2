@@ -225,6 +225,20 @@ export const text = {
   'listing.badge.langUnknownAria': '언어: 미확인',
   'listing.badge.langUnknownTooltip':
     "목록에서 언어를 읽지 못했습니다. '언어 확인'을 누르면 작품 페이지에서 확인합니다.",
+  'listing.badge.langResolving': '언어 확인 중...',
+  'listing.badge.langResolvingAria': '언어: 확인 중',
+  'listing.badge.langResolvingTooltip': '작품 페이지에서 언어를 확인하는 중입니다.',
+  'listing.badge.langNone': '언어 없음',
+  'listing.badge.langNoneAria': '언어: 정보 없음',
+  'listing.badge.langNoneTooltip': '작품 페이지에도 언어 정보가 없습니다.',
+  'listing.badge.langFailed': '언어 확인 실패',
+  'listing.badge.langFailedAria': '언어: 확인 실패',
+  'listing.badge.langFailedTooltip': '언어를 확인하지 못했습니다. 다시 시도할 수 있습니다.',
+  'listing.badge.langFailedReasonTooltip': (message: string) =>
+    `언어를 확인하지 못했습니다: ${message}`,
+  'listing.badge.otherLanguage': '다른 언어',
+  'listing.badge.otherLanguageTooltip':
+    '선택한 언어와 다르지만 직접 선택해 두어 남겼습니다. 필터를 바꾸면 새 조건을 따릅니다.',
   'listing.badge.completed': '이미 받은 작품',
   'listing.badge.completedTooltip':
     '이미 받은 작품입니다. 선택하면 지금 설정으로 다시 받아 기존 파일과 바꿉니다.',
@@ -236,6 +250,9 @@ export const text = {
   'listing.addCount': (count: number) => `작품 ${count}개 추가`,
   'listing.adding': '추가 중...',
   'listing.addWhileCollectingTooltip': '불러오기를 멈추고 지금 선택한 작품만 추가합니다.',
+  'listing.addWhileResolvingTooltip': '언어 확인을 멈추고 지금 선택한 작품만 추가합니다.',
+  'listing.addWhileBusyTooltip':
+    '불러오기와 언어 확인을 멈추고 지금 선택한 작품만 추가합니다.',
   'listing.close': '닫기',
   'listing.skipCurrent': '이 목록 건너뛰기',
   'listing.closeAll': '남은 목록 모두 닫기',
@@ -285,13 +302,22 @@ export const text = {
   'listing.lang.all': '전체',
   'listing.lang.chipTooltip': '선택한 언어의 작품만 봅니다. 여러 언어를 함께 고를 수 있습니다.',
   'listing.lang.countSr': '개',
-  'listing.lang.emptyTitle': '선택한 언어에 해당하는 작품이 없습니다',
-  'listing.lang.clearFilter': '필터 해제',
   'listing.lang.stateKnown': (count: number) => `언어 확인됨 ${count}`,
   'listing.lang.stateUnknown': (count: number) => `미확인 ${count}`,
+  'listing.lang.stateResolving': (count: number) => `확인 중 ${count}`,
+  'listing.lang.stateUnavailable': (count: number) => `확인 불가 ${count}`,
   'listing.lang.includeUnknown': '언어를 모르는 작품도 선택',
   'listing.lang.includeUnknownTooltip':
     '언어 필터를 쓸 때 언어를 확인하지 못한 새 작품도 자동으로 선택합니다. 직접 고른 작품은 이 설정과 관계없이 유지됩니다.',
+  'listing.lang.resolve': (count: number) => `언어 확인 (${count})`,
+  'listing.lang.resolveTooltip': (count: number) =>
+    `언어가 확인되지 않은 작품 ${count}개의 언어를 확인합니다.`,
+  'listing.lang.retryFailed': (count: number) => `실패 ${count}개 다시 확인`,
+  'listing.lang.retryFailedTooltip': (count: number) =>
+    `언어를 확인하지 못한 작품 ${count}개를 다시 확인합니다.`,
+  'listing.lang.cancelResolve': '확인 취소',
+  'listing.lang.cancelResolveTooltip':
+    '진행 중인 언어 확인을 취소합니다. 이미 확인한 언어는 남습니다.',
   'listing.empty.title': '표시할 작품이 없습니다',
   'listing.empty.body':
     '이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.',
@@ -312,6 +338,20 @@ export const text = {
   'listing.hold.rateLimit.body': (remaining: string) =>
     `약 ${remaining} 후 목록을 자동으로 이어서 불러옵니다.`,
   'listing.hold.rateLimit.bodySoon': '곧 목록을 자동으로 이어서 불러옵니다.',
+  'listing.resolveHold.waiting': '언어 확인 대기 중',
+  'listing.resolveHold.clearance.body':
+    '사이트에서 보안 인증을 요청해 언어를 확인하지 못하고 있습니다. 인증을 마치면 자동으로 이어서 확인합니다.',
+  'listing.resolveHold.clearanceVerifying.body':
+    '열린 인증 창에서 보안 인증을 마쳐 주세요. 완료되면 언어를 자동으로 이어서 확인합니다.',
+  'listing.resolveHold.clearanceChecking.body':
+    '보안 인증 결과를 확인하는 중입니다. 통과하면 언어를 자동으로 이어서 확인합니다.',
+  'listing.resolveHold.clearanceRejected.body':
+    '보안 인증을 마쳤지만 사이트에서 다시 인증을 요청했습니다. 인증 창을 다시 열어 주세요. 통과하면 언어를 자동으로 이어서 확인합니다.',
+  'listing.resolveHold.network.body':
+    '서버 연결이 계속 실패해 언어를 확인하지 못하고 있습니다. VPN이나 프록시 연결을 확인해 주세요. 연결되면 자동으로 이어서 확인합니다.',
+  'listing.resolveHold.rateLimit.body': (remaining: string) =>
+    `약 ${remaining} 후 언어를 자동으로 이어서 확인합니다.`,
+  'listing.resolveHold.rateLimit.bodySoon': '곧 언어를 자동으로 이어서 확인합니다.',
 
   'input.sectionAriaLabel': '작품·목록 URL 입력',
   'input.label': '작품·목록 URL',
@@ -543,8 +583,6 @@ export const text = {
     `작품 ${total}개 중 0개 선택됨. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.`,
   'sr.listingFilterApplied': (visible: number, selected: number, hidden: number) =>
     `언어 필터를 적용했습니다. 보이는 작품 ${visible}개 중 ${selected}개 선택됨, ${hidden}개 숨김.`,
-  'sr.listingFilterEmpty': (hidden: number) =>
-    `선택한 언어에 해당하는 작품이 없습니다. ${hidden}개 숨김.`,
   'sr.listingFilterCleared': (total: number, selected: number) =>
     `언어 필터를 풀었습니다. 작품 ${total}개 중 ${selected}개 선택됨.`,
   'sr.listingFilteredSelectionChanged': (visible: number, selected: number) =>
@@ -578,6 +616,18 @@ export const text = {
   'sr.listingHoldRateLimit': (remaining: string) =>
     `서버 요청 제한으로 대기 중입니다. 약 ${remaining} 후 목록을 자동으로 이어서 불러옵니다.`,
   'sr.listingHoldCleared': '목록을 이어서 불러오는 중입니다.',
+  'sr.listingResolveStarted': (count: number) => `작품 ${count}개의 언어를 확인하는 중입니다.`,
+  'sr.listingResolveCompleted': (resolved: number, unavailable: number) =>
+    `언어 확인을 마쳤습니다. ${resolved}개 확인됨${unavailable > 0 ? `, ${unavailable}개 확인 불가` : ''}.`,
+  'sr.listingResolveCancelled': (resolved: number, remaining: number) =>
+    `언어 확인을 취소했습니다. ${resolved}개 확인됨, ${remaining}개 미확인.`,
+  'sr.listingResolveHoldClearance':
+    '보안 인증이 필요해 언어 확인을 보류했습니다. 인증 창을 열어 주세요.',
+  'sr.listingResolveHoldNetwork':
+    '서버 연결이 계속 실패해 언어 확인을 보류했습니다. VPN이나 프록시 연결을 확인해 주세요.',
+  'sr.listingResolveHoldRateLimit': (remaining: string) =>
+    `서버 요청 제한으로 대기 중입니다. 약 ${remaining} 후 언어를 자동으로 이어서 확인합니다.`,
+  'sr.listingResolveHoldCleared': '언어를 이어서 확인하는 중입니다.',
 
   'error.submit.unknown': '알 수 없는 오류로 URL을 추가하지 못했습니다.',
   'error.job.unknown': '알 수 없는 오류로 다운로드에 실패했습니다.',
@@ -922,6 +972,21 @@ const listingLoadErrors: ErrorTexts = {
 /** **Listing**을 읽지 못한 이유. */
 export function listingLoadErrorText(error: EngineError): string {
   return lookUp(listingLoadErrors, error, text['error.listing.loadUnknown'])
+}
+
+const languageErrors: ErrorTexts = {
+  not_found: errorTexts.not_found,
+  access_denied: errorTexts.access_denied,
+  http_error: errorTexts.http_error,
+  network_error: errorTexts.network_error,
+  unexpected_content: errorTexts.unexpected_content,
+  site_layout_changed: errorTexts.site_layout_changed,
+  configuration_error: errorTexts.configuration_error,
+}
+
+/** 작품의 언어를 확인하지 못한 이유. 다운로드나 목록의 문구밖에 없는 코드이면 비어 있다. */
+export function languageErrorText(error: EngineError): string {
+  return lookUp(languageErrors, error, '')
 }
 
 /** 고른 작품을 추가하지 못한 이유. */

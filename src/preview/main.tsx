@@ -428,6 +428,50 @@ const scenarios: Record<string, () => MemoryBackend> = {
       { kind: 'unrecognized', name: 'A Very Long Language Name The App Does Not Know' },
       { kind: 'missing' },
     ]),
+  // 언어 확인. 필터를 켜고 모르는 작품 여덟 개 가운데 앞의 몇 개를 알아낸다.
+  'listing-resolve-running': () => resolving(),
+  'listing-resolve-done'() {
+    const backend = resolving()
+    const failed: EngineError = { code: 'network_error', message: 'timed out' }
+    for (const articleId of [19, 24]) backend.languages.set(articleId, failed)
+    for (const articleId of [29, 34]) backend.languages.set(articleId, { kind: 'missing' })
+    backend.languages.set(39, en)
+    return backend
+  },
+  'listing-resolve-hold': () =>
+    resolving((backend) => {
+      backend.setClearance('required')
+      backend.setQueueHold(needsClearance)
+    }),
+  'listing-resolve-rate-limit': () =>
+    resolving((backend) => {
+      backend.setRateLimit({ resolves: after(75) })
+      backend.answerLanguage(19, ko)
+    }),
+  'listing-resolve-hold-both': () =>
+    collecting((backend) => {
+      backend.hold('loadListing')
+      press(threeMore)
+      press('언어 확인 (24)')
+      backend.setClearance('required')
+      backend.setQueueHold(needsClearance)
+    }),
+  /** 작품 400개를 하나에 0.05초씩 확인한다. 확인은 직접 시작한다. */
+  'listing-resolve-many'() {
+    const backend = collecting(undefined, 10, 10)
+    const languages = [ko, ja, en, zh]
+    for (const pages of [
+      backend.pages.get(listings[2]!.url)!,
+      ...backend.laterPages.get(listings[2]!.url)!,
+    ]) {
+      for (const article of pages) article.language = { kind: 'missing' }
+    }
+    backend.resolveLanguage = async (articleId) => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      return languages[articleId % languages.length]!
+    }
+    return backend
+  },
   // 3쪽이 붙은 주소. 여섯 쪽짜리 목록이다.
   'listing-single': () => onThirdPage(),
   'listing-single-empty'() {
@@ -849,6 +893,24 @@ function speaking(languages: Language[]): MemoryBackend {
   const backend = choosing(1)
   backend.pages.get(listings[0]!.url)!.forEach((article, index) => {
     article.language = languages[index % languages.length]!
+  })
+  return backend
+}
+
+/** 한국어만 보면서 모르는 작품들의 언어를 확인하고, 19와 24의 답을 기다릴 때 `then`을 한다. */
+function resolving(then?: (backend: MemoryBackend) => void): MemoryBackend {
+  const backend = speaking([ko, ja, en, { kind: 'missing' }, zh])
+  for (const [articleId, language] of [[4, ko], [9, ja], [14, ko]] as const) {
+    backend.languages.set(articleId, language)
+  }
+  whenShown('#listing-item-9', (chosen) => {
+    press('한국어 8개')
+    flushSync(() => chosen.click())
+    press('언어 확인 (8)')
+    // 직접 고른 9가 일본어로 밝혀지고 나면 19와 24를 기다린다.
+    whenShown('#listing-item-14:checked', () =>
+      setTimeout(() => then?.(backend), 100),
+    )
   })
   return backend
 }

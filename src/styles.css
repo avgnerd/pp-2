@@ -429,6 +429,7 @@
   .listing-collection-bar,
   .listing-language-bar,
   .listing-page-hold,
+  .listing-resolve-hold,
   .listing-page-error {
     border-color: CanvasText;
     background: Canvas;

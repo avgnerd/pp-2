@@ -1,6 +1,6 @@
 import { screen, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
-import type { EngineError, Language } from './backend'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { EngineError, Language, QueueHold } from './backend'
 import { button, click, listen, settle, start, type, urlInput } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
 
@@ -223,6 +223,8 @@ describe('언어로 거르기', () => {
     await user.tab()
     expect(unknownToo()).toHaveFocus()
     await user.tab()
+    expect(button('언어 확인 (1)')).toHaveFocus()
+    await user.tab()
     expect(box(6)).toHaveFocus()
     await user.keyboard('{ArrowUp}')
     expect(box(3)).toHaveFocus()
@@ -301,5 +303,315 @@ describe('언어를 모르는 작품', () => {
     await open([[[1, ko], [2, ja]]])
     expect(names()).toEqual(['전체', '일본어 1개', '한국어 1개'])
     expect(screen.queryByText(/언어 확인됨|미확인/)).toBeNull()
+  })
+})
+
+describe('모르는 언어 확인', () => {
+  const page: Page = [[1, ko], [2, ja], ...[3, 4, 5, 6, 7, 8].map((id): [number, Language] => [id, none])]
+  const cancel = () => button('확인 취소')
+  const askedFor = (backend: MemoryBackend) =>
+    backend.languageRequests.map(({ articleId }) => articleId)
+  const find = (backend: MemoryBackend, id: number, answer: Language | EngineError) =>
+    settle(() => backend.answerLanguage(id, answer))
+  const badge = (id: number) => document.getElementById(`listing-item-meta-${id}`)!
+  const stopReading = () => button('불러오기 멈추기')
+
+  it('누른 때의 모르는 작품을 두 개씩 확인하고, 알아낼 때마다 배지와 건수와 언어와 선택에 반영한다', async () => {
+    const { backend, user, heard } = await open([[...page.slice(0, 6), [9, none]]], {
+      prepare: remember(9),
+    })
+    await click(user, button('한국어 1개'))
+    heard.length = 0
+    await click(user, button('언어 확인 (5)'))
+    expect(cancel()).toHaveFocus()
+    expect(askedFor(backend)).toEqual([3, 4])
+    says('언어 확인됨 2 · 확인 중 5')
+    expect(box(6)).toHaveAccessibleDescription('언어 확인 중...#6')
+    expect(checked()).toEqual([1])
+
+    await find(backend, 4, ko)
+    expect(askedFor(backend)).toEqual([3, 4, 5])
+    says('언어 확인됨 3 · 확인 중 4')
+    says('보이는 작품 6개 중 2개 선택 · 1개 숨김')
+    expect(names()).toEqual(['전체', '일본어 1개', '한국어 2개'])
+    expect(box(4)).toHaveAccessibleDescription('한국어#4')
+    expect(screen.getByText('작품 4')).toHaveAttribute('lang', 'ko')
+    expect(checked()).toEqual([1, 4])
+
+    await find(backend, 3, en)
+    expect(names()).toEqual(['전체', '일본어 1개', '한국어 2개', '영어 1개'])
+    expect(shown()).toEqual([1, 4, 5, 6, 9])
+    await find(backend, 5, klingon)
+    await find(backend, 6, ko)
+    await find(backend, 9, ko)
+    says('언어 확인됨 7')
+    // 이미 받은 작품은 언어가 맞아도 저절로 고르지 않는다.
+    expect(checked()).toEqual([1, 4, 6])
+    expect(button('전체')).toHaveFocus()
+    expect(unknownToo()).toBeNull()
+    expect(heard).toEqual([
+      '작품 5개의 언어를 확인하는 중입니다.',
+      '언어 확인을 마쳤습니다. 5개 확인됨.',
+    ])
+    expect(backend.cancelledLanguages).toEqual([])
+  })
+
+  it('하나가 실패해도 나머지를 확인하고, 실패한 작품만 다시 확인한다', async () => {
+    const { backend, user, heard } = await open([page.slice(0, 7)], {
+      prepare({ languages }) {
+        languages.set(3, { code: 'network_error', message: 'timed out' })
+        languages.set(4, none)
+        languages.set(5, { kind: 'unrecognized', name: ' ' })
+        languages.set(6, { code: 'rate_limited', message: 'HTTP 429', status: 429 })
+        languages.set(7, ja)
+      },
+    })
+    await click(user, button('언어 확인 (5)'))
+    expect(askedFor(backend)).toEqual([3, 4, 5, 6, 7])
+    says('언어 확인됨 3 · 확인 불가 4')
+    expect(heard.splice(0)).toEqual([
+      '작품 5개의 언어를 확인하는 중입니다.',
+      '언어 확인을 마쳤습니다. 1개 확인됨, 4개 확인 불가.',
+    ])
+    expect(box(3)).toHaveAccessibleDescription('언어 확인 실패#3')
+    expect(within(badge(3)).getByText('언어 확인 실패')).toHaveAttribute(
+      'title',
+      '언어를 확인하지 못했습니다: 네트워크 연결 문제나 시간 초과로 서버와 통신하지 못했습니다.',
+    )
+    expect(within(badge(6)).getByText('언어 확인 실패')).toHaveAttribute(
+      'title',
+      '언어를 확인하지 못했습니다. 다시 시도할 수 있습니다.',
+    )
+    for (const id of [4, 5]) expect(box(id)).toHaveAccessibleDescription(`언어 없음#${id}`)
+
+    expect(button('실패 2개 다시 확인')).toHaveFocus()
+    expect(screen.queryByRole('button', { name: /^언어 확인/ })).toBeNull()
+    backend.languages.clear()
+    await type(user, '{Enter}')
+    expect(cancel()).toHaveFocus()
+    expect(askedFor(backend).slice(5)).toEqual([3, 6])
+    says('언어 확인됨 3 · 확인 중 2 · 확인 불가 2')
+    await find(backend, 3, ko)
+    await find(backend, 6, ko)
+    says('언어 확인됨 5 · 확인 불가 2')
+    expect(button('전체')).toHaveFocus()
+  })
+
+  it('거르는 동안 직접 고른 작품은 다른 언어로 밝혀져도 남아 추가되고, 필터를 바꾸면 새 조건을 따른다', async () => {
+    const { backend, user } = await open([page])
+    // 3은 거르기 전에, 4와 5는 거르는 동안 고른다. 5와 6은 곧 다시 해제한다.
+    await click(user, box(3))
+    await click(user, box(3))
+    await click(user, button('한국어 1개'))
+    for (const id of [4, 5, 6, 6]) await click(user, box(id))
+    await click(user, button('언어 확인 (6)'))
+    for (const id of [3, 4, 5, 6]) await find(backend, id, ja)
+    expect(shown()).toEqual([1, 3, 4, 5, 7, 8])
+    expect(checked()).toEqual([1, 3, 4, 5])
+    expect(box(4)).toHaveAccessibleDescription('일본어#4다른 언어')
+    says('보이는 작품 6개 중 4개 선택 · 2개 숨김')
+
+    await click(user, box(5))
+    expect(shown()).toEqual([1, 3, 4, 5, 7, 8])
+    expect(box(5)).toHaveAccessibleDescription('일본어#5다른 언어')
+    // 필터 조건에 맞지 않으므로 한꺼번에 고를 때는 빠진다.
+    expect(button('새 작품 모두 선택')).toBeDisabled()
+
+    backend.failNext('addListingSelection', locked)
+    await click(user, button('작품 3개 추가'))
+    expect(backend.selections.at(-1)!.map(({ articleId }) => articleId)).toEqual([1, 3, 4])
+
+    await click(user, button('일본어 5개'))
+    expect(checked()).toEqual([1, 2, 3, 4])
+    expect(screen.queryByText('다른 언어')).toBeNull()
+    await click(user, button('일본어 5개'))
+    expect(shown()).toEqual([1, 7, 8])
+    expect(checked()).toEqual([1])
+    await click(user, button('전체'))
+    expect(checked()).toEqual([1, 2, 3, 4, 7, 8])
+  })
+
+  it('취소하면 새로 요청하지 않고 늦게 온 답을 버리며, 다시 누르면 남은 것만 확인한다', async () => {
+    const { backend, user, heard } = await open([page])
+    await click(user, button('언어 확인 (6)'))
+    await find(backend, 3, ko)
+    heard.length = 0
+    const sent = backend.languageRequests.slice(1).map(({ requestId }) => requestId)
+    await click(user, cancel())
+    expect(backend.cancelledLanguages).toEqual(sent)
+    expect(button('언어 확인 (5)')).toHaveFocus()
+    await find(backend, 4, en)
+    await find(backend, 5, en)
+    expect(askedFor(backend)).toEqual([3, 4, 5])
+    says('언어 확인됨 3 · 미확인 5')
+    expect(names()).toEqual(['전체', '일본어 1개', '한국어 2개'])
+    expect(heard).toEqual(['언어 확인을 취소했습니다. 1개 확인됨, 5개 미확인.'])
+
+    await type(user, '{Enter}')
+    expect(askedFor(backend).slice(3)).toEqual([4, 5])
+  })
+
+  it('추가하면 멈추고 누른 때 고른 작품만 추가하며, 실패하면 알아낸 것을 남긴다', async () => {
+    const { backend, user, heard, answer } = await open([page, [[9, ko]], []])
+    await click(user, button('한국어 1개'))
+    await click(user, button('언어 확인 (6)'))
+    await find(backend, 3, ko)
+    heard.length = 0
+    backend.failNext('addListingSelection', locked)
+    const arrive = backend.hold('addListingSelection')
+    const add = button('작품 2개 추가')
+    expect(add).toHaveAttribute(
+      'title',
+      '불러오기와 언어 확인을 멈추고 지금 선택한 작품만 추가합니다.',
+    )
+    await click(user, add)
+    await find(backend, 4, ko)
+    await answer()
+    await settle(arrive)
+    expect(backend.selections.map((all) => all.map(({ articleId }) => articleId))).toEqual([[1, 3]])
+    expect(backend.cancelledLanguages).toHaveLength(2)
+    expect(backend.cancelledListings).toHaveLength(1)
+    expect(askedFor(backend)).toEqual([3, 4, 5])
+    expect(checked()).toEqual([1, 3])
+    says('언어 확인됨 3 · 미확인 5')
+    expect(heard).toEqual([])
+    expect(button('언어 확인 (5)')).toBeEnabled()
+  })
+
+  it('다음 목록으로 넘어가면 그만두고, 늦게 온 답은 화면을 바꾸지 않는다', async () => {
+    const { backend, user, answer } = await open([page], { urls: [url, other] })
+    await click(user, button('언어 확인 (6)'))
+    await click(user, button('이 목록 건너뛰기'))
+    expect(backend.cancelledLanguages).toEqual(
+      backend.languageRequests.map(({ requestId }) => requestId),
+    )
+    await answer()
+    await find(backend, 3, en)
+    expect(askedFor(backend)).toEqual([3, 4])
+    says('언어 확인됨 2 · 미확인 6')
+    expect(names()).toEqual(['전체', '일본어 1개', '한국어 1개'])
+    // 닫을 때도 그만둔다.
+    await click(user, button('언어 확인 (6)'))
+    await click(user, button('닫기', 1))
+    expect(backend.cancelledLanguages).toHaveLength(4)
+  })
+
+  it('쪽 모으기와 함께 하면서, 하나를 멈추거나 하나가 실패해도 다른 하나는 계속한다', async () => {
+    const { backend, user, answer } = await open([
+      [[1, ko], [2, none], [3, none], [4, none]],
+      [[5, none]],
+      [[6, ko]],
+      [],
+    ])
+    await click(user, button('언어 확인 (3)'))
+    await answer()
+    // 누른 뒤에 모은 작품은 저절로 확인하지 않는다.
+    says('언어 확인됨 1 · 미확인 1 · 확인 중 3')
+    await click(user, stopReading())
+    await find(backend, 2, { code: 'not_found', message: 'HTTP 404' })
+    expect(askedFor(backend)).toEqual([2, 3, 4])
+    says('언어 확인됨 1 · 미확인 1 · 확인 중 2 · 확인 불가 1')
+
+    backend.failNext('loadListing', locked)
+    await click(user, button('페이지 10개 더 불러오기'))
+    await answer()
+    await find(backend, 3, ja)
+    says('언어 확인됨 2 · 미확인 1 · 확인 중 1 · 확인 불가 1')
+
+    await click(user, button('3페이지부터 다시 불러오기'))
+    await click(user, cancel())
+    expect(stopReading()).toBeVisible()
+    await answer()
+    expect(shown()).toEqual([1, 2, 3, 4, 5, 6])
+    says('언어 확인됨 3 · 미확인 2 · 확인 불가 1')
+    // 확인하지 못한 작품과 아직 확인하지 않은 작품은 따로 고른다.
+    expect(button('실패 1개 다시 확인')).toBeVisible()
+    await click(user, button('언어 확인 (2)'))
+    expect(askedFor(backend).slice(3)).toEqual([4, 5])
+  })
+
+  describe('기다리는 동안', () => {
+    afterEach(() => void vi.useRealTimers())
+
+    const required: QueueHold = { kind: 'clearanceRequired', rejected: false }
+    const alone = () => document.querySelector('.listing-resolve-hold')
+    const withPages = () => document.getElementById('listing-page-hold')
+
+    it('언어 확인만 보류되면 이유와 인증 창을 여는 버튼을 보여 주고, 풀리면 저절로 이어진다', async () => {
+      const { backend, user, heard } = await open([page])
+      await click(user, button('언어 확인 (6)'))
+      heard.length = 0
+      await settle(() => {
+        backend.setClearance('required')
+        backend.setQueueHold(required)
+      })
+      expect(alone()).toHaveTextContent(
+        '보안 인증 필요 · 언어 확인 대기 중사이트에서 보안 인증을 요청해 언어를 확인하지 못하고 있습니다. 인증을 마치면 자동으로 이어서 확인합니다.',
+      )
+      expect(withPages()).toBeNull()
+      expect(cancel()).toHaveFocus()
+      await click(user, button('인증 창 열기'))
+      expect(backend.clearanceWindowRequests).toBe(1)
+      expect(alone()).toHaveTextContent('완료되면 언어를 자동으로 이어서 확인합니다.')
+      await settle(() => {
+        backend.setClearance('ready')
+        backend.setQueueHold(null)
+      })
+      expect(alone()).toBeNull()
+      expect(cancel()).toHaveFocus()
+      for (const id of [3, 4, 5, 6, 7, 8]) await find(backend, id, ko)
+      expect(heard).toEqual([
+        '보안 인증이 필요해 언어 확인을 보류했습니다. 인증 창을 열어 주세요.',
+        '언어를 이어서 확인하는 중입니다.',
+        '언어 확인을 마쳤습니다. 6개 확인됨.',
+      ])
+    })
+
+    it('함께 보류되면 이유를 한 번만 보이고 읽으며, 불러오기를 멈추면 언어 확인의 이유로 바뀐다', async () => {
+      const { backend, user, heard } = await open([page, [[9, ko]], []])
+      await click(user, button('언어 확인 (6)'))
+      heard.length = 0
+      await settle(() => backend.setQueueHold({ kind: 'networkBlocked' }))
+      expect(withPages()).toHaveTextContent('목록을 불러오지 못하고 있습니다.')
+      expect(alone()).toBeNull()
+      says('언어 확인 대기 중 · 언어 확인됨 2 · 확인 중 6')
+      expect(heard.splice(0)).toEqual([
+        '서버 연결이 계속 실패해 목록 불러오기를 보류했습니다. VPN이나 프록시 연결을 확인해 주세요.',
+      ])
+
+      await click(user, cancel())
+      expect(withPages()).toBeVisible()
+      await click(user, button('언어 확인 (6)'))
+      await click(user, stopReading())
+      expect(withPages()).toBeNull()
+      expect(alone()).toHaveTextContent('서버에 연결할 수 없음 · 언어 확인 대기 중')
+      expect(heard.splice(0).join()).not.toMatch(/보류|이어서/)
+      // 기다리는 중에도 추가할 수 있다.
+      backend.failNext('addListingSelection', locked)
+      await click(user, button('작품 8개 추가'))
+      expect(alone()).toBeNull()
+      expect(button('언어 확인 (6)')).toBeEnabled()
+      expect(heard).toEqual([])
+    })
+
+    it('요청 제한을 기다리면 남은 시간을 보여 주고, 자기 요청이 아닌 대기는 보여 주지 않는다', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-30T07:00:00Z') })
+      const { backend, user, heard } = await open([page])
+      await settle(() => backend.setRateLimit({ resolves: '2026-12-30T07:01:15Z' }))
+      expect(alone()).toBeNull()
+      await click(user, button('언어 확인 (6)'))
+      expect(alone()).toHaveTextContent(
+        '서버 요청 제한으로 대기 중 · 언어 확인 대기 중약 1분 15초 후 언어를 자동으로 이어서 확인합니다.',
+      )
+      await settle(() => backend.setRateLimit())
+      expect(alone()).toBeNull()
+      says('언어 확인됨 2 · 확인 중 6')
+      expect(heard).toEqual([
+        '서버 요청 제한으로 대기 중입니다. 약 1분 15초 후 언어를 자동으로 이어서 확인합니다.',
+        '언어를 이어서 확인하는 중입니다.',
+      ])
+      await click(user, cancel())
+      expect(backend.cancelledLanguages).toHaveLength(2)
+    })
   })
 })

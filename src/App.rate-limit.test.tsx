@@ -369,7 +369,7 @@ describe('목록 선택 창의 요청 제한 대기', () => {
     const others = { requestId: 'other', resumeAt: after(10_000) }
     const deliver = (ahead: number, listings: { requestId: string; resumeAt: string }[]) => {
       const snapshot = backend.snapshot()
-      const rateLimit = { jobs: [{ jobId: 'job-1', resumeAt: after(10_000) }], listings }
+      const rateLimit = { jobs: [{ jobId: 'job-1', resumeAt: after(10_000) }], listings, resolves: [] }
       return settle(() =>
         backend.deliver({ ...snapshot, revision: snapshot.revision + ahead, rateLimit }),
       )

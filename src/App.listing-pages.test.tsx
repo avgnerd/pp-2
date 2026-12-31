@@ -234,6 +234,8 @@ describe('묶음으로 모으기', () => {
     await user.tab()
     expect(button('페이지 10개 더 불러오기')).toHaveFocus()
     await user.tab()
+    expect(button('언어 확인 (1)')).toHaveFocus()
+    await user.tab()
     expect(box(1)).toHaveFocus()
   })
 })
@@ -716,6 +718,27 @@ describe.each([
     await answer()
     expect(shown()).toHaveLength(30)
     expect(topOf(26)).toBe(top)
+  })
+
+  it('위의 작품이나 초점을 가진 작품이 다른 언어로 밝혀져 숨어도 그대로다', async () => {
+    const { backend, user, answer } = await collect([ids(1)])
+    await answer()
+    const find = (id: number, code: string) =>
+      settle(() => backend.answerLanguage(id, { kind: 'mapped', name: code, code }))
+    await click(user, button('언어 확인 (10)'))
+    await find(1, 'ko')
+    await click(user, button('한국어 1개'))
+    layOut()
+    box(3).focus()
+    scroller().scrollTop = 430
+    const top = topOf(6)
+    await find(2, 'ja')
+    expect(topOf(6)).toBe(top)
+    expect(box(3)).toHaveFocus()
+    await find(3, 'ja')
+    expect(screen.queryByRole('checkbox', { name: '작품 3' })).toBeNull()
+    expect(topOf(6)).toBe(top)
+    expect(box(4)).toHaveFocus()
   })
 
   type Answer = Awaited<ReturnType<typeof collect>>['answer']

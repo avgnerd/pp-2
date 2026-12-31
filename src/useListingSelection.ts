@@ -2,12 +2,17 @@ import { useMemo, useState } from 'react'
 import type { DownloadJob, Language, Listing, ListingCandidate } from './backend'
 import { isUnfinished } from './job'
 import { languageText } from './text'
+import type { Lookup } from './useLanguageLookups'
 import { inPageOrder } from './useListingPages'
 
 /** 지금 화면에 보여 줄 작품. `active`와 `completed`는 창이 열린 사이에도 바뀐다. */
 export interface Item extends ListingCandidate {
   /** 같은 언어끼리 같은 값. 언어를 모르면 `null`이다. */
   languageKey: string | null
+  /** 문서에서 언어를 알아본 결과. 아직 알아보지 않았으면 없다. */
+  lookup?: Lookup
+  /** 필터와 다른 언어로 밝혀졌지만, 직접 골라 두어 필터를 바꿀 때까지 남긴다. */
+  kept: boolean
   /** 고르지 않은 언어로 확인되어 필터가 숨겼다. */
   hidden: boolean
   /** 골랐다. 그 뒤에 `active`나 `hidden`이 되어도 참이다. */
@@ -46,15 +51,22 @@ export interface ListedLanguage {
 
 /**
  * **Listing**의 읽은 쪽들에서 고른 작품들. `pages`는 읽은 순서이고 작품은 쪽 번호 순서다.
- * 여러 쪽에 나온 작품은 가장 앞쪽에 한 번만 둔다.
+ * 여러 쪽에 나온 작품은 가장 앞쪽에 한 번만 둔다. `lookups`에서 밝혀진 언어는 카드의 것을
+ * 대신한다.
  */
-export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
+export function useListingSelection(
+  pages: Listing[],
+  jobs: DownloadJob[],
+  lookups: ReadonlyMap<number, Lookup>,
+) {
   const [choices, setChoices] = useState<ReadonlyMap<number, Choice>>(new Map())
   /** 사용자가 바꾸지 않은 새 작품을 고른 것으로 친다. `모두 해제`를 누르면 꺼진다. */
   const [selectsNew, setSelectsNew] = useState(true)
   const [reached, reach] = useState<number | null>(null)
   /** 필터에서 고른 언어들. 비어 있으면 거르지 않는다. */
   const [filter, setFilter] = useState<ReadonlySet<string>>(new Set())
+  /** 지금 필터와 다른 언어로 밝혀졌지만 숨기지 않을 작품들. */
+  const [kept, setKept] = useState<ReadonlySet<number>>(new Set())
   const [includesUnknown, setIncludesUnknown] = useState(false)
   /** 지금까지 나온 언어들. 화면에서 자리가 바뀌지 않도록 새 언어는 뒤에만 붙인다. */
   const [seen, setSeen] = useState<string[]>([])
@@ -68,15 +80,20 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
       const completedBefore = new Set(snapshot.jobs.filter(isCompleted).map(({ id }) => id))
       for (const candidate of candidates) {
         if (byArticle.has(candidate.articleId)) continue
-        const known = identify(candidate.language)
-        byArticle.set(candidate.articleId, { candidate, known, completedBefore })
+        const lookup = lookups.get(candidate.articleId)
+        const language = lookup?.kind === 'found' ? lookup.language : candidate.language
+        byArticle.set(candidate.articleId, {
+          candidate: { ...candidate, language },
+          known: identify(language),
+          completedBefore,
+        })
       }
     }
     const order = inPageOrder(pages).flatMap(({ candidates }) =>
       candidates.map(({ articleId }) => articleId),
     )
     return [...new Set(order)].map((articleId) => byArticle.get(articleId)!)
-  }, [pages])
+  }, [pages, lookups])
 
   const languages = useMemo(() => {
     const byKey = new Map<string, ListedLanguage>()
@@ -102,7 +119,9 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
       const languageKey = known?.key ?? null
       const choice = choices.get(articleId)
       const isActive = active.has(articleId)
-      const hidden = filter.size > 0 && languageKey !== null && !filter.has(languageKey)
+      const isKept = kept.has(articleId)
+      const hidden =
+        filter.size > 0 && languageKey !== null && !filter.has(languageKey) && !isKept
       const isSkipped = skipsUnknown && languageKey === null && !choice?.direct
       const chosen =
         !isSkipped &&
@@ -111,6 +130,8 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
       return {
         ...candidate,
         languageKey,
+        lookup: lookups.get(articleId),
+        kept: isKept,
         hidden,
         active: isActive,
         // 그때 이미 완료된 것은 `candidate.completed`가 안다. 기록을 지웠을 수도 있다.
@@ -122,7 +143,7 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
         redownload: selected && (choice?.redownload ?? false),
       }
     })
-  }, [found, jobs, choices, selectsNew, filter, skipsUnknown])
+  }, [found, lookups, jobs, choices, selectsNew, filter, kept, skipsUnknown])
 
   const visible = items.filter(({ hidden }) => !hidden)
   const selected = visible.filter((item) => item.selected)
@@ -131,6 +152,7 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
       !item.active &&
       !item.completed &&
       !item.selected &&
+      !item.kept &&
       !(skipsUnknown && item.languageKey === null),
   )
 
@@ -142,6 +164,12 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
       }
       return next
     })
+  }
+
+  /** 필터를 바꾸면 남겨 둔 작품도 새 조건을 따른다. */
+  function changeFilter(next: ReadonlySet<string>) {
+    setFilter(next)
+    setKept(new Set())
   }
 
   return {
@@ -191,9 +219,15 @@ export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
     toggleLanguage(key: string) {
       const next = new Set(filter)
       if (!next.delete(key)) next.add(key)
-      setFilter(next)
+      changeFilter(next)
     },
-    clearFilter: () => setFilter(new Set()),
+    clearFilter: () => changeFilter(new Set()),
+    /** 언어가 밝혀지기 직전에 부른다. 직접 고른 작품이면 필터와 다른 언어여도 남긴다. */
+    keepIfChosen(articleId: number, language: Language) {
+      const choice = choices.get(articleId)
+      if (!filtering || !choice?.direct || !choice.checked) return
+      if (!filter.has(identify(language)!.key)) setKept(new Set(kept).add(articleId))
+    },
     includesUnknown,
     includeUnknown: setIncludesUnknown,
   }

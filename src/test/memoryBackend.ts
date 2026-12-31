@@ -10,6 +10,7 @@ import {
   type JobCommand,
   type JobProgress,
   type JobStatus,
+  type Language,
   type Listing,
   type ListingCandidate,
   type OutputMode,
@@ -46,7 +47,10 @@ type Command =
 interface RateLimitWaits {
   jobs: RateLimitState['jobs']
   listings: string | null
+  resolves: string | null
 }
+
+type HeldRequests = Map<string, { resume(): void; refuse(reason: EngineError): void }>
 
 /** 작업에서 정할 값들. 속도를 빼면 재지 않은 것이다. */
 export type JobFields = Partial<Omit<DownloadJob, 'progress'>> & {
@@ -80,6 +84,12 @@ export class MemoryBackend implements BackendAdapter {
   readonly listingRequests: { url: string; requestId: string; page?: number }[] = []
   /** 그만두라고 한 요청들의 `requestId`. */
   readonly cancelledListings: string[] = []
+  /** 문서에서 읽을 언어나 읽지 못하는 이유. 없는 작품은 `answerLanguage`를 부를 때까지 기다린다. */
+  readonly languages = new Map<number, Language | EngineError>()
+  /** 언어를 알아보라고 한 작품들. 거부된 호출도 센다. */
+  readonly languageRequests: { articleId: number; requestId: string }[] = []
+  /** 그만두라고 한 언어 알아보기의 `requestId`. */
+  readonly cancelledLanguages: string[] = []
   /** 추가하라고 한 선택들. 거부된 호출도 센다. */
   readonly selections: Parameters<BackendAdapter['addListingSelection']>[0][] = []
   /** What is saved. Assign it to start from other settings. */
@@ -118,10 +128,14 @@ export class MemoryBackend implements BackendAdapter {
   /** 작업을 추가할 때의 저장 형식. 나중에 설정을 바꿔도 그대로다. */
   #outputModes = new Map<string, OutputMode>()
   #queueHold: QueueHold | null = null
-  /** 작업들과, 모든 **Listing** 요청이 요청 제한을 기다리는 때. */
-  #rateLimit: RateLimitWaits = { jobs: [], listings: null }
+  /** 작업들과, 모든 **Listing** 요청과 언어 알아보기가 요청 제한을 기다리는 때. */
+  #rateLimit: RateLimitWaits = { jobs: [], listings: null, resolves: null }
   /** 보류나 요청 제한이 풀리기를 기다리는 **Listing** 요청들. */
-  #heldListings = new Map<string, { resume(): void; refuse(reason: EngineError): void }>()
+  #heldListings: HeldRequests = new Map()
+  /** 보류나 요청 제한이 풀리기를 기다리는 언어 알아보기들. */
+  #heldLanguages: HeldRequests = new Map()
+  /** `answerLanguage`를 기다리는 작품들. */
+  #awaitedLanguages = new Map<number, (answer: Language | EngineError) => void>()
   #listeners = new Set<(snapshot: EngineSnapshot) => void>()
   #failures = new Map<Command, unknown[]>()
   #holds = new Map<Command, Promise<void>>()
@@ -148,12 +162,12 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   #rateLimitState(): RateLimitState | null {
-    const { jobs, listings: resumeAt } = this.#rateLimit
-    const listings =
-      resumeAt === null
-        ? []
-        : [...this.#heldListings.keys()].map((requestId) => ({ requestId, resumeAt }))
-    return jobs.length > 0 || listings.length > 0 ? { jobs, listings } : null
+    const { jobs } = this.#rateLimit
+    const waits = (held: HeldRequests, resumeAt: string | null) =>
+      resumeAt === null ? [] : [...held.keys()].map((requestId) => ({ requestId, resumeAt }))
+    const listings = waits(this.#heldListings, this.#rateLimit.listings)
+    const resolves = waits(this.#heldLanguages, this.#rateLimit.resolves)
+    return jobs.length + listings.length + resolves.length > 0 ? { jobs, listings, resolves } : null
   }
 
   async listJobs(): Promise<EngineSnapshot> {
@@ -233,6 +247,40 @@ export class MemoryBackend implements BackendAdapter {
       .get(requestId)
       ?.refuse({ code: 'internal_error', message: 'the request was cancelled' })
     if (this.#heldListings.delete(requestId) && this.#rateLimit.listings) this.#publish()
+  }
+
+  /** 기다리는 동안에만 취소된다. 이미 보낸 요청의 답은 취소해도 늦게 도착한다. */
+  async resolveLanguage(articleId: number, requestId: string): Promise<Language> {
+    this.languageRequests.push({ articleId, requestId })
+    if (this.#queueHold || this.#rateLimit.resolves) {
+      await new Promise<void>((resume, refuse) => {
+        this.#heldLanguages.set(requestId, { resume, refuse })
+        if (this.#rateLimit.resolves) this.#publish()
+      })
+    }
+    const answer =
+      this.languages.get(articleId) ??
+      (await new Promise<Language | EngineError>((resolve) => {
+        this.#awaitedLanguages.set(articleId, resolve)
+      }))
+    if ('kind' in answer) return { ...answer }
+    throw answer
+  }
+
+  async cancelResolveLanguage(requestId: string): Promise<void> {
+    this.cancelledLanguages.push(requestId)
+    this.#heldLanguages
+      .get(requestId)
+      ?.refuse({ code: 'internal_error', message: 'the request was cancelled' })
+    if (this.#heldLanguages.delete(requestId) && this.#rateLimit.resolves) this.#publish()
+  }
+
+  /** 이 작품의 문서를 이제 다 읽었다. */
+  answerLanguage(articleId: number, answer: Language | EngineError): void {
+    const resolve = this.#awaitedLanguages.get(articleId)
+    if (!resolve) throw new Error(`작품 ${articleId}의 언어를 알아보고 있지 않다`)
+    this.#awaitedLanguages.delete(articleId)
+    resolve(answer)
   }
 
   async addListingSelection(
@@ -476,24 +524,35 @@ export class MemoryBackend implements BackendAdapter {
   setQueueHold(hold: QueueHold | null): void {
     this.#queueHold = hold
     this.#publish()
-    this.#resumeListings()
+    this.#resumeRequests()
   }
 
   /**
    * 요청 제한을 기다리게 한다. `jobs`는 기다리는 작업들이고, `listings`는 읽는 중이거나
-   * 새로 읽을 모든 **Listing**이 이어질 때다. 빠진 것은 기다리지 않는다. 엔진처럼 작업이
+   * 새로 읽을 모든 **Listing**이, `resolves`는 언어 알아보기가 이어질 때다. 이미 보낸 언어
+   * 알아보기는 기다리지 않는다. 빠진 것은 기다리지 않는다. 엔진처럼 작업이
    * 멈춰도 `jobs`에서 저절로 빠지지는 않으며, 때가 되어도 저절로 풀리지 않는다.
    */
-  setRateLimit({ jobs = [], listings = null }: Partial<RateLimitWaits> = {}): void {
-    this.#rateLimit = { jobs, listings }
+  setRateLimit({
+    jobs = [],
+    listings = null,
+    resolves = null,
+  }: Partial<RateLimitWaits> = {}): void {
+    this.#rateLimit = { jobs, listings, resolves }
     this.#publish()
-    this.#resumeListings()
+    this.#resumeRequests()
   }
 
-  #resumeListings(): void {
-    if (this.#queueHold || this.#rateLimit.listings) return
-    this.#heldListings.forEach(({ resume }) => resume())
-    this.#heldListings.clear()
+  #resumeRequests(): void {
+    if (this.#queueHold) return
+    for (const [held, resumeAt] of [
+      [this.#heldListings, this.#rateLimit.listings],
+      [this.#heldLanguages, this.#rateLimit.resolves],
+    ] as const) {
+      if (resumeAt) continue
+      held.forEach(({ resume }) => resume())
+      held.clear()
+    }
   }
 
   /** Oldest first, up to two running jobs. */
