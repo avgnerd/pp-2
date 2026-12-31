@@ -1453,6 +1453,14 @@ struct ExhaustedThenChallengeTransport {
 impl SiteTransport for ExhaustedThenChallengeTransport {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
         if request.url.path() == self.challenged_path && self.inner.session_generation() > 0 {
+            // 실제 전송을 거쳐 전송 단계에서 차례 표를 넘긴 뒤, 챌린지 응답만
+            // 시험자가 놓을 때까지 늦춘다.
+            let sent = self.inner.fetch(request.clone()).await;
+            assert!(
+                sent.result.is_ok(),
+                "챌린지를 돌려주기 전에 요청이 실제 전송을 거쳐야 한다: {:?}",
+                sent.result
+            );
             self.waiting_for_challenge.store(true, Ordering::SeqCst);
             self.challenge_release.notified().await;
             return FetchOutcome {

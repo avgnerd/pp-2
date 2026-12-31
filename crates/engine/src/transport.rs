@@ -1694,7 +1694,8 @@ impl HeaderDeadline {
 }
 
 /// 요청 차례 표를 요청이 전송 단계에 들어가면 넘긴다. 새 연결을 기다리는
-/// 동안과 연결 시도가 실패해 다시 시도하는 동안에는 차례를 쥐고, 연결이
+/// 동안과 연결 시도가 실패해 다시 시도하는 동안, 그리고 연결 예산을 다 써서
+/// `Network blocked` 보류에 들어가 다시 보내는 동안에는 차례를 쥐고, 연결이
 /// 준비됐거나 이미 있는 연결로 요청을 보내기 시작하면 넘긴다. 응답 헤더가
 /// 오기를 기다리지 않는다. 최종 실패나 취소로 더 나가지 않게 되면
 /// `fetch_with_clearance`나 `FirstRequestGuard`가 넘긴다.
@@ -2138,7 +2139,7 @@ fn map_request_error(error: reqwest::Error) -> TransportError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -2564,10 +2565,10 @@ mod tests {
     // 호스트별 연결 차례·공유 예산·호스트 독립·연결 확인
     // -----------------------------------------------------------------
 
-    struct ScriptedTlsServer {
-        port: u16,
+    pub(crate) struct ScriptedTlsServer {
+        pub(crate) port: u16,
         root_der: Vec<u8>,
-        accepts: Arc<AtomicUsize>,
+        pub(crate) accepts: Arc<AtomicUsize>,
         max_active: Arc<AtomicUsize>,
         reused: Arc<AtomicUsize>,
         arrivals: Arc<StdMutex<Vec<(String, Instant)>>>,
@@ -2605,6 +2606,41 @@ mod tests {
         slow_delay: Duration,
         handshake_delay: Duration,
     ) -> ScriptedTlsServer {
+        start_scripted_tls_server_with_failure_pattern(
+            fail_first,
+            &[],
+            fail_delay,
+            slow_delay,
+            handshake_delay,
+        )
+        .await
+    }
+
+    /// 지정한 연결 번호에서 핸드셰이크 전에 끊는 로컬 TLS 서버. 연결 번호는
+    /// 서버가 받아들인 순서대로 1부터 센다.
+    pub(crate) async fn start_scripted_tls_server_failing_connections(
+        fail_connections: &[usize],
+        fail_delay: Duration,
+        slow_delay: Duration,
+        handshake_delay: Duration,
+    ) -> ScriptedTlsServer {
+        start_scripted_tls_server_with_failure_pattern(
+            0,
+            fail_connections,
+            fail_delay,
+            slow_delay,
+            handshake_delay,
+        )
+        .await
+    }
+
+    async fn start_scripted_tls_server_with_failure_pattern(
+        fail_first: usize,
+        extra_failures: &[usize],
+        fail_delay: Duration,
+        slow_delay: Duration,
+        handshake_delay: Duration,
+    ) -> ScriptedTlsServer {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind scripted TLS server");
@@ -2614,12 +2650,14 @@ mod tests {
         let max_active = Arc::new(AtomicUsize::new(0));
         let reused = Arc::new(AtomicUsize::new(0));
         let arrivals = Arc::new(StdMutex::new(Vec::new()));
+        let extra_failures = Arc::new(extra_failures.to_vec());
         let (root_der, acceptor) = local_tls_material();
         let task = {
             let accepts = Arc::clone(&accepts);
             let active = Arc::clone(&active);
             let max_active = Arc::clone(&max_active);
             let arrivals = Arc::clone(&arrivals);
+            let extra_failures = Arc::clone(&extra_failures);
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -2630,10 +2668,11 @@ mod tests {
                     let active = Arc::clone(&active);
                     let max_active = Arc::clone(&max_active);
                     let arrivals = Arc::clone(&arrivals);
+                    let extra_failures = Arc::clone(&extra_failures);
                     tokio::spawn(async move {
                         let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
                         max_active.fetch_max(now_active, Ordering::SeqCst);
-                        if connection <= fail_first {
+                        if connection <= fail_first || extra_failures.contains(&connection) {
                             tokio::time::sleep(fail_delay).await;
                             active.fetch_sub(1, Ordering::SeqCst);
                             drop(stream);
@@ -2696,7 +2735,7 @@ mod tests {
     }
 
     impl ScriptedTlsServer {
-        fn arrivals(&self) -> Vec<(String, Instant)> {
+        pub(crate) fn arrivals(&self) -> Vec<(String, Instant)> {
             self.arrivals
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2784,7 +2823,7 @@ mod tests {
         }
     }
 
-    fn scripted_tls_transport(
+    pub(crate) fn scripted_tls_transport(
         server: &ScriptedTlsServer,
         retry: RetryPolicy,
     ) -> ReqwestSiteTransport {

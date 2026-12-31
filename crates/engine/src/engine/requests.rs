@@ -346,7 +346,8 @@ impl Drop for RateLimitWaitRegistration<'_> {
 /// 보류 중에는 새 요청을 보내지 않고 보류가 풀릴 때까지 기다린다. 이미 보낸
 /// 요청이 설정된 사이트 출처의 챌린지나 연결 수립 예산 소진으로 끝나면 작업을
 /// 실패시키지 않고 보류를 건 뒤(또는 이미 걸린 보류에 합류한 뒤) 보류가 풀리면
-/// 같은 요청을 다시 보낸다.
+/// 같은 요청을 다시 보낸다. 연결 수립 예산을 다 써서 서버에 닿지 못한 요청은
+/// 차례 표를 쥔 채 보류를 기다렸다가 보류가 풀리면 같은 차례로 다시 보낸다.
 ///
 /// 챌린지를 받은 URL(리다이렉트 홉이면 그 홉)이 설정된 사이트 출처 밖이면 인증
 /// 창으로 풀 수 없으므로 보류를 걸지 않고 지금처럼
@@ -421,7 +422,13 @@ pub(super) async fn fetch_with_clearance(
         )
         .await?;
         if let Some(ticket) = &first_request {
-            if !matches!(&fetched.result, Err(TransportError::HoldBlocked)) {
+            // 서버에 닿지 못한 채 끝난 요청은 보류 뒤 같은 요청을 다시 보낸다.
+            // 연결 예산 소진 보류에 들어가면서 차례를 넘기면 뒤 요청이 먼저
+            // 나갈 수 있으므로 차례를 계속 쥔다.
+            if !matches!(
+                &fetched.result,
+                Err(TransportError::HoldBlocked | TransportError::ConnectionResetExhausted)
+            ) {
                 ticket.release();
             }
         }
