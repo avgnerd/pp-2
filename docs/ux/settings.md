@@ -1,6 +1,6 @@
 # Settings UX specification
 
-- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31)), **Issue #17 (목록 한 번에 불러올 페이지 수 설정 — 제안(#17))**
+- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31)), **Issue #17 (목록 한 번에 불러올 페이지 수 설정 — 확정(#17, 2026-12-31))**
 - **상위 명세:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
@@ -46,7 +46,7 @@ Settings opens as a centered modal dialog above the main window, leaving the sin
       4. **구현됨 (#10, #11에서 설명 갱신):** **`메타데이터 파일 저장`** (`metadataSidecars`) — 체크 상자와 짧은 설명. `저장 형식` 바로 아래에 두어 선택한 형식(폴더·`.cbz` 파일)과 자연스럽게 이어지게 한다.
   - **묶음 2 — `동시 다운로드` (`<section aria-labelledby="settings-group-concurrency">`, 확정(#15, 2026-12-31)):**
     - `저장` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. 묶음 제목(`<h3 id="settings-group-concurrency">`) 바로 아래에 즉시 적용·감소 시 비중단·요청 제한 안내(`#settings-concurrency-scope-help`)를 두고, 세 네이티브 `<select>` 항목(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)을 `gap: 16px` 세로 스택으로 쌓는다. 엔진이 동시 다운로드 범위 오류로 거부했을 때의 오류 자리(`#settings-concurrency-error`)를 세 번째 항목 아래에 둔다.
-  - **묶음 3 — `목록` (`<section aria-labelledby="settings-group-listing">`, 제안(#17)):**
+  - **묶음 3 — `목록` (`<section aria-labelledby="settings-group-listing">`, 확정(#17, 2026-12-31)):**
     - `동시 다운로드` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. `저장`·`동시 다운로드`와 적용 시점이 다르므로(**Listing**에서 새로 시작하는 불러오기부터 적용) 별도 묶음으로 나눈다. 묶음 제목(`<h3 id="settings-group-listing">`) 아래에 네이티브 `<select>` 항목 1개(`한 번에 불러올 페이지 수`, `1~50`, 기본 `10`)와 엔진 범위 오류 자리(`#settings-listing-batch-pages-error`)를 둔다.
   - 향후 `저장` 버튼으로 함께 저장하는 `네트워크`(#19) 묶음도 같은 `<form id="settings-form">` 안의 다음 `<section>`으로 이어 붙인다.
   - **일반 저장 오류 자리 (`#settings-save-error`):** `storage_error`·알 수 없는 코드·IPC 실패 시 `<form id="settings-form">` 맨 아래(마지막 저장 대상 묶음 바로 아래, `margin-top: 16px`)에 표시한다.
@@ -217,7 +217,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 
 - **묶음 범위 오류 자리 (`#settings-concurrency-error`, 엔진 범위 오류 거부 시에만 표시):** 세 번째 항목(`앱 전체 동시 요청 수`) 바로 아래(`margin-top: 8px`)에 표준 `.callout` 실패 상자로 표시한다.
 
-### `목록` 묶음 구조와 항목 (제안(#17))
+### `목록` 묶음 구조와 항목 (확정(#17, 2026-12-31))
 
 `<form id="settings-form" noValidate>` 안에서 `동시 다운로드` 묶음 바로 아래에 구분선(`border-top: 1px solid var(--border-subtle); margin-top: 20px; padding-top: 20px`)을 두고 세 번째 `<section aria-labelledby="settings-group-listing">`으로 배치한다. 바닥글 `저장` 버튼으로 `저장`·`동시 다운로드` 묶음과 함께 저장되며, 미저장 변경 확인(`confirmingDiscard`)도 함께 받는다.
 
@@ -234,7 +234,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 
 | 항목 | DOM `id` | 기본값 | 선택지 (`<option>`) | 레이블 | 짧은 설명 (`aria-describedby`) |
 | --- | --- | --- | --- | --- | --- |
-| 한 묶음의 쪽 수 (`listingBatchPages` — 필드명 엔진 확정 후 일치) | `settings-listing-batch-pages-input` | `10` | `1`~`50` | `한 번에 불러올 페이지 수` | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` |
+| 한 묶음의 쪽 수 (`listingBatchPages`) | `settings-listing-batch-pages-input` | `10` | `1`~`50` | `한 번에 불러올 페이지 수` | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` |
 
 #### 일반 저장 오류 자리 (`#settings-save-error`)
 
@@ -297,7 +297,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
      - **동시 다운로드 범위 오류** (`max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`):
        - `동시 다운로드` 묶음 맨 아래(`앱 전체 동시 요청 수` 아래) `#settings-concurrency-error` 자리에 `.callout`을 표시한다.
        - 항목마다 오류가 따로 오므로 대응하는 `<select>`(`#settings-concurrency-jobs-input` / `#settings-concurrency-slides-input` / `#settings-concurrency-requests-input`)에만 `aria-invalid="true"`를 설정하고 `aria-describedby` 맨 앞에 `settings-concurrency-error`를 붙인 뒤 그 `<select>`로 초점을 옮긴다.
-     - **목록 페이지 수 범위 오류** (`<엔진 확정 후 기입>`, 제안(#17)):
+     - **목록 페이지 수 범위 오류** (`listing_batch_pages_out_of_range`, 확정(#17, 2026-12-31)):
        - `목록` 묶음 항목 아래 `#settings-listing-batch-pages-error` 자리에 `.callout`을 표시한다.
        - `#settings-listing-batch-pages-input`에 `aria-invalid="true"`와 `aria-describedby="settings-listing-batch-pages-error settings-listing-batch-pages-help"`를 설정하고, 초점을 `#settings-listing-batch-pages-input`으로 옮긴다.
      - **일반 저장 오류** (`storage_error`, 알 수 없는 미래 `ErrorCode`, 프런트엔드 IPC 실패):
@@ -314,7 +314,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `output_template_invalid_path` *(Issue #11에서 갱신)* → `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
        - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
        - `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` → `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.`
-       - `<엔진 확정 후 기입>` *(목록 페이지 수 범위 오류, 제안(#17))* → `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.`
+       - `listing_batch_pages_out_of_range` *(확정(#17, 2026-12-31))* → `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
        - 프런트엔드 IPC 실패(`EngineError` 아님) → `다운로더 서비스가 응답하지 않습니다.`
@@ -359,7 +359,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
     - 각 `<select>`를 대응 `<label htmlFor="...">`(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)로 연결해 화면 낭독기에 역할(`콤보 상자`), 접근 가능한 이름, 현재 선택된 숫자 값과 순번(`5개 중 2` 등), `busy` 중 `사용 불가` 상태를 전달한다.
     - `#settings-concurrency-jobs-input`(묶음 첫 항목): `aria-describedby`는 기본 `"settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정해 사용자가 `동시 다운로드` 묶음에 들어올 때 즉시 적용·감소 시 비중단·요청 제한 안내가 한 번 읽히게 한다. `#settings-concurrency-error`가 이 항목을 가리킬 때는 `"settings-concurrency-error settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정한다.
     - `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`: `aria-describedby`는 기본 각 항목 설명(`"settings-concurrency-slides-help"`, `"settings-concurrency-requests-help"`)만 연결해 묶음 공통 안내가 중복 낭독되지 않게 한다. `#settings-concurrency-error`가 해당 항목을 가리킬 때만 맨 앞에 `settings-concurrency-error`를 덧붙인다.
-  - **`목록` `<select>` (`#settings-listing-batch-pages-input`, 제안(#17)):** `<label htmlFor="settings-listing-batch-pages-input">한 번에 불러올 페이지 수</label>`로 이름을 연결하고, `aria-describedby`는 기본 `"settings-listing-batch-pages-help"`, `#settings-listing-batch-pages-error`가 보일 때는 `"settings-listing-batch-pages-error settings-listing-batch-pages-help"`로 설정한다.
+  - **`목록` `<select>` (`#settings-listing-batch-pages-input`, 확정(#17, 2026-12-31)):** `<label htmlFor="settings-listing-batch-pages-input">한 번에 불러올 페이지 수</label>`로 이름을 연결하고, `aria-describedby`는 기본 `"settings-listing-batch-pages-help"`, `#settings-listing-batch-pages-error`가 보일 때는 `"settings-listing-batch-pages-error settings-listing-batch-pages-help"`로 설정한다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
   2. `get_settings()` 성공 (`ready`) → `#settings-download-root-input`.
@@ -367,7 +367,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   4. `pick_download_root()` 경로 반환 → `#settings-download-root-input`(커서를 끝으로 이동); `null` 반환 → `찾아보기...`; 거부 → `#settings-download-root-input`.
   5. 토큰 삽입 또는 `기본값으로 되돌리기` 실행 → `#settings-output-template-input`(삽입된 토큰 뒤 또는 문자열 끝으로 커서 이동).
   6. `update_settings()` 시작 (`saving`) → `#settings-download-root-input`(`readOnly` 유지).
-  7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, `max_concurrent_*_out_of_range` 오류이면 해당 `<select>`, 목록 페이지 수 범위 오류(`<엔진 확정 후 기입>`)이면 `#settings-listing-batch-pages-input`, 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
+  7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, `max_concurrent_*_out_of_range` 오류이면 해당 `<select>`, `listing_batch_pages_out_of_range` 오류이면 `#settings-listing-batch-pages-input`, 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
   8. 변경이 있는 상태에서 닫기 시도 (`confirmingDiscard`) → `계속 편집`.
   9. 모달 닫힘(저장, 취소, 버리기) → 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 동기 복귀.
 - **초점 가두기(Focus trap):** `Tab`은 마지막 활성 컨트롤에서 첫 컨트롤(`×`)로, `Shift+Tab`은 첫 컨트롤에서 마지막으로 순환한다. 초점 가두기 대상에 `<select>`를 포함하고 `tabIndex < 0`인 비활성 roving 토큰 버튼은 제외하며(`:is(button, input, select):enabled:not([tabindex="-1"])`), `저장 형식` 라디오 묶음은 브라우저 기본 Tab 이동대로 선택된 라디오 1개만 정류장이 된다.
@@ -510,9 +510,9 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.concurrency.slides.help` *(확정(#15, 2026-12-31))* | `진행 중인 작업 하나에서 동시에 받는 이미지 수입니다. (1~10)` | 작업당 동시 **Slide** 수 짧은 설명(`aria-describedby`) |
 | `settings.concurrency.requests.label` *(확정(#15, 2026-12-31))* | `앱 전체 동시 요청 수` | 앱 전체 동시 요청 수 `<select>` `<label>` |
 | `settings.concurrency.requests.help` *(확정(#15, 2026-12-31))* | `앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)` | 앱 전체 동시 요청 수 짧은 설명(`aria-describedby`) |
-| `settings.group.listing` *(제안(#17))* | `목록` | `목록` 묶음 `<h3>` 제목 |
-| `settings.listing.batchPages.label` *(제안(#17))* | `한 번에 불러올 페이지 수` | 목록 한 번에 불러올 페이지 수 `<select>` `<label>` |
-| `settings.listing.batchPages.help` *(제안(#17))* | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` | 목록 한 번에 불러올 페이지 수 짧은 설명(`aria-describedby`) |
+| `settings.group.listing` *(확정(#17, 2026-12-31))* | `목록` | `목록` 묶음 `<h3>` 제목 |
+| `settings.listing.batchPages.label` *(확정(#17, 2026-12-31))* | `한 번에 불러올 페이지 수` | 목록 한 번에 불러올 페이지 수 `<select>` `<label>` |
+| `settings.listing.batchPages.help` *(확정(#17, 2026-12-31))* | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` | 목록 한 번에 불러올 페이지 수 짧은 설명(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -534,7 +534,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `output_template_invalid_path` *(Issue #11 갱신)* | `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
 | `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
 | `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` *(확정(#15, 2026-12-31), `error.settings.concurrencyOutOfRange`)* | `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.` | 동시 다운로드 세 값 중 하나가 허용 범위를 벗어나 엔진이 `update_settings`를 거부할 때(셋 다 같은 문구 사용) |
-| `<엔진 확정 후 기입>` *(제안(#17), `error.settings.listingBatchPagesOutOfRange`)* | `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.` | 한 번에 불러올 페이지 수가 허용 범위(`1~50`)를 벗어나 엔진이 `update_settings`를 거부할 때 |
+| `listing_batch_pages_out_of_range` *(확정(#17, 2026-12-31), `error.settings.listingBatchPagesOutOfRange`)* | `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.` | 한 번에 불러올 페이지 수가 허용 범위(`1~50`)를 벗어나 엔진이 `update_settings`를 거부할 때 |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
 | `error.settings.loadUnknown` | `알 수 없는 오류로 설정을 불러오지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `get_settings()` |
@@ -669,7 +669,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |                                                        |
 | |! 한 번에 불러올 페이지 수는 1~50 사이여야 합니다.    |
 | |  허용 범위 안에서 값을 다시 선택해 주세요.           |
-| |  <엔진 확정 후 기입> · ...                           |
+| |  listing_batch_pages_out_of_range · ...              |
 +--------------------------------------------------------+
 ```
 
@@ -809,10 +809,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 
 ## 8. Backend contract usage
 
-`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `Settings`는 `{ downloadRoot: string; outputTemplate: string; outputMode: OutputMode; metadataSidecars: boolean; maxConcurrentJobs: number; maxConcurrentSlidesPerJob: number; maxConcurrentRequests: number; listingBatchPages: number }`*(필드명은 엔진 확정 후 일치)*이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
+`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `Settings`는 `{ downloadRoot: string; outputTemplate: string; outputMode: OutputMode; metadataSidecars: boolean; maxConcurrentJobs: number; maxConcurrentSlidesPerJob: number; maxConcurrentRequests: number; listingBatchPages: number }`이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
 
 - `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, `maxConcurrentJobs: 2`(1~5), `maxConcurrentSlidesPerJob: 4`(1~10), `maxConcurrentRequests: 8`(8~12), `listingBatchPages: 10`(1~50; 이전 버전 데이터 마이그레이션 시 기본값 `10`)이다.
-- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 여덟 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, 목록 페이지 수 범위 오류(`<엔진 확정 후 기입>`), `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
+- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 여덟 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, `listing_batch_pages_out_of_range`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
 - `pickDownloadRoot(): Promise<string | null>` → `pick_download_root()`를 호출한다. 선택한 경로 또는 취소 시 `null`을 돌려주며, 아무것도 저장하지 않는다.
 - **경로 미리보기 명령:** `settings`의 `downloadRoot`, `outputTemplate`, `outputMode`를 받아 예시 **Article**의 저장 경로(`string`)를 돌려준다(`cbz`이면 `.cbz`로 끝나는 경로, `folder`와 `folderAndCbz`이면 폴더 경로). 엔진의 실제 저장과 같은 이름 계산·경로 길이 검사(`.cbz`와 임시 파일 이름 포함)를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다. 동시 다운로드 세 값이나 목록 페이지 수만 바꿀 때는 호출하지 않는다.
 - **늦은 응답 보호:** 설정을 여는 세션을 구분해 `loading` 중에 닫고 다시 열었을 때 이전 `get_settings()` 응답이 새 세션 상태를 덮어쓰지 않게 한다. 미리보기도 요청 순번(`previewRequestId`)으로 늦게 온 이전 응답(성공·거부 모두)이 새 결과나 저장 거부 오류를 덮어쓰지 않게 한다.
@@ -859,7 +859,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 ### 목록 설정 (Issue #17)
 - [ ] `getSettings`가 성공하면 `목록` 묶음의 `한 번에 불러올 페이지 수` `<select>`(`#settings-listing-batch-pages-input`)가 저장된 값으로 채워지고 `1~50` 외의 선택지는 제공하지 않으며, 항목 설명(`aria-describedby`)이 노출된다.
 - [ ] 이 `<select>`만 바꿔도 `저장`이 활성화되고 경로 미리보기는 다시 호출되지 않으며, 원래 값으로 되돌리면 `저장`이 다시 비활성화된다. `picking`·`saving` 중 비활성화되며, 저장 시 여덟 필드를 함께 보내고 미저장 상태에서 닫기를 시도하면 확인 막대가 열린다.
-- [ ] 엔진이 목록 페이지 수 범위 오류로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `목록` 묶음 아래 `#settings-listing-batch-pages-error`(`role="alert"`)에 한국어 문구와 바깥의 영문 기술 상세를 표시하며, `#settings-listing-batch-pages-input`에 `aria-invalid="true"`와 초점을 둔다. 값을 바꾸면 오류가 지워진다.
+- [ ] 엔진이 `listing_batch_pages_out_of_range`로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `목록` 묶음 아래 `#settings-listing-batch-pages-error`(`role="alert"`)에 한국어 문구와 바깥의 영문 기술 상세를 표시하며, `#settings-listing-batch-pages-input`에 `aria-invalid="true"`와 초점을 둔다. 값을 바꾸면 오류가 지워진다.
 - [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 `#settings-listing-batch-pages-input`이 `#settings-concurrency-requests-input` 다음으로 포함된다.
 
 ### 미저장 확인, 초점 가두기, 키보드, 공유 알림 영역
