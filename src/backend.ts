@@ -38,6 +38,9 @@ export type ErrorCode =
   | 'output_template_unknown_token'
   | 'output_template_invalid_path'
   | 'output_path_too_long'
+  | 'max_concurrent_jobs_out_of_range'
+  | 'max_concurrent_slides_per_job_out_of_range'
+  | 'max_concurrent_requests_out_of_range'
   /** 교체하지 못해 이전 결과물을 원래 자리로 되돌렸다. */
   | 'replacement_failed'
   /** 이전 결과물을 되돌리지도 못했다. `path`가 그 백업의 위치다. */
@@ -211,7 +214,19 @@ export interface Settings {
   outputMode: OutputMode
   /** 새 Download Job이 **Metadata Sidecar**를 저장하는지. */
   metadataSidecars: boolean
+  /** 동시에 받는 Download Job 수. 1~5. */
+  maxConcurrentJobs: number
+  /** 작업마다 동시에 받는 **Slide** 수. 1~10. */
+  maxConcurrentSlidesPerJob: number
+  /** 앱 전체의 동시 요청 수. 8~12. */
+  maxConcurrentRequests: number
 }
+
+/** 이미 추가한 작업에도 바로 적용되는 설정. */
+export type ConcurrencyLimit =
+  | 'maxConcurrentJobs'
+  | 'maxConcurrentSlidesPerJob'
+  | 'maxConcurrentRequests'
 
 /** 엔진의 기본 이름 규칙. */
 export const defaultOutputTemplate = '[{artist}] {title} ({id})'

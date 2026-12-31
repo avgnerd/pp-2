@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useReducer, useRef } from 'react'
 import {
   type BackendAdapter,
+  type ConcurrencyLimit,
   type EngineError,
   isEngineError,
   type OutputMode,
@@ -8,6 +9,7 @@ import {
 } from './backend'
 import { explain, type Failure } from './failure'
 import {
+  concurrencyErrors,
   downloadRootErrors,
   outputTemplateErrors,
   settingsErrorText,
@@ -34,12 +36,13 @@ export type FocusTarget =
   | 'save'
   | 'keepEditing'
   | 'resetHistory'
+  | ConcurrencyLimit
 
 /** **Completed History**를 지우는 일이 어디까지 왔는지. `phase`와 따로 움직인다. */
 type HistoryReset = 'idle' | 'confirming' | 'resetting' | 'done'
 
-/** 엔진이 값을 거부한 입력란. */
-type RefusedField = 'downloadRoot' | 'outputTemplate'
+/** 엔진이 값을 거부한 항목. */
+type RefusedField = 'downloadRoot' | 'outputTemplate' | ConcurrencyLimit
 
 /** 무엇이 실패했는지. */
 type FailureSource = 'load' | 'picker' | RefusedField | 'save'
@@ -67,6 +70,8 @@ interface State {
   outputMode: OutputMode
   /** 체크 상자의 상태. */
   metadataSidecars: boolean
+  /** 고른 동시 다운로드 값. */
+  limits: Record<ConcurrencyLimit, number>
   /** 새 답이 올 때까지 앞의 답을 둔다. */
   preview: Preview | null
   /** 지금 기다리는 요청의 답이 늦는다. */
@@ -91,6 +96,7 @@ type Action =
   | { type: 'template_changed'; outputTemplate: string; caret?: number }
   | { type: 'mode_changed'; outputMode: OutputMode }
   | { type: 'sidecars_changed'; metadataSidecars: boolean }
+  | { type: 'limit_changed'; limit: ConcurrencyLimit; value: number }
   | { type: 'pick' }
   | { type: 'picked'; folder: string | null }
   | { type: 'pick_failed'; failure: Failure }
@@ -107,13 +113,26 @@ type Action =
   | { type: 'history_reset' }
   | { type: 'history_reset_refused'; failure: Failure; id: number }
 
+const initialLimits: State['limits'] = {
+  maxConcurrentJobs: 2,
+  maxConcurrentSlidesPerJob: 4,
+  maxConcurrentRequests: 8,
+}
+
 const initialState: State = {
   phase: 'loading',
-  saved: { downloadRoot: '', outputTemplate: '', outputMode: 'folder', metadataSidecars: true },
+  saved: {
+    downloadRoot: '',
+    outputTemplate: '',
+    outputMode: 'folder',
+    metadataSidecars: true,
+    ...initialLimits,
+  },
   downloadRoot: '',
   outputTemplate: '',
   outputMode: 'folder',
   metadataSidecars: true,
+  limits: initialLimits,
   preview: null,
   previewSlow: false,
   typing: false,
@@ -132,6 +151,11 @@ function reduce(state: State, action: Action): State {
         outputTemplate: action.settings.outputTemplate,
         outputMode: action.settings.outputMode,
         metadataSidecars: action.settings.metadataSidecars,
+        limits: {
+          maxConcurrentJobs: action.settings.maxConcurrentJobs,
+          maxConcurrentSlidesPerJob: action.settings.maxConcurrentSlidesPerJob,
+          maxConcurrentRequests: action.settings.maxConcurrentRequests,
+        },
         saved: action.settings,
         focus: { target: 'downloadRoot' },
       }
@@ -174,6 +198,13 @@ function reduce(state: State, action: Action): State {
         metadataSidecars: action.metadataSidecars,
         // 입력란 아래의 오류는 그 값을 고칠 때까지 남는다.
         failure: state.failure?.source === 'save' ? null : state.failure,
+      }
+    case 'limit_changed':
+      return {
+        ...state,
+        phase: 'ready',
+        limits: { ...state.limits, [action.limit]: action.value },
+        failure: exceptLimitFailure(state.failure),
       }
     case 'pick':
       // The button that was pressed is disabled now and would drop the focus.
@@ -242,6 +273,12 @@ function exceptTemplateFailure(failure: State['failure']): State['failure'] {
   return failure?.source === 'save' || failure?.source === 'outputTemplate' ? null : failure
 }
 
+/** 세 값의 오류는 한자리에 나오므로 어느 값을 고쳐도 지운다. */
+function exceptLimitFailure(failure: State['failure']): State['failure'] {
+  if (!failure || failure.source === 'save' || failure.source in initialLimits) return null
+  return failure
+}
+
 function fail(state: State, failure: Failure, source: FailureSource): State {
   return {
     ...state,
@@ -261,6 +298,7 @@ export interface SettingsEditor extends State {
   editTemplate(outputTemplate: string, caret?: number): void
   setOutputMode(outputMode: OutputMode): void
   setMetadataSidecars(metadataSidecars: boolean): void
+  setLimit(limit: ConcurrencyLimit, value: number): void
   pickFolder(): void
   save(): void
   /** Closes, or asks first if that would lose changes. Does nothing while `busy`. */
@@ -289,14 +327,23 @@ export function useSettings(
   const resetting = state.history === 'resetting'
   const busy = state.phase === 'picking' || state.phase === 'saving' || resetting
   const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
-  const { saved, outputMode, metadataSidecars } = state
-  const draft: Settings = { downloadRoot, outputTemplate, outputMode, metadataSidecars }
+  const { saved, outputMode, metadataSidecars, limits } = state
+  const draft: Settings = {
+    downloadRoot,
+    outputTemplate,
+    outputMode,
+    metadataSidecars,
+    ...limits,
+  }
   const dirty =
     editing &&
     (downloadRoot !== saved.downloadRoot ||
       outputTemplate !== saved.outputTemplate ||
       outputMode !== saved.outputMode ||
-      metadataSidecars !== saved.metadataSidecars)
+      metadataSidecars !== saved.metadataSidecars ||
+      limits.maxConcurrentJobs !== saved.maxConcurrentJobs ||
+      limits.maxConcurrentSlidesPerJob !== saved.maxConcurrentSlidesPerJob ||
+      limits.maxConcurrentRequests !== saved.maxConcurrentRequests)
   const canSave = dirty && !resetting && downloadRoot !== '' && outputTemplate !== ''
 
   const historyFailures = useRef(0)
@@ -364,6 +411,7 @@ export function useSettings(
       dispatch({ type: 'template_changed', outputTemplate: next, caret }),
     setOutputMode: (next) => dispatch({ type: 'mode_changed', outputMode: next }),
     setMetadataSidecars: (next) => dispatch({ type: 'sidecars_changed', metadataSidecars: next }),
+    setLimit: (limit, value) => dispatch({ type: 'limit_changed', limit, value }),
     async pickFolder() {
       dispatch({ type: 'pick' })
       try {
@@ -411,7 +459,8 @@ export function useSettings(
 function refusedField(reason: unknown): RefusedField | null {
   if (!isEngineError(reason)) return null
   if (downloadRootErrors.has(reason.code)) return 'downloadRoot'
-  return outputTemplateErrors.has(reason.code) ? 'outputTemplate' : null
+  if (outputTemplateErrors.has(reason.code)) return 'outputTemplate'
+  return concurrencyErrors.get(reason.code) ?? null
 }
 
 const orElse = (fallback: string) => (error: EngineError) => settingsErrorText(error, fallback)

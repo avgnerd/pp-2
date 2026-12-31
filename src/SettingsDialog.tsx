@@ -4,7 +4,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { type BackendAdapter, defaultOutputTemplate } from './backend'
+import { type BackendAdapter, type ConcurrencyLimit, defaultOutputTemplate } from './backend'
 import { dangerButton, primaryButton, secondaryButton } from './buttons'
 import { ConfirmBar } from './ConfirmBar'
 import { Dialog } from './Dialog'
@@ -69,7 +69,7 @@ export function SettingsDialog({
           <LoadError settings={settings} />
         ) : (
           <>
-            <StorageGroup settings={settings} />
+            <SettingsForm settings={settings} />
             <HistoryGroup settings={settings} />
           </>
         )}
@@ -87,6 +87,9 @@ const focusIds: Record<Exclude<FocusTarget, 'dialog'>, string> = {
   save: 'settings-save',
   keepEditing: 'settings-keep-editing',
   resetHistory: 'settings-history-reset',
+  maxConcurrentJobs: 'settings-concurrency-jobs-input',
+  maxConcurrentSlidesPerJob: 'settings-concurrency-slides-input',
+  maxConcurrentRequests: 'settings-concurrency-requests-input',
 }
 
 function Actions({ settings }: { settings: SettingsEditor }) {
@@ -166,7 +169,29 @@ function LoadError({ settings }: { settings: SettingsEditor }) {
 const pathInput =
   'h-9 min-w-0 rounded-md border border-control bg-card px-[11px] font-mono text-body text-primary read-only:text-secondary aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[10px]'
 
-/** 저장에 관한 설정은 이 묶음에, 나머지는 옆에 새 묶음으로 넣는다. */
+/** `저장` 버튼으로 함께 저장하는 묶음들. */
+function SettingsForm({ settings }: { settings: SettingsEditor }) {
+  return (
+    <form
+      id="settings-form"
+      noValidate
+      aria-busy={settings.busy}
+      onSubmit={(event) => {
+        event.preventDefault()
+        settings.save()
+      }}
+    >
+      <StorageGroup settings={settings} />
+      <ConcurrencyGroup settings={settings} />
+      {settings.failure?.source === 'save' && (
+        <div className="mt-4">
+          <Callout id="settings-save-error" settings={settings} />
+        </div>
+      )}
+    </form>
+  )
+}
+
 function StorageGroup({ settings }: { settings: SettingsEditor }) {
   const { downloadRoot, metadataSidecars, busy, failure } = settings
   const refused = failure?.source === 'downloadRoot'
@@ -180,16 +205,7 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
       <p id="settings-storage-scope-help" className="mb-4 text-meta text-secondary">
         {text['settings.storage.scopeHelp']}
       </p>
-      <form
-        id="settings-form"
-        noValidate
-        aria-busy={busy}
-        onSubmit={(event) => {
-          event.preventDefault()
-          settings.save()
-        }}
-        className="flex flex-col gap-4"
-      >
+      <div className="flex flex-col gap-4">
         <div>
           <label
             htmlFor="settings-download-root-input"
@@ -241,8 +257,72 @@ function StorageGroup({ settings }: { settings: SettingsEditor }) {
           disabled={busy}
           onChange={settings.setMetadataSidecars}
         />
-        {failure?.source === 'save' && <Callout id="settings-save-error" settings={settings} />}
-      </form>
+      </div>
+    </section>
+  )
+}
+
+const limits: { name: ConcurrencyLimit; key: 'jobs' | 'slides' | 'requests'; values: number[] }[] = [
+  { name: 'maxConcurrentJobs', key: 'jobs', values: [1, 2, 3, 4, 5] },
+  { name: 'maxConcurrentSlidesPerJob', key: 'slides', values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+  { name: 'maxConcurrentRequests', key: 'requests', values: [8, 9, 10, 11, 12] },
+]
+
+function ConcurrencyGroup({ settings }: { settings: SettingsEditor }) {
+  const { busy, failure } = settings
+
+  return (
+    <section
+      aria-labelledby="settings-group-concurrency"
+      className="mt-5 border-t border-divider pt-5"
+    >
+      <h3 id="settings-group-concurrency" className="mb-1 text-row-title">
+        {text['settings.group.concurrency']}
+      </h3>
+      <p id="settings-concurrency-scope-help" className="mb-4 text-meta text-secondary">
+        {text['settings.concurrency.scopeHelp']}
+      </p>
+      <div className="flex flex-col gap-4">
+        {limits.map(({ name, key, values }) => {
+          const id = `settings-concurrency-${key}`
+          const refused = failure?.source === name
+          // 묶음 안내는 묶음에 들어올 때 한 번만 읽는다.
+          const help = key === 'jobs' ? `${id}-help settings-concurrency-scope-help` : `${id}-help`
+          return (
+            <div key={key} className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <label htmlFor={`${id}-input`} className={controlLabel(busy)}>
+                  {text[`settings.concurrency.${key}.label`]}
+                </label>
+                <p id={`${id}-help`} className="mt-0.5 text-meta text-secondary">
+                  {text[`settings.concurrency.${key}.help`]}
+                </p>
+              </div>
+              <select
+                id={`${id}-input`}
+                aria-invalid={refused || undefined}
+                aria-describedby={refused ? `settings-concurrency-error ${help}` : help}
+                value={settings.limits[name]}
+                disabled={busy}
+                onChange={(event) => settings.setLimit(name, Number(event.target.value))}
+                onKeyDown={ignoreEnter}
+                className="h-9 min-w-[84px] shrink-0 rounded-md border border-control bg-card px-2.5 text-body text-primary hover:bg-hover disabled:border-divider disabled:bg-disabled disabled:text-disabled-text aria-invalid:border-2 aria-invalid:border-failed-border aria-invalid:px-[9px]"
+              >
+                {values.map((value) => (
+                  <option key={value} value={value}>
+                    {value}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )
+        })}
+      </div>
+      {limits.some(({ name }) => name === failure?.source) && (
+        <div className="mt-2">
+          <Callout id="settings-concurrency-error" settings={settings} />
+        </div>
+      )}
     </section>
   )
 }
@@ -366,16 +446,13 @@ function Choice({
         checked={checked}
         disabled={disabled}
         onChange={(event) => onChange(event.target.checked)}
-        onKeyDown={(event) => {
-          // 막지 않으면 브라우저가 폼을 제출한다.
-          if (event.key === 'Enter') event.preventDefault()
-        }}
+        onKeyDown={ignoreEnter}
         className="mt-0.5 size-4 shrink-0 accent-accent"
       />
       <div className="min-w-0 flex-1">
         <label
           htmlFor={`${id}-input`}
-          className={`block w-fit text-body font-medium ${disabled ? 'text-secondary' : 'cursor-pointer text-primary'}`}
+          className={controlLabel(disabled)}
         >
           {label}
         </label>
@@ -385,6 +462,14 @@ function Choice({
       </div>
     </div>
   )
+}
+
+const controlLabel = (disabled: boolean) =>
+  `block w-fit text-body font-medium ${disabled ? 'text-secondary' : 'cursor-pointer text-primary'}`
+
+/** 막지 않으면 브라우저가 폼을 제출한다. */
+function ignoreEnter(event: KeyboardEvent) {
+  if (event.key === 'Enter') event.preventDefault()
 }
 
 function saveOnEnter(event: KeyboardEvent, settings: SettingsEditor) {

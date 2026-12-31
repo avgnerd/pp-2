@@ -86,6 +86,9 @@ export class MemoryBackend implements BackendAdapter {
     outputTemplate: defaultOutputTemplate,
     outputMode: 'folder',
     metadataSidecars: true,
+    maxConcurrentJobs: 2,
+    maxConcurrentSlidesPerJob: 4,
+    maxConcurrentRequests: 8,
   }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null
