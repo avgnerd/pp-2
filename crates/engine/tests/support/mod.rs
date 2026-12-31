@@ -346,6 +346,9 @@ struct SiteState {
     gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
     /// 설정되면 이 쿠키 쌍을 `Cookie` 헤더에 싣지 않은 요청은 모두 챌린지를 받는다.
     required_cookie: Mutex<Option<(String, String)>>,
+    /// 서버가 요청을 받은 뒤 응답 본문을 다 보내거나 버릴 때까지 실행 중인 요청 수.
+    active: AtomicUsize,
+    max_active: AtomicUsize,
 }
 
 /// Release handle for one gated response. The sender stays with the test, so
@@ -376,6 +379,8 @@ impl TestSite {
             path_challenges: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
             required_cookie: Mutex::new(None),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
         });
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -485,6 +490,16 @@ impl TestSite {
     pub fn request_paths(&self) -> Vec<String> {
         self.requests().into_iter().map(|r| r.path).collect()
     }
+
+    /// 지금 서버가 처리 중인 요청 수(응답 본문을 다 보내거나 버릴 때까지).
+    pub fn active_requests(&self) -> usize {
+        self.state.active.load(Ordering::SeqCst)
+    }
+
+    /// 이 시험 서버가 동시에 처리한 요청 수의 최댓값.
+    pub fn max_active_requests(&self) -> usize {
+        self.state.max_active.load(Ordering::SeqCst)
+    }
 }
 
 fn header_text(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
@@ -498,6 +513,7 @@ async fn handle_request(
     State(state): State<Arc<SiteState>>,
     request: Request<Body>,
 ) -> Response<Body> {
+    let active = ActiveRequest::new(Arc::clone(&state));
     let method = request.method().as_str().to_string();
     let path = request
         .uri()
@@ -548,7 +564,7 @@ async fn handle_request(
         }
     };
     if path_challenge || missing_required_cookie {
-        return build_response(TestResponse::challenge());
+        return build_response(TestResponse::challenge(), active);
     }
 
     let sequenced = state
@@ -567,10 +583,29 @@ async fn handle_request(
             .cloned()
             .unwrap_or_else(|| TestResponse::status(404)),
     };
-    build_response(response)
+    build_response(response, active)
 }
 
-fn build_response(response: TestResponse) -> Response<Body> {
+/// 요청 하나가 응답 본문을 다 보내거나 버려질 때까지 서버의 활성 요청 수에 남는다.
+struct ActiveRequest {
+    state: Arc<SiteState>,
+}
+
+impl ActiveRequest {
+    fn new(state: Arc<SiteState>) -> Self {
+        let active = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+        state.max_active.fetch_max(active, Ordering::SeqCst);
+        Self { state }
+    }
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.state.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn build_response(response: TestResponse, active: ActiveRequest) -> Response<Body> {
     let mut builder = Response::builder()
         .status(StatusCode::from_u16(response.status).expect("valid status code"))
         .header(header::CONTENT_TYPE, response.content_type);
@@ -588,12 +623,13 @@ fn build_response(response: TestResponse) -> Response<Body> {
                 .map(<[u8]>::to_vec)
                 .collect::<Vec<_>>();
             // 응답 헤더를 먼저 보낸 뒤 각 조각 전에 gap만큼 기다려 보낸다.
+            // 활성 요청 표시는 본문 스트림이 끝나거나 버려질 때까지 함께 간다.
             Body::from_stream(stream::unfold(
-                parts.into_iter(),
-                move |mut parts| async move {
+                (parts.into_iter(), active),
+                move |(mut parts, active)| async move {
                     let part = parts.next()?;
                     tokio::time::sleep(gap).await;
-                    Some((Ok::<_, std::convert::Infallible>(part), parts))
+                    Some((Ok::<_, std::convert::Infallible>(part), (parts, active)))
                 },
             ))
         }
@@ -604,21 +640,36 @@ fn build_response(response: TestResponse) -> Response<Body> {
 /// 챌린지 알림만 기록하는 셸 대역. 세션 설치는 시험이 전송에 직접 한다.
 pub struct TestClearanceProvider {
     calls: AtomicUsize,
+    started: AtomicUsize,
     challenged_urls: Mutex<Vec<Url>>,
     rejecteds: Mutex<Vec<bool>>,
+    challenge_gate: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl TestClearanceProvider {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
+            started: AtomicUsize::new(0),
             challenged_urls: Mutex::new(Vec::new()),
             rejecteds: Mutex::new(Vec::new()),
+            challenge_gate: Mutex::new(None),
         })
     }
 
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    /// 다음 `challenge_received`가 호출 기록을 남기기 전에 기다릴 문을 연다.
+    pub fn hold_next_challenge(&self) -> oneshot::Sender<()> {
+        let (sender, receiver) = oneshot::channel();
+        *self.challenge_gate.lock().expect("challenge gate lock") = Some(receiver);
+        sender
+    }
+
+    pub fn started_calls(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
     }
 
     /// `challenge_received`가 호출 순서대로 받은 챌린지 URL.
@@ -638,6 +689,15 @@ impl TestClearanceProvider {
 #[async_trait]
 impl ClearanceProvider for TestClearanceProvider {
     async fn challenge_received(self: Arc<Self>, challenged_url: Url, rejected: bool) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let gate = self
+            .challenge_gate
+            .lock()
+            .expect("challenge gate lock")
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.challenged_urls
             .lock()
@@ -745,6 +805,9 @@ impl EngineHarness {
                 metadata_sidecars: true,
                 output_template: "{id}".to_string(),
                 output_mode: Default::default(),
+                max_concurrent_jobs: 2,
+                max_concurrent_slides_per_job: 4,
+                max_concurrent_requests: 8,
             })
             .await
             .expect("save the test-only {id} output template");
@@ -822,6 +885,9 @@ impl DurableHarness {
                     metadata_sidecars: true,
                     output_template: template,
                     output_mode: Default::default(),
+                    max_concurrent_jobs: 2,
+                    max_concurrent_slides_per_job: 4,
+                    max_concurrent_requests: 8,
                 })
                 .await
                 .expect("save the test-only output template on first open");
@@ -921,6 +987,18 @@ pub async fn submit_one_article(engine: &DownloaderEngine, input: &str) -> Downl
         .find(|job| job.id == added.job_id)
         .cloned()
         .unwrap_or_else(|| panic!("added job {} missing from its snapshot", added.job_id))
+}
+
+/// 현재 설정의 다른 값을 유지한 채 한 작업이 동시에 받을 **Slide** 수를 저장한다.
+pub async fn save_slide_limit(engine: &DownloaderEngine, slides: u32) {
+    let current = engine.settings();
+    engine
+        .update_settings(Settings {
+            max_concurrent_slides_per_job: slides,
+            ..current
+        })
+        .await
+        .expect("save the per-job Slide limit");
 }
 
 /// 언젠가 일어나야 할 일을 기다리다 멈춘 경우를 잡는 제한이다.

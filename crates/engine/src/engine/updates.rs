@@ -300,7 +300,7 @@ pub(super) async fn progress_ticker(inner: Arc<Inner>) {
 /// 요청 제한 대기 상태가 바뀔 때만 전체 스냅샷을 발행한다.
 ///
 /// 남은 시간이 줄어드는 것은 값이 아니므로(재개 시각만 싣는다) 여기서 발행하지
-/// 않는다. 표지만 대기하는 변경은 추적 목록에 없으므로 값이 같아 발행하지 않는다.
+/// 않는다. 표지 요청은 추적 목록에 없으므로 스냅샷을 바꾸지 않는다.
 pub(super) async fn publish_rate_limit_changes(
     inner: Arc<Inner>,
     mut changes: watch::Receiver<u64>,

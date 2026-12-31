@@ -26,11 +26,12 @@ use crate::clearance::ClearanceProvider;
 use crate::cover::{CoverImage, CoverService};
 use crate::error::{ConfigError, EngineError, ErrorCode, SiteLayoutError};
 use crate::model::{
-    CompletedHistoryRecord, DownloadJob, EngineSnapshot, EngineUpdate, JobProgress, JobStatus,
-    OutputMode, RateLimitState, Settings,
+    CompletedHistoryRecord, DownloadJob, EngineSnapshot, EngineUpdate, JobProgress, JobSettings,
+    JobStatus, OutputMode, RateLimitState, Settings,
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::output::{self, OutputOpener};
+use crate::request_slots::{FirstRequestGuard, FirstRequestOrder};
 use crate::session::SiteOrigin;
 use crate::storage::{self, Database, LoadedJob};
 use crate::transport::SiteTransport;
@@ -48,6 +49,9 @@ const UPDATE_CHANNEL_CAPACITY: usize = 256;
 struct Attempt {
     job_id: String,
     cancelled: watch::Sender<bool>,
+    /// 형제 **Slide**가 실패해 이 시도의 남은 요청을 멈추라는 신호. 일시정지·
+    /// 취소와 달리 이미 시작한 파일 쓰기·검증 기록은 끝까지 마치게 둔다.
+    halted: watch::Sender<bool>,
     finished: watch::Sender<()>,
     publishing: AtomicBool,
 }
@@ -55,11 +59,13 @@ struct Attempt {
 impl Attempt {
     fn new(job_id: &str, publishing: bool) -> (Arc<Self>, watch::Receiver<()>) {
         let (cancelled, _) = watch::channel(false);
+        let (halted, _) = watch::channel(false);
         let (finished, worker_done) = watch::channel(());
         (
             Arc::new(Self {
                 job_id: job_id.to_string(),
                 cancelled,
+                halted,
                 finished,
                 publishing: AtomicBool::new(publishing),
             }),
@@ -77,11 +83,39 @@ impl Attempt {
         *self.cancelled.borrow()
     }
 
-    async fn cancelled(&self) {
-        let mut receiver = self.cancelled.subscribe();
-        while !*receiver.borrow_and_update() {
-            if receiver.changed().await.is_err() {
-                break;
+    /// 형제 **Slide**의 실패로 남은 요청을 멈춘다.
+    fn halt(&self) {
+        self.halted.send_replace(true);
+    }
+
+    fn is_halted(&self) -> bool {
+        *self.halted.borrow()
+    }
+
+    /// 일시정지·취소되었거나 형제 **Slide**의 실패로 중단된 시도인지.
+    fn is_stopped(&self) -> bool {
+        self.is_cancelled() || self.is_halted()
+    }
+
+    /// 일시정지·취소되거나 형제 **Slide**의 실패로 중단될 때까지 기다린다.
+    async fn stopped(&self) {
+        let mut cancelled = self.cancelled.subscribe();
+        let mut halted = self.halted.subscribe();
+        loop {
+            if *cancelled.borrow_and_update() || *halted.borrow_and_update() {
+                return;
+            }
+            tokio::select! {
+                changed = cancelled.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = halted.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -95,8 +129,13 @@ impl Attempt {
     }
 }
 
-/// 새 시도와 worker가 끝까지 쥘 완료 신호 수신자.
-type StartedAttempt = (Arc<Attempt>, watch::Receiver<()>);
+/// 새 시도와 worker가 끝까지 쥘 완료 신호 수신자, 아직 첫 요청 차례를 쥔 표.
+/// worker로 넘기지 못하고 버리면 표도 함께 풀린다.
+struct StartedAttempt {
+    attempt: Arc<Attempt>,
+    worker_done: watch::Receiver<()>,
+    first_request: FirstRequestGuard,
+}
 
 /// worker가 멈추라고 요청받았거나 오류로 끝났다.
 enum JobError {
@@ -200,7 +239,8 @@ impl EngineConfig {
 /// ## Tokio 런타임 계약
 ///
 /// worker는 그 작업에 슬롯을 준 호출의 Tokio 런타임에서 실행된다. 슬롯은
-/// 다음 네 곳에서 주며, 모두 가장 먼저 추가된 대기 작업부터 고른다.
+/// 다음 다섯 곳에서 주며, 모두 현재 `max_concurrent_jobs` 한도 안에서 가장 먼저
+/// 추가된 대기 작업부터 고른다.
 ///
 /// - [`DownloaderEngine::open`]이 예약하는 복구 패스
 /// - [`DownloaderEngine::submit_text`]. 새 작업뿐 아니라 복구된 작업을 포함한
@@ -210,8 +250,10 @@ impl EngineConfig {
 ///   [`DownloaderEngine::start_over_job`]). 빈 슬롯이나 재개·재시도한 작업을
 ///   이 호출의 런타임에서 시작할 수 있다.
 /// - 작업의 종료. 다음 대기 작업은 끝난 worker의 런타임에서 이어진다.
+/// - [`DownloaderEngine::update_settings`]. 값을 올려 저장하면 새 한도 안의
+///   빈 슬롯에 맞춰 기다리던 작업을 이 호출의 런타임에서 시작할 수 있다.
 ///
-/// 따라서 `open`, `submit_text`, 제어 명령을 호출한 런타임은 모두
+/// 따라서 `open`, `submit_text`, 제어 명령, `update_settings`를 호출한 런타임은 모두
 /// [`DownloaderEngine::shutdown`]이 반환되거나 마지막 engine handle이 떨어질
 /// 때까지 살아 있고 계속 구동되어야 한다. 런타임이 먼저 끝나면 그 런타임의
 /// 작업은 메모리에서 active로 남아 큐를 막으며, 다음 `open` 때 복구된다.
@@ -257,6 +299,9 @@ struct Inner {
     /// 보류가 바뀌거나 확인 차례 같은 내부 상태가 바뀔 때마다 새 값을 보낸다.
     /// 기다리는 작업은 이 신호로 보류가 풀렸는지, 확인 차례가 되었는지 안다.
     hold_tx: watch::Sender<Option<ActiveHold>>,
+    /// 한 작업이 동시에 받을 수 있는 **Slide** 수. 설정을 저장할 때마다 바뀌며
+    /// 받고 있는 작업이 이 신호를 구독해 새 한도를 바로 적용한다.
+    slide_limit_tx: watch::Sender<u32>,
     /// 전송 계층에 넘기는 보류 유무 신호. 보류 중에는 새 요청을 보내지 않는다.
     hold_present_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -274,6 +319,10 @@ struct Inner {
     /// 추적한다. worker task가 abort되어도 큐에 있거나 실행 중인 파일 작업은
     /// 계속될 수 있고, 다음 `open`이 그것과 겹치면 안 된다.
     file_ops: Arc<ActiveDbOps>,
+    /// 작업 worker가 띄운 **Slide** 자식 태스크를 추적한다. 부모 worker가
+    /// abort되면 `JoinSet`이 버려져 자식에게 중단 신호는 가지만, 자식 future가
+    /// 실제로 사라졌는지는 별도로 기다려야 한다.
+    slide_tasks: Arc<ActiveDbOps>,
     /// 앱 전체에 하나뿐인 `.cbz` 만들기·검증 차례. 다른 작업의 슬라이드
     /// 다운로드는 이 잠금을 기다리지 않는다.
     archive_turn: tokio::sync::Mutex<()>,
@@ -351,9 +400,10 @@ impl Drop for ActiveDbOpGuard {
 struct State {
     revision: u64,
     jobs: Vec<DownloadJob>,
-    /// 작업을 추가할 때 캡처한 Settings. `DownloadJob`의 UI 계약에는 넣지 않고
-    /// 여기서만 추적한다.
-    job_settings: HashMap<String, Settings>,
+    /// 작업을 추가할 때 캡처한 저장 설정 네 항목. `DownloadJob`의 UI 계약에는
+    /// 넣지 않고 여기서만 추적한다. 앱 전체의 현재 동시 처리 한도는 여기에
+    /// 넣지 않는다.
+    job_settings: HashMap<String, JobSettings>,
     settings: Settings,
     /// 이전 시도가 아직 완전히 멈추지 않은 작업. 시도를 등록할 때 넣고,
     /// worker가 끝나 종료를 기록할 때 지운다.
@@ -383,6 +433,8 @@ struct State {
     /// **Listing** 카드에서 읽은 작품별 표지 주소. 아직 작업이 없는 작품도
     /// `get_cover`·`get_stored_cover`가 작품 번호만으로 표지를 찾게 한다.
     listing_covers: HashMap<u64, Url>,
+    /// 새로 시작한 시도의 첫 요청 차례. 시도를 등록한 순서대로 티켓이 쌓인다.
+    first_requests: Arc<FirstRequestOrder>,
 }
 
 impl DownloaderEngine {
@@ -398,8 +450,8 @@ impl DownloaderEngine {
     /// 첫 `snapshot()`을 읽기 전에 클레임과 스냅샷을 발행할 수 있으므로, 첫
     /// 스냅샷이 모두 `queued`인 revision 0이라고 보장하지 않는다. 호출자는
     /// 모두 `queued`인 스냅샷이나 앞쪽 작업이 `resolving`/`downloading`으로
-    /// 클레임된 더 뒤의 스냅샷을 볼 수 있다. 어느 경우에도 활성 작업은 두 개를
-    /// 넘지 않는다.
+    /// 클레임된 더 뒤의 스냅샷을 볼 수 있다. 어느 경우에도 활성 작업 수는
+    /// 저장된 `max_concurrent_jobs`를 넘지 않는다.
     ///
     /// Tokio 런타임 안에서 호출해야 한다. 이 호출이 예약하는 복구 패스와 그
     /// 패스가 시작하는 worker는 이 런타임에서 실행되므로 런타임 계약은
@@ -495,9 +547,15 @@ impl DownloaderEngine {
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _initial_hold_receiver) = watch::channel(None);
         let (hold_present_tx, _initial_hold_present_receiver) = watch::channel(false);
+        let (slide_limit_tx, _initial_slide_limit_receiver) =
+            watch::channel(settings.max_concurrent_slides_per_job);
         let file_ops = ActiveDbOps::new();
         let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
         transport.set_hold_gate(hold_present_tx.subscribe());
+        transport.set_request_limits(
+            settings.max_concurrent_requests,
+            settings.max_concurrent_slides_per_job,
+        );
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -520,16 +578,19 @@ impl DownloaderEngine {
                 speed: HashMap::new(),
                 published_progress,
                 listing_covers: HashMap::new(),
+                first_requests: FirstRequestOrder::new(),
             }),
             snapshot_tx,
             updates_tx,
             hold_tx,
+            slide_limit_tx,
             hold_present_tx,
             tasks: Mutex::new(Vec::new()),
             listing_requests: Mutex::new(ListingRequests::default()),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
             file_ops,
+            slide_tasks: ActiveDbOps::new(),
             archive_turn: tokio::sync::Mutex::new(()),
             cleanup_turn: tokio::sync::Mutex::new(()),
             deletion_gate: tokio::sync::Mutex::new(()),
@@ -593,11 +654,19 @@ impl DownloaderEngine {
     /// 저장된 파일이 있으면 네트워크 없이 그대로 읽는다. 없으면 요청을 받아
     /// 검증한 뒤 데이터 루트 아래에 저장하고 돌려준다. 표지 요청 실패는
     /// **Download Job**과 대기열 보류를 바꾸지 않는다.
+    ///
+    /// 요청을 보내지 않고 그 서버의 `429` 대기를 기다려야 하면 기다리지 않고
+    /// `rate_limited`로 바로 거부한다. 이 오류에는 `status`가 없고 남은 시간을
+    /// 초로 올림한 `retryAfterSeconds`(1 이상)가 있다. 보내지 않은 요청은 받지
+    /// 못한 표지로 세지 않으므로 대기가 끝난 뒤 다시 부르면 바로 받는다. 요청을
+    /// 보낸 뒤 응답이 `429`이면 `status`가 429이고 받지 못한 표지로 센다.
     pub async fn cover(&self, article_id: u64, cover_url: &Url) -> Result<CoverImage, EngineError> {
         self.inner.covers.get(article_id, cover_url).await
     }
 
     /// 저장된 작업 메타데이터의 표지 주소로 그 작품의 표지를 읽거나 받는다.
+    ///
+    /// 받기와 `429` 처리 규칙은 [`Self::cover`]와 같다.
     ///
     /// 작품 정보가 아직 없으면 받기 실패로 세지 않고 `not_found`로 거부한다.
     pub async fn cover_for_article(&self, article_id: u64) -> Result<CoverImage, EngineError> {
@@ -681,25 +750,45 @@ impl DownloaderEngine {
         })
     }
 
-    /// Validate and save Settings.
+    /// Settings를 검사하고 저장한다.
     ///
-    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 통과한 뒤에만 blocking
-    /// thread에서 저장 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값은
-    /// 이전 설정을 바꾸지 않고, 데이터베이스 실패도 저장된 설정과 활성 설정을
-    /// 모두 그대로 둔다.
+    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 동시 처리 한도 세 값이
+    /// 범위를 벗어나면 저장하지 않는다. 통과한 뒤에만 blocking thread에서 저장
+    /// 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값이나 저장에 실패한
+    /// 값은 이전 설정과 작업 배정을 바꾸지 않는다.
+    ///
+    /// 저장에 성공하면 새 한도를 현재 대기열과 앱 전체 요청 자리에 바로
+    /// 적용한다. 작업 수 한도가 늘어 빈 슬롯이 생기면 대기열 순서대로 기다리던
+    /// 작업을 시작하고, 앱 전체 요청 수 한도가 늘면 자리를 기다리던 요청이 바로
+    /// 나간다. 작업마다 동시에 받는 **Slide** 수 한도도 받고 있는 작업에 바로
+    /// 적용해, 늘리면 다른 **Slide**가 끝나기를 기다리지 않고 새 **Slide**를
+    /// 시작하고 내리면 진행 중인 **Slide**가 끝나면서 새 한도로 줄어든다.
+    /// 한도를 낮춰도 실행 중인 작업과 이미 보낸 요청을 멈추거나 끊지 않고,
+    /// 끝나면서 새 한도로 줄어든다. 저장 요청이 겹쳐도 마지막에 저장된 값이
+    /// 적용된다. 이 호출은 설정 저장 결과만 돌려주며 시작한 작업의 진행을
+    /// 기다리지 않는다. 시작한 worker의 런타임 계약은 [`DownloaderEngine`] 문서를
+    /// 따르라.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
         {
             return Err(shutting_down_error());
         }
-        let _lifecycle = self.inner.lifecycle.read().await;
+        let lifecycle = Arc::clone(&self.inner.lifecycle).read_owned().await;
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
         {
             return Err(shutting_down_error());
         }
-        self.inner.update_settings(settings).await
+        let inner = Arc::clone(&self.inner);
+        inner
+            .run_db_op(move |inner| {
+                let _lifecycle = lifecycle;
+                let (settings, started) = inner.update_settings_blocking(settings)?;
+                inner.spawn_attempts(started);
+                Ok(settings)
+            })
+            .await
     }
 
     /// Read every **Completed History** record, ordered by Article id.
@@ -767,6 +856,11 @@ impl DownloaderEngine {
         for handle in handles {
             let _ = handle.await;
         }
+        // 부모 worker가 사라지며 버린 `JoinSet`의 자식 태스크가 아직 실행
+        // 중이면 그 안에서 새 파일·DB 작업이 시작될 수 있다. 자식이 모두
+        // 사라진 뒤에만 아래의 작업 추적기를 기다려야 마지막 작업을 빠뜨리지
+        // 않는다.
+        self.inner.slide_tasks.wait_idle().await;
         // A task aborted while a blocking database write was queued could
         // still run it. Wait for every tracked database closure to finish
         // before the caller may reopen the same data root.
@@ -864,22 +958,35 @@ impl Inner {
         }
     }
 
-    async fn update_settings(
-        self: &Arc<Self>,
+    fn update_settings_blocking(
+        &self,
         settings: Settings,
-    ) -> Result<Settings, EngineError> {
-        self.run_db_op(move |inner| inner.update_settings_blocking(settings))
-            .await
-    }
-
-    fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
+    ) -> Result<(Settings, Vec<StartedAttempt>), EngineError> {
         crate::settings::validate_output_settings(&settings)?;
+        crate::settings::validate_concurrency_settings(&settings)?;
         crate::settings::validate_download_root(&settings.download_root)?;
-        let connection = self.db.lock();
+        let mut connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
-        state.settings = settings.clone();
-        Ok(settings)
+        let claimed = {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            state.settings = settings.clone();
+            if self.shutdown_requested.load(Ordering::SeqCst)
+                || self.shutting_down.load(Ordering::SeqCst)
+            {
+                Vec::new()
+            } else {
+                let max_active_jobs = state.settings.max_concurrent_jobs;
+                self::queue::plan_claims(&state, None, max_active_jobs)
+            }
+        };
+        let started = self.persist_and_apply_claims(&mut connection, &claimed);
+        self.transport.set_request_limits(
+            settings.max_concurrent_requests,
+            settings.max_concurrent_slides_per_job,
+        );
+        self.slide_limit_tx
+            .send_replace(settings.max_concurrent_slides_per_job);
+        Ok((settings, started))
     }
 
     async fn completed_history(
@@ -902,7 +1009,7 @@ impl Inner {
             .cloned()
     }
 
-    fn job_settings(&self, job_id: &str) -> Option<Settings> {
+    fn job_settings(&self, job_id: &str) -> Option<JobSettings> {
         self.state
             .lock()
             .expect("engine state mutex poisoned")
@@ -952,7 +1059,7 @@ impl Inner {
 
 struct StartupState {
     jobs: Vec<DownloadJob>,
-    job_settings: HashMap<String, Settings>,
+    job_settings: HashMap<String, JobSettings>,
     settings: Settings,
 }
 
@@ -967,6 +1074,9 @@ fn load_startup_state(
         metadata_sidecars: true,
         output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
         output_mode: OutputMode::Folder,
+        max_concurrent_jobs: crate::settings::DEFAULT_MAX_CONCURRENT_JOBS,
+        max_concurrent_slides_per_job: crate::settings::DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB,
+        max_concurrent_requests: crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS,
     });
     recover_unfinished_replacements_at_startup(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
@@ -1004,14 +1114,15 @@ fn shutting_down_error() -> EngineError {
     )
 }
 
-/// 이 시도가 취소되면 기다리던 `future`를 버리고 [`JobError::Stopped`]로 끝난다.
+/// 이 시도가 취소되거나 형제 **Slide**의 실패로 중단되면 기다리던 `future`를
+/// 버리고 [`JobError::Stopped`]로 끝난다.
 async fn wait_unless_cancelled<F, T>(attempt: &Attempt, future: F) -> Result<T, JobError>
 where
     F: std::future::Future<Output = T>,
 {
     tokio::select! {
         biased;
-        _ = attempt.cancelled() => Err(JobError::Stopped),
+        _ = attempt.stopped() => Err(JobError::Stopped),
         value = future => Ok(value),
     }
 }

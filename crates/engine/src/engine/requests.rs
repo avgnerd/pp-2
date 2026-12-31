@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::time::Instant;
@@ -7,10 +7,14 @@ use url::Url;
 use super::{wait_unless_cancelled, Attempt, Inner, JobError, State};
 use crate::error::{EngineError, TransportError};
 use crate::model::QueueHold;
+use crate::request_slots::FirstRequestTicket;
 use crate::transport::{
     with_request_tracking, RateLimitWaiter, RequestTracking, ResourceKind, SiteRequest,
     SiteResponse, SiteTransport,
 };
+
+/// 요청 제한 대기 등록에서 같은 작업·Listing의 여러 요청을 구분하는 번호.
+static NEXT_RATE_LIMIT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// 대기열 보류의 내부 상태.
 ///
@@ -61,8 +65,9 @@ impl Inner {
     /// 더 크면 그 사이 새 세션이 설치된 것이므로 보류를 걸지 않고 돌아간다.
     /// 새 보류를 걸었으면 세션 세대가 바뀔 때 보류를 풀 감시자를 띄우고, 셸에
     /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다). 상태
-    /// 잠금 안에서 확인한 뒤 취소된 시도는 보류·스냅샷·인증 흐름 없이
-    /// [`JobError::Stopped`]로 끝난다.
+    /// 잠금 안에서 확인한 뒤 취소·중단된 시도는 보류·스냅샷·인증 흐름 없이
+    /// [`JobError::Stopped`]로 끝난다. 보류를 건 뒤에는 이 시도가 중단되어도
+    /// 인증 창 열기 알림을 끝까지 보낸다.
     async fn report_challenge(
         self: &Arc<Self>,
         attempt: &Attempt,
@@ -72,7 +77,7 @@ impl Inner {
     ) -> Result<(), JobError> {
         let created = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
-            if attempt.is_cancelled() {
+            if attempt.is_stopped() {
                 return Err(JobError::Stopped);
             }
             if self.transport.session_generation() > generation {
@@ -101,7 +106,7 @@ impl Inner {
     /// [`JobError::Stopped`]로 끝난다.
     fn report_connection_exhausted(&self, attempt: &Attempt) -> Result<(), JobError> {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
-        if attempt.is_cancelled() {
+        if attempt.is_stopped() {
             return Err(JobError::Stopped);
         }
         if self
@@ -242,7 +247,7 @@ async fn wait_for_hold_clear(
 
     let mut hold_rx = inner.hold_tx.subscribe();
     loop {
-        if attempt.is_cancelled() {
+        if attempt.is_stopped() {
             return Err(JobError::Stopped);
         }
         let _ = hold_rx.borrow_and_update();
@@ -280,14 +285,16 @@ async fn wait_for_hold_clear(
                     // 요청 자체의 대기 등록은 fetch_with_clearance가 쥐고 있다.
                     // 연결 확인은 그 등록을 지우거나 다른 서버로 바꾸지 않는다.
                     waiter: None,
+                    waiter_request: 0,
                     hold_gated: false,
                     rate_limit_response_index: 0,
                     response_retry_index: 0,
                     rate_limit_waited: None,
+                    first_request: None,
                 };
                 let connected = tokio::select! {
                     biased;
-                    _ = attempt.cancelled() => {
+                    _ = attempt.stopped() => {
                         turn_guard.abandoned = true;
                         return Err(JobError::Stopped);
                     }
@@ -305,7 +312,7 @@ async fn wait_for_hold_clear(
             Turn::Wait(deadline) => {
                 tokio::select! {
                     biased;
-                    _ = attempt.cancelled() => return Err(JobError::Stopped),
+                    _ = attempt.stopped() => return Err(JobError::Stopped),
                     changed = hold_rx.changed() => {
                         if changed.is_err() {
                             return Ok(());
@@ -318,17 +325,19 @@ async fn wait_for_hold_clear(
     }
 }
 
-/// 이 요청 흐름이 끝날 때(취소·종료 포함) 아직 남아 있는 요청 제한 대기
-/// 표시를 지운다. 요청이 실제로 나갈 때는 전송 계층의 `wait_for_gate`가
-/// 먼저 지운다.
+/// 이 요청 흐름이 끝날 때(취소·종료 포함) 아직 남아 있는 그 요청의 요청 제한
+/// 대기 표시만 지운다. 같은 작업·Listing의 다른 요청의 등록은 남는다. 요청이
+/// 실제로 나갈 때는 전송 계층의 `wait_for_gate`가 먼저 지운다.
 struct RateLimitWaitRegistration<'a> {
     transport: &'a dyn SiteTransport,
     waiter: RateLimitWaiter,
+    request: u64,
 }
 
 impl Drop for RateLimitWaitRegistration<'_> {
     fn drop(&mut self) {
-        self.transport.unregister_rate_limit_waiter(&self.waiter);
+        self.transport
+            .unregister_rate_limit_waiter(&self.waiter, self.request);
     }
 }
 
@@ -337,7 +346,8 @@ impl Drop for RateLimitWaitRegistration<'_> {
 /// 보류 중에는 새 요청을 보내지 않고 보류가 풀릴 때까지 기다린다. 이미 보낸
 /// 요청이 설정된 사이트 출처의 챌린지나 연결 수립 예산 소진으로 끝나면 작업을
 /// 실패시키지 않고 보류를 건 뒤(또는 이미 걸린 보류에 합류한 뒤) 보류가 풀리면
-/// 같은 요청을 다시 보낸다.
+/// 같은 요청을 다시 보낸다. 연결 수립 예산을 다 써서 서버에 닿지 못한 요청은
+/// 차례 표를 쥔 채 보류를 기다렸다가 보류가 풀리면 같은 차례로 다시 보낸다.
 ///
 /// 챌린지를 받은 URL(리다이렉트 홉이면 그 홉)이 설정된 사이트 출처 밖이면 인증
 /// 창으로 풀 수 없으므로 보류를 걸지 않고 지금처럼
@@ -361,6 +371,7 @@ pub(super) async fn fetch_with_clearance(
     slide_index: Option<u32>,
     attempt: &Arc<Attempt>,
     waiter: RateLimitWaiter,
+    first_request: Option<Arc<FirstRequestTicket>>,
 ) -> Result<SiteResponse, JobError> {
     // 이 요청이 마지막으로 챌린지를 받은 세대.
     let mut challenged_generation: Option<u64> = None;
@@ -369,21 +380,25 @@ pub(super) async fn fetch_with_clearance(
     // 이 요청이 받은 429 응답 횟수. `Retry-After`가 없는 429의 10·20·40초
     // 대기 단계에 쓴다.
     let mut rate_limit_responses = 0u32;
+    let wait_request = NEXT_RATE_LIMIT_REQUEST.fetch_add(1, Ordering::Relaxed);
     let _rate_limit_wait = RateLimitWaitRegistration {
         transport: inner.transport.as_ref(),
         waiter: waiter.clone(),
+        request: wait_request,
     };
     loop {
         inner
             .transport
-            .register_rate_limit_waiter(&waiter, &request.url);
+            .register_rate_limit_waiter(&waiter, wait_request, &request.url);
         wait_for_hold_clear(inner, attempt, &request).await?;
         let tracking = RequestTracking {
             waiter: Some(waiter.clone()),
+            waiter_request: wait_request,
             hold_gated: true,
             rate_limit_response_index: rate_limit_responses,
             response_retry_index: response_retries,
             rate_limit_waited: None,
+            first_request: first_request.clone(),
         };
         let fetched = wait_unless_cancelled(
             attempt,
@@ -406,6 +421,17 @@ pub(super) async fn fetch_with_clearance(
             }),
         )
         .await?;
+        if let Some(ticket) = &first_request {
+            // 서버에 닿지 못한 채 끝난 요청은 보류 뒤 같은 요청을 다시 보낸다.
+            // 연결 예산 소진 보류에 들어가면서 차례를 넘기면 뒤 요청이 먼저
+            // 나갈 수 있으므로 차례를 계속 쥔다.
+            if !matches!(
+                &fetched.result,
+                Err(TransportError::HoldBlocked | TransportError::ConnectionResetExhausted)
+            ) {
+                ticket.release();
+            }
+        }
         let generation = fetched.generation;
         match fetched.result {
             Ok(response) => {
@@ -423,7 +449,7 @@ pub(super) async fn fetch_with_clearance(
                 }
                 inner
                     .transport
-                    .register_rate_limit_waiter(&waiter, &request.url);
+                    .register_rate_limit_waiter(&waiter, wait_request, &request.url);
                 let current = inner.transport.session_generation();
                 if generation < current {
                     // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 지금 세션으로
@@ -443,7 +469,7 @@ pub(super) async fn fetch_with_clearance(
                 // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
                 inner
                     .transport
-                    .register_rate_limit_waiter(&waiter, &request.url);
+                    .register_rate_limit_waiter(&waiter, wait_request, &request.url);
                 inner.report_connection_exhausted(attempt)?;
                 continue;
             }

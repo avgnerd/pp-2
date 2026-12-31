@@ -5,11 +5,14 @@
 //! [`DownloaderEngine::cover`](crate::DownloaderEngine::cover)로 같은 저장소를
 //! 읽고 받을 수 있다.
 //!
-//! 저장된 파일 읽기는 네트워크 요청 자리(세마포어)를 쓰지 않으므로 느린 표지
-//! 두 개를 받는 중에도 곧바로 끝난다. 네트워크 요청은 앱 전체에서 두 개를
-//! 넘지 않으며 같은 작품의 진행 중 요청은 하나로 합쳐진다. 받기 작업은 기다리던
-//! 쪽이 사라져도 스스로 끝까지 받아 저장하고 진행 중 상태와 요청 자리를
-//! 정리하며, 엔진이 종료될 때만 취소된다.
+//! 저장된 파일 읽기는 네트워크 요청 자리를 쓰지 않으므로 느린 표지 두 개를 받는
+//! 중에도 곧바로 끝난다. 네트워크 요청 자리와 표지 2개 상한은 전송 계층이
+//! 맡으며, 자리를 기다리는 동안에는 자리를 차지하지 않는다. 표지 요청을 보내지
+//! 않고 그 서버의 `429` 대기를 기다려야 하면 기다리지 않고 상태 없는
+//! `rate_limited`로 바로 거부하며, 받지 못한 표지로 세지 않는다. 같은 작품의
+//! 진행 중 요청은 하나로 합쳐진다. 받기 작업은 기다리던 쪽이 사라져도 스스로
+//! 끝까지 받아 저장하고 진행 중 상태와 요청 자리를 정리하며, 엔진이 종료될 때만
+//! 취소된다.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use url::Url;
@@ -33,8 +36,6 @@ use crate::transport::{SiteRequest, SiteTransport};
 const COVERS_DIR_NAME: &str = "covers";
 /// 응답 하나와 저장 파일 하나에 허용하는 최대 표지 바이트 수(10 MiB).
 const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
-/// 표지 네트워크 요청의 앱 전체 동시 실행 수.
-const MAX_CONCURRENT_COVER_FETCHES: usize = 2;
 /// 표지를 받지 못한 뒤 다시 요청할 수 있을 때까지의 시간.
 const COVER_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -138,7 +139,6 @@ pub(crate) struct CoverService {
     next_temp: AtomicU64,
     writes: Arc<ActiveDbOps>,
     state: Mutex<CoverState>,
-    permits: Arc<Semaphore>,
 }
 
 impl CoverService {
@@ -154,7 +154,6 @@ impl CoverService {
             next_temp: AtomicU64::new(0),
             writes,
             state: Mutex::new(CoverState::default()),
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_FETCHES)),
         })
     }
 
@@ -318,10 +317,14 @@ async fn run_flight(
     let outcome = service.fetch_and_store(article_id, &cover_url).await;
     {
         let mut state = service.lock_state();
-        if outcome.is_ok() {
-            state.failures.remove(&article_id);
-        } else {
-            state.failures.insert(article_id, Instant::now());
+        match &outcome {
+            Ok(_) => {
+                state.failures.remove(&article_id);
+            }
+            Err(error) if error.code == ErrorCode::RateLimited && error.status.is_none() => {}
+            Err(_) => {
+                state.failures.insert(article_id, Instant::now());
+            }
         }
         if state
             .in_flight
@@ -340,10 +343,6 @@ impl CoverService {
         if let Some(image) = self.read_saved(article_id).await? {
             return Ok(image);
         }
-        let _permit = match self.permits.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => return Err(cover_cancelled_error()),
-        };
         let request = SiteRequest::slide(cover_url.clone());
         let outcome = self.transport.fetch_cover(request, MAX_COVER_BYTES).await;
         let response = match outcome.result {

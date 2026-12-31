@@ -64,7 +64,10 @@ fn preview_request() -> InvokeRequest {
             "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
             "metadataSidecars": true,
             "outputMode": "folder",
-            "outputTemplate": "[{artist}] {title} ({id})"
+            "outputTemplate": "[{artist}] {title} ({id})",
+            "maxConcurrentJobs": 2,
+            "maxConcurrentSlidesPerJob": 4,
+            "maxConcurrentRequests": 8
         }
     }));
     request

@@ -3,10 +3,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::error::TransportError;
-use crate::model::ArticleMetadata;
+use crate::model::{ArticleMetadata, QueueHold};
+use crate::request_slots::{FirstRequestGuard, FirstRequestOrder, FirstRequestTicket};
 use crate::storage::EndingOutcome;
-use crate::transport::{SiteRequest, SiteResponse};
+use crate::transport::tests::{
+    scripted_tls_transport, start_scripted_tls_server_failing_connections, ScriptedTlsServer,
+};
+use crate::transport::{
+    FetchOutcome, RateLimitWaiter, ResourceKind, RetryPolicy, SiteRequest, SiteResponse,
+};
 
+use super::requests::fetch_with_clearance;
 use super::rollback::settle_backup_ancestors;
 use super::*;
 
@@ -44,6 +51,362 @@ impl SiteTransport for UnusedTransport {
     }
 }
 
+/// 앞 요청의 보류 뒤 재시도를 시험자가 붙잡아 둘 수 있는 시험용 전송.
+///
+/// 첫 연결 시도는 실제 전송으로 보내 연결 예산을 소진시키고, 보류가 풀린 뒤
+/// 다시 들어온 앞 요청은 시험자가 놓을 때까지 실제 전송으로 넘기지 않는다.
+/// 연결 확인은 경로를 `/probe`로 바꿔 일반 요청의 서버 도착과 구분한다.
+struct GatedFrontRetryTransport {
+    inner: Arc<dyn SiteTransport>,
+    front_path: &'static str,
+    front_fetches: AtomicUsize,
+    retries_entered: watch::Sender<usize>,
+    release_retry: tokio::sync::Notify,
+}
+
+impl GatedFrontRetryTransport {
+    async fn gate_if_needed(&self, request: &SiteRequest) {
+        if request.url.path() != self.front_path {
+            return;
+        }
+        let call = self.front_fetches.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            return;
+        }
+        self.retries_entered.send_replace(call);
+        self.release_retry.notified().await;
+    }
+
+    fn release_retry(&self) {
+        self.release_retry.notify_one();
+    }
+}
+
+#[async_trait]
+impl SiteTransport for GatedFrontRetryTransport {
+    async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+        self.gate_if_needed(&request).await;
+        self.inner.fetch(request).await
+    }
+
+    async fn fetch_with_progress(
+        &self,
+        request: SiteRequest,
+        on_body_bytes: &(dyn Fn(u64) + Send + Sync),
+    ) -> FetchOutcome {
+        self.gate_if_needed(&request).await;
+        self.inner.fetch_with_progress(request, on_body_bytes).await
+    }
+
+    fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration> {
+        self.inner.response_retry_delay(retry_index, error)
+    }
+
+    fn session_generation(&self) -> u64 {
+        self.inner.session_generation()
+    }
+
+    fn session_changes(&self) -> watch::Receiver<u64> {
+        self.inner.session_changes()
+    }
+
+    fn connection_probe_interval(&self) -> Duration {
+        self.inner.connection_probe_interval()
+    }
+
+    fn register_rate_limit_waiter(&self, waiter: &RateLimitWaiter, request: u64, url: &Url) {
+        self.inner.register_rate_limit_waiter(waiter, request, url);
+    }
+
+    fn unregister_rate_limit_waiter(&self, waiter: &RateLimitWaiter, request: u64) {
+        self.inner.unregister_rate_limit_waiter(waiter, request);
+    }
+
+    async fn probe(&self, mut request: SiteRequest) -> bool {
+        request.url.set_path("/probe");
+        self.inner.probe(request).await
+    }
+}
+
+struct OrderedRequestHarness {
+    server: ScriptedTlsServer,
+    gated: Arc<GatedFrontRetryTransport>,
+    inner: Arc<Inner>,
+    origin: Url,
+    front_attempt: Arc<Attempt>,
+    _front_finished: watch::Receiver<()>,
+    follower_attempt: Arc<Attempt>,
+    _follower_finished: watch::Receiver<()>,
+    _temp: tempfile::TempDir,
+}
+
+impl OrderedRequestHarness {
+    async fn start(fail_connections: &[usize]) -> Self {
+        let server = start_scripted_tls_server_failing_connections(
+            fail_connections,
+            Duration::from_millis(170),
+            Duration::ZERO,
+            Duration::from_millis(20),
+        )
+        .await;
+        let mut retry = RetryPolicy::new(
+            Duration::from_millis(120),
+            Duration::from_millis(15),
+            Duration::from_millis(500),
+        );
+        retry.connection_probe_interval = Duration::from_millis(15);
+        let real_transport: Arc<dyn SiteTransport> =
+            Arc::new(scripted_tls_transport(&server, retry));
+        let (retries_entered, _) = watch::channel(0);
+        let gated = Arc::new(GatedFrontRetryTransport {
+            inner: real_transport,
+            front_path: "/front",
+            front_fetches: AtomicUsize::new(0),
+            retries_entered,
+            release_retry: tokio::sync::Notify::new(),
+        });
+        let origin =
+            Url::parse(&format!("https://127.0.0.1:{}/", server.port)).expect("valid TLS origin");
+        let (front_attempt, front_finished) = Attempt::new("front-job", false);
+        let (follower_attempt, follower_finished) = Attempt::new("follow-job", false);
+        let mut running = HashMap::new();
+        running.insert("front-job".to_string(), Arc::clone(&front_attempt));
+        running.insert("follow-job".to_string(), Arc::clone(&follower_attempt));
+        let (inner, temp) = test_inner_with_transport(gated.clone(), origin.clone(), running).await;
+        Self {
+            server,
+            gated,
+            inner,
+            origin,
+            front_attempt,
+            _front_finished: front_finished,
+            follower_attempt,
+            _follower_finished: follower_finished,
+            _temp: temp,
+        }
+    }
+
+    fn request(&self, kind: ResourceKind, path: &str) -> SiteRequest {
+        let url = self.origin.join(path).expect("valid local request URL");
+        match kind {
+            ResourceKind::Document => SiteRequest::document(url),
+            ResourceKind::Slide => SiteRequest::slide(url),
+        }
+    }
+
+    fn spawn_front(
+        &self,
+        kind: ResourceKind,
+        ticket: Arc<FirstRequestTicket>,
+    ) -> tokio::task::JoinHandle<Result<SiteResponse, JobError>> {
+        let inner = Arc::clone(&self.inner);
+        let attempt = Arc::clone(&self.front_attempt);
+        let guard = FirstRequestGuard::new(Arc::clone(&ticket));
+        let request = self.request(kind, "/front");
+        tokio::spawn(async move {
+            let _guard = guard;
+            fetch_with_clearance(
+                &inner,
+                request,
+                "front",
+                None,
+                &attempt,
+                RateLimitWaiter::Job("front-job".to_string()),
+                Some(ticket),
+            )
+            .await
+        })
+    }
+
+    fn spawn_follower(
+        &self,
+        kind: ResourceKind,
+        ticket: Arc<FirstRequestTicket>,
+    ) -> tokio::task::JoinHandle<Result<SiteResponse, JobError>> {
+        let inner = Arc::clone(&self.inner);
+        let attempt = Arc::clone(&self.follower_attempt);
+        let guard = FirstRequestGuard::new(Arc::clone(&ticket));
+        let request = self.request(kind, "/follow");
+        tokio::spawn(async move {
+            let _guard = guard;
+            fetch_with_clearance(
+                &inner,
+                request,
+                "follow",
+                None,
+                &attempt,
+                RateLimitWaiter::Job("follow-job".to_string()),
+                Some(ticket),
+            )
+            .await
+        })
+    }
+
+    fn non_probe_arrivals(&self) -> Vec<String> {
+        self.server
+            .arrivals()
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| path != "/probe")
+            .collect()
+    }
+
+    fn probe_arrivals(&self) -> usize {
+        self.server
+            .arrivals()
+            .into_iter()
+            .filter(|(path, _)| path == "/probe")
+            .count()
+    }
+}
+
+async fn wait_for_network_hold(inner: &Arc<Inner>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let held = inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned")
+                .hold
+                .is_some_and(|hold| hold.kind == QueueHold::NetworkBlocked);
+            if held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the front request must enter a Network blocked hold");
+}
+
+async fn wait_for_front_retry(entered: &mut watch::Receiver<usize>, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if *entered.borrow_and_update() >= expected {
+                return;
+            }
+            entered
+                .changed()
+                .await
+                .expect("the gated transport stays alive");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for front retry {expected}"));
+}
+
+fn successful_response(result: Result<SiteResponse, JobError>, label: &str) -> SiteResponse {
+    match result {
+        Ok(response) => response,
+        Err(_) => panic!("{label} must succeed"),
+    }
+}
+
+/// 계약 8·10: 연결 예산 소진 보류가 여러 번 되풀이돼도 앞 요청이 차례를
+/// 쥐고, 보류가 풀릴 때마다 뒤 요청은 앞 요청이 연결을 붙잡고 있는 동안
+/// 서버에 도착하지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_network_blocked_holds_keep_the_front_first_request_turn() {
+    for kind in [ResourceKind::Document, ResourceKind::Slide] {
+        let harness = OrderedRequestHarness::start(&[1, 3]).await;
+        let mut entered = harness.gated.retries_entered.subscribe();
+        let order = FirstRequestOrder::new();
+        let front_ticket = order.register();
+        let follower_ticket = order.register();
+        let front = harness.spawn_front(kind, Arc::clone(&front_ticket));
+        wait_for_network_hold(&harness.inner).await;
+        let follower = harness.spawn_follower(kind, Arc::clone(&follower_ticket));
+
+        for round in 1..=2 {
+            wait_for_front_retry(&mut entered, round).await;
+            // 고치기 전에는 뒤 요청이 실패한 연결(170ms) 뒤 확인(15+20ms)과
+            // 재연결(20ms)을 거쳐 약 225ms 안에 도착하므로, 그보다 넉넉한
+            // 350ms 동안 지켜본다.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let arrived = harness.non_probe_arrivals();
+            assert!(
+                arrived.is_empty(),
+                "the follower {kind:?} request must not reach the server during hold round {round} while the front request still holds its turn: {arrived:?}"
+            );
+            harness.gated.release_retry();
+        }
+
+        let (front_result, follower_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                front.await.expect("join front request"),
+                follower.await.expect("join follower request"),
+            )
+        })
+        .await
+        .expect("both ordered requests must finish after the repeated holds clear");
+        assert_eq!(
+            successful_response(front_result, "the front request").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            successful_response(follower_result, "the follower request").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            harness.probe_arrivals(),
+            2,
+            "each of the two holds must be cleared by one connection check"
+        );
+        assert_eq!(
+            harness.non_probe_arrivals(),
+            vec!["/front", "/follow"],
+            "the front {kind:?} request must reach the server before the follower after repeated holds"
+        );
+    }
+}
+
+/// 계약 13: 앞 첫 요청이 Network blocked 보류 중에 일시정지·취소되거나
+/// 태스크가 폐기되면 차례를 놓아 뒤 요청이 이어서 나간다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_front_first_request_stopped_during_a_network_hold_lets_the_follower_send() {
+    for abandon in [false, true] {
+        let harness = OrderedRequestHarness::start(&[1]).await;
+        let order = FirstRequestOrder::new();
+        let front_ticket = order.register();
+        let follower_ticket = order.register();
+        let front = harness.spawn_front(ResourceKind::Slide, Arc::clone(&front_ticket));
+        wait_for_network_hold(&harness.inner).await;
+        let follower = harness.spawn_follower(ResourceKind::Slide, Arc::clone(&follower_ticket));
+
+        if abandon {
+            front.abort();
+            match front.await {
+                Err(join_error) => assert!(join_error.is_cancelled()),
+                Ok(_) => panic!("the aborted front request must be cancelled"),
+            }
+        } else {
+            harness.front_attempt.cancel();
+            let stopped = tokio::time::timeout(Duration::from_secs(2), front)
+                .await
+                .expect("cancelling the front request during the hold is immediate")
+                .expect("join front request");
+            assert!(
+                matches!(stopped, Err(JobError::Stopped)),
+                "the cancelled front request must stop without sending"
+            );
+        }
+
+        let follower_result = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("the follower must not stay blocked after the front request stops")
+            .expect("join follower request");
+        assert_eq!(
+            successful_response(follower_result, "the follower request").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            harness.non_probe_arrivals(),
+            vec!["/follow"],
+            "the stopped front request must not reach the server and the follower must continue"
+        );
+    }
+}
+
 struct UnusedClearance;
 
 #[async_trait]
@@ -62,14 +425,24 @@ impl TrashBin for UnusedTrash {
 async fn test_inner_with_running(
     running: HashMap<String, Arc<Attempt>>,
 ) -> (Arc<Inner>, tempfile::TempDir) {
+    test_inner_with_transport(
+        Arc::new(UnusedTransport),
+        Url::parse("http://127.0.0.1:1").expect("parse test site URL"),
+        running,
+    )
+    .await
+}
+
+async fn test_inner_with_transport(
+    transport: Arc<dyn SiteTransport>,
+    site_base_url: Url,
+    running: HashMap<String, Arc<Attempt>>,
+) -> (Arc<Inner>, tempfile::TempDir) {
     let temp = tempfile::tempdir().expect("create test temp dir");
     let download_root = temp.path().join("downloads");
     let data_root = temp.path().join("data");
-    let config = EngineConfig::new(
-        Url::parse("http://127.0.0.1:1").expect("parse test site URL"),
-        download_root.clone(),
-    )
-    .expect("create test engine config");
+    let config =
+        EngineConfig::new(site_base_url, download_root.clone()).expect("create test engine config");
     let site_origin =
         SiteOrigin::from_url(config.site_base_url()).expect("create test site origin");
     let cover_root = data_root.clone();
@@ -82,6 +455,9 @@ async fn test_inner_with_running(
         metadata_sidecars: true,
         output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
         output_mode: OutputMode::Folder,
+        max_concurrent_jobs: 2,
+        max_concurrent_slides_per_job: 4,
+        max_concurrent_requests: 8,
     };
     let (snapshot_tx, _snapshot_rx) = watch::channel(EngineSnapshot {
         revision: 0,
@@ -92,12 +468,13 @@ async fn test_inner_with_running(
     let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
     let (hold_tx, _hold_rx) = watch::channel(None);
     let (hold_present_tx, _hold_present_rx) = watch::channel(false);
+    let (slide_limit_tx, _slide_limit_rx) = watch::channel(settings.max_concurrent_slides_per_job);
     let file_ops = ActiveDbOps::new();
     let inner = Arc::new(Inner {
         config,
         site_origin,
         db: Arc::new(database),
-        transport: Arc::new(UnusedTransport),
+        transport,
         clearance: Arc::new(UnusedClearance),
         covers: CoverService::new(
             &cover_root,
@@ -119,16 +496,19 @@ async fn test_inner_with_running(
             speed: HashMap::new(),
             published_progress: HashMap::new(),
             listing_covers: HashMap::new(),
+            first_requests: FirstRequestOrder::new(),
         }),
         snapshot_tx,
         updates_tx,
         hold_tx,
+        slide_limit_tx,
         hold_present_tx,
         tasks: Mutex::new(Vec::new()),
         listing_requests: Mutex::new(ListingRequests::default()),
         lifecycle: Arc::new(tokio::sync::RwLock::new(())),
         db_ops: ActiveDbOps::new(),
         file_ops,
+        slide_tasks: ActiveDbOps::new(),
         archive_turn: tokio::sync::Mutex::new(()),
         cleanup_turn: tokio::sync::Mutex::new(()),
         deletion_gate: tokio::sync::Mutex::new(()),
@@ -272,7 +652,12 @@ fn listing_reads_cannot_miss_a_completion_committed_between_history_and_state() 
     let created = storage::persist_submission_jobs(
         &mut connection,
         inner.db.path(),
-        &settings,
+        &crate::model::JobSettings {
+            download_root: settings.download_root.clone(),
+            metadata_sidecars: settings.metadata_sidecars,
+            output_template: settings.output_template.clone(),
+            output_mode: settings.output_mode,
+        },
         &[],
         &[storage::NewJobSpec {
             article_id,

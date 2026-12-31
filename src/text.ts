@@ -7,7 +7,7 @@
  * 치환 값 뒤에는 앞 글자에 따라 달라지는 조사(은/는, 을/를 등)를 붙이지 않는다.
  * 고칠 때도 지킨다.
  */
-import type { EngineError, ErrorCode, JobCommand, JobStatus } from './backend'
+import type { ConcurrencyLimit, EngineError, ErrorCode, JobCommand, JobStatus } from './backend'
 
 export const text = {
   'app.title': 'HentaiPaw Downloader',
@@ -119,6 +119,17 @@ export const text = {
   'settings.metadataSidecars.label': '메타데이터 파일 저장',
   'settings.metadataSidecars.help':
     '완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.',
+  'settings.group.concurrency': '동시 다운로드',
+  'settings.concurrency.scopeHelp':
+    '저장하면 이미 추가된 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 이미 받고 있는 것은 끊기지 않습니다. 값을 많이 높이면 사이트에서 요청을 제한할 수 있습니다.',
+  'settings.concurrency.jobs.label': '동시에 받는 다운로드 작업 수',
+  'settings.concurrency.jobs.help': '한 번에 함께 진행할 다운로드 작업 수입니다. (1~5)',
+  'settings.concurrency.slides.label': '작업마다 동시에 받는 이미지 수',
+  'settings.concurrency.slides.help':
+    '진행 중인 작업 하나에서 동시에 받는 이미지 수입니다. (1~10)',
+  'settings.concurrency.requests.label': '앱 전체 동시 요청 수',
+  'settings.concurrency.requests.help':
+    '앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)',
   'settings.cancel': '취소',
   'settings.save': '저장',
   'settings.saving': '저장 중...',
@@ -509,6 +520,8 @@ export const text = {
   'error.openOutput.unknown': '알 수 없는 오류로 저장 위치를 열지 못했습니다.',
   'error.settings.storage':
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
+  'error.settings.concurrencyOutOfRange':
+    '동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
   'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
   'error.settings.previewUnknown': '알 수 없는 오류로 예시 경로를 만들지 못했습니다.',
@@ -652,6 +665,9 @@ const errorTexts: Required<ErrorTexts> = {
     '폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \\ | ? *',
   output_path_too_long:
     '저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.',
+  max_concurrent_jobs_out_of_range: text['error.settings.concurrencyOutOfRange'],
+  max_concurrent_slides_per_job_out_of_range: text['error.settings.concurrencyOutOfRange'],
+  max_concurrent_requests_out_of_range: text['error.settings.concurrencyOutOfRange'],
   replacement_failed:
     "기존 파일을 새 파일로 바꾸지 못했습니다. 기존 파일은 원래 위치에 그대로 있습니다. 다른 프로그램이 파일을 사용 중이면 닫은 뒤 '재시도'를 눌러 주세요.",
   replacement_backup_remaining:
@@ -703,13 +719,26 @@ export const outputTemplateErrors: ReadonlySet<string> = new Set<ErrorCode>([
   'output_path_too_long',
 ])
 
+/** 동시 다운로드 값이 범위를 벗어났다는 오류 코드와 그 값. */
+export const concurrencyErrors: ReadonlyMap<string, ConcurrencyLimit> = new Map<
+  ErrorCode,
+  ConcurrencyLimit
+>([
+  ['max_concurrent_jobs_out_of_range', 'maxConcurrentJobs'],
+  ['max_concurrent_slides_per_job_out_of_range', 'maxConcurrentSlidesPerJob'],
+  ['max_concurrent_requests_out_of_range', 'maxConcurrentRequests'],
+])
+
 /**
  * Like `errorText`, for a failed settings command. Codes worded for a Download
  * Job get the fallback.
  */
 export function settingsErrorText(error: EngineError, fallback: string): string {
   if (error.code === 'storage_error') return text['error.settings.storage']
-  const aboutField = downloadRootErrors.has(error.code) || outputTemplateErrors.has(error.code)
+  const aboutField =
+    downloadRootErrors.has(error.code) ||
+    outputTemplateErrors.has(error.code) ||
+    concurrencyErrors.has(error.code)
   return aboutField ? errorText(error, fallback) : fallback
 }
 

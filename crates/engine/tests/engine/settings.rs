@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -6,10 +7,13 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article, wait_for_job,
-    wait_for_terminal, DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
+    list_dir_sorted, save_slide_limit, slide_facts, staging_folder, stored_paths,
+    submit_one_article, track_snapshots, wait_for_condition, wait_for_job, wait_for_terminal,
+    DurableHarness, ResponseGate, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
-use hentaipaw_engine::{ErrorCode, JobStatus, OutputMode, Settings};
+use hentaipaw_engine::{
+    DownloaderEngine, EngineSnapshot, ErrorCode, JobStatus, OutputMode, Settings, SubmissionResult,
+};
 
 fn temp_root(harness: &DurableHarness) -> PathBuf {
     harness
@@ -25,7 +29,42 @@ fn settings_for(path: &Path) -> Settings {
         metadata_sidecars: true,
         output_template: "{id}".to_string(),
         output_mode: Default::default(),
+        max_concurrent_jobs: 2,
+        max_concurrent_slides_per_job: 4,
+        max_concurrent_requests: 8,
     }
+}
+
+fn statuses(snapshot: &EngineSnapshot) -> Vec<JobStatus> {
+    snapshot.jobs.iter().map(|job| job.status).collect()
+}
+
+fn job_status(snapshot: &EngineSnapshot, job_id: &str) -> JobStatus {
+    snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .unwrap_or_else(|| panic!("job {job_id} missing from snapshot"))
+        .status
+}
+
+fn request_count(harness: &DurableHarness, path: &str) -> usize {
+    harness
+        .site
+        .request_paths()
+        .iter()
+        .filter(|requested| requested.as_str() == path)
+        .count()
+}
+
+async fn save_job_limit(harness: &DurableHarness, limit: u32) -> Settings {
+    let mut settings = harness.engine().settings();
+    settings.max_concurrent_jobs = limit;
+    harness
+        .engine()
+        .update_settings(settings)
+        .await
+        .expect("save the job limit")
 }
 
 fn publish_one_slide(harness: &DurableHarness, article_id: u64, title: &str) {
@@ -37,6 +76,46 @@ fn publish_one_slide(harness: &DurableHarness, article_id: u64, title: &str) {
     article.title = title.to_string();
     article.slide_urls = vec![harness.site.url(&slide_path)];
     harness.site.publish(&article);
+}
+
+async fn submit_gated_jobs(
+    harness: &DurableHarness,
+    article_ids: &[u64],
+    title_prefix: &str,
+    submit_expect: &str,
+) -> (
+    SubmissionResult,
+    Vec<String>,
+    Vec<Option<ResponseGate>>,
+    Vec<String>,
+) {
+    for (index, article_id) in article_ids.iter().enumerate() {
+        publish_one_slide(harness, *article_id, &format!("{title_prefix} {index}"));
+    }
+    let paths = article_ids
+        .iter()
+        .map(|article_id| format!("/articles/{article_id}"))
+        .collect::<Vec<_>>();
+    let gates = paths
+        .iter()
+        .map(|path| Some(harness.site.hold_response(path)))
+        .collect::<Vec<Option<ResponseGate>>>();
+    let input = article_ids
+        .iter()
+        .map(|article_id| harness.site.url(&format!("/articles/{article_id}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let submitted = harness
+        .engine()
+        .submit_text(&input)
+        .await
+        .expect(submit_expect);
+    let job_ids = submitted
+        .added
+        .iter()
+        .map(|added| added.job_id.clone())
+        .collect();
+    (submitted, paths, gates, job_ids)
 }
 
 async fn submit_and_wait(
@@ -206,6 +285,9 @@ async fn settings_default_to_the_configured_download_root() {
 
     let settings = harness.engine().settings();
     assert_eq!(settings.download_root, harness.default_download_root);
+    assert_eq!(settings.max_concurrent_jobs, 2);
+    assert_eq!(settings.max_concurrent_slides_per_job, 4);
+    assert_eq!(settings.max_concurrent_requests, 8);
     assert_eq!(
         serde_json::to_value(&settings).expect("serialize Settings"),
         json!({
@@ -213,24 +295,924 @@ async fn settings_default_to_the_configured_download_root() {
             "metadataSidecars": true,
             "outputMode": "folder",
             "outputTemplate": "[{artist}] {title} ({id})",
+            "maxConcurrentJobs": 2,
+            "maxConcurrentSlidesPerJob": 4,
+            "maxConcurrentRequests": 8,
         }),
-        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate and outputMode"
+        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate, outputMode, maxConcurrentJobs, maxConcurrentSlidesPerJob and maxConcurrentRequests"
     );
     let parsed: Settings = serde_json::from_value(json!({
         "downloadRoot": r"C:\chosen\folder",
         "metadataSidecars": false,
         "outputTemplate": "{title}",
         "outputMode": "folder",
+        "maxConcurrentJobs": 3,
+        "maxConcurrentSlidesPerJob": 6,
+        "maxConcurrentRequests": 10,
     }))
     .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
     assert!(!parsed.metadata_sidecars);
     assert_eq!(parsed.output_template, "{title}");
     assert_eq!(parsed.output_mode, OutputMode::Folder);
+    assert_eq!(parsed.max_concurrent_jobs, 3);
+    assert_eq!(parsed.max_concurrent_slides_per_job, 6);
+    assert_eq!(parsed.max_concurrent_requests, 10);
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"
     );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn concurrency_limits_reject_out_of_range_values_with_distinct_codes_and_keep_settings() {
+    let mut harness = DurableHarness::start_pristine().await;
+    harness.open().await;
+    let root = temp_root(&harness).join("limits-root");
+
+    let mut minimum = settings_for(&root);
+    minimum.max_concurrent_jobs = 1;
+    minimum.max_concurrent_slides_per_job = 1;
+    minimum.max_concurrent_requests = 8;
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(minimum.clone())
+            .await
+            .expect("save the minimum allowed concurrency limits"),
+        minimum
+    );
+
+    let mut previous = minimum;
+    previous.max_concurrent_jobs = 5;
+    previous.max_concurrent_slides_per_job = 10;
+    previous.max_concurrent_requests = 12;
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(previous.clone())
+            .await
+            .expect("save the maximum allowed concurrency limits"),
+        previous
+    );
+
+    let mut cases = Vec::new();
+    for (value, code, label) in [
+        (
+            0,
+            ErrorCode::MaxConcurrentJobsOutOfRange,
+            "max_concurrent_jobs below minimum",
+        ),
+        (
+            6,
+            ErrorCode::MaxConcurrentJobsOutOfRange,
+            "max_concurrent_jobs above maximum",
+        ),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.max_concurrent_jobs = value;
+        cases.push((invalid, code, label));
+    }
+    for (value, code, label) in [
+        (
+            0,
+            ErrorCode::MaxConcurrentSlidesPerJobOutOfRange,
+            "max_concurrent_slides_per_job below minimum",
+        ),
+        (
+            11,
+            ErrorCode::MaxConcurrentSlidesPerJobOutOfRange,
+            "max_concurrent_slides_per_job above maximum",
+        ),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.max_concurrent_slides_per_job = value;
+        cases.push((invalid, code, label));
+    }
+    for (value, code, label) in [
+        (
+            7,
+            ErrorCode::MaxConcurrentRequestsOutOfRange,
+            "max_concurrent_requests below minimum",
+        ),
+        (
+            13,
+            ErrorCode::MaxConcurrentRequestsOutOfRange,
+            "max_concurrent_requests above maximum",
+        ),
+    ] {
+        let mut invalid = previous.clone();
+        invalid.max_concurrent_requests = value;
+        cases.push((invalid, code, label));
+    }
+    let rejected_root = temp_root(&harness).join("limits-must-not-create-root");
+    for (invalid, _, _) in &mut cases {
+        invalid.download_root = rejected_root.clone();
+    }
+
+    for (invalid, expected_code, label) in cases {
+        let error = harness
+            .engine()
+            .update_settings(invalid)
+            .await
+            .expect_err("an out-of-range concurrency limit must be rejected");
+        assert_eq!(error.code, expected_code, "{label}: {error:?}");
+        assert!(
+            !error.message.is_empty(),
+            "{label}: rejection must explain the invalid limit"
+        );
+        assert_eq!(
+            harness.engine().settings(),
+            previous,
+            "{label}: a rejected save must leave the active settings untouched"
+        );
+    }
+    assert!(
+        !rejected_root.exists(),
+        "a save rejected for an out-of-range limit must not create its download folder"
+    );
+
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings(),
+        previous,
+        "rejected saves must leave the persisted settings untouched"
+    );
+    harness.close().await;
+}
+
+#[test]
+fn preview_output_path_does_not_depend_on_concurrency_limits() {
+    let root = std::env::temp_dir().join("hentaipaw-preview-concurrency-limits");
+    let settings = settings_for(&root);
+    let expected_preview =
+        DownloaderEngine::preview_output_path(&settings).expect("preview resolves");
+
+    for (jobs, slides, requests) in [(1, 1, 8), (5, 10, 12), (0, 0, 0), (99, 99, 99)] {
+        let mut changed = settings.clone();
+        changed.max_concurrent_jobs = jobs;
+        changed.max_concurrent_slides_per_job = slides;
+        changed.max_concurrent_requests = requests;
+        assert_eq!(
+            DownloaderEngine::preview_output_path(&changed)
+                .expect("preview ignores concurrency limits"),
+            expected_preview,
+            "limits ({jobs}, {slides}, {requests}) must not change the preview result"
+        );
+    }
+
+    let mut invalid_template = settings.clone();
+    invalid_template.output_template = "{unknown}".to_string();
+    let mut relative_root = settings.clone();
+    relative_root.download_root = PathBuf::from(r"relative\downloads");
+    for mut invalid in [invalid_template, relative_root] {
+        let expected_error = DownloaderEngine::preview_output_path(&invalid)
+            .expect_err("preview rejects invalid output settings");
+        invalid.max_concurrent_jobs = 0;
+        invalid.max_concurrent_slides_per_job = 0;
+        invalid.max_concurrent_requests = 0;
+        assert_eq!(
+            DownloaderEngine::preview_output_path(&invalid)
+                .expect_err("preview still rejects invalid output settings"),
+            expected_error,
+            "concurrency limits must not change preview errors"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opening_a_schema_seven_database_adds_default_limits_and_keeps_existing_data() {
+    const SCHEMA_V7: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'paused', 'completed', 'failed', 'cancelled')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL,
+    staging_folder TEXT,
+    final_folder TEXT,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '{id}',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    output_archive TEXT,
+    is_replacement INTEGER NOT NULL DEFAULT 0 CHECK (is_replacement IN (0, 1)),
+    replacement_backup_folder TEXT,
+    replacement_backup_archive TEXT
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+CREATE TABLE job_slides (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    slide_index INTEGER NOT NULL CHECK (slide_index >= 1),
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    byte_count INTEGER CHECK (byte_count IS NULL OR byte_count >= 0),
+    crc32 INTEGER CHECK (crc32 IS NULL OR (crc32 >= 0 AND crc32 <= 4294967295)),
+    PRIMARY KEY (job_id, slide_index)
+);
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '[{artist}] {title} ({id})',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz'))
+);
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT,
+    output_archive TEXT,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+CREATE TABLE pending_cleanup (
+    path TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    download_root TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('backup_folder', 'backup_archive', 'staging_folder'))
+);
+PRAGMA user_version = 7;
+"#;
+    let mut harness = DurableHarness::start_pristine().await;
+    let root = harness.default_download_root.clone();
+    let old_archive = root.join("9410001.cbz");
+    std::fs::create_dir_all(&root).expect("create download root");
+    std::fs::write(&old_archive, b"old archive bytes").expect("write old archive");
+    {
+        std::fs::create_dir_all(&harness.data_root).expect("create data root");
+        let connection =
+            Connection::open(harness.database_path()).expect("create schema 7 database");
+        connection
+            .execute_batch(SCHEMA_V7)
+            .expect("apply schema 7 SQL");
+        connection
+            .execute(
+                "INSERT INTO settings
+                     (id, download_root, metadata_sidecars, output_template, output_mode)
+                 VALUES (1, ?1, 0, '{title}', 'cbz')",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 7 settings");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode)
+                 VALUES ('job-1', 9410001, 'https://hentaipaw.com/articles/9410001', 'completed',
+                         2, 2, NULL, NULL, ?2, NULL, ?1, NULL, NULL, 0, '{title}', 'cbz')",
+                rusqlite::params![
+                    root.to_string_lossy().into_owned(),
+                    old_archive.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert completed schema 7 job");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode)
+                 VALUES ('job-2', 9410002, 'https://hentaipaw.com/articles/9410002', 'failed',
+                         1, 3, NULL, NULL, NULL,
+                         '{\"code\":\"network_error\",\"message\":\"old failure\"}',
+                         ?1, NULL, NULL, 0, '{title}', 'cbz')",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert failed schema 7 job");
+        connection
+            .execute(
+                "INSERT INTO completed_history
+                     (article_id, title, source_url, output_folder, output_archive,
+                      slide_count, completed_at)
+                 VALUES (9410001, 'Old Archive', 'https://hentaipaw.com/articles/9410001',
+                         NULL, ?1, 2, '2026-01-02T03:04:05Z')",
+                [old_archive.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 7 history");
+    }
+
+    harness.open().await;
+    let settings = harness.engine().settings();
+    assert_eq!(settings.download_root, root);
+    assert!(!settings.metadata_sidecars);
+    assert_eq!(settings.output_template, "{title}");
+    assert_eq!(settings.output_mode, OutputMode::Cbz);
+    assert_eq!(settings.max_concurrent_jobs, 2);
+    assert_eq!(settings.max_concurrent_slides_per_job, 4);
+    assert_eq!(settings.max_concurrent_requests, 8);
+
+    let snapshot = harness.engine().snapshot();
+    assert_eq!(snapshot.jobs.len(), 2);
+    let completed = &snapshot.jobs[0];
+    assert_eq!(completed.id, "job-1");
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(completed.progress.completed, 2);
+    assert_eq!(completed.progress.total, Some(2));
+    assert_eq!(
+        completed.output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+    assert_eq!(completed.output_folder, None);
+    let failed = &snapshot.jobs[1];
+    assert_eq!(failed.id, "job-2");
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(failed.progress.completed, 1);
+    assert_eq!(failed.progress.total, Some(3));
+    assert_eq!(
+        failed.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::NetworkError)
+    );
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read migrated Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].article_id, 9_410_001);
+    assert_eq!(history[0].title, "Old Archive");
+    assert_eq!(history[0].slide_count, 2);
+    assert_eq!(
+        history[0].output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+
+    let mut updated = settings;
+    updated.max_concurrent_jobs = 5;
+    updated.max_concurrent_slides_per_job = 10;
+    updated.max_concurrent_requests = 12;
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(updated.clone())
+            .await
+            .expect("save new limits after migration"),
+        updated
+    );
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings(),
+        updated,
+        "saved concurrency limits must survive restart"
+    );
+    let reopened = harness.engine().snapshot();
+    assert_eq!(reopened.jobs.len(), 2);
+    assert_eq!(reopened.jobs[0].progress.completed, 2);
+    assert_eq!(reopened.jobs[1].progress.total, Some(3));
+    assert_eq!(
+        harness
+            .engine()
+            .completed_history()
+            .await
+            .expect("read Completed History after saving limits"),
+        history
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn raising_the_job_limit_starts_waiting_jobs_in_order_and_lowering_waits_for_active_jobs_to_drain(
+) {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    save_job_limit(&harness, 1).await;
+
+    let article_ids = [9_450_001u64, 9_450_002, 9_450_003, 9_450_004, 9_450_005];
+    let (submitted, paths, mut gates, job_ids) = submit_gated_jobs(
+        &harness,
+        &article_ids,
+        "Limited Job",
+        "submit jobs under a limit of one",
+    )
+    .await;
+    assert_eq!(submitted.added.len(), 5);
+    assert_eq!(
+        statuses(&submitted.snapshot),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Queued,
+            JobStatus::Queued,
+            JobStatus::Queued,
+            JobStatus::Queued,
+        ]
+    );
+    wait_for_site_request(&harness, &paths[0]).await;
+
+    let paused = harness
+        .engine()
+        .pause_job(&job_ids[1])
+        .await
+        .expect("pause a queued job");
+    assert_eq!(job_status(&paused, &job_ids[1]), JobStatus::Paused);
+
+    let raised = save_job_limit(&harness, 3).await;
+    assert_eq!(raised.max_concurrent_jobs, 3);
+    let after_raise = harness.engine().snapshot();
+    assert_eq!(
+        statuses(&after_raise),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Paused,
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Queued,
+        ],
+        "raising the limit starts the next queued jobs in queue order and skips the paused job"
+    );
+    for path in &paths[2..4] {
+        wait_for_site_request(&harness, path).await;
+    }
+    assert_eq!(
+        request_count(&harness, &paths[1]),
+        0,
+        "raising the limit must not start a paused job"
+    );
+    assert_eq!(
+        request_count(&harness, &paths[4]),
+        0,
+        "the fifth job must stay waiting while three jobs fill the raised limit"
+    );
+
+    let lowered = save_job_limit(&harness, 1).await;
+    assert_eq!(lowered.max_concurrent_jobs, 1);
+    assert_eq!(
+        statuses(&harness.engine().snapshot()),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Paused,
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Queued,
+        ],
+        "lowering the limit must not stop already active jobs"
+    );
+
+    gates[2].take().expect("C gate").release();
+    let completed_c = wait_for_terminal(harness.engine(), &job_ids[2]).await;
+    assert_eq!(
+        completed_c.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed_c.error
+    );
+    let after_c = harness.engine().snapshot();
+    assert_eq!(
+        statuses(&after_c),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Paused,
+            JobStatus::Completed,
+            JobStatus::Resolving,
+            JobStatus::Queued,
+        ],
+        "two active jobs still exceed the lowered limit of one"
+    );
+    assert_eq!(request_count(&harness, &paths[4]), 0);
+
+    gates[3].take().expect("D gate").release();
+    let completed_d = wait_for_terminal(harness.engine(), &job_ids[3]).await;
+    assert_eq!(
+        completed_d.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed_d.error
+    );
+    let after_d = harness.engine().snapshot();
+    assert_eq!(
+        statuses(&after_d),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Paused,
+            JobStatus::Completed,
+            JobStatus::Completed,
+            JobStatus::Queued,
+        ],
+        "one active job still fills the lowered limit of one"
+    );
+    assert_eq!(request_count(&harness, &paths[4]), 0);
+
+    gates[0].take().expect("A gate").release();
+    let completed_a = wait_for_terminal(harness.engine(), &job_ids[0]).await;
+    assert_eq!(
+        completed_a.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed_a.error
+    );
+    let after_a = harness.engine().snapshot();
+    assert_eq!(
+        statuses(&after_a),
+        vec![
+            JobStatus::Completed,
+            JobStatus::Paused,
+            JobStatus::Completed,
+            JobStatus::Completed,
+            JobStatus::Resolving,
+        ],
+        "the next queued job starts once the active count falls below the lowered limit"
+    );
+    wait_for_site_request(&harness, &paths[4]).await;
+    assert_eq!(request_count(&harness, &paths[1]), 0);
+
+    gates[4].take().expect("E gate").release();
+    let completed_e = wait_for_terminal(harness.engine(), &job_ids[4]).await;
+    assert_eq!(
+        completed_e.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed_e.error
+    );
+
+    let resumed = harness
+        .engine()
+        .resume_job(&job_ids[1])
+        .await
+        .expect("resume the paused job");
+    assert_eq!(
+        job_status(&resumed, &job_ids[1]),
+        JobStatus::Resolving,
+        "resuming claims the free slot directly"
+    );
+    wait_for_site_request(&harness, &paths[1]).await;
+    gates[1].take().expect("B gate").release();
+    let completed_b = wait_for_terminal(harness.engine(), &job_ids[1]).await;
+    assert_eq!(
+        completed_b.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed_b.error
+    );
+    assert_eq!(
+        statuses(&harness.engine().snapshot()),
+        vec![
+            JobStatus::Completed,
+            JobStatus::Completed,
+            JobStatus::Completed,
+            JobStatus::Completed,
+            JobStatus::Completed,
+        ]
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_waiting_jobs_using_the_saved_job_limit() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    save_job_limit(&harness, 3).await;
+
+    let article_ids = [9_450_011u64, 9_450_012, 9_450_013, 9_450_014, 9_450_015];
+    let (submitted, paths, mut gates, job_ids) = submit_gated_jobs(
+        &harness,
+        &article_ids,
+        "Recovered Job",
+        "submit jobs under a limit of three",
+    )
+    .await;
+    assert_eq!(submitted.added.len(), 5);
+    assert_eq!(
+        statuses(&submitted.snapshot),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Queued,
+            JobStatus::Queued,
+        ]
+    );
+    for path in &paths[..3] {
+        wait_for_site_request(&harness, path).await;
+    }
+
+    harness.close().await;
+    for gate in &mut gates {
+        gate.take().expect("old gate").release();
+    }
+    for (index, path) in paths.iter().enumerate() {
+        gates[index] = Some(harness.site.hold_response(path));
+    }
+    harness.open().await;
+    assert_eq!(harness.engine().settings().max_concurrent_jobs, 3);
+
+    let (mut tracker, mut updates) = track_snapshots(harness.engine());
+    let deadline = tokio::time::Instant::now() + STALL_TIMEOUT;
+    let recovered = loop {
+        let snapshot = tracker.snapshot.clone();
+        if statuses(&snapshot)
+            == vec![
+                JobStatus::Resolving,
+                JobStatus::Resolving,
+                JobStatus::Resolving,
+                JobStatus::Queued,
+                JobStatus::Queued,
+            ]
+        {
+            break snapshot;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for recovery under the saved limit: {:?}",
+            statuses(&tracker.snapshot)
+        );
+        let advanced =
+            tokio::time::timeout(remaining, tracker.next(harness.engine(), &mut updates))
+                .await
+                .expect("timed out waiting for a recovery update");
+        assert!(
+            advanced,
+            "engine update channel closed before recovery used the saved job limit"
+        );
+    };
+    assert_eq!(recovered.jobs.len(), 5);
+    for path in &paths[..3] {
+        wait_for_condition("recovered job request under the saved limit", || {
+            request_count(&harness, path) == 2
+        })
+        .await;
+    }
+    for path in &paths[3..] {
+        assert_eq!(
+            request_count(&harness, path),
+            0,
+            "recovery must leave jobs beyond the saved limit queued"
+        );
+    }
+
+    for gate in &mut gates {
+        gate.take().expect("recovery gate").release();
+    }
+    for job_id in &job_ids {
+        let completed = wait_for_terminal(harness.engine(), job_id).await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{:?}",
+            completed.error
+        );
+    }
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn rejected_or_unpersisted_settings_do_not_schedule_and_a_claim_write_failure_falls_back_in_memory(
+) {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    save_job_limit(&harness, 1).await;
+
+    let article_ids = [9_450_021u64, 9_450_022, 9_450_023, 9_450_024];
+    let (submitted, paths, mut gates, job_ids) =
+        submit_gated_jobs(&harness, &article_ids, "Failure Job", "submit jobs").await;
+    assert_eq!(submitted.added.len(), 4);
+    wait_for_site_request(&harness, &paths[0]).await;
+    let waiting_statuses = vec![
+        JobStatus::Resolving,
+        JobStatus::Queued,
+        JobStatus::Queued,
+        JobStatus::Queued,
+    ];
+    assert_eq!(statuses(&harness.engine().snapshot()), waiting_statuses);
+
+    let mut invalid = harness.engine().settings();
+    invalid.max_concurrent_jobs = 0;
+    let error = harness
+        .engine()
+        .update_settings(invalid)
+        .await
+        .expect_err("an out-of-range job limit is rejected");
+    assert_eq!(error.code, ErrorCode::MaxConcurrentJobsOutOfRange);
+    assert_eq!(harness.engine().settings().max_concurrent_jobs, 1);
+    assert_eq!(statuses(&harness.engine().snapshot()), waiting_statuses);
+    for path in &paths[1..] {
+        assert_eq!(request_count(&harness, path), 0);
+    }
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse_settings_update BEFORE UPDATE ON settings
+                 BEGIN SELECT RAISE(ABORT, 'settings update blocked'); END;",
+            )
+            .expect("install failing settings update trigger");
+    }
+    let mut unsaved = harness.engine().settings();
+    unsaved.max_concurrent_jobs = 3;
+    let error = harness
+        .engine()
+        .update_settings(unsaved)
+        .await
+        .expect_err("a failed settings write must return an error");
+    assert_eq!(error.code, ErrorCode::StorageError);
+    assert!(
+        error.message.contains("settings update blocked"),
+        "{}",
+        error.message
+    );
+    assert_eq!(harness.engine().settings().max_concurrent_jobs, 1);
+    assert_eq!(statuses(&harness.engine().snapshot()), waiting_statuses);
+    for path in &paths[1..] {
+        assert_eq!(request_count(&harness, path), 0);
+    }
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute_batch("DROP TRIGGER refuse_settings_update;")
+            .expect("drop failing settings update trigger");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER refuse_claim_job3 BEFORE UPDATE ON jobs
+                 WHEN OLD.id = 'job-3' AND NEW.status = 'resolving'
+                   AND NEW.metadata_json IS NULL
+                 BEGIN SELECT RAISE(ABORT, 'claim write blocked'); END;",
+            )
+            .expect("install failing claim write trigger");
+    }
+
+    let saved = save_job_limit(&harness, 3).await;
+    assert_eq!(saved.max_concurrent_jobs, 3);
+    for path in &paths[1..3] {
+        wait_for_site_request(&harness, path).await;
+    }
+    let after_fallback = harness.engine().snapshot();
+    assert_eq!(
+        statuses(&after_fallback),
+        vec![
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Resolving,
+            JobStatus::Queued,
+        ],
+        "a failed claim write continues from memory and starts the claimed jobs"
+    );
+    assert_eq!(
+        request_count(&harness, &paths[3]),
+        0,
+        "the job beyond the saved limit stays queued"
+    );
+
+    for gate in &mut gates {
+        gate.take().expect("gate").release();
+    }
+    for job_id in &job_ids {
+        let completed = wait_for_terminal(harness.engine(), job_id).await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{:?}",
+            completed.error
+        );
+    }
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn dropping_the_update_settings_future_still_starts_jobs_claimed_by_its_save() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    save_job_limit(&harness, 1).await;
+
+    let article_ids = [9_450_031u64, 9_450_032];
+    let (submitted, paths, mut gates, job_ids) =
+        submit_gated_jobs(&harness, &article_ids, "Dropped Future Job", "submit jobs").await;
+    assert_eq!(submitted.added.len(), 2);
+    wait_for_site_request(&harness, &paths[0]).await;
+
+    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the SQLite writer lock");
+    let engine = harness.engine().clone();
+    let mut raised = harness.engine().settings();
+    raised.max_concurrent_jobs = 2;
+    let update = tokio::spawn(async move { engine.update_settings(raised).await });
+    // blocking 저장이 DB 잠금을 기다리며 lifecycle guard를 쥔 뒤 future를 버린다.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !update.is_finished(),
+        "the save must still be waiting for the database lock"
+    );
+    update.abort();
+    let _ = update.await;
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release the SQLite writer lock");
+    drop(blocker);
+
+    wait_for_condition("saved job limit after dropping caller", || {
+        harness.engine().settings().max_concurrent_jobs == 2
+    })
+    .await;
+    wait_for_condition("claimed job request after dropping caller", || {
+        request_count(&harness, &paths[1]) == 1
+    })
+    .await;
+    assert_eq!(
+        statuses(&harness.engine().snapshot()),
+        vec![JobStatus::Resolving, JobStatus::Resolving],
+        "the claimed worker starts even though the update_settings future was dropped"
+    );
+
+    for gate in &mut gates {
+        gate.take().expect("gate").release();
+    }
+    for job_id in &job_ids {
+        let completed = wait_for_terminal(harness.engine(), job_id).await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{:?}",
+            completed.error
+        );
+    }
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_during_a_settings_save_does_not_start_claimed_jobs() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    save_job_limit(&harness, 1).await;
+
+    let article_ids = [9_450_041u64, 9_450_042];
+    let (submitted, paths, mut gates, job_ids) =
+        submit_gated_jobs(&harness, &article_ids, "Shutdown Save Job", "submit jobs").await;
+    assert_eq!(submitted.added.len(), 2);
+    wait_for_site_request(&harness, &paths[0]).await;
+
+    let blocker = Connection::open(harness.database_path()).expect("open blocker connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the SQLite writer lock");
+    let engine = harness.engine().clone();
+    let mut raised = harness.engine().settings();
+    raised.max_concurrent_jobs = 2;
+    let update = tokio::spawn(async move { engine.update_settings(raised).await });
+    // blocking 저장이 DB 잠금을 기다리며 lifecycle guard를 쥔 뒤 종료를 시작한다.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !update.is_finished(),
+        "the save must still be waiting for the database lock"
+    );
+
+    let shutting_engine = harness.engine().clone();
+    let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_task = tokio::spawn(async move {
+        let shutdown = shutting_engine.shutdown();
+        tokio::pin!(shutdown);
+        let mut signal_once = Some(shutdown_started_tx);
+        std::future::poll_fn(|cx| {
+            let state = shutdown.as_mut().poll(cx);
+            if let Some(tx) = signal_once.take() {
+                let _ = tx.send(());
+            }
+            state
+        })
+        .await;
+    });
+    shutdown_started_rx
+        .await
+        .expect("shutdown future should have been polled once");
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("release the SQLite writer lock");
+    drop(blocker);
+
+    let updated = tokio::time::timeout(STALL_TIMEOUT, update)
+        .await
+        .expect("timed out waiting for the in-flight save")
+        .expect("join update task")
+        .expect("an in-flight settings save still returns its saved result");
+    assert_eq!(updated.max_concurrent_jobs, 2);
+    tokio::time::timeout(STALL_TIMEOUT, shutdown_task)
+        .await
+        .expect("shutdown timed out waiting for the settings save")
+        .expect("join shutdown task");
+
+    assert_eq!(harness.engine().settings().max_concurrent_jobs, 2);
+    assert_eq!(
+        job_status(&harness.engine().snapshot(), &job_ids[1]),
+        JobStatus::Queued,
+        "shutdown must prevent a settings save from claiming the waiting job"
+    );
+    assert_eq!(
+        request_count(&harness, &paths[1]),
+        0,
+        "shutdown must not leave a claimed worker running"
+    );
+    for gate in &mut gates {
+        gate.take().expect("gate").release();
+    }
     harness.close().await;
 }
 
@@ -805,6 +1787,8 @@ async fn changing_the_download_root_only_affects_new_jobs() {
 async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
+    // Slide 1만 검증된 채로 멈추는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(harness.engine(), 1).await;
     let old_root = harness.default_download_root.clone();
     let new_root = temp_root(&harness).join("changed-before-restart");
 

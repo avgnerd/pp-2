@@ -155,10 +155,10 @@ pub struct RateLimitListingWait {
 
 /// 요청 제한으로 기다리는 **Download Job**과 **Listing** 읽기.
 ///
-/// 표지만 요청 제한을 기다리면 스냅샷의 `rateLimit`은 `null`이다. 대기 중인
-/// 요청이 없어지거나 대기가 끝나면 `null`이 된다. 남은 시간은 줄어드는 중에도
-/// 값이 바뀌지 않으며, 대기 시작·종료·재개 시각 변경 때만 스냅샷 `revision`이
-/// 커진다.
+/// 표지 요청은 요청 제한 대기를 기다리지 않고 바로 거부하므로 `rateLimit`에
+/// 실리지 않는다. 대기 중인 요청이 없어지거나 대기가 끝나면 `null`이 된다.
+/// 남은 시간은 줄어드는 중에도 값이 바뀌지 않으며, 대기 시작·종료·재개 시각
+/// 변경 때만 스냅샷 `revision`이 커진다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitState {
@@ -215,13 +215,29 @@ pub enum EngineUpdate {
 /// Persistent user Settings.
 ///
 /// `{ "downloadRoot": "...", "metadataSidecars": true, "outputTemplate": "...",
-/// "outputMode": "folder" }` JSON으로 직렬화한다. `metadataSidecars`의 기본값은
-/// `true`, `outputTemplate`의 기본값은 `[{artist}] {title} ({id})`,
-/// `outputMode`의 기본값은 `folder`이며, 변경한 값은 이후에 추가하는
-/// **Download Job**부터 적용된다.
+/// "outputMode": "folder", "maxConcurrentJobs": 2,
+/// "maxConcurrentSlidesPerJob": 4, "maxConcurrentRequests": 8 }` JSON으로
+/// 직렬화한다. `metadataSidecars`의 기본값은 `true`, `outputTemplate`의 기본값은
+/// `[{artist}] {title} ({id})`, `outputMode`의 기본값은 `folder`다. 저장 폴더,
+/// 이름 규칙, **Output Mode**, **Metadata Sidecar**는 **Download Job**을 추가할
+/// 때 캡처하지만, 동시 처리 한도 세 값은 앱 전체의 현재 설정이다.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    pub download_root: PathBuf,
+    pub metadata_sidecars: bool,
+    pub output_template: String,
+    pub output_mode: OutputMode,
+    pub max_concurrent_jobs: u32,
+    pub max_concurrent_slides_per_job: u32,
+    pub max_concurrent_requests: u32,
+}
+
+/// **Download Job**을 추가할 때 캡처하는 Settings 네 항목.
+///
+/// 앱 전체의 현재 동시 처리 한도는 작업마다 고정하지 않으므로 여기에 넣지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobSettings {
     pub download_root: PathBuf,
     pub metadata_sidecars: bool,
     pub output_template: String,

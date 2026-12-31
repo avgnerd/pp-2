@@ -163,6 +163,7 @@ impl DownloaderEngine {
             None,
             &attempt,
             RateLimitWaiter::Listing(request_id.to_string()),
+            None,
         )
         .await
         .map_err(listing_fetch_error)?;

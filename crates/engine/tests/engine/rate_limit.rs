@@ -11,9 +11,9 @@ use time::OffsetDateTime;
 
 use crate::support::{
     article_url, fast_response_retry_policy, publish_article, request_arrivals, request_count,
-    snapshot_job, submit_one_article, track_snapshots, verified_test_session, wait_for_condition,
-    wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite, STALL_TIMEOUT,
-    VALID_PNG,
+    save_slide_limit, snapshot_job, submit_one_article, track_snapshots, verified_test_session,
+    wait_for_condition, wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite,
+    STALL_TIMEOUT, VALID_PNG,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -304,7 +304,7 @@ async fn server_rate_limit_blocks_every_request_kind_to_that_server_but_not_anot
     let article_path = format!("/articles/{article_id}");
     site.serve_sequence(
         &article_path,
-        vec![TestResponse::status(429).with_header("retry-after", "1")],
+        vec![TestResponse::status(429).with_header("retry-after", "3")],
     );
     let listing_path = "/artists/100001";
     site.serve(listing_path, TestResponse::html(ARTIST_FIXTURE));
@@ -372,39 +372,66 @@ async fn server_rate_limit_blocks_every_request_kind_to_that_server_but_not_anot
         })
     };
     tokio::time::sleep(Duration::from_millis(80)).await;
-    for path in [
-        "/blocked-doc",
-        "/blocked-slide",
-        "/blocked-cover",
-        listing_path,
-    ] {
+    for path in ["/blocked-doc", "/blocked-slide", listing_path] {
         assert_eq!(
             request_count(&site, path),
             0,
             "{path} must wait for the server's 429 deadline"
         );
     }
+    let cover_error = tokio::time::timeout(Duration::from_secs(1), cover_task)
+        .await
+        .expect("a cover for a rate-limited server must be rejected without waiting")
+        .expect("join cover")
+        .expect_err("a cover for a rate-limited server must not be sent");
+    let mapped = cover_error.into_engine_error("cover");
+    assert_eq!(mapped.code, ErrorCode::RateLimited);
+    assert_eq!(mapped.status, None);
+    let retry_after = mapped
+        .retry_after_seconds
+        .expect("remaining seconds for the rejected cover");
+    assert!(
+        (1..=3).contains(&retry_after),
+        "remaining seconds must be the rounded-up 3-second wait: {retry_after}"
+    );
+    let retry_wait = Duration::from_secs(retry_after);
+    let rejected_at = Instant::now();
+    assert_eq!(
+        request_count(&site, "/blocked-cover"),
+        0,
+        "a cover for a rate-limited server must not be sent"
+    );
     assert_eq!(request_count(&site, &article_path), 1);
 
-    let doc = tokio::time::timeout(Duration::from_secs(4), doc_task)
+    let doc = tokio::time::timeout(STALL_TIMEOUT, doc_task)
         .await
         .expect("document finishes after the wait")
         .expect("join document")
         .expect("document response");
     assert_eq!(doc.bytes, b"blocked-doc");
-    let slide = tokio::time::timeout(Duration::from_secs(4), slide_task)
+    let slide = tokio::time::timeout(STALL_TIMEOUT, slide_task)
         .await
         .expect("slide finishes after the wait")
         .expect("join slide")
         .expect("slide response");
     assert_eq!(slide.bytes, b"blocked-slide");
-    let cover = tokio::time::timeout(Duration::from_secs(4), cover_task)
-        .await
-        .expect("cover finishes after the wait")
-        .expect("join cover")
-        .expect("cover response");
+    let remaining = retry_wait.saturating_sub(rejected_at.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    let cover = tokio::time::timeout(
+        STALL_TIMEOUT,
+        harness.transport.fetch_cover(
+            SiteRequest::slide(Url::parse(&site.url("/blocked-cover")).expect("cover URL")),
+            1024 * 1024,
+        ),
+    )
+    .await
+    .expect("cover finishes after the wait")
+    .result
+    .expect("cover response");
     assert_eq!(cover.bytes, VALID_PNG);
-    let page = tokio::time::timeout(Duration::from_secs(4), listing_task)
+    let page = tokio::time::timeout(STALL_TIMEOUT, listing_task)
         .await
         .expect("listing finishes after the wait")
         .expect("join listing")
@@ -439,7 +466,8 @@ async fn server_rate_limit_blocks_every_request_kind_to_that_server_but_not_anot
 }
 
 #[tokio::test]
-async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_jobs() {
+async fn cover_rate_limit_rejects_unsent_covers_without_changing_snapshot_or_hold_and_delays_jobs()
+{
     let harness = EngineHarness::start_with_policy(
         Duration::from_secs(2),
         rate_limit_policy(Duration::from_millis(10), Duration::from_millis(10)),
@@ -460,7 +488,7 @@ async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_job
     let cover_103 = "/covers/9851003.webp";
     site.serve(
         cover_101,
-        TestResponse::status(429).with_header("retry-after", "1"),
+        TestResponse::status(429).with_header("retry-after", "3"),
     );
     site.serve(cover_102, TestResponse::bytes(VALID_PNG.to_vec()));
     let cover_error = harness
@@ -469,6 +497,7 @@ async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_job
         .await
         .expect_err("cover 101 is rate-limited");
     assert_eq!(cover_error.code, ErrorCode::RateLimited);
+    assert_eq!(cover_error.status, Some(429));
     assert_eq!(harness.engine.snapshot().hold, None);
 
     let (mut tracker, mut updates) = track_snapshots(&harness.engine);
@@ -478,9 +507,29 @@ async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_job
         revision,
         "snapshot() must not raise revision or publish"
     );
-    let engine = harness.engine.clone();
-    let waited_cover = tokio::spawn(async move { engine.cover_for_article(9_851_002).await });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        harness.engine.cover_for_article(9_851_002),
+    )
+    .await
+    .expect("a cover for the rate-limited server must be rejected without waiting")
+    .expect_err("cover 102 must not be sent while the server is rate-limited");
+    assert_eq!(error.code, ErrorCode::RateLimited);
+    assert_eq!(error.status, None);
+    let retry_after = error
+        .retry_after_seconds
+        .expect("remaining seconds for the rejected cover");
+    assert!(
+        (1..=3).contains(&retry_after),
+        "remaining seconds must be the rounded-up 3-second wait: {retry_after}"
+    );
+    let retry_wait = Duration::from_secs(retry_after);
+    let rejected_at = Instant::now();
+    assert_eq!(
+        request_count(&site, cover_102),
+        0,
+        "the cover request must not be sent while the server is rate-limited"
+    );
     assert!(
         tokio::time::timeout(
             Duration::from_millis(150),
@@ -494,17 +543,16 @@ async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_job
     assert_eq!(current.revision, revision);
     assert_eq!(current.rate_limit, None);
     assert_eq!(current.hold, None);
-    assert_eq!(
-        request_count(&site, cover_102),
-        0,
-        "the cover request must wait for the server's deadline"
-    );
-    let image = tokio::time::timeout(Duration::from_secs(3), waited_cover)
+    let remaining = retry_wait.saturating_sub(rejected_at.elapsed());
+    if !remaining.is_zero() {
+        tokio::time::sleep(remaining).await;
+    }
+    let image = tokio::time::timeout(STALL_TIMEOUT, harness.engine.cover_for_article(9_851_002))
         .await
-        .expect("the waiting cover finishes after the deadline")
-        .expect("join cover")
-        .expect("cover 102 loads");
+        .expect("the cover is fetched after the deadline")
+        .expect("the unsent cover must not start the one-minute failure delay");
     assert_eq!(image.format, CoverFormat::Png);
+    assert_eq!(request_count(&site, cover_102), 1);
     let retried = harness
         .engine
         .cover_for_article(9_851_001)
@@ -523,6 +571,7 @@ async fn cover_rate_limit_waits_without_changing_snapshot_or_hold_and_delays_job
         .await
         .expect_err("cover 103 is rate-limited");
     assert_eq!(cover_error.code, ErrorCode::RateLimited);
+    assert_eq!(cover_error.status, Some(429));
     let delayed = submit_one_article(&harness.engine, &article_url(&site, 9_851_004)).await;
     let waiting = wait_for_snapshot(
         &harness.engine,
@@ -784,6 +833,8 @@ async fn rate_limit_wait_keeps_slide_progress_and_resumes_without_user_action() 
     )
     .await;
     harness.use_id_template().await;
+    // Slide 1을 검증한 뒤 Slide 2의 429 대기를 보는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = harness.site.clone();
     let article_id = 9_854_001u64;
     let paths = publish_article(&site, article_id, 2);

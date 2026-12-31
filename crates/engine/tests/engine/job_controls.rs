@@ -9,9 +9,9 @@ use rusqlite::Connection;
 
 use crate::support::{
     article_url, list_dir_sorted, open_handle_blocking_rename, publish_article, request_count,
-    slide_facts, staging_folder, stored_paths, submit_one_article, viewer_path, wait_for_condition,
-    wait_for_job, wait_for_terminal, DurableHarness, EngineHarness, StoredSlideFact, TestArticle,
-    TestResponse, TestSite, VALID_PNG, VALID_WEBP,
+    save_slide_limit, slide_facts, staging_folder, stored_paths, submit_one_article, viewer_path,
+    wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, EngineHarness,
+    StoredSlideFact, TestArticle, TestResponse, TestSite, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloadJob, DownloaderEngine, EngineSnapshot, ErrorCode, JobProgress, JobStatus, RetryPolicy,
@@ -241,6 +241,8 @@ async fn control_commands_only_apply_in_their_states_and_unknown_jobs_are_noops(
 #[tokio::test]
 async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_verified_slides() {
     let harness = id_harness().await;
+    // 앞 Slide 하나만 검증한 채 일시정지·재개하는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let engine = &harness.engine;
     let (a, b, c) = (9_800_101u64, 9_800_102u64, 9_800_103u64);
@@ -352,6 +354,8 @@ async fn pause_frees_the_slot_for_the_next_queued_job_and_resume_continues_from_
 async fn paused_job_stays_paused_across_restart_and_resumes_with_progress() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
+    // Slide 1만 검증된 진행률을 확인하는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(harness.engine(), 1).await;
     let article_id = 9_800_201u64;
     let paths = publish_article(&harness.site, article_id, 3);
     let gate = harness.site.hold_response(&paths[1]);
@@ -547,6 +551,9 @@ impl BlockedFinalMove {
                 metadata_sidecars: true,
                 output_template: "nested/{id}".to_string(),
                 output_mode: Default::default(),
+                max_concurrent_jobs: 2,
+                max_concurrent_slides_per_job: 4,
+                max_concurrent_requests: 8,
             })
             .await
             .expect("save the nested output template");
@@ -766,6 +773,8 @@ async fn pause_and_cancel_waiting_for_the_final_move_do_not_block_shutdown() {
 #[tokio::test]
 async fn pause_then_immediate_resume_never_runs_the_same_job_twice() {
     let harness = id_harness().await;
+    // 첫 Slide 쓰기 중에 일시정지하므로 두 번째 Slide가 함께 요청되지 않게 한 번에 한 Slide만 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let article_id = 9_800_601u64;
     let paths = publish_article(&harness.site, article_id, 2);
     let gate = harness.site.hold_response(&paths[0]);
@@ -946,6 +955,10 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             metadata_sidecars: true,
             output_template: captured_template.to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            // Slide 순서 변경과 이어받기만 보는 시험이라 한 번에 한 Slide만 받는다.
+            max_concurrent_slides_per_job: 1,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("save captured settings");
@@ -1094,6 +1107,9 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             metadata_sidecars: false,
             output_template: "{id}".to_string(),
             output_mode: Default::default(),
+            max_concurrent_jobs: 2,
+            max_concurrent_slides_per_job: 4,
+            max_concurrent_requests: 8,
         })
         .await
         .expect("change current settings");
@@ -1178,6 +1194,8 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
 #[tokio::test]
 async fn viewer_read_failure_keeps_progress_and_a_later_retry_recovers() {
     let harness = id_harness().await;
+    // Slide 1만 검증된 진행률을 확인하는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let article_id = 9_800_901u64;
     let paths = publish_article(site, article_id, 3);

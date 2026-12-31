@@ -1,5 +1,5 @@
 import { fireEvent, screen } from '@testing-library/react'
-import { expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { rows, settle, start } from './test/app'
 import { exampleCover, MemoryBackend, metadata } from './test/memoryBackend'
 import { scrollToRows } from './test/viewport'
@@ -167,4 +167,96 @@ it('그릴 수 없는 그림이면 대체 그림을 두고, 다시 나타날 때
   await settle(() => scrollToRows(0, 0))
   expect(backend.storedCoverRequests.filter((id) => id === 0)).toHaveLength(2)
   expect(covered()[0]).toBe(true)
+})
+
+describe('요청 제한을 기다리는 표지', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const pass = (seconds: number) => settle(() => void vi.advanceTimersByTime(seconds * 1_000))
+  /** 요청을 보내지 않고 `retryAfterSeconds`초를 기다리라는 거부. */
+  const waiting = (retryAfterSeconds: number) => ({
+    code: 'rate_limited',
+    message: 'the server is rate limited',
+    retryAfterSeconds,
+  })
+
+  it('다음 행의 표지를 막지 않고, 시간이 지나면 아직 보이거나 곧 보일 행만 다시 요청한다', async () => {
+    const { backend } = listOf(7)
+    for (let count = 0; count < 2; count++) backend.failNext('getCover', waiting(30))
+    await start(backend)
+    await settle(() => scrollToRows(0, 2))
+    expect(backend.coverRequests).toEqual([0, 1, 2, 3])
+    expect(covered().slice(0, 4)).toEqual([false, false, true, true])
+
+    // 그 전에는 화면을 드나들어도 다시 요청하지 않는다.
+    await settle(() => scrollToRows(5, 6))
+    await settle(() => scrollToRows(0, 2))
+    await settle(() => scrollToRows(2, 3))
+    await pass(29.999)
+    expect(backend.coverRequests).toEqual([0, 1, 2, 3, 5, 6, 4])
+
+    // 여전히 기다려야 하면 새로 알려 준 시간만큼 또 기다린다.
+    backend.failNext('getCover', waiting(10))
+    await pass(0.001)
+    expect(backend.coverRequests.slice(7)).toEqual([1])
+    await pass(9.999)
+    expect(backend.coverRequests.slice(7)).toEqual([1])
+    await pass(0.001)
+    expect(backend.coverRequests.slice(7)).toEqual([1, 1])
+    expect(covered().slice(0, 2)).toEqual([false, true])
+
+    await settle(() => scrollToRows(0, 0))
+    expect(backend.coverRequests.slice(7)).toEqual([1, 1, 0])
+    expect(covered()[0]).toBe(true)
+  })
+
+  it('다시 요청할 때도 보이는 행부터 동시에 두 개까지만 요청한다', async () => {
+    const { backend } = listOf(6)
+    for (let count = 0; count < 5; count++) backend.failNext('getCover', waiting(30))
+    await start(backend)
+    await settle(() => scrollToRows(0, 3))
+    expect(backend.coverRequests).toEqual([0, 1, 2, 3, 4])
+    await settle(() => scrollToRows(2, 4))
+    expect(backend.coverRequests.slice(5)).toEqual([5])
+
+    const release = backend.hold('getCover')
+    await pass(30)
+    expect(backend.coverRequests.slice(6)).toEqual([2, 3])
+    await settle(release)
+    expect(backend.coverRequests.slice(6)).toEqual([2, 3, 4, 1])
+  })
+
+  it('요청을 보내서 받은 429는 시간이 지나도 저절로 다시 요청하지 않는다', async () => {
+    const { backend } = listOf(5)
+    backend.failNext('getCover', { ...waiting(30), status: 429 })
+    await start(backend)
+    await settle(() => scrollToRows(0, 0))
+    await pass(3_600)
+    expect(backend.coverRequests).toEqual([0, 1])
+
+    await settle(() => scrollToRows(3, 3))
+    await settle(() => scrollToRows(0, 0))
+    expect(backend.coverRequests.filter((id) => id === 0)).toHaveLength(2)
+  })
+
+  it('타이머가 담지 못할 만큼 긴 시간도 끝까지 기다린다', async () => {
+    const { backend } = listOf(1)
+    const days = 24 * 3_600
+    backend.failNext('getCover', waiting(60 * days))
+    await start(backend)
+    await settle(() => scrollToRows(0, 0))
+    // 넘친 타이머는 바로 실행되어 쉬지 않고 되풀이된다.
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    await pass(1)
+    expect(timers.mock.calls.length).toBeLessThan(10)
+    await pass(60 * days - 2)
+    expect(backend.coverRequests).toEqual([0])
+    await pass(1)
+    expect(backend.coverRequests).toEqual([0, 0])
+  })
 })

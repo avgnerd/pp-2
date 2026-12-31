@@ -22,6 +22,7 @@ mod model;
 mod naming;
 mod output;
 mod replacement;
+mod request_slots;
 mod session;
 mod settings;
 mod sidecar;
