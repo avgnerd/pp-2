@@ -31,7 +31,9 @@ use tower_service::Service;
 use url::Url;
 
 use crate::error::{TransportError, TransportInitError};
+use crate::request_slots::{RequestSide, RequestSlotPermit, RequestSlots};
 use crate::session::{ClearanceSession, SiteOrigin};
+use crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS;
 
 /// 세션이 없을 때 모든 요청에 쓰는 앱의 User-Agent.
 const APP_USER_AGENT: &str = concat!("HentaiPawDownloader/", env!("CARGO_PKG_VERSION"));
@@ -240,10 +242,33 @@ fn current_request_tracking() -> RequestTracking {
     REQUEST_TRACKING.try_with(Clone::clone).unwrap_or_default()
 }
 
+fn request_side_from_tracking(tracking: &RequestTracking) -> RequestSide {
+    match &tracking.waiter {
+        Some(RateLimitWaiter::Job(job_id)) => RequestSide::Job(job_id.clone()),
+        Some(RateLimitWaiter::Listing(request_id)) => RequestSide::Listing(request_id.clone()),
+        None => RequestSide::Check,
+    }
+}
+
+/// 한 번의 전송 호출에서 함께 쓰는 호스트 연결 조정자, 요청 추적, 자리 문맥.
+struct SendState<'a> {
+    connections: &'a ConnectionCoordinator,
+    tracking: &'a RequestTracking,
+    side: &'a RequestSide,
+    slot: &'a mut Option<RequestSlotPermit>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GateDeadline {
     instant: Instant,
     resume_at: SystemTime,
+}
+
+/// 요청을 보내지 못하게 막는 게이트 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateBlock {
+    Hold,
+    RateLimited(GateDeadline),
 }
 
 #[derive(Default)]
@@ -311,6 +336,14 @@ impl RateLimitGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn hold_is_set(&self) -> bool {
+        self.hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|receiver| *receiver.borrow())
     }
 
     fn deadline_for(&self, origin: &str) -> Option<GateDeadline> {
@@ -450,6 +483,10 @@ pub trait SiteTransport: Send + Sync {
     /// 기본 구현은 보류 신호를 쓰지 않는다.
     fn set_hold_gate(&self, _hold: watch::Receiver<bool>) {}
 
+    /// 앱 전체 동시 요청 수 한도를 바꾼다. 올리면 자리를 기다리던 요청이 바로
+    /// 나가고, 내려도 이미 보낸 요청은 그대로 둔다. 기본 구현은 한도를 두지 않는다.
+    fn set_max_concurrent_requests(&self, _limit: u32) {}
+
     /// 요청 제한 대기 상태가 바뀔 때마다 새 값을 받는 구독. 대기 상태를
     /// 제공하지 않는 전송은 `None`이다.
     fn rate_limit_changes(&self) -> Option<watch::Receiver<u64>> {
@@ -552,6 +589,8 @@ pub struct ReqwestSiteTransport {
     cover_connections: ConnectionCoordinator,
     /// 모든 요청이 함께 쓰는 서버별 `429` 대기 상태와 대기 표시 목록.
     rate_limit_gate: Arc<RateLimitGate>,
+    /// 앱 전체 동시 요청 자리와 표지 상한.
+    request_slots: Arc<RequestSlots>,
 }
 
 impl ReqwestSiteTransport {
@@ -687,6 +726,7 @@ impl ReqwestSiteTransport {
             connections: ConnectionCoordinator::default(),
             cover_connections: ConnectionCoordinator::default(),
             rate_limit_gate: RateLimitGate::new(),
+            request_slots: RequestSlots::new(DEFAULT_MAX_CONCURRENT_REQUESTS as usize),
         })
     }
 
@@ -887,12 +927,13 @@ impl ReqwestSiteTransport {
     /// `redirects`가 [`RedirectScope::SiteOriginOnly`]이면 사이트 출처 밖
     /// 리다이렉트를 따르지 않는다.
     ///
-    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 각 홉과 연결 재시도는 새
-    /// 요청이므로 보내기 직전에 서버별 `429` 대기와(해당 요청이면) 보류를 다시
-    /// 확인하고, 대기 뒤에 그 시점의 세션과 세대를 쓴다. 응답 자동 재시도는
-    /// 호출자(엔진)가 하고, 여기서는 429를 받은 서버의 대기 시각만 기록한다.
-    /// 응답 본문을 다 읽기 전 연결이 끊긴 경우와 리다이렉트 처리 실패는
-    /// 여기서 바로 끝난다.
+    /// 한 번의 요청과 리다이렉트 추적을 수행한다. 리다이렉트 사슬은 하나의
+    /// 요청으로 앱 전체 자리 하나를 쓰며, 응답 본문을 다 받거나 버릴 때까지 그
+    /// 자리를 유지한다. 보내기 직전마다 서버별 `429` 대기와(해당 요청이면)
+    /// 보류를 다시 확인하고, 자리를 기다리거나 게이트를 기다린 뒤에는 그 시점의
+    /// 세션과 세대를 쓴다. 응답 자동 재시도는 호출자(엔진)가 하고, 여기서는
+    /// 429를 받은 서버의 대기 시각만 기록한다. 응답 본문을 다 읽기 전 연결이
+    /// 끊긴 경우와 리다이렉트 처리 실패는 여기서 바로 끝난다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
@@ -904,20 +945,25 @@ impl ReqwestSiteTransport {
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
         let tracking = current_request_tracking();
+        let side = if body.max_body_bytes.is_some() {
+            RequestSide::Cover
+        } else {
+            request_side_from_tracking(&tracking)
+        };
+        let mut slot: Option<RequestSlotPermit> = None;
+        let mut send = SendState {
+            connections,
+            tracking: &tracking,
+            side: &side,
+            slot: &mut slot,
+        };
 
         let mut url = request.url.clone();
         let mut redirects_followed = 0usize;
         loop {
             self.check_url(&url, false)?;
             let response = self
-                .send_with_retry(
-                    &url,
-                    request.kind,
-                    session_source,
-                    connections,
-                    &tracking,
-                    generation,
-                )
+                .send_with_retry(&url, request.kind, session_source, &mut send, generation)
                 .await?;
             let status = response.status();
             let headers = response.headers().clone();
@@ -1057,14 +1103,15 @@ impl ReqwestSiteTransport {
     }
 
     /// 이 서버가 `429` 대기 중이거나 지켜야 할 보류가 있으면 풀릴 때까지
-    /// 기다린다. 잠금을 쥔 채 기다리지 않으며, 대기하거나 보류에 막혀 돌아갈
-    /// 때는 이 요청이 들고 있던 공유 연결 예산을 놓아 대기 시간이 예산에 들지
-    /// 않게 한다.
+    /// 기다린다. 잠금을 쥔 채 기다리지 않으며, 막히면 이 요청이 들고 있던 앱
+    /// 전체 요청 자리와 공유 연결 예산을 놓아 대기 시간이 자리·예산에 들지
+    /// 않게 한다. 막히지 않았으면 기다리지 않고 바로 돌아온다.
     async fn wait_for_gate(
         &self,
         url: &Url,
         tracking: &RequestTracking,
         budget: &Arc<BudgetSlot>,
+        slot: &mut Option<RequestSlotPermit>,
     ) -> Result<(), TransportError> {
         let origin = origin_key(url);
         let waiter = tracking.waiter.as_ref();
@@ -1079,51 +1126,59 @@ impl ReqwestSiteTransport {
             None
         };
         loop {
-            let held = hold_rx
-                .as_mut()
-                .is_some_and(|receiver| *receiver.borrow_and_update());
-            if held {
-                *budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                // 요청이 아직 나가지 않았으므로 등록은 남긴다. 엔진의 요청
-                // 흐름이 보류를 다시 기다리거나 끝날 때 지운다.
-                registration.waiter = None;
-                return Err(TransportError::HoldBlocked);
-            }
-            let active = self
-                .rate_limit_gate
-                .deadline_for(&origin)
-                .filter(|deadline| deadline.instant > Instant::now());
-            if let Some(deadline) = active {
-                *budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                if let Some(waited) = &tracking.rate_limit_waited {
-                    waited.store(true, Ordering::SeqCst);
+            match self.gate_block(&origin, tracking.hold_gated) {
+                Some(GateBlock::Hold) => {
+                    *budget
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                    let _ = slot.take();
+                    // 요청이 아직 나가지 않았으므로 등록은 남긴다. 엔진의 요청
+                    // 흐름이 보류를 다시 기다리거나 끝날 때 지운다.
+                    registration.waiter = None;
+                    return Err(TransportError::HoldBlocked);
                 }
-                if let Some(waiter) = waiter {
-                    self.rate_limit_gate
-                        .set_waiter_origin(waiter, Some(origin.clone()));
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.instant)) => {}
-                    _ = changed.changed() => {}
-                    hold_closed = async {
-                        match hold_rx.as_mut() {
-                            Some(receiver) => receiver.changed().await.is_err(),
-                            None => std::future::pending::<bool>().await,
-                        }
-                    } => {
-                        if hold_closed {
-                            hold_rx = None;
+                Some(GateBlock::RateLimited(deadline)) => {
+                    *budget
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                    let _ = slot.take();
+                    if let Some(waited) = &tracking.rate_limit_waited {
+                        waited.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(waiter) = waiter {
+                        self.rate_limit_gate
+                            .set_waiter_origin(waiter, Some(origin.clone()));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.instant)) => {}
+                        _ = changed.changed() => {}
+                        hold_closed = async {
+                            match hold_rx.as_mut() {
+                                Some(receiver) => receiver.changed().await.is_err(),
+                                None => std::future::pending::<bool>().await,
+                            }
+                        } => {
+                            if hold_closed {
+                                hold_rx = None;
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
+                None => return Ok(()),
             }
-            return Ok(());
         }
+    }
+
+    /// 이 서버의 `429` 대기와(지켜야 하는 요청이면) 보류를 하나로 판정한다.
+    fn gate_block(&self, origin: &str, hold_gated: bool) -> Option<GateBlock> {
+        if hold_gated && self.rate_limit_gate.hold_is_set() {
+            return Some(GateBlock::Hold);
+        }
+        self.rate_limit_gate
+            .deadline_for(origin)
+            .filter(|deadline| deadline.instant > Instant::now())
+            .map(GateBlock::RateLimited)
     }
 
     /// 응답을 보낸 서버의 `429` 대기 시각을 기록한다. `Retry-After`가 있으면
@@ -1169,25 +1224,28 @@ impl ReqwestSiteTransport {
     /// 기다리지 않는다. 예산을 다 쓰면 함께
     /// [`TransportError::ConnectionResetExhausted`]로 끝난다.
     ///
-    /// 첫 전송과 연결 재시도는 보내기 전에 `wait_for_gate`로 서버별 `429`
-    /// 대기와 보류를 확인한다. 재시도 루프는 이 future 안에서 돈다. 호출자가
-    /// future를 버리면 진행 중인 연결 시도와 `sleep`이 함께 즉시 취소된다.
+    /// 첫 전송과 연결 재시도는 보내기 전에 `ensure_slot_and_gate`로 앱 전체
+    /// 요청 자리를 얻고 서버별 `429` 대기와 보류를 확인한다. 연결을 맺는 중과
+    /// 연결 재시도 사이의 간격에는 자리를 들고 있을 수 있고, `429`·보류를
+    /// 기다리는 동안에는 자리를 놓는다. 재시도 루프는 이 future 안에서 돈다.
+    /// 호출자가 future를 버리면 진행 중인 연결 시도와 `sleep`이 함께 즉시
+    /// 취소되고 들고 있던 자리도 놓인다.
     async fn send_with_retry(
         &self,
         url: &Url,
         kind: ResourceKind,
         session_source: SessionSource<'_>,
-        connections: &ConnectionCoordinator,
-        tracking: &RequestTracking,
+        send: &mut SendState<'_>,
         generation: &mut u64,
     ) -> Result<reqwest::Response, TransportError> {
-        let origin = connections.origin(url);
+        let origin = send.connections.origin(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
         let mut retry_delay = Duration::ZERO;
         loop {
-            self.wait_for_gate(url, tracking, &budget).await?;
+            self.ensure_slot_and_gate(url, send.tracking, &budget, send.side, &mut *send.slot)
+                .await?;
             // 대기 뒤에 나가는 요청은 그 시점의 세션과 세대를 쓴다.
             let (session, sent_generation) = match session_source {
                 SessionSource::Current => self.session_snapshot(),
@@ -1242,6 +1300,68 @@ impl ReqwestSiteTransport {
             header,
         };
         wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await
+    }
+
+    /// 서버별 `429` 대기와 보류가 풀렸는지 확인하고 앱 전체 자리를 얻는다. 자리를
+    /// 기다리는 사이에 게이트나 보류가 시작되면 대기열에서 빠져 다시 게이트를
+    /// 기다리고, 보류라면 요청을 보내지 않는다.
+    async fn ensure_slot_and_gate(
+        &self,
+        url: &Url,
+        tracking: &RequestTracking,
+        budget: &Arc<BudgetSlot>,
+        side: &RequestSide,
+        slot: &mut Option<RequestSlotPermit>,
+    ) -> Result<(), TransportError> {
+        let origin = origin_key(url);
+        loop {
+            self.wait_for_gate(url, tracking, budget, slot).await?;
+            if slot.is_some() {
+                return Ok(());
+            }
+            if let Some(permit) = self.acquire_request_slot(side, &origin, tracking).await {
+                *slot = Some(permit);
+            }
+        }
+    }
+
+    /// 자리를 기다리는 동안 그 서버의 `429` 대기나(보류를 지키는 요청이면)
+    /// 보류가 시작되면 대기열에서 빠진다. 관계없는 게이트 알림에는 같은 대기
+    /// 순서를 지키며 계속 기다린다.
+    async fn acquire_request_slot(
+        &self,
+        side: &RequestSide,
+        origin: &str,
+        tracking: &RequestTracking,
+    ) -> Option<RequestSlotPermit> {
+        let mut gate_changes = self.rate_limit_gate.subscribe();
+        let _ = gate_changes.borrow_and_update();
+        let mut hold_rx = if tracking.hold_gated {
+            self.rate_limit_gate.hold_receiver()
+        } else {
+            None
+        };
+        let acquire = self.request_slots.acquire(side.clone());
+        tokio::pin!(acquire);
+        loop {
+            if self.gate_block(origin, tracking.hold_gated).is_some() {
+                return None;
+            }
+            tokio::select! {
+                permit = &mut acquire => return Some(permit),
+                _ = gate_changes.changed() => {}
+                hold_closed = async {
+                    match hold_rx.as_mut() {
+                        Some(receiver) => receiver.changed().await.is_err(),
+                        None => std::future::pending::<bool>().await,
+                    }
+                } => {
+                    if hold_closed {
+                        hold_rx = None;
+                    }
+                }
+            }
+        }
     }
 
     /// 응답 실패 뒤 자동 재시도의 대기 시간. 응답 시간 초과·`5xx`·`429`만 최대
@@ -1655,6 +1775,10 @@ impl SiteTransport for ReqwestSiteTransport {
         self.rate_limit_gate.set_hold(hold);
     }
 
+    fn set_max_concurrent_requests(&self, limit: u32) {
+        self.request_slots.set_limit(limit as usize);
+    }
+
     fn rate_limit_changes(&self) -> Option<watch::Receiver<u64>> {
         Some(self.rate_limit_gate.subscribe())
     }
@@ -1679,8 +1803,15 @@ impl SiteTransport for ReqwestSiteTransport {
         let tracking = current_request_tracking();
         let origin = self.connections.origin(&request.url);
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+        let mut slot: Option<RequestSlotPermit> = None;
         if self
-            .wait_for_gate(&request.url, &tracking, &budget)
+            .ensure_slot_and_gate(
+                &request.url,
+                &tracking,
+                &budget,
+                &RequestSide::Check,
+                &mut slot,
+            )
             .await
             .is_err()
         {
@@ -3240,10 +3371,11 @@ mod tests {
         hold_tx.send_replace(false);
         transport.note_rate_limit(&url, Some(Duration::from_millis(60)), 0, 0);
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+        let mut slot = None;
         let polls = Arc::new(AtomicUsize::new(0));
         let started = Instant::now();
         let counted = PollCounter {
-            inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget)),
+            inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget, &mut slot)),
             polls: Arc::clone(&polls),
         };
         counted.await.expect("rate-limit wait completes");
@@ -3265,8 +3397,9 @@ mod tests {
         hold_tx.send_replace(false);
         transport.note_rate_limit(&url, Some(Duration::from_secs(61)), 0, 0);
         let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+        let mut slot = None;
         let wake_tx = hold_tx.clone();
-        let wait = transport.wait_for_gate(&url, &tracking, &budget);
+        let wait = transport.wait_for_gate(&url, &tracking, &budget, &mut slot);
         let wake = async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             wake_tx.send_replace(true);
@@ -3342,5 +3475,221 @@ mod tests {
             "the rate-limit wait must not consume the connection budget: {:?}",
             started.elapsed()
         );
+    }
+
+    struct OrderedHttpServer {
+        base: Url,
+        arrivals: Arc<StdMutex<Vec<String>>>,
+        gates: Arc<StdMutex<HashMap<String, tokio::sync::oneshot::Receiver<()>>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for OrderedHttpServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl OrderedHttpServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ordered test server");
+            let addr = listener.local_addr().expect("ordered server address");
+            let arrivals = Arc::new(StdMutex::new(Vec::new()));
+            let gates = Arc::new(StdMutex::new(HashMap::new()));
+            let task = {
+                let arrivals = Arc::clone(&arrivals);
+                let gates = Arc::clone(&gates);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let arrivals = Arc::clone(&arrivals);
+                        let gates = Arc::clone(&gates);
+                        tokio::spawn(async move {
+                            let mut buffer = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match stream.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(read) => {
+                                        buffer.extend_from_slice(&chunk[..read]);
+                                        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&buffer);
+                            let path = head
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_string();
+                            arrivals
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push(path.clone());
+                            let gate = gates
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remove(&path);
+                            if let Some(gate) = gate {
+                                let _ = gate.await;
+                            }
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        });
+                    }
+                })
+            };
+            Self {
+                base: Url::parse(&format!("http://127.0.0.1:{}/", addr.port()))
+                    .expect("valid ordered server URL"),
+                arrivals,
+                gates,
+                task,
+            }
+        }
+
+        fn hold(&self, path: &str) -> tokio::sync::oneshot::Sender<()> {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            self.gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(path.to_string(), receiver);
+            sender
+        }
+
+        fn url(&self, path: &str) -> Url {
+            self.base.join(path).expect("valid ordered server path")
+        }
+
+        fn arrivals(&self) -> Vec<String> {
+            self.arrivals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    /// 동작 3: 자리가 모자랄 때 쪽끼리 번갈아 쓰고, 같은 쪽(작업 하나)의
+    /// 요청은 기다리기 시작한 순서대로 나간다.
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_slots_alternate_between_sides_and_keep_order_within_one_job() {
+        let server = OrderedHttpServer::start().await;
+        let origin = SiteOrigin::from_url(&server.base).expect("ordered server origin");
+        let transport =
+            Arc::new(ReqwestSiteTransport::loopback_only(origin).expect("loopback transport"));
+        let mut gates = Vec::new();
+        let mut hold_tasks = Vec::new();
+        for index in 0..8 {
+            let path = format!("/hold/{index}");
+            gates.push(server.hold(&path));
+            let transport = Arc::clone(&transport);
+            let url = server.url(&path);
+            hold_tasks.push(tokio::spawn(async move {
+                transport.fetch(SiteRequest::document(url)).await
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.arrivals().len() < 8 {
+            assert!(
+                Instant::now() < deadline,
+                "held requests never reached the server"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut queued = Vec::new();
+        for index in 1..=3u64 {
+            let tracking = RequestTracking {
+                waiter: Some(RateLimitWaiter::Job("job-a".to_string())),
+                hold_gated: true,
+                ..RequestTracking::default()
+            };
+            let transport = Arc::clone(&transport);
+            let url = server.url(&format!("/job/{index}"));
+            queued.push(tokio::spawn(async move {
+                with_request_tracking(tracking, transport.fetch(SiteRequest::document(url))).await
+            }));
+            tokio::task::yield_now().await;
+        }
+        let listing_tracking = RequestTracking {
+            waiter: Some(RateLimitWaiter::Listing("listing-1".to_string())),
+            hold_gated: true,
+            ..RequestTracking::default()
+        };
+        let listing_transport = Arc::clone(&transport);
+        let listing_url = server.url("/listing");
+        queued.push(tokio::spawn(async move {
+            with_request_tracking(
+                listing_tracking,
+                listing_transport.fetch(SiteRequest::document(listing_url)),
+            )
+            .await
+        }));
+        tokio::task::yield_now().await;
+        let cover_transport = Arc::clone(&transport);
+        let cover_url = server.url("/cover");
+        queued.push(tokio::spawn(async move {
+            cover_transport
+                .fetch_cover(SiteRequest::slide(cover_url), 1024)
+                .await
+        }));
+        tokio::task::yield_now().await;
+        let check_transport = Arc::clone(&transport);
+        let check_url = server.url("/check");
+        queued.push(tokio::spawn(async move {
+            check_transport
+                .fetch(SiteRequest::document(check_url))
+                .await
+        }));
+        tokio::task::yield_now().await;
+
+        // 대기 요청들이 자리 대기열에 들어가도록 잠시 둔다.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            server.arrivals().len(),
+            8,
+            "queued requests must wait while all seats are full: {:?}",
+            server.arrivals()
+        );
+
+        let _ = gates.remove(0).send(());
+        for task in queued {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("queued request did not finish on the freed seat")
+                .expect("join queued request");
+        }
+        let queued_arrivals: Vec<String> = server
+            .arrivals()
+            .into_iter()
+            .filter(|path| !path.starts_with("/hold/"))
+            .collect();
+        assert_eq!(
+            queued_arrivals,
+            vec!["/job/1", "/listing", "/cover", "/check", "/job/2", "/job/3"],
+            "sides must alternate and one job's requests must keep their wait order"
+        );
+
+        for gate in gates {
+            let _ = gate.send(());
+        }
+        for task in hold_tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("held request did not finish")
+                .expect("join held request");
+        }
     }
 }

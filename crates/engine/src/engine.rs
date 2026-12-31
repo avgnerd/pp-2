@@ -502,6 +502,7 @@ impl DownloaderEngine {
         let file_ops = ActiveDbOps::new();
         let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
         transport.set_hold_gate(hold_present_tx.subscribe());
+        transport.set_max_concurrent_requests(settings.max_concurrent_requests);
         let inner = Arc::new(Inner {
             config,
             site_origin,
@@ -692,11 +693,14 @@ impl DownloaderEngine {
     /// 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값이나 저장에 실패한
     /// 값은 이전 설정과 작업 배정을 바꾸지 않는다.
     ///
-    /// 저장에 성공하면 새 한도를 현재 대기열에 바로 적용한다. 작업 수 한도가
-    /// 늘어 빈 슬롯이 생기면 대기열 순서대로 기다리던 작업을 시작하고, 한도를
-    /// 낮춰도 실행 중인 작업을 멈추지 않는다. 이 호출은 설정 저장 결과만
-    /// 돌려주며 시작한 작업의 진행을 기다리지 않는다. 시작한 worker의 런타임
-    /// 계약은 [`DownloaderEngine`] 문서를 따르라.
+    /// 저장에 성공하면 새 한도를 현재 대기열과 앱 전체 요청 자리에 바로
+    /// 적용한다. 작업 수 한도가 늘어 빈 슬롯이 생기면 대기열 순서대로 기다리던
+    /// 작업을 시작하고, 앱 전체 요청 수 한도가 늘면 자리를 기다리던 요청이 바로
+    /// 나간다. 한도를 낮춰도 실행 중인 작업과 이미 보낸 요청을 멈추거나 끊지 않고,
+    /// 끝나면서 새 한도로 줄어든다. 저장 요청이 겹쳐도 마지막에 저장된 값이
+    /// 적용된다. 이 호출은 설정 저장 결과만 돌려주며 시작한 작업의 진행을
+    /// 기다리지 않는다. 시작한 worker의 런타임 계약은 [`DownloaderEngine`] 문서를
+    /// 따르라.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
@@ -904,6 +908,8 @@ impl Inner {
             }
         };
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
+        self.transport
+            .set_max_concurrent_requests(settings.max_concurrent_requests);
         Ok((settings, started))
     }
 

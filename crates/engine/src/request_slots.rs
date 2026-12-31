@@ -1,0 +1,234 @@
+//! 앱 전체의 동시 요청 자리와 공평한 배정.
+//!
+//! 모든 종류의 요청(문서, **Slide**, 표지, **Listing**, 보안 인증 확인, 연결
+//! 확인)이 같은 자리 한도를 쓴다. 자리가 모자라면 쪽마다 따로 만든 대기열에서
+//! 번갈아 하나씩 배정하고, 같은 쪽 안에서는 기다리기 시작한 순서를 지킨다.
+//! 표지 요청은 앱 전체 자리와 별도로 동시에 두 개까지만 나간다.
+//!
+//! 잠금은 상태를 읽고 쓰는 동안만 잡으며 비동기 대기에 잠금을 쥐지 않는다.
+//! 상태가 바뀔 때마다 깨우는 것은 자리를 실제로 배정받은 요청뿐이다.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tokio::sync::Notify;
+
+/// 표지 요청의 앱 전체 동시 실행 수.
+const MAX_CONCURRENT_COVER_REQUESTS: usize = 2;
+
+/// 자리를 기다리는 쪽. 작업 하나와 **Listing** 읽기 하나가 각각 한 쪽이고,
+/// 표지 전체와 인증·연결 확인 전체가 각각 한 쪽이다.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RequestSide {
+    Job(String),
+    Listing(String),
+    Cover,
+    Check,
+}
+
+impl RequestSide {
+    fn is_cover(&self) -> bool {
+        matches!(self, Self::Cover)
+    }
+}
+
+struct WaitEntry {
+    granted: AtomicBool,
+    notify: Notify,
+}
+
+impl WaitEntry {
+    fn new() -> Self {
+        Self {
+            granted: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+}
+
+struct SlotState {
+    limit: usize,
+    active: usize,
+    active_covers: usize,
+    /// 쪽마다 기다리기 시작한 순서대로 둔 대기열.
+    queues: HashMap<RequestSide, VecDeque<Arc<WaitEntry>>>,
+    /// 자리를 배정할 차례가 된 쪽. 대기열이 비면 빠진다.
+    rotation: VecDeque<RequestSide>,
+}
+
+/// 앱 전체 동시 요청 자리.
+pub(crate) struct RequestSlots {
+    state: Mutex<SlotState>,
+}
+
+impl RequestSlots {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SlotState {
+                limit,
+                active: 0,
+                active_covers: 0,
+                queues: HashMap::new(),
+                rotation: VecDeque::new(),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 현재 한도를 바꾼다. 올리면 빈 자리만큼 기다리던 요청을 바로 배정하고,
+    /// 내려도 이미 나간 요청은 그대로 두어 끝나면서 새 한도로 줄어든다.
+    pub(crate) fn set_limit(&self, limit: usize) {
+        let mut state = self.lock();
+        if state.limit == limit {
+            return;
+        }
+        state.limit = limit;
+        self.dispatch_locked(&mut state);
+    }
+
+    /// 이 쪽의 자리를 하나 기다린다. 순서가 되면 자리 표를 돌려주고, 그 표가
+    /// 버려질 때 자리를 놓는다.
+    pub(crate) async fn acquire(self: &Arc<Self>, side: RequestSide) -> RequestSlotPermit {
+        let entry = Arc::new(WaitEntry::new());
+        let mut registration = WaitRegistration {
+            slots: Arc::clone(self),
+            side: side.clone(),
+            entry: Arc::clone(&entry),
+            armed: true,
+        };
+        {
+            let mut state = self.lock();
+            state.enqueue_locked(side, Arc::clone(&entry));
+            self.dispatch_locked(&mut state);
+        }
+        loop {
+            if entry.granted.load(Ordering::Acquire) {
+                registration.armed = false;
+                return RequestSlotPermit {
+                    slots: Arc::clone(self),
+                    cover: registration.side.is_cover(),
+                };
+            }
+            entry.notify.notified().await;
+        }
+    }
+
+    /// 빈 자리가 있으면 차례가 된 쪽부터 하나씩 배정한다. 표지 상한에 막힌
+    /// 표지 쪽은 차례를 건너뛰어 다른 쪽이 자리를 쓸 수 있게 한다.
+    fn dispatch_locked(&self, state: &mut SlotState) {
+        while state.active < state.limit {
+            let mut granted = false;
+            for _ in 0..state.rotation.len() {
+                let Some(side) = state.rotation.pop_front() else {
+                    break;
+                };
+                let Some(queue) = state.queues.get_mut(&side) else {
+                    continue;
+                };
+                if queue.is_empty() {
+                    state.queues.remove(&side);
+                    continue;
+                }
+                if side.is_cover() && state.active_covers >= MAX_CONCURRENT_COVER_REQUESTS {
+                    state.rotation.push_back(side);
+                    continue;
+                }
+                let entry = queue
+                    .pop_front()
+                    .expect("a non-empty side queue has a waiter");
+                let side_has_more = !queue.is_empty();
+                if !side_has_more {
+                    state.queues.remove(&side);
+                }
+                state.active += 1;
+                if side.is_cover() {
+                    state.active_covers += 1;
+                }
+                entry.granted.store(true, Ordering::Release);
+                entry.notify.notify_one();
+                if side_has_more {
+                    state.rotation.push_back(side);
+                }
+                granted = true;
+                break;
+            }
+            if !granted {
+                break;
+            }
+        }
+    }
+
+    fn release_locked(&self, state: &mut SlotState, cover: bool) {
+        state.active = state.active.saturating_sub(1);
+        if cover {
+            state.active_covers = state.active_covers.saturating_sub(1);
+        }
+    }
+}
+
+impl SlotState {
+    fn enqueue_locked(&mut self, side: RequestSide, entry: Arc<WaitEntry>) {
+        match self.queues.get_mut(&side) {
+            Some(queue) => queue.push_back(entry),
+            None => {
+                self.queues.insert(side.clone(), VecDeque::from([entry]));
+                self.rotation.push_back(side);
+            }
+        }
+    }
+}
+
+/// 대기하던 요청이 사라지면(취소·실패·종료) 대기열에서 즉시 빠진다. 배정받은
+/// 직후 표를 만들기 전에 사라져도 그 자리를 바로 놓는다.
+struct WaitRegistration {
+    slots: Arc<RequestSlots>,
+    side: RequestSide,
+    entry: Arc<WaitEntry>,
+    armed: bool,
+}
+
+impl Drop for WaitRegistration {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.slots.lock();
+        if self.entry.granted.load(Ordering::Acquire) {
+            self.slots.release_locked(&mut state, self.side.is_cover());
+            self.slots.dispatch_locked(&mut state);
+            return;
+        }
+        if let Some(queue) = state.queues.get_mut(&self.side) {
+            if let Some(position) = queue
+                .iter()
+                .position(|entry| Arc::ptr_eq(entry, &self.entry))
+            {
+                queue.remove(position);
+            }
+            if queue.is_empty() {
+                state.queues.remove(&self.side);
+                state.rotation.retain(|side| side != &self.side);
+            }
+        }
+    }
+}
+
+/// 배정받은 요청 자리 하나. 버리면 자리를 놓고 다음 차례를 배정한다.
+pub(crate) struct RequestSlotPermit {
+    slots: Arc<RequestSlots>,
+    cover: bool,
+}
+
+impl Drop for RequestSlotPermit {
+    fn drop(&mut self) {
+        let mut state = self.slots.lock();
+        self.slots.release_locked(&mut state, self.cover);
+        self.slots.dispatch_locked(&mut state);
+    }
+}

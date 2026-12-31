@@ -31,6 +31,7 @@ mod recycle_bin;
 mod redownload;
 mod redownload_followup;
 mod redownload_review;
+mod request_limit;
 mod request_retries;
 mod responsiveness;
 mod runtime_handoff;
