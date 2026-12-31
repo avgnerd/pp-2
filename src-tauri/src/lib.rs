@@ -260,6 +260,8 @@ fn start() -> Result<(), StartupError> {
             commands::load_listing,
             commands::cancel_listing,
             commands::add_listing_selection,
+            commands::resolve_language,
+            commands::cancel_resolve_language,
             commands::list_jobs,
             commands::pause_job,
             commands::resume_job,

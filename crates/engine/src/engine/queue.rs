@@ -896,7 +896,7 @@ impl Inner {
             }
         }
 
-        let (target, claimed_jobs, old_running) = {
+        let (target, claimed_jobs, old_running, start_over_article) = {
             let state = self.state.lock().expect("engine state mutex poisoned");
             let target_index = state
                 .jobs
@@ -930,7 +930,9 @@ impl Inner {
                 target.error = None;
                 claimed_jobs[position] = target.clone();
             }
-            (target, claimed_jobs, old_running)
+            let start_over_article =
+                (command == JobCommand::StartOver).then_some(target.article_id);
+            (target, claimed_jobs, old_running, start_over_article)
         };
         storage::persist_job_transition(
             &mut connection,
@@ -939,6 +941,9 @@ impl Inner {
             &claimed_jobs,
             command == JobCommand::StartOver,
         )?;
+        if let Some(article_id) = start_over_article {
+            self.article_cache.remove(article_id);
+        }
 
         let started = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");

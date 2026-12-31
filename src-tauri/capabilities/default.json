@@ -24,6 +24,8 @@
     "allow-load-listing",
     "allow-cancel-listing",
     "allow-add-listing-selection",
+    "allow-resolve-language",
+    "allow-cancel-resolve-language",
     "allow-get-settings",
     "allow-update-settings",
     "allow-preview-output-path",

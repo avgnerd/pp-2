@@ -300,26 +300,34 @@ pub(super) async fn prepare_fresh_download(
     current.output_folder = None;
     current.output_archive = None;
 
-    let article_url = inner.article_url(article_id).map_err(configuration_error)?;
-    let article_response = fetch_with_clearance(
-        inner,
-        SiteRequest::document(article_url),
-        "Article page",
-        None,
-        attempt,
-        RateLimitWaiter::Job(attempt.job_id.clone()),
-        Some(first_request),
-    )
-    .await?;
-    let article_html = decode_html(&article_response.bytes, "Article page")?;
-    let metadata = parse_article_metadata(&article_html, article_id, &article_response.final_url)
-        .map_err(site_layout_job_error)?;
+    let (metadata, viewer_first_request) =
+        if let Some(metadata) = inner.article_cache.get(article_id) {
+            (metadata, Some(Arc::clone(&first_request)))
+        } else {
+            let article_url = inner.article_url(article_id).map_err(configuration_error)?;
+            let article_response = fetch_with_clearance(
+                inner,
+                SiteRequest::document(article_url),
+                "Article page",
+                None,
+                attempt,
+                RateLimitWaiter::Job(attempt.job_id.clone()),
+                Some(Arc::clone(&first_request)),
+            )
+            .await?;
+            let article_html = decode_html(&article_response.bytes, "Article page")?;
+            let metadata =
+                parse_article_metadata(&article_html, article_id, &article_response.final_url)
+                    .map_err(site_layout_job_error)?;
+            (metadata, None)
+        };
     current.metadata = Some(metadata);
     inner
         .commit_job_for_attempt(current.clone(), attempt)
         .await?;
 
-    let slide_urls = fetch_viewer_slide_sequence(inner, article_id, attempt).await?;
+    let slide_urls =
+        fetch_viewer_slide_sequence(inner, article_id, attempt, viewer_first_request).await?;
     let filenames = slide_filenames(&slide_urls)?;
     let total = u32::try_from(slide_urls.len()).map_err(|_| {
         EngineError::new(
@@ -387,6 +395,7 @@ async fn fetch_viewer_slide_sequence(
     inner: &Arc<Inner>,
     article_id: u64,
     attempt: &Arc<Attempt>,
+    first_request: Option<Arc<FirstRequestTicket>>,
 ) -> Result<Vec<Url>, JobError> {
     let viewer_url = inner.viewer_url(article_id).map_err(configuration_error)?;
     let viewer_response = fetch_with_clearance(
@@ -396,7 +405,7 @@ async fn fetch_viewer_slide_sequence(
         None,
         attempt,
         RateLimitWaiter::Job(attempt.job_id.clone()),
-        None,
+        first_request,
     )
     .await?;
     let viewer_html = decode_html(&viewer_response.bytes, "viewer document")?;
@@ -415,7 +424,7 @@ async fn reread_saved_slide_sequence(
     saved: &[SlideRecord],
     attempt: &Arc<Attempt>,
 ) -> Result<Vec<Url>, JobError> {
-    let fresh = fetch_viewer_slide_sequence(inner, article_id, attempt).await?;
+    let fresh = fetch_viewer_slide_sequence(inner, article_id, attempt, None).await?;
     let mismatch = if saved.len() != fresh.len() {
         Some(format!(
             "{} Slides were saved but the viewer now lists {}",

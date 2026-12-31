@@ -13,8 +13,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hentaipaw_engine::{
     ClearanceProvider, DownloaderEngine, EngineConfig, EngineError, EngineSnapshot, ErrorCode,
-    FetchOutcome, JobStatus, ListingKind, ListingPage, ReqwestSiteTransport, ResourceKind,
-    SiteOrigin, SiteRequest, SiteResponse, SiteTransport, SubmissionResult, TransportError,
+    FetchOutcome, JobStatus, Language, ListingKind, ListingPage, ReqwestSiteTransport,
+    ResourceKind, SiteOrigin, SiteRequest, SiteResponse, SiteTransport, SubmissionResult,
+    TransportError,
 };
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
@@ -822,6 +823,85 @@ fn main_window_cannot_load_a_listing_from_another_origin() {
     shutdown_engine_mock_app(app, engine, temp);
 }
 
+/// 계약 18: 언어 알아보기 명령은 메인 창에서만 허용되고 인증 창에서는 ACL에
+/// 막힌다. 화면은 작품 번호만 정하며 여분의 주소 필드는 무시하고 설정된 사이트의
+/// Article 문서만 요청한다.
+#[test]
+fn language_resolution_commands_are_allowed_from_main_and_rejected_from_the_clearance_window() {
+    let (app, main_window, clearance_window, engine, transport, temp) = build_shell_cover_app();
+    let resolve_request = |article_id: u64, request_id: &str| {
+        let mut request = invoke_request("resolve_language");
+        request.body = InvokeBody::Json(serde_json::json!({
+            "articleId": article_id,
+            "requestId": request_id,
+        }));
+        request
+    };
+    let cancel_request = |request_id: &str| {
+        let mut request = invoke_request("cancel_resolve_language");
+        request.body = InvokeBody::Json(serde_json::json!({ "requestId": request_id }));
+        request
+    };
+
+    for (command, request) in [
+        (
+            "resolve_language",
+            resolve_request(9_000_001, "clearance-resolve"),
+        ),
+        (
+            "cancel_resolve_language",
+            cancel_request("clearance-cancel"),
+        ),
+    ] {
+        let error = get_ipc_response(&clearance_window, request)
+            .expect_err("the clearance window must not call language commands");
+        let message = error.to_string();
+        assert!(
+            message.contains("not allowed") || message.contains("ACL"),
+            "expected an ACL rejection for {command}, got: {message}"
+        );
+    }
+    assert!(
+        transport.document_requests().is_empty(),
+        "ACL에 막힌 언어 알아보기는 문서를 가져오지 않는다"
+    );
+
+    let mut extra_fields_request = resolve_request(9_000_001, "main-resolve");
+    extra_fields_request.body = InvokeBody::Json(serde_json::json!({
+        "articleId": 9_000_001,
+        "requestId": "main-resolve",
+        "url": "https://attacker.invalid/evil",
+        "path": "C:\\attacker\\evil",
+    }));
+    let response = get_ipc_response(&main_window, extra_fields_request)
+        .expect("the main window may resolve an Article language");
+    let language: Language = response.deserialize().expect("Language payload");
+    assert_eq!(
+        language,
+        Language::Mapped {
+            name: "한국어".to_string(),
+            code: "ko".to_string(),
+        }
+    );
+    assert_eq!(
+        transport.document_requests(),
+        vec!["https://hentaipaw.com/articles/9000001".to_string()],
+        "화면이 보낸 주소가 아니라 설정된 사이트의 작품 문서만 요청한다"
+    );
+
+    let response = get_ipc_response(&main_window, cancel_request("missing-resolve-request"))
+        .expect("the main window may cancel an unknown language request");
+    let cancelled: serde_json::Value = response
+        .deserialize()
+        .expect("cancel_resolve_language returns JSON null on success");
+    assert_eq!(
+        cancelled,
+        serde_json::json!(null),
+        "cancel_resolve_language 성공 결과는 null이어야 한다"
+    );
+    shutdown_engine_mock_app(app, engine, temp);
+}
+
 #[test]
 fn the_clearance_window_cannot_subscribe_to_events() {
     let (_app, main_window, clearance_window) = build_test_app();
@@ -941,7 +1021,9 @@ fn build_mock_app(
                 commands::get_stored_cover,
                 commands::load_listing,
                 commands::cancel_listing,
-                commands::add_listing_selection
+                commands::add_listing_selection,
+                commands::resolve_language,
+                commands::cancel_resolve_language
             ]);
     let builder = match app_state {
         Some(state) => builder.manage(state),
