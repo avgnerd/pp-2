@@ -7,10 +7,10 @@ use hentaipaw_engine::{DownloadJob, ErrorCode, JobStatus, OutputMode, Settings};
 
 use crate::support::{
     article_url, assert_archive_contents, assert_folder_contents, large_webp, list_dir_sorted,
-    naming_archive_path, publish_slides, read_archive, request_count, slide_facts, staging_folder,
-    stored_paths, submit_one_article, try_staging_folder, wait_for_condition, wait_for_job,
-    wait_for_terminal, DurableHarness, EngineHarness, TestArticle, TestResponse, LARGE_SLIDE_BYTES,
-    VALID_JPEG, VALID_PNG, VALID_WEBP,
+    naming_archive_path, publish_slides, read_archive, request_count, save_slide_limit,
+    slide_facts, staging_folder, stored_paths, submit_one_article, try_staging_folder,
+    wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, EngineHarness,
+    TestArticle, TestResponse, LARGE_SLIDE_BYTES, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 
 fn settings_for(root: &Path, template: &str, mode: OutputMode, sidecars: bool) -> Settings {
@@ -647,6 +647,8 @@ async fn captured_mode_and_sidecars_survive_restart_and_settings_changes() {
     harness.open().await;
     let root = harness.default_download_root.clone();
     use_durable_settings(&harness, "{id}", OutputMode::Cbz, true).await;
+    // Slide 1만 검증된 채로 닫는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(harness.engine(), 1).await;
 
     let first_id = 9_920_001u64;
     let slides: [&[u8]; 3] = [VALID_WEBP, VALID_PNG, VALID_JPEG];
@@ -677,6 +679,7 @@ async fn captured_mode_and_sidecars_survive_restart_and_settings_changes() {
     .await;
     // 작업이 활성인 동안 설정을 폴더 전용·Sidecar 끔으로 바꾼다.
     use_durable_settings(&harness, "{id}", OutputMode::Folder, false).await;
+    save_slide_limit(harness.engine(), 1).await;
     second_gate.release();
     let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
     assert_eq!(

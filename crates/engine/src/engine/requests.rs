@@ -65,8 +65,9 @@ impl Inner {
     /// 더 크면 그 사이 새 세션이 설치된 것이므로 보류를 걸지 않고 돌아간다.
     /// 새 보류를 걸었으면 세션 세대가 바뀔 때 보류를 풀 감시자를 띄우고, 셸에
     /// 알려 인증 창을 저절로 한 번 열게 한다(`rejected`면 열지 않는다). 상태
-    /// 잠금 안에서 확인한 뒤 취소된 시도는 보류·스냅샷·인증 흐름 없이
-    /// [`JobError::Stopped`]로 끝난다.
+    /// 잠금 안에서 확인한 뒤 취소·중단된 시도는 보류·스냅샷·인증 흐름 없이
+    /// [`JobError::Stopped`]로 끝난다. 보류를 건 뒤에는 이 시도가 중단되어도
+    /// 인증 창 열기 알림을 끝까지 보낸다.
     async fn report_challenge(
         self: &Arc<Self>,
         attempt: &Attempt,
@@ -76,7 +77,7 @@ impl Inner {
     ) -> Result<(), JobError> {
         let created = {
             let mut state = self.state.lock().expect("engine state mutex poisoned");
-            if attempt.is_cancelled() {
+            if attempt.is_stopped() {
                 return Err(JobError::Stopped);
             }
             if self.transport.session_generation() > generation {
@@ -105,7 +106,7 @@ impl Inner {
     /// [`JobError::Stopped`]로 끝난다.
     fn report_connection_exhausted(&self, attempt: &Attempt) -> Result<(), JobError> {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
-        if attempt.is_cancelled() {
+        if attempt.is_stopped() {
             return Err(JobError::Stopped);
         }
         if self
@@ -246,7 +247,7 @@ async fn wait_for_hold_clear(
 
     let mut hold_rx = inner.hold_tx.subscribe();
     loop {
-        if attempt.is_cancelled() {
+        if attempt.is_stopped() {
             return Err(JobError::Stopped);
         }
         let _ = hold_rx.borrow_and_update();
@@ -293,7 +294,7 @@ async fn wait_for_hold_clear(
                 };
                 let connected = tokio::select! {
                     biased;
-                    _ = attempt.cancelled() => {
+                    _ = attempt.stopped() => {
                         turn_guard.abandoned = true;
                         return Err(JobError::Stopped);
                     }
@@ -311,7 +312,7 @@ async fn wait_for_hold_clear(
             Turn::Wait(deadline) => {
                 tokio::select! {
                     biased;
-                    _ = attempt.cancelled() => return Err(JobError::Stopped),
+                    _ = attempt.stopped() => return Err(JobError::Stopped),
                     changed = hold_rx.changed() => {
                         if changed.is_err() {
                             return Ok(());

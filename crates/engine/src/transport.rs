@@ -226,8 +226,9 @@ pub(crate) struct RequestTracking {
     pub response_retry_index: usize,
     /// 인증 확인이 이번 확인에서 요청 제한 대기를 실제로 했는지 기록하는 깃발.
     pub rate_limit_waited: Option<Arc<AtomicBool>>,
-    /// 처음 시작하는 작업의 첫 요청이면 그 차례 표. 자리를 얻기 전에 이
-    /// 티켓의 차례를 기다리고, 요청이 전송 단계에 들어가면 차례를 넘긴다.
+    /// 처음 시작하는 작업의 첫 요청이거나 같은 서버로 가는 **Slide**면 그
+    /// 차례 표. 자리를 얻기 전에 이 티켓의 차례를 기다리고, 요청이 전송
+    /// 단계에 들어가면 차례를 넘긴다.
     pub first_request: Option<Arc<FirstRequestTicket>>,
 }
 
@@ -1550,7 +1551,7 @@ impl ConnectionCoordinator {
 }
 
 /// 연결 풀이 호스트를 구분하는 키. 스킴·호스트·포트가 모두 같아야 같은 연결을 쓴다.
-fn origin_key(url: &Url) -> String {
+pub(crate) fn origin_key(url: &Url) -> String {
     format!(
         "{}://{}:{}",
         url.scheme(),
@@ -1681,7 +1682,7 @@ impl HeaderDeadline {
     }
 }
 
-/// 첫 요청의 차례 표를 요청이 전송 단계에 들어가면 넘긴다. 새 연결을 기다리는
+/// 요청 차례 표를 요청이 전송 단계에 들어가면 넘긴다. 새 연결을 기다리는
 /// 동안에는 차례를 쥐고, 연결이 준비됐거나 이미 있는 연결로 요청을 보내기
 /// 시작하면 넘긴다. 응답 헤더가 오기를 기다리지 않는다.
 struct FirstRequestSendRelease<F> {

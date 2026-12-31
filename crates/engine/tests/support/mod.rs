@@ -640,21 +640,36 @@ fn build_response(response: TestResponse, active: ActiveRequest) -> Response<Bod
 /// 챌린지 알림만 기록하는 셸 대역. 세션 설치는 시험이 전송에 직접 한다.
 pub struct TestClearanceProvider {
     calls: AtomicUsize,
+    started: AtomicUsize,
     challenged_urls: Mutex<Vec<Url>>,
     rejecteds: Mutex<Vec<bool>>,
+    challenge_gate: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl TestClearanceProvider {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
+            started: AtomicUsize::new(0),
             challenged_urls: Mutex::new(Vec::new()),
             rejecteds: Mutex::new(Vec::new()),
+            challenge_gate: Mutex::new(None),
         })
     }
 
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    /// 다음 `challenge_received`가 호출 기록을 남기기 전에 기다릴 문을 연다.
+    pub fn hold_next_challenge(&self) -> oneshot::Sender<()> {
+        let (sender, receiver) = oneshot::channel();
+        *self.challenge_gate.lock().expect("challenge gate lock") = Some(receiver);
+        sender
+    }
+
+    pub fn started_calls(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
     }
 
     /// `challenge_received`가 호출 순서대로 받은 챌린지 URL.
@@ -674,6 +689,15 @@ impl TestClearanceProvider {
 #[async_trait]
 impl ClearanceProvider for TestClearanceProvider {
     async fn challenge_received(self: Arc<Self>, challenged_url: Url, rejected: bool) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let gate = self
+            .challenge_gate
+            .lock()
+            .expect("challenge gate lock")
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.challenged_urls
             .lock()
@@ -963,6 +987,18 @@ pub async fn submit_one_article(engine: &DownloaderEngine, input: &str) -> Downl
         .find(|job| job.id == added.job_id)
         .cloned()
         .unwrap_or_else(|| panic!("added job {} missing from its snapshot", added.job_id))
+}
+
+/// 현재 설정의 다른 값을 유지한 채 한 작업이 동시에 받을 **Slide** 수를 저장한다.
+pub async fn save_slide_limit(engine: &DownloaderEngine, slides: u32) {
+    let current = engine.settings();
+    engine
+        .update_settings(Settings {
+            max_concurrent_slides_per_job: slides,
+            ..current
+        })
+        .await
+        .expect("save the per-job Slide limit");
 }
 
 /// 언젠가 일어나야 할 일을 기다리다 멈춘 경우를 잡는 제한이다.

@@ -11,9 +11,9 @@ use time::OffsetDateTime;
 
 use crate::support::{
     article_url, fast_response_retry_policy, publish_article, request_arrivals, request_count,
-    snapshot_job, submit_one_article, track_snapshots, verified_test_session, wait_for_condition,
-    wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite, STALL_TIMEOUT,
-    VALID_PNG,
+    save_slide_limit, snapshot_job, submit_one_article, track_snapshots, verified_test_session,
+    wait_for_condition, wait_for_hold, wait_for_terminal, EngineHarness, TestResponse, TestSite,
+    STALL_TIMEOUT, VALID_PNG,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -784,6 +784,8 @@ async fn rate_limit_wait_keeps_slide_progress_and_resumes_without_user_action() 
     )
     .await;
     harness.use_id_template().await;
+    // Slide 1을 검증한 뒤 Slide 2의 429 대기를 보는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = harness.site.clone();
     let article_id = 9_854_001u64;
     let paths = publish_article(&site, article_id, 2);

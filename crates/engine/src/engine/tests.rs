@@ -96,6 +96,7 @@ async fn test_inner_with_running(
     let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
     let (hold_tx, _hold_rx) = watch::channel(None);
     let (hold_present_tx, _hold_present_rx) = watch::channel(false);
+    let (slide_limit_tx, _slide_limit_rx) = watch::channel(settings.max_concurrent_slides_per_job);
     let file_ops = ActiveDbOps::new();
     let inner = Arc::new(Inner {
         config,
@@ -128,6 +129,7 @@ async fn test_inner_with_running(
         snapshot_tx,
         updates_tx,
         hold_tx,
+        slide_limit_tx,
         hold_present_tx,
         tasks: Mutex::new(Vec::new()),
         listing_requests: Mutex::new(ListingRequests::default()),

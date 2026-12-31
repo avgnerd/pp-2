@@ -19,8 +19,9 @@ use tokio::sync::watch;
 
 use crate::support::{
     article_url, fast_response_retry_policy, install_verified_session, publish_article,
-    request_count, slide_facts, submit_one_article, verified_test_session, wait_for_hold,
-    wait_for_terminal, EngineHarness, TestClearanceProvider, TestResponse, TestSite, STALL_TIMEOUT,
+    request_count, save_slide_limit, slide_facts, submit_one_article, verified_test_session,
+    wait_for_hold, wait_for_terminal, EngineHarness, TestClearanceProvider, TestResponse, TestSite,
+    STALL_TIMEOUT,
 };
 
 fn fast_retry_with_probe_interval(interval: Duration) -> RetryPolicy {
@@ -310,6 +311,9 @@ fn without_speed(jobs: &[DownloadJob]) -> Vec<DownloadJob> {
 async fn a_mid_download_challenge_keeps_progress_and_resumes_from_the_waited_slide() {
     let harness = EngineHarness::start().await;
     harness.use_id_template().await;
+    // 앞 Slide를 검증한 뒤 다음 Slide에서 보류를 걸고 잇는 시험이라 한 번에
+    // 한 Slide만 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let article_id = 9_820_401u64;
     let paths = publish_article(site, article_id, 3);

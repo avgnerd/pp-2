@@ -1,9 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::sync::watch;
+use tokio::task::JoinSet;
+use url::Url;
 
 use super::cleanup::cleanup_pending_leftovers;
 use super::requests::fetch_with_clearance;
@@ -24,13 +26,13 @@ use crate::error::{EngineError, ErrorCode};
 use crate::model::{JobStatus, OutputMode};
 use crate::naming;
 use crate::replacement::{self, ReplacementBackups};
-use crate::request_slots::FirstRequestGuard;
+use crate::request_slots::{FirstRequestGuard, FirstRequestOrder};
 use crate::sidecar;
 use crate::staging::{
     self, ArchiveMove, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
 };
 use crate::storage;
-use crate::transport::{RateLimitWaiter, SiteRequest};
+use crate::transport::{origin_key, RateLimitWaiter, SiteRequest};
 
 impl Inner {
     /// 폴더를 옮기기 직전에 "취소되지 않았으면 공개 시작"을 한 번에 정한다.
@@ -251,31 +253,7 @@ async fn execute_job(
             )
         })
         .collect::<Vec<_>>();
-    for (position, index, url, filename) in pending {
-        let label = format!("Slide {index} ({url})");
-        let response = fetch_with_clearance(
-            inner,
-            SiteRequest::slide(url.clone()),
-            &label,
-            Some(index),
-            attempt,
-            RateLimitWaiter::Job(attempt.job_id.clone()),
-            None,
-        )
-        .await?;
-        accept_slide_body(index, &url, &response.bytes)?;
-        let staging_for_write = staging_folder.clone();
-        let bytes = response.bytes;
-        // 파일 쓰기·sync·이름 바꾸기는 DB 연결 잠금이나 상태 잠금 없이
-        // blocking thread에서 끝낸다.
-        let written = inner
-            .run_file_op(move || staging_for_write.write_slide(index, &filename, &bytes))
-            .await?;
-        record_verified_slide_for_attempt(inner, job_id, index, written, attempt).await?;
-        // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
-        slides[position].byte_count = Some(written.byte_count);
-        slides[position].crc32 = Some(written.crc32);
-    }
+    download_pending_slides(inner, attempt, &staging_folder, &mut slides, pending).await?;
 
     // 모든 **Slide**가 검증되면 staging에 파일이 모두 있고 크기가 맞는지 다시 본다.
     let mismatch = {
@@ -728,6 +706,137 @@ async fn execute_job(
             }
         }
     }
+}
+
+/// 남은 **Slide**를 설정된 수만큼 동시에 받아 파일로 쓰고 검증 기록을 남긴다.
+///
+/// 한 **Slide**는 요청을 준비할 때부터 파일 쓰기와 검증 기록을 마칠 때까지
+/// 한 자리를 쓴다. 한도를 올리면 다른 **Slide**가 끝나기를 기다리지 않고 바로
+/// 더 시작하고, 내리면 이미 시작한 **Slide**는 그대로 두고 끝나면서 새 한도로
+/// 줄어든다. 같은 서버로 가는 **Slide**는 Slide Sequence 순서대로 전송을
+/// 시작하고, 서버가 다르면 서로의 `429` 대기를 기다리지 않는다.
+///
+/// 한 **Slide**가 실패하면 새 **Slide**를 시작하지 않고 이미 시작한 **Slide**의
+/// 요청만 중단한 뒤, 시작한 파일 쓰기와 검증 기록이 모두 끝날 때까지 기다려
+/// 처음 난 오류 하나를 돌려준다.
+async fn download_pending_slides(
+    inner: &Arc<Inner>,
+    attempt: &Arc<Attempt>,
+    staging_folder: &OwnedStagingFolder,
+    slides: &mut [SlideRecord],
+    pending: Vec<(usize, u32, Url, String)>,
+) -> Result<(), JobError> {
+    let mut slide_limit = inner.slide_limit_tx.subscribe();
+    let mut tasks: JoinSet<Result<(usize, u64, u32), JobError>> = JoinSet::new();
+    let mut next_slide = 0usize;
+    // 같은 서버로 가는 Slide끼리 Slide Sequence 순서를 지킨다. 각 서버의
+    // 차례 표는 그 요청이 실제로 전송 단계에 들어갈 때까지(또는 태스크가
+    // 끝날 때까지) 유지되어, 자리 대기열에서 밀려났다 다시 들어가도 순서가
+    // 유지된다. 서버가 다른 Slide는 서로의 429 대기를 기다리지 않는다.
+    let mut origin_orders: HashMap<String, Arc<FirstRequestOrder>> = HashMap::new();
+    let mut first_error: Option<JobError> = None;
+    loop {
+        if first_error.is_none() && !attempt.is_stopped() {
+            let limit = *slide_limit.borrow() as usize;
+            while tasks.len() < limit && next_slide < pending.len() {
+                let (position, index, url, filename) = pending[next_slide].clone();
+                next_slide += 1;
+                let origin = origin_key(&url);
+                let order = Arc::clone(
+                    origin_orders
+                        .entry(origin)
+                        .or_insert_with(FirstRequestOrder::new),
+                );
+                let ticket = order.register();
+                let ticket_guard = FirstRequestGuard::new(Arc::clone(&ticket));
+                let inner_task = Arc::clone(inner);
+                let attempt_task = Arc::clone(attempt);
+                let staging_task = staging_folder.clone();
+                let job_id_task = attempt.job_id.clone();
+                tasks.spawn(async move {
+                    let _ticket_guard = ticket_guard;
+                    let label = format!("Slide {index} ({url})");
+                    let response = fetch_with_clearance(
+                        &inner_task,
+                        SiteRequest::slide(url.clone()),
+                        &label,
+                        Some(index),
+                        &attempt_task,
+                        RateLimitWaiter::Job(job_id_task.clone()),
+                        Some(ticket),
+                    )
+                    .await?;
+                    accept_slide_body(index, &url, &response.bytes)?;
+                    let bytes = response.bytes;
+                    // 파일 쓰기·sync·이름 바꾸기는 DB 연결 잠금이나 상태 잠금 없이
+                    // blocking thread에서 끝낸다. 이 작업이 끝날 때까지 한 Slide의
+                    // 자리를 쥐고 있어 받아 둔 본문이 한없이 쌓이지 않는다.
+                    let staging_for_write = staging_task;
+                    let written = inner_task
+                        .run_file_op(move || {
+                            staging_for_write.write_slide(index, &filename, &bytes)
+                        })
+                        .await?;
+                    let byte_count = written.byte_count;
+                    let crc32 = written.crc32;
+                    record_verified_slide_for_attempt(
+                        &inner_task,
+                        &job_id_task,
+                        index,
+                        written,
+                        &attempt_task,
+                    )
+                    .await?;
+                    Ok((position, byte_count, crc32))
+                });
+            }
+        }
+        if tasks.is_empty() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            joined = tasks.join_next() => {
+                match joined {
+                    Some(Ok(Ok((position, byte_count, crc32)))) => {
+                        // DB 기록이 커밋된 뒤에만 메모리의 Slide 기록을 맞춘다.
+                        slides[position].byte_count = Some(byte_count);
+                        slides[position].crc32 = Some(crc32);
+                    }
+                    Some(Ok(Err(error))) => {
+                        if first_error.is_none() {
+                            if matches!(error, JobError::Failed(_)) {
+                                attempt.halt();
+                            }
+                            first_error = Some(error);
+                        }
+                    }
+                    Some(Err(join_error)) if first_error.is_none() => {
+                        attempt.halt();
+                        first_error = Some(JobError::Failed(EngineError::new(
+                            ErrorCode::InternalError,
+                            format!("A Slide worker did not finish: {join_error}"),
+                        )));
+                    }
+                    Some(Err(_)) | None => {}
+                }
+            }
+            changed = slide_limit.changed(),
+                if first_error.is_none()
+                    && !attempt.is_stopped()
+                    && next_slide < pending.len() =>
+            {
+                let _ = changed;
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if attempt.is_stopped() {
+        return Err(JobError::Stopped);
+    }
+    Ok(())
 }
 
 /// 폴더 공개가 끝나지 않아 먼저 놓은 `.cbz`를 staging의 `.cbz.part`로 되돌린다.

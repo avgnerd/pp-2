@@ -5,8 +5,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use crate::support::{
-    staging_folder, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
-    DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
+    save_slide_limit, staging_folder, submit_one_article, wait_for_condition, wait_for_job,
+    wait_for_terminal, DurableHarness, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloadJob, ErrorCode, JobProgress, JobStatus, Settings, CURRENT_SCHEMA_VERSION,
@@ -336,6 +336,8 @@ async fn a_resolving_job_returns_to_queued_with_zero_progress_and_restarts_autom
 async fn a_downloading_job_resumes_from_verified_slides_and_keeps_staging_after_restart() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
+    // Slide 1만 검증된 채로 멈추는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(harness.engine(), 1).await;
     let article_id = 9_300_012;
     let slide_paths = (1..=3)
         .map(|number| format!("/cdn/{article_id}/{number}.webp"))

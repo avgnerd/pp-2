@@ -17,8 +17,8 @@ use tokio::sync::{broadcast, watch};
 
 use crate::support::{
     article_url, install_verified_session, large_webp, publish_article, request_count,
-    track_snapshots, viewer_path, wait_for_condition, EngineHarness, SnapshotTracker, TestArticle,
-    TestResponse, TestSite, STALL_TIMEOUT,
+    save_slide_limit, track_snapshots, viewer_path, wait_for_condition, EngineHarness,
+    SnapshotTracker, TestArticle, TestResponse, TestSite, STALL_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -527,6 +527,8 @@ fn assert_discarded(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_jobs_emit_bounded_progress_updates_and_converge() {
     let harness = EngineHarness::start().await;
+    // 작업끼리의 진행률 발행과 수렴을 보는 시험이라 Slide는 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let (first_article, second_article) = (9_940_100u64, 9_940_101u64);
     let slide_bytes = large_webp(32 * 1024);
@@ -1116,6 +1118,8 @@ async fn state_changes_are_delivered_immediately_as_full_snapshots_between_progr
 #[tokio::test(start_paused = true)]
 async fn first_verified_slide_is_published_without_waiting_for_the_progress_interval() {
     let harness = EngineHarness::start().await;
+    // 두 번째 Slide 요청을 첫 Slide 검증의 신호로 쓰므로 Slide를 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let article_id = 9_940_250u64;
     let paths = publish_article(site, article_id, 2);
@@ -1177,6 +1181,8 @@ async fn first_verified_slide_is_published_without_waiting_for_the_progress_inte
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revision_chain_recovers_missed_updates_and_ignores_stale_progress() {
     let harness = EngineHarness::start().await;
+    // 연속된 Progress 갱신 사이의 revision 사슬을 보는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let (a_article, b_article, c_article) = (9_940_300u64, 9_940_301u64, 9_940_302u64);
     let slide_bytes = large_webp(16 * 1024);
@@ -2065,6 +2071,8 @@ async fn pause_and_resume_clear_speed_and_skip_previous_slide_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hold_clears_speed_and_release_does_not_reuse_pre_hold_bytes() {
     let harness = EngineHarness::start().await;
+    // Slide 1을 검증한 뒤 Slide 2의 챌린지로 보류를 거는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let article_id = 9_940_600u64;
     let paths = publish_article(site, article_id, 2);
@@ -2237,6 +2245,8 @@ async fn hold_clears_speed_and_release_does_not_reuse_pre_hold_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn completion_failure_and_cancellation_all_clear_speed() {
     let harness = EngineHarness::start().await;
+    // Slide 1의 속도를 본 뒤 Slide 2의 실패로 작업을 끝내는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
 
     // 실패할 작업: Slide 1은 천천히 받아 속도를 만들고 Slide 2는 404다.

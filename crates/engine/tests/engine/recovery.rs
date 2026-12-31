@@ -7,9 +7,9 @@ use rusqlite::Connection;
 
 use crate::support::{
     create_directory_junction, list_dir_sorted, open_handle_blocking_rename,
-    open_handle_denying_read, request_count, slide_facts, staging_folder, stored_paths,
-    stored_progress, submit_one_article, wait_for_condition, wait_for_job, wait_for_terminal,
-    DurableHarness, StoredSlideFact, TestArticle, TestResponse, VALID_WEBP,
+    open_handle_denying_read, request_count, save_slide_limit, slide_facts, staging_folder,
+    stored_paths, stored_progress, submit_one_article, wait_for_condition, wait_for_job,
+    wait_for_terminal, DurableHarness, StoredSlideFact, TestArticle, TestResponse, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobProgress, JobStatus};
 
@@ -266,6 +266,8 @@ async fn stop_with_verified_slides(
     verified: u32,
 ) -> (String, Vec<String>) {
     assert!(verified < slide_count);
+    // 앞 Slide의 검증 기록만 남기고 다음 Slide에서 멈추는 시험이라 하나씩 받는다.
+    save_slide_limit(harness.engine(), 1).await;
     let paths = publish_article(harness, article_id, slide_count);
     let gate = harness.site.hold_response(&paths[verified as usize]);
     let submitted = submit_one_article(harness.engine(), &article_url(harness, article_id)).await;

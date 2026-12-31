@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use crate::support::{
     collect_states_until_terminal, collect_states_until_terminal_with, install_verified_session,
-    list_dir_sorted, request_count, slide_facts, staging_folder, submit_one_article,
-    viewer_html_with_payload, wait_for_hold, wait_for_terminal, EngineHarness, RawBodyServer,
-    TestArticle, TestResponse, TestSite, STALL_TIMEOUT, VALID_AVIF, VALID_GIF, VALID_JPEG,
-    VALID_PNG, VALID_WEBP,
+    list_dir_sorted, request_count, save_slide_limit, slide_facts, staging_folder,
+    submit_one_article, viewer_html_with_payload, wait_for_hold, wait_for_terminal, EngineHarness,
+    RawBodyServer, TestArticle, TestResponse, TestSite, STALL_TIMEOUT, VALID_AVIF, VALID_GIF,
+    VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::{ErrorCode, JobStatus, Language, QueueHold, TagRef, Url};
 use serde_json::json;
@@ -14,6 +14,8 @@ use serde_json::json;
 async fn downloads_every_slide_byte_for_byte_and_reports_progress() {
     let harness = EngineHarness::start().await;
     harness.use_id_template().await;
+    // Slide Sequence 순서대로 요청이 나가는지 확인하는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let site = &harness.site;
     let slide_paths = [
         "/cdn/9000001/a1.webp",
@@ -1190,6 +1192,9 @@ async fn rejects_slide_bodies_that_are_not_a_200_nonempty_known_image() {
     {
         let harness = EngineHarness::start().await;
         harness.use_id_template().await;
+        // 거절된 Slide 뒤에 다음 Slide를 요청하지 않는지 확인하는 시험이라
+        // 한 번에 한 Slide만 받는다.
+        save_slide_limit(&harness.engine, 1).await;
         let article_id = 9_130_000 + index as u64;
         let mut article = TestArticle::new(article_id);
         for slide_number in 1..=3u32 {

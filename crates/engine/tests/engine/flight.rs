@@ -17,8 +17,8 @@ use hentaipaw_engine::{
 };
 
 use crate::support::{
-    list_dir_sorted, submit_one_article, wait_for_terminal, EngineHarness, TestArticle,
-    TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
+    list_dir_sorted, save_slide_limit, submit_one_article, wait_for_terminal, EngineHarness,
+    TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
 };
 
 const FIXTURE_ARTICLE_ID: u64 = 9_000_001;
@@ -177,12 +177,32 @@ async fn run_viewer_document(article_id: u64, viewer_html: String) -> (EngineHar
 }
 
 fn assert_requested_slides(harness: &EngineHarness, article_id: u64, slide_paths: &[&str]) {
-    let mut expected = vec![
+    let documents = [
         format!("/articles/{article_id}"),
         format!("/viewer?articleId={article_id}&page=1"),
     ];
-    expected.extend(slide_paths.iter().map(|path| (*path).to_string()));
-    assert_eq!(harness.site.request_paths(), expected);
+    let requests = harness.site.request_paths();
+    assert_eq!(
+        requests.len(),
+        documents.len() + slide_paths.len(),
+        "unexpected requests: {requests:?}"
+    );
+    assert_eq!(
+        &requests[..documents.len()],
+        &documents,
+        "documents must be requested in order"
+    );
+    let mut expected = slide_paths
+        .iter()
+        .map(|path| (*path).to_string())
+        .collect::<Vec<_>>();
+    let mut actual = requests[documents.len()..].to_vec();
+    expected.sort();
+    actual.sort();
+    assert_eq!(
+        actual, expected,
+        "Slide requests must contain every Slide the same number of times"
+    );
 }
 
 async fn wait_for_request(site: &TestSite, expected: &str) {
@@ -420,6 +440,8 @@ impl LocalFixtureEngine {
 #[tokio::test]
 async fn decodes_the_sanitized_real_viewer_fixture_end_to_end() {
     let run = LocalFixtureEngine::start(FIXTURE_ARTICLE, FIXTURE_VIEWER).await;
+    // 요청 순서와 파일 이름을 정확히 확인하는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(&run.engine, 1).await;
     let submitted = submit_one_article(
         &run.engine,
         &run.site.url(&format!("/articles/{FIXTURE_ARTICLE_ID}")),
@@ -512,6 +534,9 @@ async fn reads_multiple_pushes_in_one_script_in_document_order_and_ignores_non_f
             .collect::<Vec<_>>(),
         expected_filenames(2)
     );
+    let files = read_saved_files(&harness, &job);
+    assert_eq!(files[0].1, slide_body(0));
+    assert_eq!(files[1].1, slide_body(1));
     harness.engine.shutdown().await;
 }
 
@@ -882,11 +907,21 @@ async fn decodes_base64_envelopes_and_skips_binary_and_newline_rows_by_boundary(
         requests[1],
         format!("/viewer?articleId={article_id}&page=1")
     );
-    for (request, path) in requests[2..].iter().zip(paths) {
-        let expected = harness.site.url(path);
-        let expected = Url::parse(&expected).expect("local Slide URL");
-        assert_eq!(request, expected.path());
-    }
+    let mut actual_slides = requests[2..].to_vec();
+    actual_slides.sort();
+    let mut expected_slides = paths
+        .iter()
+        .map(|path| {
+            let expected = harness.site.url(path);
+            let expected = Url::parse(&expected).expect("local Slide URL");
+            expected.path().to_string()
+        })
+        .collect::<Vec<_>>();
+    expected_slides.sort();
+    assert_eq!(
+        actual_slides, expected_slides,
+        "Slide requests may arrive in any order"
+    );
     let files = read_saved_files(&harness, &job);
     assert_eq!(
         files
@@ -1129,6 +1164,8 @@ const SHARED_SRC_LEN: usize = 512;
 async fn accepts_shared_slide_sources_totaling_exactly_16_mib() {
     let article_id = 1_000_040;
     let harness = EngineHarness::start().await;
+    // 첫 Slide 요청까지만 확인하도록 요청 순서를 고정하는 시험이라 하나씩 받는다.
+    save_slide_limit(&harness.engine, 1).await;
     let (shared_path, shared_url) = slide_source_of_length(&harness, article_id, SHARED_SRC_LEN);
     let slide_count = SIXTEEN_MIB / shared_url.len();
     assert_eq!(

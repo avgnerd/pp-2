@@ -63,12 +63,11 @@ pub(crate) struct RequestSlots {
     state: Mutex<SlotState>,
 }
 
-/// 처음 시작하는 작업들의 첫 요청 차례.
+/// 처음 시작하는 작업의 첫 요청과 같은 서버로 가는 **Slide**의 전송 차례.
 ///
-/// 시도를 등록한 순서대로 티켓을 만들고, 맨 앞 티켓만 요청 자리를 기다릴 수
-/// 있다. 맨 앞 요청이 나가거나 그 시도가 요청 전에 끝나면 티켓을 빼고 다음
-/// 티켓을 깨운다. 뒤에 선 티켓이 먼저 끝나면 자기 자리만 빼고 순서는 그대로
-/// 둔다.
+/// 등록한 순서대로 티켓을 만들고, 맨 앞 티켓만 요청 자리를 기다릴 수 있다.
+/// 맨 앞 요청이 나가거나 그 요청이 전송 전에 끝나면 티켓을 빼고 다음 티켓을
+/// 깨운다. 뒤에 선 티켓이 먼저 끝나면 자기 자리만 빼고 순서는 그대로 둔다.
 pub(crate) struct FirstRequestOrder {
     state: Mutex<FirstRequestOrderState>,
 }
@@ -78,7 +77,7 @@ struct FirstRequestOrderState {
     queue: VecDeque<Arc<FirstRequestTicket>>,
 }
 
-/// 이 시도의 첫 요청에 붙은 차례 표와 완료 신호.
+/// 요청 하나에 붙은 차례 표와 완료 신호.
 pub(crate) struct FirstRequestTicket {
     order: Arc<FirstRequestOrder>,
     id: u64,
@@ -112,7 +111,7 @@ impl FirstRequestOrder {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 새 시도의 티켓을 대기열 끝에 넣는다. 대기열이 비어 있으면 바로 맨
+    /// 새 요청의 티켓을 대기열 끝에 넣는다. 대기열이 비어 있으면 바로 맨
     /// 앞이 된다.
     pub(crate) fn register(self: &Arc<Self>) -> Arc<FirstRequestTicket> {
         let mut state = self.lock();
@@ -161,15 +160,14 @@ impl FirstRequestTicket {
         }
     }
 
-    /// 이 시도의 첫 요청이 나갔거나 더 이상 나가지 않는다. 한 번만 대기열을
-    /// 바꾼다.
+    /// 이 요청이 나갔거나 더 이상 나가지 않는다. 한 번만 대기열을 바꾼다.
     pub(crate) fn release(&self) {
         self.order.release(self);
     }
 }
 
-/// 시도 하나가 첫 요청 차례를 놓치지 않게 쥐는 표. 버리면 남아 있는 티켓을
-/// 바로 풀어 다음 시도가 막히지 않게 한다.
+/// 요청 하나가 차례 표를 놓치지 않게 쥐는 표. 버리면 남아 있는 티켓을 바로
+/// 풀어 다음 요청이 막히지 않게 한다.
 pub(crate) struct FirstRequestGuard {
     ticket: Arc<FirstRequestTicket>,
 }

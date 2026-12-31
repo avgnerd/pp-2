@@ -7,9 +7,9 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::support::{
-    list_dir_sorted, slide_facts, staging_folder, stored_paths, submit_one_article,
-    track_snapshots, wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness,
-    ResponseGate, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
+    list_dir_sorted, save_slide_limit, slide_facts, staging_folder, stored_paths,
+    submit_one_article, track_snapshots, wait_for_condition, wait_for_job, wait_for_terminal,
+    DurableHarness, ResponseGate, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloaderEngine, EngineSnapshot, ErrorCode, JobStatus, OutputMode, Settings, SubmissionResult,
@@ -1821,6 +1821,8 @@ async fn changing_the_download_root_only_affects_new_jobs() {
 async fn a_recovered_job_keeps_its_captured_download_root_after_restart() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;
+    // Slide 1만 검증된 채로 멈추는 시험이라 한 번에 한 Slide만 받는다.
+    save_slide_limit(harness.engine(), 1).await;
     let old_root = harness.default_download_root.clone();
     let new_root = temp_root(&harness).join("changed-before-restart");
 

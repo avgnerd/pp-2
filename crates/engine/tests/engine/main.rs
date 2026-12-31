@@ -7,6 +7,7 @@ mod support;
 mod article_metadata;
 mod cleanup;
 mod clearance;
+mod concurrent_slides;
 mod config;
 mod covers;
 mod crash_recovery;

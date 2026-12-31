@@ -112,7 +112,9 @@ async fn run_crash_child(case: &str) {
                     output_template,
                     output_mode,
                     max_concurrent_jobs: 2,
-                    max_concurrent_slides_per_job: 4,
+                    // 중간 Slide에서 강제 종료하고 검증된 앞 Slide만 남기는 시험이라
+                    // 한 번에 한 Slide만 받는다.
+                    max_concurrent_slides_per_job: 1,
                     max_concurrent_requests: 8,
                 })
                 .await

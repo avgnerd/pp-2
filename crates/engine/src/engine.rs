@@ -49,6 +49,9 @@ const UPDATE_CHANNEL_CAPACITY: usize = 256;
 struct Attempt {
     job_id: String,
     cancelled: watch::Sender<bool>,
+    /// 형제 **Slide**가 실패해 이 시도의 남은 요청을 멈추라는 신호. 일시정지·
+    /// 취소와 달리 이미 시작한 파일 쓰기·검증 기록은 끝까지 마치게 둔다.
+    halted: watch::Sender<bool>,
     finished: watch::Sender<()>,
     publishing: AtomicBool,
 }
@@ -56,11 +59,13 @@ struct Attempt {
 impl Attempt {
     fn new(job_id: &str, publishing: bool) -> (Arc<Self>, watch::Receiver<()>) {
         let (cancelled, _) = watch::channel(false);
+        let (halted, _) = watch::channel(false);
         let (finished, worker_done) = watch::channel(());
         (
             Arc::new(Self {
                 job_id: job_id.to_string(),
                 cancelled,
+                halted,
                 finished,
                 publishing: AtomicBool::new(publishing),
             }),
@@ -78,11 +83,39 @@ impl Attempt {
         *self.cancelled.borrow()
     }
 
-    async fn cancelled(&self) {
-        let mut receiver = self.cancelled.subscribe();
-        while !*receiver.borrow_and_update() {
-            if receiver.changed().await.is_err() {
-                break;
+    /// 형제 **Slide**의 실패로 남은 요청을 멈춘다.
+    fn halt(&self) {
+        self.halted.send_replace(true);
+    }
+
+    fn is_halted(&self) -> bool {
+        *self.halted.borrow()
+    }
+
+    /// 일시정지·취소되었거나 형제 **Slide**의 실패로 중단된 시도인지.
+    fn is_stopped(&self) -> bool {
+        self.is_cancelled() || self.is_halted()
+    }
+
+    /// 일시정지·취소되거나 형제 **Slide**의 실패로 중단될 때까지 기다린다.
+    async fn stopped(&self) {
+        let mut cancelled = self.cancelled.subscribe();
+        let mut halted = self.halted.subscribe();
+        loop {
+            if *cancelled.borrow_and_update() || *halted.borrow_and_update() {
+                return;
+            }
+            tokio::select! {
+                changed = cancelled.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = halted.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -266,6 +299,9 @@ struct Inner {
     /// 보류가 바뀌거나 확인 차례 같은 내부 상태가 바뀔 때마다 새 값을 보낸다.
     /// 기다리는 작업은 이 신호로 보류가 풀렸는지, 확인 차례가 되었는지 안다.
     hold_tx: watch::Sender<Option<ActiveHold>>,
+    /// 한 작업이 동시에 받을 수 있는 **Slide** 수. 설정을 저장할 때마다 바뀌며
+    /// 받고 있는 작업이 이 신호를 구독해 새 한도를 바로 적용한다.
+    slide_limit_tx: watch::Sender<u32>,
     /// 전송 계층에 넘기는 보류 유무 신호. 보류 중에는 새 요청을 보내지 않는다.
     hold_present_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -507,6 +543,8 @@ impl DownloaderEngine {
         let (updates_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let (hold_tx, _initial_hold_receiver) = watch::channel(None);
         let (hold_present_tx, _initial_hold_present_receiver) = watch::channel(false);
+        let (slide_limit_tx, _initial_slide_limit_receiver) =
+            watch::channel(settings.max_concurrent_slides_per_job);
         let file_ops = ActiveDbOps::new();
         let covers = CoverService::new(&data_root, Arc::clone(&file_ops), Arc::clone(&transport));
         transport.set_hold_gate(hold_present_tx.subscribe());
@@ -538,6 +576,7 @@ impl DownloaderEngine {
             snapshot_tx,
             updates_tx,
             hold_tx,
+            slide_limit_tx,
             hold_present_tx,
             tasks: Mutex::new(Vec::new()),
             listing_requests: Mutex::new(ListingRequests::default()),
@@ -705,7 +744,10 @@ impl DownloaderEngine {
     /// 저장에 성공하면 새 한도를 현재 대기열과 앱 전체 요청 자리에 바로
     /// 적용한다. 작업 수 한도가 늘어 빈 슬롯이 생기면 대기열 순서대로 기다리던
     /// 작업을 시작하고, 앱 전체 요청 수 한도가 늘면 자리를 기다리던 요청이 바로
-    /// 나간다. 한도를 낮춰도 실행 중인 작업과 이미 보낸 요청을 멈추거나 끊지 않고,
+    /// 나간다. 작업마다 동시에 받는 **Slide** 수 한도도 받고 있는 작업에 바로
+    /// 적용해, 늘리면 다른 **Slide**가 끝나기를 기다리지 않고 새 **Slide**를
+    /// 시작하고 내리면 진행 중인 **Slide**가 끝나면서 새 한도로 줄어든다.
+    /// 한도를 낮춰도 실행 중인 작업과 이미 보낸 요청을 멈추거나 끊지 않고,
     /// 끝나면서 새 한도로 줄어든다. 저장 요청이 겹쳐도 마지막에 저장된 값이
     /// 적용된다. 이 호출은 설정 저장 결과만 돌려주며 시작한 작업의 진행을
     /// 기다리지 않는다. 시작한 worker의 런타임 계약은 [`DownloaderEngine`] 문서를
@@ -919,6 +961,8 @@ impl Inner {
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
         self.transport
             .set_max_concurrent_requests(settings.max_concurrent_requests);
+        self.slide_limit_tx
+            .send_replace(settings.max_concurrent_slides_per_job);
         Ok((settings, started))
     }
 
@@ -1047,14 +1091,15 @@ fn shutting_down_error() -> EngineError {
     )
 }
 
-/// 이 시도가 취소되면 기다리던 `future`를 버리고 [`JobError::Stopped`]로 끝난다.
+/// 이 시도가 취소되거나 형제 **Slide**의 실패로 중단되면 기다리던 `future`를
+/// 버리고 [`JobError::Stopped`]로 끝난다.
 async fn wait_unless_cancelled<F, T>(attempt: &Attempt, future: F) -> Result<T, JobError>
 where
     F: std::future::Future<Output = T>,
 {
     tokio::select! {
         biased;
-        _ = attempt.cancelled() => Err(JobError::Stopped),
+        _ = attempt.stopped() => Err(JobError::Stopped),
         value = future => Ok(value),
     }
 }
