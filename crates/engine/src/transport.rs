@@ -203,7 +203,7 @@ pub enum RateLimitWaiter {
     Listing(String),
 }
 
-/// 요청 제한으로 기다리는 요청 하나와 다시 시작하는 때.
+/// 요청 제한으로 기다리는 작업·Listing 하나와 그 요청들 가운데 가장 늦은 재개 때.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitWaitSnapshot {
     pub waiter: RateLimitWaiter,
@@ -214,6 +214,8 @@ pub struct RateLimitWaitSnapshot {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestTracking {
     pub waiter: Option<RateLimitWaiter>,
+    /// 같은 작업·Listing의 여러 요청을 구분하는 번호. `waiter`가 있을 때 쓴다.
+    pub waiter_request: u64,
     /// 이 요청이 대기열 보류를 지켜야 하는지. 표지·인증 확인·연결 확인은
     /// 지키지 않는다.
     pub hold_gated: bool,
@@ -278,9 +280,10 @@ enum GateBlock {
 struct RateLimitGateState {
     /// 서버(스킴·호스트·포트)마다 다시 요청을 보낼 수 있는 때.
     deadlines: HashMap<String, GateDeadline>,
-    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing과 그 요청이 갈 서버.
-    /// 재개 시각은 여기 저장하지 않고 `waits()`가 그 시점의 `deadlines`에서 읽는다.
-    waiters: HashMap<RateLimitWaiter, String>,
+    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing마다, 요청을 구분하는
+    /// 번호별로 그 요청이 갈 서버. 재개 시각은 여기 저장하지 않고 `waits()`가
+    /// 그 시점의 `deadlines`에서 가장 늦은 것을 읽는다.
+    waiters: HashMap<RateLimitWaiter, HashMap<u64, String>>,
     next_serial: u64,
 }
 
@@ -377,20 +380,32 @@ impl RateLimitGate {
         }
     }
 
-    /// 이 요청이 아직 나가지 못했고 갈 서버가 `origin`임을 기록한다. 같은
-    /// 요청이 다른 서버로 바뀌면 출처를 갱신한다.
-    fn set_waiter_origin(&self, waiter: &RateLimitWaiter, origin: Option<String>) {
+    /// 이 작업·Listing의 요청 `request`가 아직 나가지 못했고 갈 서버가
+    /// `origin`임을 기록한다. 같은 요청이 다른 서버로 바뀌면 출처를 갱신하고,
+    /// `None`이면 그 요청의 등록만 지운다.
+    fn set_waiter_origin(&self, waiter: &RateLimitWaiter, request: u64, origin: Option<String>) {
         let mut state = self.lock_state();
         let changed = match origin {
             Some(origin) => {
-                if state.waiters.get(waiter) == Some(&origin) {
+                let requests = state.waiters.entry(waiter.clone()).or_default();
+                if requests.get(&request) == Some(&origin) {
                     false
                 } else {
-                    state.waiters.insert(waiter.clone(), origin);
+                    requests.insert(request, origin);
                     true
                 }
             }
-            None => state.waiters.remove(waiter).is_some(),
+            None => {
+                let Some(requests) = state.waiters.get_mut(waiter) else {
+                    return;
+                };
+                let removed = requests.remove(&request).is_some();
+                let empty = requests.is_empty();
+                if empty {
+                    state.waiters.remove(waiter);
+                }
+                removed
+            }
         };
         if changed {
             self.notify_locked(&mut state);
@@ -403,9 +418,13 @@ impl RateLimitGate {
         state
             .waiters
             .iter()
-            .filter_map(|(waiter, origin)| {
-                let deadline = state.deadlines.get(origin)?;
-                (deadline.instant > now).then(|| RateLimitWaitSnapshot {
+            .filter_map(|(waiter, requests)| {
+                let deadline = requests
+                    .values()
+                    .filter_map(|origin| state.deadlines.get(origin))
+                    .filter(|deadline| deadline.instant > now)
+                    .max_by_key(|deadline| deadline.resume_at)?;
+                Some(RateLimitWaitSnapshot {
                     waiter: waiter.clone(),
                     resume_at: deadline.resume_at,
                 })
@@ -418,12 +437,13 @@ impl RateLimitGate {
 struct WaiterRegistration<'a> {
     gate: &'a RateLimitGate,
     waiter: Option<RateLimitWaiter>,
+    request: u64,
 }
 
 impl Drop for WaiterRegistration<'_> {
     fn drop(&mut self) {
         if let Some(waiter) = &self.waiter {
-            self.gate.set_waiter_origin(waiter, None);
+            self.gate.set_waiter_origin(waiter, self.request, None);
         }
     }
 }
@@ -502,13 +522,15 @@ pub trait SiteTransport: Send + Sync {
     }
 
     /// 아직 보내지 못한 작업·Listing 요청의 대기 표시를 그 요청이 갈 서버의
-    /// 주소 `url`과 함께 등록한다. 이미 등록돼 있으면 서버를 갱신한다.
+    /// 주소 `url`과 함께 등록한다. `request`는 같은 작업·Listing의 여러 요청을
+    /// 구분하는 번호이고, 같은 요청이 다시 등록하면 서버만 갱신한다.
     /// 기본 구현은 대기 상태를 제공하지 않는 전송이므로 아무것도 하지 않는다.
-    fn register_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _url: &Url) {}
+    fn register_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _request: u64, _url: &Url) {}
 
-    /// 그 작업·Listing 요청이 더 이상 보내지 못하고 기다리지 않음을 표시한다.
+    /// 그 작업·Listing 요청 하나가 더 이상 보내지 못하고 기다리지 않음을
+    /// 표시한다. 같은 작업·Listing의 다른 요청의 대기는 그대로 둔다.
     /// 기본 구현은 아무것도 하지 않는다.
-    fn unregister_rate_limit_waiter(&self, _waiter: &RateLimitWaiter) {}
+    fn unregister_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _request: u64) {}
 
     /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.
     ///
@@ -1121,6 +1143,7 @@ impl ReqwestSiteTransport {
         let mut registration = WaiterRegistration {
             gate: &self.rate_limit_gate,
             waiter: waiter.cloned(),
+            request: tracking.waiter_request,
         };
         let mut changed = self.rate_limit_gate.subscribe();
         let mut hold_rx = if tracking.hold_gated {
@@ -1149,8 +1172,11 @@ impl ReqwestSiteTransport {
                         waited.store(true, Ordering::SeqCst);
                     }
                     if let Some(waiter) = waiter {
-                        self.rate_limit_gate
-                            .set_waiter_origin(waiter, Some(origin.clone()));
+                        self.rate_limit_gate.set_waiter_origin(
+                            waiter,
+                            tracking.waiter_request,
+                            Some(origin.clone()),
+                        );
                     }
                     tokio::select! {
                         _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.instant)) => {}
@@ -1850,13 +1876,14 @@ impl SiteTransport for ReqwestSiteTransport {
         self.rate_limit_gate.waits()
     }
 
-    fn register_rate_limit_waiter(&self, waiter: &RateLimitWaiter, url: &Url) {
+    fn register_rate_limit_waiter(&self, waiter: &RateLimitWaiter, request: u64, url: &Url) {
         self.rate_limit_gate
-            .set_waiter_origin(waiter, Some(origin_key(url)));
+            .set_waiter_origin(waiter, request, Some(origin_key(url)));
     }
 
-    fn unregister_rate_limit_waiter(&self, waiter: &RateLimitWaiter) {
-        self.rate_limit_gate.set_waiter_origin(waiter, None);
+    fn unregister_rate_limit_waiter(&self, waiter: &RateLimitWaiter, request: u64) {
+        self.rate_limit_gate
+            .set_waiter_origin(waiter, request, None);
     }
 
     async fn probe(&self, request: SiteRequest) -> bool {
@@ -3427,6 +3454,163 @@ mod tests {
             .rate_limit_gate
             .deadline_for(&origin_key(url))
             .map(|deadline| deadline.instant.saturating_duration_since(Instant::now()))
+    }
+
+    #[test]
+    fn a_job_wait_stays_while_another_request_of_the_same_job_is_still_waiting() {
+        let url = Url::parse("https://hentaipaw.com/articles/1").expect("valid URL");
+        let transport = rate_gate_transport(Duration::from_millis(10), Duration::from_secs(10));
+        transport.note_rate_limit(&url, Some(Duration::from_millis(300)), 0, 0);
+        let waiter = RateLimitWaiter::Job("job".to_string());
+
+        transport.register_rate_limit_waiter(&waiter, 1, &url);
+        transport.register_rate_limit_waiter(&waiter, 1, &url);
+        transport.register_rate_limit_waiter(&waiter, 2, &url);
+        transport.unregister_rate_limit_waiter(&waiter, 1);
+
+        let waits = transport.rate_limit_waits();
+        assert_eq!(
+            waits.len(),
+            1,
+            "one request leaving must keep the job wait while another request still waits: {waits:?}"
+        );
+        assert_eq!(waits[0].waiter, waiter);
+
+        transport.unregister_rate_limit_waiter(&waiter, 2);
+        assert!(
+            transport.rate_limit_waits().is_empty(),
+            "the job wait ends when its last request leaves"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_job_wait_keeps_the_latest_resume_and_stays_asleep_across_two_servers() {
+        struct PollCounter<F> {
+            inner: Pin<Box<F>>,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl<F: Future> Future for PollCounter<F> {
+            type Output = F::Output;
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let this = self.get_mut();
+                this.polls.fetch_add(1, Ordering::SeqCst);
+                this.inner.as_mut().poll(cx)
+            }
+        }
+
+        let short_url = Url::parse("https://short.example/articles/1").expect("valid short URL");
+        let long_url = Url::parse("https://long.example/articles/1").expect("valid long URL");
+        let transport = Arc::new(rate_gate_transport(
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+        ));
+        let started = SystemTime::now();
+        transport.note_rate_limit(&short_url, Some(Duration::from_millis(100)), 0, 0);
+        transport.note_rate_limit(&long_url, Some(Duration::from_millis(600)), 0, 0);
+        let short_tracking = RequestTracking {
+            waiter: Some(RateLimitWaiter::Job("job".to_string())),
+            waiter_request: 1,
+            ..RequestTracking::default()
+        };
+        let long_tracking = RequestTracking {
+            waiter: Some(RateLimitWaiter::Job("job".to_string())),
+            waiter_request: 2,
+            ..RequestTracking::default()
+        };
+        let short_polls = Arc::new(AtomicUsize::new(0));
+        let long_polls = Arc::new(AtomicUsize::new(0));
+        let short_task = {
+            let transport = Arc::clone(&transport);
+            let tracking = short_tracking;
+            let url = short_url.clone();
+            let polls = Arc::clone(&short_polls);
+            tokio::spawn(async move {
+                let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+                let mut slot = None;
+                let counted = PollCounter {
+                    inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget, &mut slot)),
+                    polls,
+                };
+                counted.await
+            })
+        };
+        let long_task = {
+            let transport = Arc::clone(&transport);
+            let tracking = long_tracking;
+            let url = long_url.clone();
+            let polls = Arc::clone(&long_polls);
+            tokio::spawn(async move {
+                let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+                let mut slot = None;
+                let counted = PollCounter {
+                    inner: Box::pin(transport.wait_for_gate(&url, &tracking, &budget, &mut slot)),
+                    polls,
+                };
+                counted.await
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while short_polls.load(Ordering::SeqCst) == 0 || long_polls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "both requests of the job must start waiting"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let waits = transport.rate_limit_waits();
+        assert_eq!(
+            waits.len(),
+            1,
+            "the snapshot must have one entry for the job: {waits:?}"
+        );
+        let long_resume = waits[0].resume_at;
+        let offset = long_resume
+            .duration_since(started)
+            .expect("resume time is after the test start");
+        assert!(
+            offset >= Duration::from_millis(550) && offset <= Duration::from_millis(650),
+            "the job's resume time must be the later server wait (about 600ms): {offset:?}"
+        );
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let waits = transport.rate_limit_waits();
+            assert_eq!(waits.len(), 1, "the job wait must not alternate: {waits:?}");
+            assert_eq!(
+                waits[0].resume_at, long_resume,
+                "a shorter server wait must not move the job's resume time earlier"
+            );
+        }
+
+        let short_result = tokio::time::timeout(Duration::from_secs(2), short_task)
+            .await
+            .expect("the short wait must finish")
+            .expect("join short wait");
+        short_result.expect("short wait completes");
+        let waits = transport.rate_limit_waits();
+        assert_eq!(
+            waits.len(),
+            1,
+            "the job wait must stay after the shorter request resumes: {waits:?}"
+        );
+        assert_eq!(waits[0].resume_at, long_resume);
+
+        let long_result = tokio::time::timeout(Duration::from_secs(2), long_task)
+            .await
+            .expect("the long wait must finish")
+            .expect("join long wait");
+        long_result.expect("long wait completes");
+        let polls = long_polls.load(Ordering::SeqCst);
+        assert!(
+            polls <= 20,
+            "waiting on two servers must not wake the other request repeatedly: polls={polls}"
+        );
+        assert!(
+            transport.rate_limit_waits().is_empty(),
+            "the job wait ends when both requests are done"
+        );
     }
 
     #[test]
