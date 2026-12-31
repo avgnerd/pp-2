@@ -1,6 +1,6 @@
 # Settings UX specification
 
-- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 초안, 사용자 승인 전)
+- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31))
 - **상위 명세:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
@@ -44,7 +44,7 @@ Settings opens as a centered modal dialog above the main window, leaving the sin
       2. **구현됨 (#9):** **`저장 경로 이름 규칙`** (`outputTemplate`) — 규칙 입력란, `기본값으로 되돌리기`, 도움말, 8개 토큰 삽입 막대, 예시 작품 저장 경로 미리보기·오류 자리. `저장 폴더` 바로 아래에 두어 경로 관련 설정을 나란히 묶는다.
       3. **확정됨 (#11):** **`저장 형식`** (`outputMode`) — 세 선택지(`폴더만`, `.cbz 파일만`, `폴더와 .cbz 둘 다`)의 네이티브 라디오 버튼 묶음. `예시 작품 저장 경로` 바로 아래에 두어 형식을 바꿀 때 미리보기 변화와 경로 길이 오류를 스크롤 없이 바로 확인하게 한다.
       4. **구현됨 (#10, #11에서 설명 갱신):** **`메타데이터 파일 저장`** (`metadataSidecars`) — 체크 상자와 짧은 설명. `저장 형식` 바로 아래에 두어 선택한 형식(폴더·`.cbz` 파일)과 자연스럽게 이어지게 한다.
-  - **묶음 2 — `동시 다운로드` (`<section aria-labelledby="settings-group-concurrency">`, 초안 #15):**
+  - **묶음 2 — `동시 다운로드` (`<section aria-labelledby="settings-group-concurrency">`, 확정(#15, 2026-12-31)):**
     - `저장` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. 묶음 제목(`<h3 id="settings-group-concurrency">`) 바로 아래에 즉시 적용·감소 시 비중단·요청 제한 안내(`#settings-concurrency-scope-help`)를 두고, 세 네이티브 `<select>` 항목(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)을 `gap: 16px` 세로 스택으로 쌓는다. 엔진이 동시 다운로드 범위 오류로 거부했을 때의 오류 자리(`#settings-concurrency-error`)를 세 번째 항목 아래에 둔다.
   - 향후 `저장` 버튼으로 함께 저장하는 `네트워크`(#19) 묶음도 같은 `<form id="settings-form">` 안의 다음 `<section>`으로 이어 붙인다.
   - **일반 저장 오류 자리 (`#settings-save-error`):** `storage_error`·알 수 없는 코드·IPC 실패 시 `<form id="settings-form">` 맨 아래(마지막 저장 대상 묶음 바로 아래, `margin-top: 16px`)에 표시한다.
@@ -66,7 +66,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 | --- | --- | --- | --- | --- |
 | **`loading`** | Modal just opened and initial `get_settings()` is pending. | Centered muted line `설정을 불러오는 중...` (`aria-busy="true"`, `padding: 24px 0`). | `취소` enabled; `저장` disabled. | Close immediately; ignore any late `get_settings()` settlement. |
 | **`load_error`** | `get_settings()` rejected (`EngineError` or IPC failure). | Inline error block with primary Korean message (`role="alert"`), optional `문제 경로:` when `error.path` is present, secondary technical detail (`lang="en"`, outside alert), and primary button `다시 불러오기` (`min-width: 112px`, changes to `불러오는 중...` and disables while retrying). | `취소` enabled; `저장` disabled. | Close immediately. |
-| **`ready` (clean)** | `get_settings()`가 성공했고 `저장` 묶음 네 항목(`downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`)과 `동시 다운로드` 묶음 세 항목이 모두 `saved`와 같을 때. | `<form id="settings-form">` 안의 `저장` 묶음과 `동시 다운로드` 묶음(및 폼 바깥의 `완료 기록` 묶음). | `취소` 활성, `저장` 비활성. | 즉시 닫기. |
+| **`ready` (clean)** | `get_settings()`가 성공했고 `저장` 묶음 네 항목(`downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`)과 `동시 다운로드` 묶음 세 항목(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`)이 모두 `saved`와 같을 때. | `<form id="settings-form">` 안의 `저장` 묶음과 `동시 다운로드` 묶음(및 폼 바깥의 `완료 기록` 묶음). | `취소` 활성, `저장` 비활성. | 즉시 닫기. |
 | **`ready` (dirty, savable)** | `isDirty`가 참이고(일곱 항목 중 하나 이상 변경) `draftDownloadRoot.trim().length > 0`이며 `draftOutputTemplate.trim().length > 0`일 때. | 위와 같음. 실시간 미리보기나 마지막 저장이 거부되었으면 해당 오류 자리(`#settings-download-root-error`, `#settings-output-template-error`, `#settings-concurrency-error`, `#settings-save-error`)를 함께 표시. | `취소` 활성, `저장` 활성. | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
 | **`ready` (dirty, empty required)** | `draftDownloadRoot.trim() === ""` 또는 `draftOutputTemplate.trim() === ""`일 때(다른 항목 변경 여부와 무관). | 위와 같음. `저장 폴더`가 비면 미리보기 자리에 중립 안내를, 이름 규칙이 비면 `#settings-output-template-error`를 표시한다. 묶음 범위 안내는 그대로 유지. | `취소` 활성, `저장` 비활성(`Enter` 무시). | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
 | **`picking`** | 네이티브 Windows 폴더 선택 창이 열려 `pick_download_root()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`(절대 `disabled` 금지), `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개(`#settings-concurrency-jobs-input`, `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`)는 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `저장`, `×` 모두 비활성. | 무시(폴더 선택 창이 끝날 때까지 반응 없음). |
@@ -184,7 +184,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
     - **짧은 설명 (`#settings-metadata-sidecars-help`):** 레이블 바로 아래(`margin-top: 2px`, `text-meta`, `--text-secondary`, `<label>` 바깥에 두어 접근 가능한 이름을 간결하게 유지하고 파일 이름 복사를 허용).
       - 문구 *(Issue #11에서 갱신)*: `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`
 
-### `동시 다운로드` 묶음 구조와 세 항목 (Issue #15, 초안 — 사용자 승인 전)
+### `동시 다운로드` 묶음 구조와 세 항목 (확정(#15, 2026-12-31))
 
 `<form id="settings-form" noValidate>` 안에서 `저장` 묶음 바로 아래에 구분선(`border-top: 1px solid var(--border-subtle); margin-top: 20px; padding-top: 20px`)을 두고 두 번째 `<section aria-labelledby="settings-group-concurrency">`로 배치한다. 세 값은 바닥글 `저장` 버튼으로 `저장` 묶음과 함께 저장되며, 미저장 변경 확인(`confirmingDiscard`)도 함께 받는다.
 
@@ -195,7 +195,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 - **묶음 상단 배치:**
   1. **묶음 제목:** `<h3 id="settings-group-concurrency" class="text-row-title">동시 다운로드</h3>` (`margin-bottom: 4px`).
   2. **묶음 공통 안내 (`#settings-concurrency-scope-help`):** 묶음 제목 바로 아래에 한 번만 둔다(`margin-bottom: 16px`, `text-meta`, `--text-secondary`). `저장` 묶음의 "새로 추가하는 작업부터 적용"과 헷갈리지 않게 즉시 적용 범위와 감소 시 비중단, 요청 제한 가능성을 한곳에 차분히 안내한다(속도 향상은 약속하지 않는다).
-     - 문구: `변경한 동시 다운로드 설정은 저장하면 이미 추가된 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 진행 중인 작업이나 요청은 끊기지 않으며, 끝난 뒤부터 새 한도가 적용됩니다. 값을 많이 높이면 사이트에서 요청을 제한할 수 있습니다.`
+     - 문구: `저장하면 이미 추가된 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 이미 받고 있는 것은 끊기지 않습니다. 값을 많이 높이면 사이트에서 요청을 제한할 수 있습니다.`
 - **세 항목 스택 (`display: flex; flex-direction: column; gap: 16px`):**
   - 각 항목은 가로 플렉스 행(`display: flex; align-items: flex-start; justify-content: space-between; gap: 12px`)으로 배치한다.
   - **왼쪽 텍스트 열 (`flex: 1; min-width: 0`):**
@@ -209,9 +209,9 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 
 | 항목 | DOM `id` | 기본값 | 선택지 (`<option>`) | 레이블 | 짧은 설명 (`aria-describedby`) |
 | --- | --- | --- | --- | --- | --- |
-| 동시에 받는 **Download Job** 수 | `settings-concurrency-jobs-input` | `2` | `1`~`5` | `동시에 받는 다운로드 작업 수` | `한 번에 함께 진행할 다운로드 작업 수입니다. (1~5)` |
-| 작업마다 동시에 받는 **Slide** 수 | `settings-concurrency-slides-input` | `4` | `1`~`10` | `작업마다 동시에 받는 이미지 수` | `진행 중인 작업 하나에서 동시에 받는 이미지 수입니다. (1~10)` |
-| 앱 전체의 동시 요청 수 | `settings-concurrency-requests-input` | `8` | `8`~`12` | `앱 전체 동시 요청 수` | `앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)` |
+| 동시에 받는 **Download Job** 수 (`maxConcurrentJobs`) | `settings-concurrency-jobs-input` | `2` | `1`~`5` | `동시에 받는 다운로드 작업 수` | `한 번에 함께 진행할 다운로드 작업 수입니다. (1~5)` |
+| 작업마다 동시에 받는 **Slide** 수 (`maxConcurrentSlidesPerJob`) | `settings-concurrency-slides-input` | `4` | `1`~`10` | `작업마다 동시에 받는 이미지 수` | `진행 중인 작업 하나에서 동시에 받는 이미지 수입니다. (1~10)` |
+| 앱 전체의 동시 요청 수 (`maxConcurrentRequests`) | `settings-concurrency-requests-input` | `8` | `8`~`12` | `앱 전체 동시 요청 수` | `앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)` |
 
 - **묶음 범위 오류 자리 (`#settings-concurrency-error`, 엔진 범위 오류 거부 시에만 표시):** 세 번째 항목(`앱 전체 동시 요청 수`) 바로 아래(`margin-top: 8px`)에 표준 `.callout` 실패 상자로 표시한다.
 
@@ -223,7 +223,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 
 - `normalizedDownloadRoot = draftDownloadRoot.trim()`
 - `normalizedOutputTemplate = draftOutputTemplate.trim()`
-- `isDirty = normalizedDownloadRoot !== saved.downloadRoot || normalizedOutputTemplate !== saved.outputTemplate || draftOutputMode !== saved.outputMode || draftMetadataSidecars !== saved.metadataSidecars || draftConcurrencyChanged` (`draftConcurrencyChanged`는 동시 다운로드 세 값 중 하나라도 `saved`와 다를 때 참)
+- `isDirty = normalizedDownloadRoot !== saved.downloadRoot || normalizedOutputTemplate !== saved.outputTemplate || draftOutputMode !== saved.outputMode || draftMetadataSidecars !== saved.metadataSidecars || draftMaxConcurrentJobs !== saved.maxConcurrentJobs || draftMaxConcurrentSlidesPerJob !== saved.maxConcurrentSlidesPerJob || draftMaxConcurrentRequests !== saved.maxConcurrentRequests`
 - `canSave = isDirty && normalizedDownloadRoot.length > 0 && normalizedOutputTemplate.length > 0 && !busy` (세 `<select>`는 항상 허용 범위 안의 정수 값을 가지므로 별도 빈 값·범위 검사가 필요 없다. 단, `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 동시 다운로드 값을 바꿔도 `저장`은 비활성이다.)
 - **`저장` 버튼과 실시간 미리보기의 관계:** `canSave`는 비동기 미리보기 응답에 묶지 않는다. 두 입력란이 모두 비어 있지 않고 일곱 항목 중 변경이 있으면 `저장`이 활성 상태를 유지해, 타이핑 중 버튼이 깜박이지 않으며 `저장`을 눌렀을 때 엔진이 확정한 오류를 `role="alert"`로 바로 들을 수 있다. 어느 항목이든 바꿨다가 원래 저장된 값으로 되돌리면(다른 항목 미변경 시) `isDirty === false`가 되어 `저장`이 다시 비활성화된다.
 - **편집 시 상태 정리:**
@@ -258,7 +258,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 
 ### 저장(`update_settings`)과 실패 처리
 
-1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `저장` 묶음 네 값(`downloadRoot.trim()`, `outputTemplate.trim()`, `outputMode`, `metadataSidecars`)과 `동시 다운로드` 세 값을 모두 함께 `update_settings({ settings })`로 호출한다.
+1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `저장` 묶음 네 값(`downloadRoot.trim()`, `outputTemplate.trim()`, `outputMode`, `metadataSidecars`)과 `동시 다운로드` 세 값(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`)을 모두 함께 `update_settings({ settings })`로 호출한다.
 2. **성공 시:**
    - 설정 모달을 즉시 닫는다.
    - 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 초점을 되돌린다.
@@ -272,9 +272,9 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
      - **이름 규칙·경로 길이 오류** (`output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`):
        - `저장 경로 이름 규칙` 아래 `#settings-output-template-error` 자리에 `.callout`을 표시한다(기존 미리보기나 입력 중 오류를 이 한 자리로 교체해 두 번 보이지 않게 한다).
        - `#settings-output-template-input`에 `aria-invalid="true"`와 `aria-describedby="settings-output-template-error settings-output-template-help"`를 설정하고, 초점을 `#settings-output-template-input`으로 옮긴다.
-     - **동시 다운로드 범위 오류** *(엔진 오류 코드 이름 확정 예정)*:
+     - **동시 다운로드 범위 오류** (`max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`):
        - `동시 다운로드` 묶음 맨 아래(`앱 전체 동시 요청 수` 아래) `#settings-concurrency-error` 자리에 `.callout`을 표시한다.
-       - 엔진이 항목별 오류 코드를 구분하면 해당 `<select>`에만 `aria-invalid="true"`를 설정하고 `aria-describedby` 맨 앞에 `settings-concurrency-error`를 붙인 뒤 그 `<select>`로 초점을 옮긴다. 엔진이 공통 범위 오류 코드 하나로 거부하면 영문 `message`를 파싱하지 않고 세 `<select>` 모두에 `aria-invalid="true"`를 설정한 뒤 첫 항목(`#settings-concurrency-jobs-input`)의 `aria-describedby` 맨 앞에 `settings-concurrency-error`를 붙이고 `#settings-concurrency-jobs-input`으로 초점을 옮긴다.
+       - 항목마다 오류가 따로 오므로 대응하는 `<select>`(`#settings-concurrency-jobs-input` / `#settings-concurrency-slides-input` / `#settings-concurrency-requests-input`)에만 `aria-invalid="true"`를 설정하고 `aria-describedby` 맨 앞에 `settings-concurrency-error`를 붙인 뒤 그 `<select>`로 초점을 옮긴다.
      - **일반 저장 오류** (`storage_error`, 알 수 없는 미래 `ErrorCode`, 프런트엔드 IPC 실패):
        - 폼 맨 아래 `#settings-save-error` 자리에 `.callout`을 표시한다.
        - 어떤 입력란·`<select>`에도 `aria-invalid="true"`를 붙이지 않는다.
@@ -288,7 +288,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `output_template_unknown_token` → `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.`
        - `output_template_invalid_path` *(Issue #11에서 갱신)* → `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ | ? *`
        - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
-       - *(엔진 동시 다운로드 범위 오류 코드 — 이름 확정 예정)* → `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.`
+       - `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` → `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
        - 프런트엔드 IPC 실패(`EngineError` 아님) → `다운로더 서비스가 응답하지 않습니다.`
@@ -331,8 +331,8 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   - `#settings-metadata-sidecars-input`: 네이티브 `<input type="checkbox">`와 `<label htmlFor="settings-metadata-sidecars-input">메타데이터 파일 저장</label>`을 연결해 화면 읽기 프로그램에 역할(`체크 상자`), 접근 가능한 이름(`메타데이터 파일 저장`), 상태(`선택됨` / `선택 안 됨`, `busy` 중 `사용 불가`)를 전달한다. `aria-describedby="settings-metadata-sidecars-help"`로 짧은 설명(`ComicInfo.xml`, `info.json` 안내)을 연결하며, 묶음 공통 범위 안내는 중복 낭독을 피하기 위해 다시 붙이지 않는다.
   - **`동시 다운로드` `<select>` 3개 (`#settings-concurrency-jobs-input`, `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`):**
     - 각 `<select>`를 대응 `<label htmlFor="...">`(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)로 연결해 화면 낭독기에 역할(`콤보 상자`), 접근 가능한 이름, 현재 선택된 숫자 값과 순번(`5개 중 2` 등), `busy` 중 `사용 불가` 상태를 전달한다.
-    - `#settings-concurrency-jobs-input`(묶음 첫 항목): `aria-describedby`는 기본 `"settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정해 사용자가 `동시 다운로드` 묶음에 들어올 때 즉시 적용·감소 시 비중단·요청 제한 안내가 한 번 읽히게 한다. `#settings-concurrency-error`가 이 항목(또는 묶음 전체)을 가리킬 때는 `"settings-concurrency-error settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정한다.
-    - `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`: `aria-describedby`는 기본 각 항목 설명(`"settings-concurrency-slides-help"`, `"settings-concurrency-requests-help"`)만 연결해 묶음 공통 안내가 중복 낭독되지 않게 한다. 항목별 `#settings-concurrency-error`가 해당 항목을 가리킬 때만 맨 앞에 `settings-concurrency-error`를 덧붙인다.
+    - `#settings-concurrency-jobs-input`(묶음 첫 항목): `aria-describedby`는 기본 `"settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정해 사용자가 `동시 다운로드` 묶음에 들어올 때 즉시 적용·감소 시 비중단·요청 제한 안내가 한 번 읽히게 한다. `#settings-concurrency-error`가 이 항목을 가리킬 때는 `"settings-concurrency-error settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정한다.
+    - `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`: `aria-describedby`는 기본 각 항목 설명(`"settings-concurrency-slides-help"`, `"settings-concurrency-requests-help"`)만 연결해 묶음 공통 안내가 중복 낭독되지 않게 한다. `#settings-concurrency-error`가 해당 항목을 가리킬 때만 맨 앞에 `settings-concurrency-error`를 덧붙인다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
   2. `get_settings()` 성공 (`ready`) → `#settings-download-root-input`.
@@ -340,7 +340,7 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   4. `pick_download_root()` 경로 반환 → `#settings-download-root-input`(커서를 끝으로 이동); `null` 반환 → `찾아보기...`; 거부 → `#settings-download-root-input`.
   5. 토큰 삽입 또는 `기본값으로 되돌리기` 실행 → `#settings-output-template-input`(삽입된 토큰 뒤 또는 문자열 끝으로 커서 이동).
   6. `update_settings()` 시작 (`saving`) → `#settings-download-root-input`(`readOnly` 유지).
-  7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, 동시 다운로드 범위 오류이면 해당 `<select>`(공통 코드이면 `#settings-concurrency-jobs-input`), 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
+  7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, `max_concurrent_jobs_out_of_range`·`max_concurrent_slides_per_job_out_of_range`·`max_concurrent_requests_out_of_range` 오류이면 해당 `<select>`, 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
   8. 변경이 있는 상태에서 닫기 시도 (`confirmingDiscard`) → `계속 편집`.
   9. 모달 닫힘(저장, 취소, 버리기) → 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 동기 복귀.
 - **초점 가두기(Focus trap):** `Tab`은 마지막 활성 컨트롤에서 첫 컨트롤(`×`)로, `Shift+Tab`은 첫 컨트롤에서 마지막으로 순환한다. 초점 가두기 대상에 `<select>`를 포함하고 `tabIndex < 0`인 비활성 roving 토큰 버튼은 제외하며(`:is(button, input, select):enabled:not([tabindex="-1"])`), `저장 형식` 라디오 묶음은 브라우저 기본 Tab 이동대로 선택된 라디오 1개만 정류장이 된다.
@@ -475,14 +475,14 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.outputMode.folderAndCbz.help` *(Issue #11 추가)* | `작품 폴더와 .cbz 파일을 함께 저장합니다. 저장 공간을 약 두 배 사용합니다.` | `folderAndCbz` 선택지 짧은 설명(`aria-describedby`) |
 | `settings.metadataSidecars.label` | `메타데이터 파일 저장` | **Metadata Sidecar** 체크 상자 `<label>` |
 | `settings.metadataSidecars.help` *(Issue #11 갱신)* | `완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.` | 체크 상자 아래 짧은 설명(`aria-describedby`) |
-| `settings.group.concurrency` *(Issue #15 초안, 사용자 승인 전)* | `동시 다운로드` | `동시 다운로드` 묶음 `<h3>` 제목 |
-| `settings.concurrency.scopeHelp` *(Issue #15 초안, 사용자 승인 전)* | `변경한 동시 다운로드 설정은 저장하면 이미 추가된 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 진행 중인 작업이나 요청은 끊기지 않으며, 끝난 뒤부터 새 한도가 적용됩니다. 값을 많이 높이면 사이트에서 요청을 제한할 수 있습니다.` | `동시 다운로드` 묶음 상단 안내(즉시 적용·비중단·요청 제한 안내) |
-| `settings.concurrency.jobs.label` *(Issue #15 초안, 사용자 승인 전)* | `동시에 받는 다운로드 작업 수` | 동시 **Download Job** 수 `<select>` `<label>` |
-| `settings.concurrency.jobs.help` *(Issue #15 초안, 사용자 승인 전)* | `한 번에 함께 진행할 다운로드 작업 수입니다. (1~5)` | 동시 **Download Job** 수 짧은 설명(`aria-describedby`) |
-| `settings.concurrency.slides.label` *(Issue #15 초안, 사용자 승인 전)* | `작업마다 동시에 받는 이미지 수` | 작업당 동시 **Slide** 수 `<select>` `<label>` |
-| `settings.concurrency.slides.help` *(Issue #15 초안, 사용자 승인 전)* | `진행 중인 작업 하나에서 동시에 받는 이미지 수입니다. (1~10)` | 작업당 동시 **Slide** 수 짧은 설명(`aria-describedby`) |
-| `settings.concurrency.requests.label` *(Issue #15 초안, 사용자 승인 전)* | `앱 전체 동시 요청 수` | 앱 전체 동시 요청 수 `<select>` `<label>` |
-| `settings.concurrency.requests.help` *(Issue #15 초안, 사용자 승인 전)* | `앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)` | 앱 전체 동시 요청 수 짧은 설명(`aria-describedby`) |
+| `settings.group.concurrency` *(확정(#15, 2026-12-31))* | `동시 다운로드` | `동시 다운로드` 묶음 `<h3>` 제목 |
+| `settings.concurrency.scopeHelp` *(확정(#15, 2026-12-31))* | `저장하면 이미 추가된 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 이미 받고 있는 것은 끊기지 않습니다. 값을 많이 높이면 사이트에서 요청을 제한할 수 있습니다.` | `동시 다운로드` 묶음 상단 안내(즉시 적용·비중단·요청 제한 안내) |
+| `settings.concurrency.jobs.label` *(확정(#15, 2026-12-31))* | `동시에 받는 다운로드 작업 수` | 동시 **Download Job** 수 `<select>` `<label>` |
+| `settings.concurrency.jobs.help` *(확정(#15, 2026-12-31))* | `한 번에 함께 진행할 다운로드 작업 수입니다. (1~5)` | 동시 **Download Job** 수 짧은 설명(`aria-describedby`) |
+| `settings.concurrency.slides.label` *(확정(#15, 2026-12-31))* | `작업마다 동시에 받는 이미지 수` | 작업당 동시 **Slide** 수 `<select>` `<label>` |
+| `settings.concurrency.slides.help` *(확정(#15, 2026-12-31))* | `진행 중인 작업 하나에서 동시에 받는 이미지 수입니다. (1~10)` | 작업당 동시 **Slide** 수 짧은 설명(`aria-describedby`) |
+| `settings.concurrency.requests.label` *(확정(#15, 2026-12-31))* | `앱 전체 동시 요청 수` | 앱 전체 동시 요청 수 `<select>` `<label>` |
+| `settings.concurrency.requests.help` *(확정(#15, 2026-12-31))* | `앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)` | 앱 전체 동시 요청 수 짧은 설명(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -503,7 +503,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `output_template_unknown_token` | `사용할 수 없는 항목이 있거나 중괄호 { }의 짝이 맞지 않습니다. 위 항목만 사용해 주세요.` | 모르는 토큰 또는 짝이 맞지 않는 `{` `}`로 미리보기·저장이 거부될 때 |
 | `output_template_invalid_path` *(Issue #11 갱신)* | `폴더나 파일 이름으로 쓸 수 없는 규칙입니다. /의 앞뒤에는 이름을 넣고, . 또는 ..만 있는 이름과 다음 문자는 빼 주세요: < > : " \ \| ? *` | 빈 값, 빈 구간, `.`·`..`, 드라이브 표기, 직접 쓴 금지 문자·제어 문자로 미리보기·저장이 거부될 때 |
 | `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
-| `error.settings.concurrencyOutOfRange` *(엔진 범위 오류 코드 이름 확정 예정 · Issue #15 초안, 사용자 승인 전)* | `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.` | 동시 다운로드 세 값 중 하나 이상이 허용 범위를 벗어나 엔진이 `update_settings`를 거부할 때 |
+| `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` *(확정(#15, 2026-12-31), `error.settings.concurrencyOutOfRange`)* | `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.` | 동시 다운로드 세 값 중 하나가 허용 범위를 벗어나 엔진이 `update_settings`를 거부할 때(셋 다 같은 문구 사용) |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
 | `error.settings.loadUnknown` | `알 수 없는 오류로 설정을 불러오지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `get_settings()` |
@@ -567,11 +567,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         |     미디어 서버에서 작품 정보를 볼 수 있습니다.        |         |
 |         | ------------------------------------------------------ |         |
 |         | 동시 다운로드                                          |         |
-|         | 변경한 동시 다운로드 설정은 저장하면 이미 추가된       |         |
-|         | 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 진행    |         |
-|         | 중인 작업이나 요청은 끊기지 않으며, 끝난 뒤부터 새     |         |
-|         | 한도가 적용됩니다. 값을 많이 높이면 사이트에서 요청을  |         |
-|         | 제한할 수 있습니다.                                    |         |
+|         | 저장하면 이미 추가된 다운로드 작업에도 바로            |         |
+|         | 적용됩니다. 값을 낮춰도 이미 받고 있는 것은 끊기지     |         |
+|         | 않습니다. 값을 많이 높이면 사이트에서 요청을 제한할    |         |
+|         | 수 있습니다.                                           |         |
 |         |                                                        |         |
 |         | 동시에 받는 다운로드 작업 수                 [ 2   v ] |         |
 |         | 한 번에 함께 진행할 다운로드 작업 수입니다. (1~5)      |         |
@@ -597,29 +596,27 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 ```text
 +--------------------------------------------------------+
 | 동시 다운로드                                          |
-| 변경한 동시 다운로드 설정은 저장하면 이미 추가된       |
-| 다운로드 작업에도 바로 적용됩니다. 값을 낮춰도 진행    |
-| 중인 작업이나 요청은 끊기지 않으며, 끝난 뒤부터 새     |
-| 한도가 적용됩니다. 값을 많이 높이면 사이트에서 요청을  |
-| 제한할 수 있습니다.                                    |
+| 저장하면 이미 추가된 다운로드 작업에도 바로            |
+| 적용됩니다. 값을 낮춰도 이미 받고 있는 것은 끊기지     |
+| 않습니다. 값을 많이 높이면 사이트에서 요청을 제한할    |
+| 수 있습니다.                                           |
 |                                                        |
 | 동시에 받는 다운로드 작업 수               +=========+ |
 | 한 번에 함께 진행할 다운로드 작업 수입니다. | 2     v | |
 | (1~5)                                      +=========+ |
 |                                                        |
-| 작업마다 동시에 받는 이미지 수             +=========+ |
-| 진행 중인 작업 하나에서 동시에 받는 이미지 | 4     v | |
-| 수입니다. (1~10)                           +=========+ |
+| 작업마다 동시에 받는 이미지 수               [ 4   v ] |
+| 진행 중인 작업 하나에서 동시에 받는 이미지 수입니다.   |
+| (1~10)                                                 |
 |                                                        |
-| 앱 전체 동시 요청 수                       +=========+ |
-| 앱 전체에서 동시에 보내는 요청의 최대      | 8     v | |
-| 수입니다. 위 두 값을 높여도 이 한도를      +=========+ |
-| 넘지 않으며, 이미지뿐 아니라 표지와 목록을             |
-| 불러오는 요청도 함께 셉니다. (8~12)                    |
+| 앱 전체 동시 요청 수                         [ 8   v ] |
+| 앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두  |
+| 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라     |
+| 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)      |
 |                                                        |
 | |! 동시 다운로드 설정 값이 허용 범위를 벗어났습니다.   |
 | |  각 항목의 허용 범위 안에서 값을 다시 선택해 주세요. |
-| |  <range_error_code> · ...                            |
+| |  max_concurrent_jobs_out_of_range · ...              |
 +--------------------------------------------------------+
 ```
 
@@ -759,10 +756,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 
 ## 8. Backend contract usage
 
-`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `Settings`는 `저장` 묶음 네 필드(`downloadRoot: string`, `outputTemplate: string`, `outputMode: OutputMode`, `metadataSidecars: boolean`)와 `동시 다운로드` 세 정수 필드(동시에 받는 **Download Job** 수 `1~5` 기본 `2`, 작업마다 동시에 받는 **Slide** 수 `1~10` 기본 `4`, 앱 전체의 동시 요청 수 `8~12` 기본 `8` — 정확한 JSON 필드 이름은 엔진 계약에 따름)를 포함하며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
+`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `Settings`는 `{ downloadRoot: string; outputTemplate: string; outputMode: OutputMode; metadataSidecars: boolean; maxConcurrentJobs: number; maxConcurrentSlidesPerJob: number; maxConcurrentRequests: number }`이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
 
-- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, 동시 다운로드 세 값 `2` · `4` · `8`이다.
-- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 일곱 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, 동시 다운로드 범위 오류 코드(이름 확정 예정), `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
+- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, `maxConcurrentJobs: 2`(1~5), `maxConcurrentSlidesPerJob: 4`(1~10), `maxConcurrentRequests: 8`(8~12)이다.
+- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 일곱 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
 - `pickDownloadRoot(): Promise<string | null>` → `pick_download_root()`를 호출한다. 선택한 경로 또는 취소 시 `null`을 돌려주며, 아무것도 저장하지 않는다.
 - **경로 미리보기 명령:** `settings`의 `downloadRoot`, `outputTemplate`, `outputMode`를 받아 예시 **Article**의 저장 경로(`string`)를 돌려준다(`cbz`이면 `.cbz`로 끝나는 경로, `folder`와 `folderAndCbz`이면 폴더 경로). 엔진의 실제 저장과 같은 이름 계산·경로 길이 검사(`.cbz`와 임시 파일 이름 포함)를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다. 동시 다운로드 세 값만 바꿀 때는 호출하지 않는다.
 - **늦은 응답 보호:** 설정을 여는 세션을 구분해 `loading` 중에 닫고 다시 열었을 때 이전 `get_settings()` 응답이 새 세션 상태를 덮어쓰지 않게 한다. 미리보기도 요청 순번(`previewRequestId`)으로 늦게 온 이전 응답(성공·거부 모두)이 새 결과나 저장 거부 오류를 덮어쓰지 않게 한다.
@@ -803,7 +800,7 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] `getSettings`가 성공하면 `동시 다운로드` 묶음의 세 `<select>`(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)가 저장된 값으로 채워지고 각 허용 범위(`1~5`, `1~10`, `8~12`) 외의 선택지는 제공하지 않으며, 묶음 공통 안내와 각 항목 설명(`aria-describedby`)이 노출된다.
 - [ ] 세 `<select>` 중 하나만 바꿔도 `저장`이 활성화되고 경로 미리보기는 다시 호출되지 않으며, 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 동시 다운로드 값을 바꿔도 `저장`은 비활성이다.
 - [ ] `picking`·`saving` 중 세 `<select>`는 `disabled`되고, `pickDownloadRoot`가 경로를 돌려줘도 바꿔 둔 동시 다운로드 임시 값은 유지된다. 저장 시 일곱 필드를 함께 `updateSettings`로 보내며, 동시 다운로드 값만 바꾼 상태에서 닫기를 시도하면 미저장 확인 막대가 열린다.
-- [ ] 엔진이 동시 다운로드 범위 오류(코드 이름 확정 예정)로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `동시 다운로드` 묶음 아래 `#settings-concurrency-error`(`role="alert"`)에 한국어 문구와 바깥의 영문 기술 상세를 표시하며, 해당 `<select>`(공통 코드이면 세 `<select>` 모두)에 `aria-invalid="true"`를 설정하고 초점을 옮긴다. 세 값 중 하나를 바꾸면 오류가 지워진다.
+- [ ] 엔진이 `max_concurrent_jobs_out_of_range`·`max_concurrent_slides_per_job_out_of_range`·`max_concurrent_requests_out_of_range`로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `동시 다운로드` 묶음 아래 `#settings-concurrency-error`(`role="alert"`)에 한국어 문구와 바깥의 영문 기술 상세를 표시하며, 해당 `<select>`에만 `aria-invalid="true"`를 설정하고 그곳으로 초점을 옮긴다. 세 값 중 하나를 바꾸면 오류가 지워진다.
 - [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 세 `<select>`가 `#settings-metadata-sidecars-input` 다음으로 포함된다.
 
 ### 미저장 확인, 초점 가두기, 키보드, 공유 알림 영역
