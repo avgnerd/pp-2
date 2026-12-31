@@ -367,20 +367,24 @@ impl SiteTransport for ShellCoverTransport {
                 Ok(SiteResponse {
                     bytes: self.article_html.clone().into_bytes(),
                     final_url: request.url,
+                    sent_at: tokio::time::Instant::now(),
                 })
             }
             ResourceKind::Document if request.url.path() == "/viewer" => Ok(SiteResponse {
                 bytes: self.viewer_html.clone().into_bytes(),
                 final_url: request.url,
+                sent_at: tokio::time::Instant::now(),
             }),
             ResourceKind::Document if request.url.path() == "/artists/100001" => Ok(SiteResponse {
                 bytes: self.listing_html.clone().into_bytes(),
                 final_url: request.url,
+                sent_at: tokio::time::Instant::now(),
             }),
             ResourceKind::Document => Err(TransportError::NotFound),
             ResourceKind::Slide => Ok(SiteResponse {
                 bytes: SHELL_SLIDE_BYTES.to_vec(),
                 final_url: request.url,
+                sent_at: tokio::time::Instant::now(),
             }),
         };
         FetchOutcome {
@@ -402,6 +406,7 @@ impl SiteTransport for ShellCoverTransport {
             Ok(SiteResponse {
                 bytes: SHELL_COVER_BYTES.to_vec(),
                 final_url: request.url,
+                sent_at: tokio::time::Instant::now(),
             })
         };
         FetchOutcome {

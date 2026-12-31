@@ -17,8 +17,8 @@ struct CachedArticleMetadata {
 #[derive(Default)]
 struct CacheState {
     metadata: HashMap<u64, CachedArticleMetadata>,
-    /// 이 작품의 마지막 `Start over` 시각. 이보다 앞서 시작한 알아보기의
-    /// 응답은 캐시에 쓰지 않는다.
+    /// 이 작품의 마지막 `Start over` 시각. 이보다 앞서거나 같은 시각에 서버로
+    /// 보낸 요청의 응답은 캐시에 쓰지 않는다. 앱이 켜져 있는 동안 남긴다.
     started_over_at: HashMap<u64, Instant>,
 }
 
@@ -39,9 +39,6 @@ impl ArticleMetadataCache {
     fn prune(state: &mut CacheState) {
         let now = Instant::now();
         state.metadata.retain(|_, entry| entry.expires_at > now);
-        state
-            .started_over_at
-            .retain(|_, started_over_at| *started_over_at + ARTICLE_METADATA_CACHE_LIFETIME > now);
     }
 
     pub(super) fn get(&self, article_id: u64) -> Option<ArticleMetadata> {
@@ -56,7 +53,7 @@ impl ArticleMetadataCache {
             .map(|entry| entry.metadata.clone())
     }
 
-    pub(super) fn insert(&self, article_id: u64, metadata: ArticleMetadata, requested_at: Instant) {
+    pub(super) fn insert(&self, article_id: u64, metadata: ArticleMetadata, sent_at: Instant) {
         let mut state = self
             .state
             .lock()
@@ -65,7 +62,7 @@ impl ArticleMetadataCache {
         if state
             .started_over_at
             .get(&article_id)
-            .is_some_and(|started_over_at| requested_at < *started_over_at)
+            .is_some_and(|started_over_at| sent_at <= *started_over_at)
         {
             return;
         }
@@ -125,5 +122,18 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(state.metadata.len(), 1);
         assert!(state.metadata.contains_key(&2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_sent_before_start_over_is_not_cached_after_an_hour() {
+        let cache = ArticleMetadataCache::new();
+        let sent_at = Instant::now();
+        cache.remove(1);
+        tokio::time::advance(Duration::from_secs(60 * 60 + 1)).await;
+        cache.insert(1, metadata(1), sent_at);
+        assert!(
+            cache.get(1).is_none(),
+            "metadata from a request sent before Start over must not be cached after an hour"
+        );
     }
 }

@@ -578,6 +578,7 @@ impl SiteTransport for ListingRaceTransport {
             result: Ok(SiteResponse {
                 bytes: html.into_bytes(),
                 final_url: request.url,
+                sent_at: tokio::time::Instant::now(),
             }),
         }
     }
