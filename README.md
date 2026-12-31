@@ -4,7 +4,7 @@
 React/TypeScript/Tailwind). 엔진은 `submit_text`로 아무 글이나 받아 그 안의
 **Article**과 **Listing** URL을 모두 찾는다. `/viewer?articleId={id}`는
 `/articles/{id}`와 같은 **Article**로 다루고, 한 번의 제출과 끝나지 않은 작업
-안에서 중복된 **Article**을 걸러 낸다. **Listing**은 붙여 넣은 주소의 한 쪽을 읽어
+안에서 중복된 **Article**을 걸러 낸다. **Listing**은 여러 쪽을 이어서 읽어
 받을 작품을 고르게 한다. **Download Job**은 설정한 수(기본 2, 1~5)까지 동시에
 진행되며, 작품 정보와 **Slide Sequence**를 확인한 뒤 모든 **Slide**를 받은 바이트
 그대로 폴더나 `.cbz`에 저장한다. **Download Job** 목록, 설정, **Completed History**는
@@ -248,8 +248,14 @@ alreadyDownloaded: DownloadedArticle[], listings: { kind, url }[] }`, where `kin
 URL로 중복을 없애고 나온 순서와 원래 쿼리의 순서를 지킨다. 식별자가 필요한 경로에
 식별자가 없으면(`/artists`, `/tags` 등) 무시한다. 화면은 알려 준 **Listing**을 하나씩
 `load_listing`으로 읽어 작품을 고르게 하고, 고른 작품을 `add_listing_selection`으로
-추가한다. 읽는 중에 창을 닫으면 `cancel_listing`으로 그만둔다. 한 번에 붙여 넣은 주소의
-한 쪽만 읽는다.
+추가한다. 읽는 중에 멈추거나 창을 닫으면 `cancel_listing`으로 그만둔다.
+
+`load_listing`은 한 번에 한 쪽을 읽고, 여러 쪽을 이어 읽는 것은 화면이 한다. 쪽 번호가
+없거나 1인 주소는 첫 쪽부터 차례로, 한 묶음에 설정한 쪽 수(기본 10, 1~50)까지 읽고
+쉰다. 멈추거나 쉬거나 실패한 뒤에는 아직 읽지 않은 첫 쪽부터 이어 읽으며, 이미 읽은
+쪽은 다시 요청하지 않는다. 2 이상의 쪽 번호가 붙은 주소는 그 쪽만 읽고, 사용자가
+첫 쪽부터나 쪽 범위를 고르면 그때부터 묶음으로 읽는다. 다음 쪽이 없거나, 작품이 없는
+쪽이거나, 앞의 어느 한 쪽과 작품이 모두 같은 쪽이면 목록의 끝으로 본다.
 
 `/viewer?articleId={숫자}`(`page`가 있거나 매개변수의 순서가 달라도 같다)와
 `/articles/{숫자}`는 같은 **Article**이며, 작업의 `sourceUrl`은 언제나
@@ -474,12 +480,11 @@ There is one record per Article id; a later completion updates it.
 
 구현한 것: 글에서 URL 찾기와 비슷하지만 다른 주소의 거부, 뷰어 URL 정규화, 한 번의
 제출과 끝나지 않은 작업 안의 중복 제거, **Completed History** 중복 확인과 다시 받기,
-**Listing** 한 쪽을 읽어 작품을 골라 추가하기, 설정한 수까지 **Download Job**과
+**Listing**의 여러 쪽이나 쪽 범위를 모아 작품을 골라 추가하기, 설정한 수까지 **Download Job**과
 **Slide**를 함께 받고 앱 전체 요청 수를 제한하는 스케줄링, SQLite 저장, 설정,
 **Completed History**, 위의 복구·종료 규칙을 따르는 제출과 종료의 트랜잭션.
 
-아직 구현하지 않은 것: **Listing** 여러 쪽 모으기와 쪽 범위 선택(#17), 언어로 거르기와
-모르는 언어 알아보기(#18), 시스템 트레이(#20).
+아직 구현하지 않은 것: 언어로 거르기와 모르는 언어 알아보기(#18), 시스템 트레이(#20).
 
 작업은 `<캡처한 저장 폴더>\.hentaipaw-staging\<무작위 이름>`에 **Slide**를
 `.part`로 써서 검증한 뒤 이름을 바꾸고, 완료되면 캡처한 Output Mode에 따라

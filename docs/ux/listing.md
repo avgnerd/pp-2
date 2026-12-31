@@ -770,9 +770,9 @@
 
 ### 백엔드 계약 사용
 
-- **목록 읽기 (`load_listing({ url, requestId })`) · 취소 (`cancel_listing({ requestId })`) (계약 1~6, 13~15):**
-  - 화면은 `submit_text`가 돌려준 `listings` 항목의 원본 `url`(쿼리 포함)과 고유 `requestId`로 `load_listing({ url, requestId })`를 호출한다. #13이 인식하는 사이트의 **Listing** 주소만 허용된다.
-  - 응답 형식: `{ kind, url, candidates: [{ articleId, title, language, completed, active }], snapshot }`. 한 쪽의 **Listing Candidate**가 사이트 순서대로 작품마다 한 번씩 들어 있으며, `completed`는 **Completed History** 존재 여부, `active`는 미완료 **Download Job** 존재 여부다. `snapshot`은 두 값을 정한 시점의 `EngineSnapshot`이며, 화면은 이를 이벤트와 같은 `revision` 기준으로 작업 목록에 반영한 뒤 배지를 정한다.
+- **목록 읽기 (`load_listing({ url, requestId, page? })`) · 취소 (`cancel_listing({ requestId })`) (계약 1~6, 13~15):**
+  - 화면은 `submit_text`가 돌려준 `listings` 항목의 원본 `url`(쿼리 포함)과 고유 `requestId`로 `load_listing({ url, requestId, page? })`를 호출한다. 한 번에 한 쪽을 읽으며, `page`를 주면 `url`에서 쪽 번호만 바꿔 읽고 빼면 `url` 그대로 읽는다. #13이 인식하는 사이트의 **Listing** 주소만 허용된다.
+  - 응답 형식: `{ kind, url, candidates: [{ articleId, title, language, completed, active }], page, hasNext, snapshot }`. `page`는 읽은 쪽의 번호로, 주소에 없으면 `1`이고 주소의 번호를 읽을 수 없었으면 `null`이다. `hasNext`는 다음 쪽이 있는지다. 한 쪽의 **Listing Candidate**가 사이트 순서대로 작품마다 한 번씩 들어 있으며, `completed`는 **Completed History** 존재 여부, `active`는 미완료 **Download Job** 존재 여부다. `snapshot`은 두 값을 정한 시점의 `EngineSnapshot`이며, 화면은 이를 이벤트와 같은 `revision` 기준으로 작업 목록에 반영한 뒤 배지를 정한다.
   - 응답에는 표지가 있는지 알려 주는 값이 없다. 표지는 작품 번호(`articleId`)만 지정해 #41의 `getStoredCover`·`getCover`로 받으며(화면이 표지 주소를 정하지 못함), 표지를 받지 못하면 정적 대체 그림이 남는다.
   - 읽는 중이나 보류를 기다리는 중 창을 닫거나 다음 목록으로 건너뛰면 `cancel_listing({ requestId })`를 호출해 진행 중인 목록 요청을 취소하고, 늦게 온 응답은 무시한다. 목록 요청이 성공·실패·취소돼도 진행 중인 **Download Job**의 상태와 진행률은 바뀌지 않는다(공유 보류 제외).
 - **선택한 작품 추가 (`add_listing_selection({ articles: [{ articleId, redownload }] })`) (계약 10~12):**
