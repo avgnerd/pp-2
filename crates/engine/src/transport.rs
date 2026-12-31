@@ -201,6 +201,8 @@ pub enum RateLimitWaiter {
     Job(String),
     /// **Listing** 읽기 하나.
     Listing(String),
+    /// 언어 알아보기 요청 하나.
+    Resolve(String),
 }
 
 /// 요청 제한으로 기다리는 작업·Listing 하나와 그 요청들 가운데 가장 늦은 재개 때.
@@ -252,6 +254,7 @@ fn request_side_from_tracking(tracking: &RequestTracking) -> RequestSide {
     match &tracking.waiter {
         Some(RateLimitWaiter::Job(job_id)) => RequestSide::Job(job_id.clone()),
         Some(RateLimitWaiter::Listing(request_id)) => RequestSide::Listing(request_id.clone()),
+        Some(RateLimitWaiter::Resolve(_)) => RequestSide::Resolve,
         None => RequestSide::Check,
     }
 }

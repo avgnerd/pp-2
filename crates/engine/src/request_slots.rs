@@ -19,12 +19,16 @@ use tokio::sync::Notify;
 /// 표지 요청의 앱 전체 동시 실행 수.
 const MAX_CONCURRENT_COVER_REQUESTS: usize = 2;
 
+/// 언어 알아보기 요청의 앱 전체 동시 실행 수.
+const MAX_CONCURRENT_RESOLVE_REQUESTS: usize = 2;
+
 /// 자리를 기다리는 쪽. 작업 하나와 **Listing** 읽기 하나가 각각 한 쪽이고,
-/// 표지 전체와 인증·연결 확인 전체가 각각 한 쪽이다.
+/// 언어 알아보기 전체, 표지 전체, 인증·연결 확인 전체가 각각 한 쪽이다.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RequestSide {
     Job(String),
     Listing(String),
+    Resolve,
     Cover,
     Check,
 }
@@ -48,6 +52,7 @@ struct SlotState {
     job_limit: usize,
     active: usize,
     active_covers: usize,
+    active_resolves: usize,
     active_jobs: HashMap<String, usize>,
     /// 쪽마다 기다리기 시작한 순서대로 둔 대기열.
     queues: HashMap<RequestSide, VecDeque<Arc<WaitEntry>>>,
@@ -197,6 +202,7 @@ impl RequestSlots {
                 job_limit,
                 active: 0,
                 active_covers: 0,
+                active_resolves: 0,
                 active_jobs: HashMap::new(),
                 queues: HashMap::new(),
                 rotation: VecDeque::new(),
@@ -263,6 +269,9 @@ impl RequestSlots {
                     .expect("rotation only holds sides with queued waiters");
                 let blocked = match &side {
                     RequestSide::Cover => state.active_covers >= MAX_CONCURRENT_COVER_REQUESTS,
+                    RequestSide::Resolve => {
+                        state.active_resolves >= MAX_CONCURRENT_RESOLVE_REQUESTS
+                    }
                     RequestSide::Job(job) => {
                         state.active_jobs.get(job).copied().unwrap_or(0) >= state.job_limit
                     }
@@ -288,6 +297,7 @@ impl RequestSlots {
                 state.active += 1;
                 match &side {
                     RequestSide::Cover => state.active_covers += 1,
+                    RequestSide::Resolve => state.active_resolves += 1,
                     RequestSide::Job(job) => {
                         *state.active_jobs.entry(job.clone()).or_insert(0) += 1;
                     }
@@ -311,6 +321,7 @@ impl RequestSlots {
         state.active -= 1;
         match side {
             RequestSide::Cover => state.active_covers -= 1,
+            RequestSide::Resolve => state.active_resolves -= 1,
             RequestSide::Job(job) => {
                 let active = state
                     .active_jobs

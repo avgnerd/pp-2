@@ -24,6 +24,8 @@ fn main() {
             "load_listing",
             "cancel_listing",
             "add_listing_selection",
+            "resolve_language",
+            "cancel_resolve_language",
             "get_settings",
             "update_settings",
             "preview_output_path",

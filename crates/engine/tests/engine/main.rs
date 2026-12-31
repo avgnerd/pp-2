@@ -20,6 +20,7 @@ mod job_controls;
 mod job_output;
 mod journal_mode;
 mod listing;
+mod listing_language;
 mod naming;
 mod output_modes;
 mod persisted_roots;

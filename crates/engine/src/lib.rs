@@ -43,8 +43,8 @@ pub use model::{
     AddedJob, AlreadyDownloadedArticle, ArticleMetadata, CompletedHistoryRecord, DownloadJob,
     DuplicateArticle, DuplicateReason, EngineSnapshot, EngineUpdate, JobProgress, JobProgressEntry,
     JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingPage, ListingSelection,
-    OutputMode, QueueHold, RateLimitJobWait, RateLimitListingWait, RateLimitState, Settings,
-    SubmissionResult, TagRef,
+    OutputMode, QueueHold, RateLimitJobWait, RateLimitListingWait, RateLimitResolveWait,
+    RateLimitState, Settings, SubmissionResult, TagRef,
 };
 pub use output::OutputOpener;
 pub use session::{ClearanceSession, SiteOrigin};
