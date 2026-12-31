@@ -399,13 +399,15 @@
   .queue-tabs {
     border: 1px solid CanvasText;
   }
-  .queue-tabs > [aria-selected='true'] {
+  .queue-tabs > [aria-selected='true'],
+  .listing-lang-chip[aria-pressed='true'] {
     border-color: Highlight;
     background: Highlight;
     color: HighlightText;
     forced-color-adjust: none;
   }
-  .queue-tabs > [aria-selected='true'] > span {
+  .queue-tabs > [aria-selected='true'] > span,
+  .listing-lang-chip[aria-pressed='true'] span {
     color: inherit;
   }
   .dialog-backdrop {
@@ -425,6 +427,7 @@
     background: Canvas;
   }
   .listing-collection-bar,
+  .listing-language-bar,
   .listing-page-hold,
   .listing-page-error {
     border-color: CanvasText;

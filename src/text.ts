@@ -198,12 +198,33 @@ export const text = {
     `다시 받기 ${redownload}개`,
     ')',
   ],
+  'listing.selectionFiltered': (visible: number, selected: number, hidden: number) =>
+    `보이는 작품 ${visible}개 중 ${selected}개 선택 · ${hidden}개 숨김`,
+  /** 가운데 조각만 색이 다르다. */
+  'listing.selectionFilteredWithRedownload': (
+    visible: number,
+    selected: number,
+    redownload: number,
+    hidden: number,
+  ): [string, string, string] => [
+    `보이는 작품 ${visible}개 중 ${selected}개 선택 (`,
+    `다시 받기 ${redownload}개`,
+    `) · ${hidden}개 숨김`,
+  ],
   'listing.selectNew': '새 작품 모두 선택',
   'listing.selectNewTooltip':
     '이미 받은 작품과 이미 다운로드 작업에 있는 작품은 제외하고 새 작품만 모두 선택합니다.',
+  'listing.selectNewFilteredTooltip':
+    '지금 필터 조건에 맞는 새 작품만 선택합니다. 이미 받은 작품과 다운로드 작업에 있는 작품은 제외합니다.',
   'listing.deselectAll': '모두 해제',
   'listing.deselectAllTooltip':
     '선택한 작품을 모두 해제합니다. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.',
+  'listing.deselectAllFilteredTooltip':
+    '숨은 작품을 포함해 선택한 작품을 모두 해제합니다. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.',
+  'listing.badge.langUnknown': '언어 미확인',
+  'listing.badge.langUnknownAria': '언어: 미확인',
+  'listing.badge.langUnknownTooltip':
+    "목록에서 언어를 읽지 못했습니다. '언어 확인'을 누르면 작품 페이지에서 확인합니다.",
   'listing.badge.completed': '이미 받은 작품',
   'listing.badge.completedTooltip':
     '이미 받은 작품입니다. 선택하면 지금 설정으로 다시 받아 기존 파일과 바꿉니다.',
@@ -259,6 +280,18 @@ export const text = {
     `${page}페이지 불러오기 실패: ${message}`,
   'listing.pages.holdProgress': (pages: string, next: number) =>
     `${pages}페이지 불러옴 (${next}페이지 대기 중)`,
+  'listing.lang.label': '언어',
+  'listing.lang.groupAria': '언어 필터',
+  'listing.lang.all': '전체',
+  'listing.lang.chipTooltip': '선택한 언어의 작품만 봅니다. 여러 언어를 함께 고를 수 있습니다.',
+  'listing.lang.countSr': '개',
+  'listing.lang.emptyTitle': '선택한 언어에 해당하는 작품이 없습니다',
+  'listing.lang.clearFilter': '필터 해제',
+  'listing.lang.stateKnown': (count: number) => `언어 확인됨 ${count}`,
+  'listing.lang.stateUnknown': (count: number) => `미확인 ${count}`,
+  'listing.lang.includeUnknown': '언어를 모르는 작품도 선택',
+  'listing.lang.includeUnknownTooltip':
+    '언어 필터를 쓸 때 언어를 확인하지 못한 새 작품도 자동으로 선택합니다. 직접 고른 작품은 이 설정과 관계없이 유지됩니다.',
   'listing.empty.title': '표시할 작품이 없습니다',
   'listing.empty.body':
     '이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.',
@@ -508,6 +541,17 @@ export const text = {
     `작품 ${total}개 중 ${selected}개 선택됨.`,
   'sr.listingDeselectedAllMore': (total: number) =>
     `작품 ${total}개 중 0개 선택됨. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.`,
+  'sr.listingFilterApplied': (visible: number, selected: number, hidden: number) =>
+    `언어 필터를 적용했습니다. 보이는 작품 ${visible}개 중 ${selected}개 선택됨, ${hidden}개 숨김.`,
+  'sr.listingFilterEmpty': (hidden: number) =>
+    `선택한 언어에 해당하는 작품이 없습니다. ${hidden}개 숨김.`,
+  'sr.listingFilterCleared': (total: number, selected: number) =>
+    `언어 필터를 풀었습니다. 작품 ${total}개 중 ${selected}개 선택됨.`,
+  'sr.listingFilteredSelectionChanged': (visible: number, selected: number) =>
+    `보이는 작품 ${visible}개 중 ${selected}개 선택됨.`,
+  'sr.listingFilteredDeselectedAll': '숨은 작품을 포함해 모든 선택을 해제했습니다.',
+  'sr.listingFilteredDeselectedAllMore':
+    '숨은 작품을 포함해 모든 선택을 해제했습니다. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.',
   'sr.listingCollectingStarted': (total: number, selected: number) =>
     `목록을 불러오는 중입니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 나머지 페이지를 이어서 불러옵니다.`,
   'sr.listingSinglePageLoaded': (page: string, total: number, selected: number) =>

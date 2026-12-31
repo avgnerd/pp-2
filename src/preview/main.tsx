@@ -410,6 +410,24 @@ const scenarios: Record<string, () => MemoryBackend> = {
     }),
   /** 작품 400개. 더 불러오면 쪽마다 0.3초씩 걸린다. */
   'listing-pages-many': () => collecting(slowDown, 10, 30),
+  // 언어로 거르기. 모르는 작품이 섞인 목록은 위의 장면들에 있다.
+  'listing-languages-known': () => speaking([ko, ja, en, zh]),
+  'listing-languages-filtered'() {
+    const backend = choosing(1)
+    whenShown('.listing-lang-chip:nth-child(2)', (chip) => {
+      chip.focus()
+      flushSync(() => chip.click())
+    })
+    return backend
+  },
+  'listing-languages-many': () =>
+    speaking([
+      ...['ko', 'ja', 'en', 'zh', 'es', 'ru', 'pt', 'fr', 'th', 'vi', 'it', 'de', 'id', 'pl'].map(
+        (code): Language => ({ kind: 'mapped', name: code, code }),
+      ),
+      { kind: 'unrecognized', name: 'A Very Long Language Name The App Does Not Know' },
+      { kind: 'missing' },
+    ]),
   // 3쪽이 붙은 주소. 여섯 쪽짜리 목록이다.
   'listing-single': () => onThirdPage(),
   'listing-single-empty'() {
@@ -823,6 +841,15 @@ function choosing(count: number): MemoryBackend {
     })
   }
   for (const articleId of [4, 20]) backend.addJob({ articleId, status: 'paused' })
+  return backend
+}
+
+/** 작품들의 언어가 `languages`를 차례로 되풀이하는 목록을 창에 놓는다. */
+function speaking(languages: Language[]): MemoryBackend {
+  const backend = choosing(1)
+  backend.pages.get(listings[0]!.url)!.forEach((article, index) => {
+    article.language = languages[index % languages.length]!
+  })
   return backend
 }
 

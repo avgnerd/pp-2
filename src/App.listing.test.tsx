@@ -95,7 +95,7 @@ describe('작품 고르기', () => {
     expect(items.map((item) => item.textContent)).toEqual([
       '작품 14일본어#14다운로드 작업에 있음',
       '작품 11일본어#11이미 받은 작품',
-      '작품 13알 수 없음#13',
+      '작품 13언어 미확인#13',
       '작품 12일본어#12',
     ])
     expect(items.map((item) => item.querySelector('img')?.getAttribute('src'))).toEqual(

@@ -290,9 +290,9 @@ describe('모으는 중의 선택', () => {
     await click(user, button('불러오기 멈추기'))
     await click(user, button('페이지 10개 더 불러오기'))
     await answer()
-    expect(box(1)).toHaveAccessibleDescription('알 수 없음#1이미 받은 작품')
-    expect(box(2)).toHaveAccessibleDescription('알 수 없음#2')
-    expect(box(3)).toHaveAccessibleDescription('알 수 없음#3이미 받은 작품')
+    expect(box(1)).toHaveAccessibleDescription('언어 미확인#1이미 받은 작품')
+    expect(box(2)).toHaveAccessibleDescription('언어 미확인#2')
+    expect(box(3)).toHaveAccessibleDescription('언어 미확인#3이미 받은 작품')
     expect(checked()).toEqual([1, 2])
     await click(user, box(3))
     await click(user, button('작품 3개 추가'))
@@ -542,7 +542,7 @@ describe('쪽 번호가 붙은 주소', () => {
     expect(shown()).toEqual([1, 53, 52, 51, 54])
     expect(checked()).toEqual([1, 53, 51, 54])
     expect(box(51)).toHaveFocus()
-    expect(box(53)).toHaveAccessibleDescription('알 수 없음#53이미 받은 작품다시 받기')
+    expect(box(53)).toHaveAccessibleDescription('언어 미확인#53이미 받은 작품다시 받기')
     await click(user, button('작품 4개 추가'))
     expect(backend.selections[0]).toEqual([
       { articleId: 1, redownload: false },

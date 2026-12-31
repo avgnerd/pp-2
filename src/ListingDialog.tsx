@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { flushSync } from 'react-dom'
 import type { BackendAdapter, DownloadJob, Listing } from './backend'
-import { primaryButton, rowButton, secondaryButton } from './buttons'
+import { chipButton, chipOnButton, primaryButton, rowButton, secondaryButton } from './buttons'
 import { ClearanceIcon, explainCheck, OpenWindowButton } from './ClearanceBadge'
 import { Cover } from './Cover'
 import type { Covers } from './covers'
@@ -122,7 +122,7 @@ function Contents({
     }
     const isInserted = collection.shown.some((page) => page > (listing.page ?? 0))
     if (isInserted) {
-      place.current = keepPlace(body.current!, items, listing, place.current, update)
+      place.current = keepPlace(body.current!, visible, listing, place.current, update)
     } else update()
   })
   const { phase, reading, news, hasUnread } = collection
@@ -142,7 +142,7 @@ function Contents({
   useNoticeNews(reading, notice, tell)
 
   const selection = useListingSelection(collection.pages, jobs)
-  const { items, selected } = selection
+  const { items, visible, selected, filtering } = selection
   const redownloads = selected.filter(({ redownload }) => redownload).length
   const choosing = items.length > 0
 
@@ -157,6 +157,19 @@ function Contents({
     } else tell(text[newsOfPages[kind]](pages, items.length, selected.length))
   })
   useEffect(() => report(), [news])
+
+  /** 사용자가 언어로 거르는 방법을 바꿀 때마다 새 객체다. */
+  const [filterNews, setFilterNews] = useState<{ kind: 'filter' | 'selection' } | null>(null)
+  const reportFilter = useEffectEvent(() => {
+    if (!filterNews) return
+    const hidden = items.length - visible.length
+    if (filterNews.kind === 'selection') {
+      tell(text['sr.listingFilteredSelectionChanged'](visible.length, selected.length))
+    } else if (!filtering) tell(text['sr.listingFilterCleared'](items.length, selected.length))
+    else if (visible.length === 0) tell(text['sr.listingFilterEmpty'](hidden))
+    else tell(text['sr.listingFilterApplied'](visible.length, selected.length, hidden))
+  })
+  useEffect(() => reportFilter(), [filterNews])
 
   function stopReading() {
     collection.stop()
@@ -193,7 +206,7 @@ function Contents({
     try {
       await turn.add(
         selected.map(({ articleId, redownload }) => ({ articleId, redownload })),
-        items.filter(({ chosen, active }) => chosen && active).length,
+        visible.filter(({ chosen, active }) => chosen && active).length,
       )
     } catch (reason) {
       addFailureCount.current += 1
@@ -210,22 +223,51 @@ function Contents({
 
   function selectNew() {
     setAddFailure(null)
-    tell(text['sr.listingSelectionChanged'](items.length, selection.selectNew()))
+    const news = filtering ? 'sr.listingFilteredSelectionChanged' : 'sr.listingSelectionChanged'
+    tell(text[news](visible.length, selection.selectNew()))
   }
 
   function deselectAll() {
     setAddFailure(null)
     selection.deselectAll()
-    tell(
-      hasUnread
-        ? text['sr.listingDeselectedAllMore'](items.length)
-        : text['sr.listingSelectionChanged'](items.length, 0),
-    )
+    if (filtering) {
+      tell(
+        text[
+          hasUnread ? 'sr.listingFilteredDeselectedAllMore' : 'sr.listingFilteredDeselectedAll'
+        ],
+      )
+    } else {
+      tell(
+        hasUnread
+          ? text['sr.listingDeselectedAllMore'](items.length)
+          : text['sr.listingSelectionChanged'](items.length, 0),
+      )
+    }
+  }
+
+  function toggleLanguage(key: string) {
+    setAddFailure(null)
+    selection.toggleLanguage(key)
+    setFilterNews({ kind: 'filter' })
+  }
+
+  function clearFilter() {
+    if (!filtering) return
+    setAddFailure(null)
+    selection.clearFilter()
+    setFilterNews({ kind: 'filter' })
+  }
+
+  function includeUnknown(included: boolean) {
+    setAddFailure(null)
+    selection.includeUnknown(included)
+    setFilterNews({ kind: 'selection' })
   }
 
   const action = useRef<HTMLButtonElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
+  const everyLanguage = useRef<HTMLButtonElement>(null)
   const { stop } = selection
   const focusItems = (options?: FocusOptions) =>
     (stop ? checkboxOf(stop.articleId) : closeButton.current)?.focus(options)
@@ -290,14 +332,15 @@ function Contents({
         {choosing && (
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-divider bg-subtle px-4 py-2">
             <SelectionSummary
-              total={items.length}
+              shown={visible.length}
               selected={selected.length}
               redownloads={redownloads}
+              hidden={filtering ? items.length - visible.length : null}
             />
             <div className="flex gap-2">
               <button
                 type="button"
-                title={text['listing.selectNewTooltip']}
+                title={text[filtering ? 'listing.selectNewFilteredTooltip' : 'listing.selectNewTooltip']}
                 disabled={adding || !selection.canSelectNew}
                 onClick={selectNew}
                 className={rowButton}
@@ -306,8 +349,10 @@ function Contents({
               </button>
               <button
                 type="button"
-                title={text['listing.deselectAllTooltip']}
-                disabled={adding || selected.length === 0}
+                title={
+                  text[filtering ? 'listing.deselectAllFilteredTooltip' : 'listing.deselectAllTooltip']
+                }
+                disabled={adding || !selection.canDeselect}
                 onClick={deselectAll}
                 className={rowButton}
               >
@@ -338,10 +383,36 @@ function Contents({
             }}
           />
         )}
+        {choosing && (
+          <LanguageBar
+            selection={selection}
+            all={everyLanguage}
+            disabled={adding}
+            onToggle={toggleLanguage}
+            onClear={clearFilter}
+            onIncludeUnknown={includeUnknown}
+          />
+        )}
         <div ref={body} className={`listing-body min-h-0 flex-1 overflow-y-auto ${gutter}`}>
-          {choosing ? (
+          {choosing && visible.length === 0 ? (
+            <div className="px-4 py-10 text-center">
+              <p className="text-row-title">{text['listing.lang.emptyTitle']}</p>
+              <button
+                type="button"
+                disabled={adding}
+                onClick={() => {
+                  // 이 버튼은 곧 사라진다.
+                  everyLanguage.current!.focus()
+                  clearFilter()
+                }}
+                className={`${rowButton} mt-3`}
+              >
+                {text['listing.lang.clearFilter']}
+              </button>
+            </div>
+          ) : choosing ? (
             <ItemList
-              items={items}
+              items={visible}
               stop={stop}
               covers={covers}
               disabled={adding}
@@ -833,22 +904,127 @@ function OpenFailure({
   )
 }
 
+/**
+ * 언어로 거르는 버튼들. 언어를 모르는 작품이 있으면 상태마다의 건수와, 거르는 동안 그런
+ * 작품도 고를지를 아래에 더한다.
+ */
+function LanguageBar({
+  selection: { items, languages, filter, filtering, includesUnknown },
+  all,
+  disabled,
+  onToggle,
+  onClear,
+  onIncludeUnknown,
+}: {
+  selection: ReturnType<typeof useListingSelection>
+  /** 필터를 푸는 버튼. */
+  all: RefObject<HTMLButtonElement | null>
+  disabled: boolean
+  onToggle(key: string): void
+  onClear(): void
+  onIncludeUnknown(included: boolean): void
+}) {
+  const unknown = items.filter(({ languageKey }) => languageKey === null).length
+  const known = items.length - unknown
+  const chip = (isOn: boolean) => `listing-lang-chip ${isOn ? chipOnButton : chipButton}`
+  return (
+    <div className="listing-language-bar shrink-0 border-b border-divider bg-subtle text-meta text-secondary">
+      {known > 0 && (
+        <div className="flex items-start gap-2 px-4 py-1.5">
+          <span className="shrink-0 leading-[26px] font-medium">{text['listing.lang.label']}</span>
+          <div
+            role="group"
+            aria-label={text['listing.lang.groupAria']}
+            className="flex min-w-0 flex-wrap items-center gap-1.5"
+          >
+            <button
+              ref={all}
+              type="button"
+              aria-pressed={!filtering}
+              disabled={disabled}
+              onClick={onClear}
+              className={chip(!filtering)}
+            >
+              {text['listing.lang.all']}
+            </button>
+            {languages.map(({ key, name, count }) => {
+              const isOn = filter.has(key)
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={isOn}
+                  title={text['listing.lang.chipTooltip']}
+                  disabled={disabled}
+                  onClick={() => onToggle(key)}
+                  className={chip(isOn)}
+                >
+                  <span className="flex gap-1">
+                    <span title={name} className="max-w-[140px] truncate">
+                      {name}
+                    </span>{' '}
+                    <span className={`tabular-nums ${isOn || disabled ? '' : 'text-muted'}`}>
+                      {count}
+                      <span className="sr-only">{text['listing.lang.countSr']}</span>
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+      {unknown > 0 && (
+        <div
+          className={`flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 ${known > 0 ? 'border-t border-divider' : ''}`}
+        >
+          <p className="tabular-nums">
+            {known > 0 && `${text['listing.lang.stateKnown'](known)} · `}
+            {text['listing.lang.stateUnknown'](unknown)}
+          </p>
+          {filtering && (
+            <label
+              title={text['listing.lang.includeUnknownTooltip']}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                id="listing-include-unknown"
+                type="checkbox"
+                checked={includesUnknown}
+                disabled={disabled}
+                onChange={(event) => onIncludeUnknown(event.target.checked)}
+                className="size-4 shrink-0 accent-accent"
+              />
+              {text['listing.lang.includeUnknown']}
+            </label>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SelectionSummary({
-  total,
+  shown,
   selected,
   redownloads,
+  hidden,
 }: {
-  total: number
+  shown: number
   selected: number
   redownloads: number
+  /** 필터가 숨긴 작품 수. 거르지 않으면 `null`이다. */
+  hidden: number | null
 }) {
-  let summary: ReactNode = text['listing.selectionSummary'](total, selected)
+  let summary: ReactNode =
+    hidden === null
+      ? text['listing.selectionSummary'](shown, selected)
+      : text['listing.selectionFiltered'](shown, selected, hidden)
   if (redownloads > 0) {
-    const [before, highlighted, after] = text['listing.selectionSummaryWithRedownload'](
-      total,
-      selected,
-      redownloads,
-    )
+    const [before, highlighted, after] =
+      hidden === null
+        ? text['listing.selectionSummaryWithRedownload'](shown, selected, redownloads)
+        : text['listing.selectionFilteredWithRedownload'](shown, selected, redownloads, hidden)
     summary = (
       <>
         {before}
@@ -922,7 +1098,7 @@ function ItemList({
 }
 
 function ItemRow({
-  item: { articleId, title, language, active, completed, selected, redownload },
+  item: { articleId, title, language, languageKey, active, completed, selected, redownload },
   isStop,
   covers,
   disabled,
@@ -969,7 +1145,17 @@ function ItemRow({
             id={`listing-item-meta-${articleId}`}
             className="flex flex-wrap items-center gap-1.5 text-meta"
           >
-            <LanguagePill language={language} />
+            {languageKey === null ? (
+              <span
+                title={text['listing.badge.langUnknownTooltip']}
+                aria-label={text['listing.badge.langUnknownAria']}
+                className={`${badge} border border-control bg-subtle text-secondary`}
+              >
+                {text['listing.badge.langUnknown']}
+              </span>
+            ) : (
+              <LanguagePill language={language} />
+            )}
             <span className="text-muted">#{articleId}</span>
             {active ? (
               <span
