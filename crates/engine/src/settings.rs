@@ -21,6 +21,7 @@ static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) const DEFAULT_MAX_CONCURRENT_JOBS: u32 = 2;
 pub(crate) const DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB: u32 = 4;
 pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: u32 = 8;
+pub(crate) const DEFAULT_LISTING_BATCH_PAGES: u32 = 10;
 
 /// 앱 전체의 현재 동시 처리 한도 세 값을 검사한다.
 ///
@@ -51,6 +52,20 @@ pub(crate) fn validate_concurrency_settings(settings: &Settings) -> Result<(), E
             format!(
                 "The maximum number of concurrent requests must be between 8 and 12 (got {}).",
                 settings.max_concurrent_requests
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 한 묶음의 **Listing** 쪽 수가 허용 범위(1~50) 안인지 검사한다.
+pub(crate) fn validate_listing_batch_pages(settings: &Settings) -> Result<(), EngineError> {
+    if !(1..=50).contains(&settings.listing_batch_pages) {
+        return Err(EngineError::new(
+            ErrorCode::ListingBatchPagesOutOfRange,
+            format!(
+                "The number of Listing pages loaded at once must be between 1 and 50 (got {}).",
+                settings.listing_batch_pages
             ),
         ));
     }

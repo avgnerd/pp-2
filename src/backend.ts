@@ -41,6 +41,7 @@ export type ErrorCode =
   | 'max_concurrent_jobs_out_of_range'
   | 'max_concurrent_slides_per_job_out_of_range'
   | 'max_concurrent_requests_out_of_range'
+  | 'listing_batch_pages_out_of_range'
   /** 교체하지 못해 이전 결과물을 원래 자리로 되돌렸다. */
   | 'replacement_failed'
   /** 이전 결과물을 되돌리지도 못했다. `path`가 그 백업의 위치다. */
@@ -199,6 +200,10 @@ export interface Listing {
   url: string
   /** 사이트에 나온 순서이며 작품마다 하나다. 결과가 없으면 비어 있다. */
   candidates: ListingCandidate[]
+  /** 이 쪽의 번호. 주소에 없으면 1이고, 주소의 번호를 읽을 수 없었으면 `null`이다. */
+  page: number | null
+  /** 다음 쪽이 있다. */
+  hasNext: boolean
   /** `completed`와 `active`를 정한 때의 상태. */
   snapshot: EngineSnapshot
 }
@@ -220,6 +225,8 @@ export interface Settings {
   maxConcurrentSlidesPerJob: number
   /** 앱 전체의 동시 요청 수. 8~12. */
   maxConcurrentRequests: number
+  /** **Listing**에서 한 번에 불러오는 최대 쪽 수. 1~50. */
+  listingBatchPages: number
 }
 
 /** 이미 추가한 작업에도 바로 적용되는 설정. */
@@ -275,10 +282,11 @@ export interface BackendAdapter {
    */
   forceRedownload(articleIds: number[]): Promise<SubmissionResult>
   /**
-   * **Listing**의 그 쪽 하나를 읽는다. 대기열이 보류되면 풀릴 때까지 답하지 않고, 풀리면
+   * **Listing**의 한 쪽을 읽는다. `page`를 주면 `url`에서 쪽 번호만 바꿔 읽고, 빼면 `url`
+   * 그대로 읽는다. 여러 쪽을 이어 읽는 것은 부르는 쪽이 한다. 대기열이 보류되면 풀릴 때까지 답하지 않고, 풀리면
    * 이어서 읽는다. `submitText`와 같이 거부되고, `cancelListing`을 부르면 거부되며 끝난다.
    */
-  loadListing(url: string, requestId: string): Promise<Listing>
+  loadListing(url: string, requestId: string, page?: number): Promise<Listing>
   /** `loadListing`에 준 `requestId`의 요청을 그만둔다. 이미 끝났으면 아무 일도 없다. */
   cancelListing(requestId: string): Promise<void>
   /**

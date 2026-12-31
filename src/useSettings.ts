@@ -36,13 +36,14 @@ export type FocusTarget =
   | 'save'
   | 'keepEditing'
   | 'resetHistory'
+  | 'listingBatchPages'
   | ConcurrencyLimit
 
 /** **Completed History**를 지우는 일이 어디까지 왔는지. `phase`와 따로 움직인다. */
 type HistoryReset = 'idle' | 'confirming' | 'resetting' | 'done'
 
 /** 엔진이 값을 거부한 항목. */
-type RefusedField = 'downloadRoot' | 'outputTemplate' | ConcurrencyLimit
+type RefusedField = 'downloadRoot' | 'outputTemplate' | 'listingBatchPages' | ConcurrencyLimit
 
 /** 무엇이 실패했는지. */
 type FailureSource = 'load' | 'picker' | RefusedField | 'save'
@@ -72,6 +73,8 @@ interface State {
   metadataSidecars: boolean
   /** 고른 동시 다운로드 값. */
   limits: Record<ConcurrencyLimit, number>
+  /** 고른 한 번에 불러올 페이지 수. */
+  listingBatchPages: number
   /** 새 답이 올 때까지 앞의 답을 둔다. */
   preview: Preview | null
   /** 지금 기다리는 요청의 답이 늦는다. */
@@ -97,6 +100,7 @@ type Action =
   | { type: 'mode_changed'; outputMode: OutputMode }
   | { type: 'sidecars_changed'; metadataSidecars: boolean }
   | { type: 'limit_changed'; limit: ConcurrencyLimit; value: number }
+  | { type: 'batch_pages_changed'; listingBatchPages: number }
   | { type: 'pick' }
   | { type: 'picked'; folder: string | null }
   | { type: 'pick_failed'; failure: Failure }
@@ -127,12 +131,14 @@ const initialState: State = {
     outputMode: 'folder',
     metadataSidecars: true,
     ...initialLimits,
+    listingBatchPages: 10,
   },
   downloadRoot: '',
   outputTemplate: '',
   outputMode: 'folder',
   metadataSidecars: true,
   limits: initialLimits,
+  listingBatchPages: 10,
   preview: null,
   previewSlow: false,
   typing: false,
@@ -156,6 +162,7 @@ function reduce(state: State, action: Action): State {
           maxConcurrentSlidesPerJob: action.settings.maxConcurrentSlidesPerJob,
           maxConcurrentRequests: action.settings.maxConcurrentRequests,
         },
+        listingBatchPages: action.settings.listingBatchPages,
         saved: action.settings,
         focus: { target: 'downloadRoot' },
       }
@@ -205,6 +212,16 @@ function reduce(state: State, action: Action): State {
         phase: 'ready',
         limits: { ...state.limits, [action.limit]: action.value },
         failure: exceptLimitFailure(state.failure),
+      }
+    case 'batch_pages_changed':
+      return {
+        ...state,
+        phase: 'ready',
+        listingBatchPages: action.listingBatchPages,
+        failure:
+          state.failure?.source === 'save' || state.failure?.source === 'listingBatchPages'
+            ? null
+            : state.failure,
       }
     case 'pick':
       // The button that was pressed is disabled now and would drop the focus.
@@ -299,6 +316,7 @@ export interface SettingsEditor extends State {
   setOutputMode(outputMode: OutputMode): void
   setMetadataSidecars(metadataSidecars: boolean): void
   setLimit(limit: ConcurrencyLimit, value: number): void
+  setListingBatchPages(listingBatchPages: number): void
   pickFolder(): void
   save(): void
   /** Closes, or asks first if that would lose changes. Does nothing while `busy`. */
@@ -327,13 +345,14 @@ export function useSettings(
   const resetting = state.history === 'resetting'
   const busy = state.phase === 'picking' || state.phase === 'saving' || resetting
   const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
-  const { saved, outputMode, metadataSidecars, limits } = state
+  const { saved, outputMode, metadataSidecars, limits, listingBatchPages } = state
   const draft: Settings = {
     downloadRoot,
     outputTemplate,
     outputMode,
     metadataSidecars,
     ...limits,
+    listingBatchPages,
   }
   const dirty =
     editing &&
@@ -343,7 +362,8 @@ export function useSettings(
       metadataSidecars !== saved.metadataSidecars ||
       limits.maxConcurrentJobs !== saved.maxConcurrentJobs ||
       limits.maxConcurrentSlidesPerJob !== saved.maxConcurrentSlidesPerJob ||
-      limits.maxConcurrentRequests !== saved.maxConcurrentRequests)
+      limits.maxConcurrentRequests !== saved.maxConcurrentRequests ||
+      listingBatchPages !== saved.listingBatchPages)
   const canSave = dirty && !resetting && downloadRoot !== '' && outputTemplate !== ''
 
   const historyFailures = useRef(0)
@@ -412,6 +432,8 @@ export function useSettings(
     setOutputMode: (next) => dispatch({ type: 'mode_changed', outputMode: next }),
     setMetadataSidecars: (next) => dispatch({ type: 'sidecars_changed', metadataSidecars: next }),
     setLimit: (limit, value) => dispatch({ type: 'limit_changed', limit, value }),
+    setListingBatchPages: (next) =>
+      dispatch({ type: 'batch_pages_changed', listingBatchPages: next }),
     async pickFolder() {
       dispatch({ type: 'pick' })
       try {
@@ -460,6 +482,7 @@ function refusedField(reason: unknown): RefusedField | null {
   if (!isEngineError(reason)) return null
   if (downloadRootErrors.has(reason.code)) return 'downloadRoot'
   if (outputTemplateErrors.has(reason.code)) return 'outputTemplate'
+  if (reason.code === 'listing_batch_pages_out_of_range') return 'listingBatchPages'
   return concurrencyErrors.get(reason.code) ?? null
 }
 

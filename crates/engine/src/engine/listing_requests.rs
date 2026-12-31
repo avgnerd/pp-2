@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use url::Url;
+use url::{form_urlencoded, Url};
 
 use super::requests::fetch_with_clearance;
 use super::{
@@ -113,10 +113,14 @@ impl DownloaderEngine {
     /// 으로 바로 그만둘 수 있다. `snapshot`은 `completed`·`active`를 판정한
     /// 시점의 엔진 상태이며, 이 호출이 새 스냅샷을 발행하거나 revision을 올리지
     /// 않는다.
+    ///
+    /// `page`를 주면 제출한 **Listing** 주소의 경로와 `page`가 아닌 쿼리를 그대로
+    /// 둔 채 쪽 번호만 바꿔 읽는다. 주지 않으면 제출한 주소를 그대로 읽는다.
     pub async fn load_listing(
         &self,
         url: &str,
         request_id: &str,
+        page: Option<u32>,
     ) -> Result<ListingPage, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
@@ -125,7 +129,12 @@ impl DownloaderEngine {
         }
         let listing = recognized_listing(url, self.inner.config.site_base_url())
             .ok_or_else(listing_url_error)?;
-        let request_url = Url::parse(&listing.url).map_err(|_| listing_url_error())?;
+        let page_number = page.or_else(|| submitted_page_number(&listing.url));
+        let request_url_string = match page {
+            Some(page) => listing_url_with_page(&listing.url, page),
+            None => listing.url.clone(),
+        };
+        let request_url = Url::parse(&request_url_string).map_err(|_| listing_url_error())?;
         let (attempt, _worker_done) = Attempt::new(request_id, false);
         let previous = {
             let mut requests = self
@@ -174,9 +183,12 @@ impl DownloaderEngine {
         let parsed = parse_listing(&html, &response.final_url, listing.kind)
             .map_err(site_layout_job_error)?;
         let article_ids = parsed
+            .candidates
             .iter()
             .map(|candidate| candidate.article_id)
             .collect::<Vec<_>>();
+        let has_next = parsed.has_next;
+        let parsed = parsed.candidates;
         let (candidates, snapshot) = self
             .inner
             .run_db_op({
@@ -230,6 +242,8 @@ impl DownloaderEngine {
         Ok(ListingPage {
             kind: listing.kind,
             url: listing.url,
+            page: page_number,
+            has_next,
             candidates,
             snapshot,
         })
@@ -276,6 +290,50 @@ fn listing_cancelled_error() -> EngineError {
         ErrorCode::InternalError,
         "The Listing request was cancelled.",
     )
+}
+
+/// 제출한 **Listing** 주소에서 지금 읽는 쪽 번호를 정한다.
+///
+/// 쪽 번호가 없으면 첫 쪽(`1`)이고, 읽을 수 없거나 `u32` 범위를 넘으면 `None`이다.
+fn submitted_page_number(url: &str) -> Option<u32> {
+    let url = Url::parse(url).ok()?;
+    match url.query_pairs().find(|(key, _)| key == "page") {
+        Some((_, value)) => value.parse::<u32>().ok(),
+        None => Some(1),
+    }
+}
+
+/// 제출한 **Listing** 주소의 경로와 다른 쿼리는 그대로 두고 쪽 번호만 바꾼다.
+/// `page` 키는 [`submitted_page_number`]처럼 인코딩을 풀어서 알아본다.
+fn listing_url_with_page(url: &str, page: u32) -> String {
+    let page_parameter = format!("page={page}");
+    let Some((base, query)) = url.split_once('?') else {
+        return format!("{url}?{page_parameter}");
+    };
+    let mut replaced = false;
+    let parameters = query
+        .split('&')
+        .map(|parameter| {
+            if is_page_parameter(parameter) {
+                replaced = true;
+                page_parameter.as_str()
+            } else {
+                parameter
+            }
+        })
+        .collect::<Vec<_>>();
+    if replaced {
+        format!("{base}?{}", parameters.join("&"))
+    } else {
+        format!("{base}?{query}&{page_parameter}")
+    }
+}
+
+fn is_page_parameter(parameter: &str) -> bool {
+    let key = parameter.split_once('=').map_or(parameter, |(key, _)| key);
+    form_urlencoded::parse(key.as_bytes())
+        .next()
+        .is_some_and(|(key, _)| key == "page")
 }
 
 fn listing_url_error() -> EngineError {

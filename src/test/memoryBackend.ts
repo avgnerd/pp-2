@@ -74,8 +74,10 @@ export class MemoryBackend implements BackendAdapter {
   readonly history = new Map<number, DownloadedArticle>()
   /** **Listing**의 URL마다 거기에 나오는 작품들. 없으면 결과가 없는 목록이다. */
   readonly pages = new Map<string, Omit<ListingCandidate, 'completed' | 'active'>[]>()
+  /** **Listing**의 URL마다 2쪽부터 차례로 나오는 작품들. 마지막 것이 아니면 다음 쪽이 있다. */
+  readonly laterPages = new Map<string, Omit<ListingCandidate, 'completed' | 'active'>[][]>()
   /** 읽으라고 한 **Listing**들. 거부된 호출도 센다. */
-  readonly listingRequests: { url: string; requestId: string }[] = []
+  readonly listingRequests: { url: string; requestId: string; page?: number }[] = []
   /** 그만두라고 한 요청들의 `requestId`. */
   readonly cancelledListings: string[] = []
   /** 추가하라고 한 선택들. 거부된 호출도 센다. */
@@ -89,6 +91,7 @@ export class MemoryBackend implements BackendAdapter {
     maxConcurrentJobs: 2,
     maxConcurrentSlidesPerJob: 4,
     maxConcurrentRequests: 8,
+    listingBatchPages: 10,
   }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null
@@ -198,8 +201,8 @@ export class MemoryBackend implements BackendAdapter {
   }
 
   /** 보류나 요청 제한을 기다리는 동안에만 취소된다. `hold`로 붙잡은 답은 취소해도 늦게 도착한다. */
-  async loadListing(url: string, requestId: string): Promise<Listing> {
-    this.listingRequests.push({ url, requestId })
+  async loadListing(url: string, requestId: string, page?: number): Promise<Listing> {
+    this.listingRequests.push({ url, requestId, page })
     if (this.#queueHold || this.#rateLimit.listings) {
       await new Promise<void>((resume, refuse) => {
         this.#heldListings.set(requestId, { resume, refuse })
@@ -208,13 +211,19 @@ export class MemoryBackend implements BackendAdapter {
     }
     return this.#answer('loadListing', () => {
       const active = new Set(this.#jobs.filter(isUnfinished).map((job) => job.articleId))
-      const candidates = (this.pages.get(url) ?? []).map((article) => ({
+      const later = this.laterPages.get(url) ?? []
+      const read = page ?? pageOf(url)
+      // `laterPages`가 없는 주소는 쪽 번호가 있어도 `pages`가 그 쪽이다.
+      const isLater = read !== null && read > 1 && (page !== undefined || later.length > 0)
+      const articles = isLater ? later[read - 2] : this.pages.get(url)
+      const candidates = (articles ?? []).map((article) => ({
         ...article,
         completed: this.history.has(article.articleId),
         active: active.has(article.articleId),
       }))
       const { kind } = this.#listings.find((listing) => listing.url === url)!
-      return { kind, url, candidates, snapshot: this.snapshot() }
+      const hasNext = candidates.length > 0 && read !== null && later.length >= read
+      return { kind, url, candidates, page: read, hasNext, snapshot: this.snapshot() }
     })
   }
 
@@ -521,7 +530,8 @@ export class MemoryBackend implements BackendAdapter {
     const { promise, resolve } = Promise.withResolvers<void>()
     this.#holds.set(command, promise)
     return () => {
-      this.#holds.delete(command)
+      // 그 뒤의 호출은 이미 다시 붙잡아 두었을 수 있다.
+      if (this.#holds.get(command) === promise) this.#holds.delete(command)
       resolve()
     }
   }
@@ -586,6 +596,12 @@ export class MemoryBackend implements BackendAdapter {
     if (this.#heldEvents) this.#heldEvents.push(send)
     else send()
   }
+}
+
+/** 주소의 쪽 번호. 없으면 1이고, 숫자가 아니면 `null`이다. */
+function pageOf(url: string): number | null {
+  const page = new URL(url).searchParams.get('page') ?? '1'
+  return /^\d+$/.test(page) ? Number(page) : null
 }
 
 const isRunning = ({ status }: DownloadJob) => status === 'resolving' || status === 'downloading'

@@ -130,6 +130,10 @@ export const text = {
   'settings.concurrency.requests.label': '앱 전체 동시 요청 수',
   'settings.concurrency.requests.help':
     '앱 전체에서 동시에 보내는 요청의 최대 수입니다. 위 두 값을 높여도 이 한도를 넘지 않으며, 이미지뿐 아니라 표지와 목록을 불러오는 요청도 함께 셉니다. (8~12)',
+  'settings.group.listing': '목록',
+  'settings.listing.batchPages.label': '한 번에 불러올 페이지 수',
+  'settings.listing.batchPages.help':
+    '목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)',
   'settings.cancel': '취소',
   'settings.save': '저장',
   'settings.saving': '저장 중...',
@@ -198,7 +202,8 @@ export const text = {
   'listing.selectNewTooltip':
     '이미 받은 작품과 이미 다운로드 작업에 있는 작품은 제외하고 새 작품만 모두 선택합니다.',
   'listing.deselectAll': '모두 해제',
-  'listing.deselectAllTooltip': '선택한 작품을 모두 해제합니다.',
+  'listing.deselectAllTooltip':
+    '선택한 작품을 모두 해제합니다. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.',
   'listing.badge.completed': '이미 받은 작품',
   'listing.badge.completedTooltip':
     '이미 받은 작품입니다. 선택하면 지금 설정으로 다시 받아 기존 파일과 바꿉니다.',
@@ -209,10 +214,51 @@ export const text = {
   'listing.addEmpty': '선택한 작품 추가',
   'listing.addCount': (count: number) => `작품 ${count}개 추가`,
   'listing.adding': '추가 중...',
+  'listing.addWhileCollectingTooltip': '불러오기를 멈추고 지금 선택한 작품만 추가합니다.',
   'listing.close': '닫기',
   'listing.skipCurrent': '이 목록 건너뛰기',
   'listing.closeAll': '남은 목록 모두 닫기',
   'listing.retry': '다시 시도',
+  'listing.pages.collecting': (pages: string, next: number) =>
+    `${pages}페이지 불러옴 · ${next}페이지 불러오는 중...`,
+  'listing.pages.collectingRange': (pages: string, from: number, to: number, next: number) =>
+    `${pages}페이지 불러옴 (범위 ${from}~${to}) · ${next}페이지 불러오는 중...`,
+  'listing.pages.stopped': (pages: string) => `${pages}페이지 불러옴 · 불러오기 멈춤`,
+  'listing.pages.stoppedRange': (pages: string, from: number, to: number) =>
+    `${pages}페이지 불러옴 (범위 ${from}~${to}) · 불러오기 멈춤`,
+  'listing.pages.batchPaused': (pages: string) => `${pages}페이지 불러옴 · 이어서 불러올 수 있음`,
+  'listing.pages.batchPausedRange': (pages: string, from: number, to: number) =>
+    `${pages}페이지 불러옴 (범위 ${from}~${to}) · 이어서 불러올 수 있음`,
+  'listing.pages.complete': (pages: string) => `${pages}페이지 불러옴 · 목록 끝`,
+  'listing.pages.rangeComplete': (pages: string) => `${pages}페이지 불러옴 · 지정 범위 완료`,
+  'listing.pages.singlePage': (page: string) => `${page}페이지만 불러옴`,
+  'listing.pages.singlePageEmpty': (page: number) => `${page}페이지에 작품 없음`,
+  'listing.pages.stop': '불러오기 멈추기',
+  'listing.pages.stopTooltip':
+    '지금 진행 중인 페이지 불러오기를 멈춥니다. 이미 불러온 작품과 선택은 그대로 남습니다.',
+  'listing.pages.loadMore': (count: number) => `페이지 ${count}개 더 불러오기`,
+  'listing.pages.loadMoreTooltip': (count: number) =>
+    `아직 불러오지 않은 페이지부터 최대 ${count}개를 이어서 불러옵니다.`,
+  'listing.pages.retryFrom': (page: number) => `${page}페이지부터 다시 불러오기`,
+  'listing.pages.loadAll': '1페이지부터 불러오기',
+  'listing.pages.loadAllTooltip': (count: number) =>
+    `1페이지부터 최대 ${count}페이지씩 불러옵니다. 이미 불러온 페이지와 작품 선택은 그대로 남습니다.`,
+  'listing.pages.rangeToggle': '페이지 범위',
+  'listing.pages.rangeLabel': '페이지 범위',
+  'listing.pages.rangeStartAria': '시작 페이지',
+  'listing.pages.rangeEndAria': '끝 페이지',
+  'listing.pages.rangeStartPlaceholder': '시작',
+  'listing.pages.rangeEndPlaceholder': '끝',
+  'listing.pages.rangeUnit': '페이지',
+  'listing.pages.rangeSubmit': '불러오기',
+  'listing.pages.rangeCancel': '취소',
+  'listing.pages.rangeErrorEmpty': '시작 페이지와 끝 페이지를 모두 입력해 주세요.',
+  'listing.pages.rangeErrorInvalid': '페이지 번호는 1 이상의 숫자로 입력해 주세요.',
+  'listing.pages.rangeErrorOrder': '시작 페이지는 끝 페이지보다 클 수 없습니다.',
+  'listing.pages.errorSummary': (page: number, message: string) =>
+    `${page}페이지 불러오기 실패: ${message}`,
+  'listing.pages.holdProgress': (pages: string, next: number) =>
+    `${pages}페이지 불러옴 (${next}페이지 대기 중)`,
   'listing.empty.title': '표시할 작품이 없습니다',
   'listing.empty.body':
     '이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.',
@@ -460,6 +506,21 @@ export const text = {
   'sr.listingEmpty': '표시할 작품이 없습니다.',
   'sr.listingSelectionChanged': (total: number, selected: number) =>
     `작품 ${total}개 중 ${selected}개 선택됨.`,
+  'sr.listingDeselectedAllMore': (total: number) =>
+    `작품 ${total}개 중 0개 선택됨. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.`,
+  'sr.listingCollectingStarted': (total: number, selected: number) =>
+    `목록을 불러오는 중입니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 나머지 페이지를 이어서 불러옵니다.`,
+  'sr.listingSinglePageLoaded': (page: string, total: number, selected: number) =>
+    `${page}페이지를 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 1페이지부터 또는 페이지 범위를 정해 더 불러올 수 있습니다.`,
+  'sr.listingMoreStarted': '페이지를 더 불러오는 중입니다.',
+  'sr.listingStopped': (pages: string, total: number, selected: number) =>
+    `페이지 불러오기를 멈췄습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
+  'sr.listingBatchPaused': (pages: string, total: number, selected: number) =>
+    `${pages}페이지를 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 다음 페이지를 더 불러올 수 있습니다.`,
+  'sr.listingCompleted': (pages: string, total: number, selected: number) =>
+    `목록의 끝까지 모두 불러왔습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
+  'sr.listingRangeCompleted': (pages: string, total: number, selected: number) =>
+    `지정한 페이지 범위를 모두 불러왔습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
   'sr.listingAddedAndNext': (added: number, current: number, total: number) =>
     `작품 ${added}건을 추가했습니다. 다음 목록을 불러오는 중입니다. (${current} / ${total})`,
   'sr.listingNext': (current: number, total: number) =>
@@ -522,6 +583,8 @@ export const text = {
     '설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.',
   'error.settings.concurrencyOutOfRange':
     '동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.',
+  'error.settings.listingBatchPagesOutOfRange':
+    '한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.',
   'error.settings.loadUnknown': '알 수 없는 오류로 설정을 불러오지 못했습니다.',
   'error.settings.saveUnknown': '알 수 없는 오류로 설정을 저장하지 못했습니다.',
   'error.settings.previewUnknown': '알 수 없는 오류로 예시 경로를 만들지 못했습니다.',
@@ -668,6 +731,7 @@ const errorTexts: Required<ErrorTexts> = {
   max_concurrent_jobs_out_of_range: text['error.settings.concurrencyOutOfRange'],
   max_concurrent_slides_per_job_out_of_range: text['error.settings.concurrencyOutOfRange'],
   max_concurrent_requests_out_of_range: text['error.settings.concurrencyOutOfRange'],
+  listing_batch_pages_out_of_range: text['error.settings.listingBatchPagesOutOfRange'],
   replacement_failed:
     "기존 파일을 새 파일로 바꾸지 못했습니다. 기존 파일은 원래 위치에 그대로 있습니다. 다른 프로그램이 파일을 사용 중이면 닫은 뒤 '재시도'를 눌러 주세요.",
   replacement_backup_remaining:
@@ -738,7 +802,8 @@ export function settingsErrorText(error: EngineError, fallback: string): string 
   const aboutField =
     downloadRootErrors.has(error.code) ||
     outputTemplateErrors.has(error.code) ||
-    concurrencyErrors.has(error.code)
+    concurrencyErrors.has(error.code) ||
+    error.code === 'listing_batch_pages_out_of_range'
   return aboutField ? errorText(error, fallback) : fallback
 }
 

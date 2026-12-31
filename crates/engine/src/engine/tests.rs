@@ -458,6 +458,7 @@ async fn test_inner_with_transport(
         max_concurrent_jobs: 2,
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
+        listing_batch_pages: 10,
     };
     let (snapshot_tx, _snapshot_rx) = watch::channel(EngineSnapshot {
         revision: 0,
@@ -702,7 +703,7 @@ fn listing_reads_cannot_miss_a_completion_committed_between_history_and_state() 
     let engine_for_listing = engine.clone();
     let listing_task = rt.spawn(async move {
         engine_for_listing
-            .load_listing(listing_url, "completion-race")
+            .load_listing(listing_url, "completion-race", None)
             .await
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

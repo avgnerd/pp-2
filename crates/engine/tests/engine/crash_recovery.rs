@@ -116,6 +116,7 @@ async fn run_crash_child(case: &str) {
                     // 한 번에 한 Slide만 받는다.
                     max_concurrent_slides_per_job: 1,
                     max_concurrent_requests: 8,
+                    listing_batch_pages: 10,
                 })
                 .await
                 .expect("save child output template");
@@ -1749,6 +1750,7 @@ async fn seed_old_redownload_output(
             max_concurrent_jobs: 2,
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
+            listing_batch_pages: 10,
         })
         .await
         .expect("save redownload test settings");

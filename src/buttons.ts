@@ -15,6 +15,8 @@ export const compactPrimaryButton = `${primary} ${compactSize}`
 export const compactSecondaryButton = `${secondary} ${compactSize}`
 /** 작업 행 안에 놓이는 버튼. */
 export const rowButton = `${secondary} ${rowSize}`
+/** `rowButton` 옆에 놓이는 주요 버튼. */
+export const rowPrimaryButton = `${primary} h-7 px-3 text-meta`
 
 /** 완료된 행에서 가장 자주 쓰는 동작. */
 export const rowAccentButton = `${button} border border-accent bg-active text-active-text hover:bg-active-hover disabled:border-divider ${rowSize}`

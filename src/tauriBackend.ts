@@ -16,7 +16,7 @@ export const tauriBackend: BackendAdapter = {
   submitText: (input) => invoke<SubmissionResult>('submit_text', { input }),
   controlJob: (command, jobId) => invoke<EngineSnapshot>(command, { jobId }),
   forceRedownload: (articleIds) => invoke<SubmissionResult>('force_redownload', { articleIds }),
-  loadListing: (url, requestId) => invoke<Listing>('load_listing', { url, requestId }),
+  loadListing: (url, requestId, page) => invoke<Listing>('load_listing', { url, requestId, page }),
   cancelListing: async (requestId) => {
     await invoke('cancel_listing', { requestId })
   },

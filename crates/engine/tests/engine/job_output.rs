@@ -32,6 +32,7 @@ fn settings_for(root: &Path, template: &str, mode: OutputMode) -> Settings {
         max_concurrent_jobs: 2,
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
+        listing_batch_pages: 10,
     }
 }
 

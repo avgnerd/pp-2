@@ -39,6 +39,7 @@ describe('저장 경로 이름 규칙 저장', () => {
       maxConcurrentJobs: 2,
       maxConcurrentSlidesPerJob: 4,
       maxConcurrentRequests: 8,
+      listingBatchPages: 10,
     })
 
     await user.click(settingsButton())
