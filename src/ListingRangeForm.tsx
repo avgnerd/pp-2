@@ -119,8 +119,8 @@ export function ListingRangeForm({
   )
 }
 
-/** 정확히 셀 수 있는 가장 큰 수를 넘는 번호는 그 수로 본다. */
-const toPage = (value: string) => Math.min(Number(value), Number.MAX_SAFE_INTEGER)
+/** 셸은 쪽 번호를 `u32`로 받는다. 그보다 큰 번호는 가장 큰 `u32`로 본다. */
+const toPage = (value: string) => Math.min(Number(value), 0xffff_ffff)
 
 function findProblem(start: string, end: string): Omit<Problem, 'id'> | null {
   const isPage = (value: string) => /^\d+$/.test(value) && Number(value) > 0
@@ -132,7 +132,8 @@ function findProblem(start: string, end: string): Omit<Problem, 'id'> | null {
   if (!isPage(start) || !isPage(end)) {
     return { message: text['listing.pages.rangeErrorInvalid'], field: firstWrong(isPage) }
   }
-  if (toPage(start) > toPage(end)) {
+  // `Number`로는 아주 큰 두 수의 순서를 가릴 수 없다.
+  if (BigInt(start) > BigInt(end)) {
     return { message: text['listing.pages.rangeErrorOrder'], field: 'start' }
   }
   return null

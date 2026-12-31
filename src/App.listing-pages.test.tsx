@@ -589,6 +589,12 @@ describe('쪽 번호가 붙은 주소', () => {
     ['5', '6.5', '페이지 번호는 1 이상의 숫자로 입력해 주세요.', '끝 페이지'],
     ['5', '-6', '페이지 번호는 1 이상의 숫자로 입력해 주세요.', '끝 페이지'],
     ['6', '5', '시작 페이지는 끝 페이지보다 클 수 없습니다.', '시작 페이지'],
+    [
+      '9007199254740993',
+      '9007199254740992',
+      '시작 페이지는 끝 페이지보다 클 수 없습니다.',
+      '시작 페이지',
+    ],
   ])('범위 "%s"~"%s"는 오류를 보여 주고 요청하지 않는다', async (from, to, message, wrong) => {
     const { user, answer, requested } = await collect([[1], [2], [3]], { at: 2 })
     await answer()
@@ -647,5 +653,13 @@ describe('쪽 번호가 붙은 주소', () => {
     expect(requested()).toEqual(['as submitted', 3, 4])
     says('2~4페이지 불러옴 · 목록 끝')
     expect(button(all)).toHaveFocus()
+  })
+
+  it('셸이 받을 수 있는 가장 큰 번호를 넘는 쪽은 요청하지 않는다', async () => {
+    const { user, answer, requested } = await collect([[1], [2], [3]], { at: 2 })
+    await answer()
+    await enterRange(user, '4294967296', '9007199254740993')
+    await answer(2)
+    expect(requested()).toEqual(['as submitted', 4294967295])
   })
 })
