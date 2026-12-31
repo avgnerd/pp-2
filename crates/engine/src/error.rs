@@ -163,17 +163,17 @@ pub enum ErrorCode {
     OutputMissing,
 }
 
-/// Structured error stored on a failed Download Job, or returned when an engine
-/// operation itself fails.
+/// 실패한 Download Job에 저장하거나 엔진 작업 자체가 실패했을 때 돌려주는
+/// 구조화된 오류.
 ///
-/// `code` and English `message` are always present. Optional detail fields are
-/// omitted from JSON when they do not apply:
+/// `code`와 영어 `message`는 항상 있다. 선택적 세부 필드는 해당하지 않으면
+/// JSON에서 생략한다:
 ///
-/// - `status`: HTTP response status, for HTTP-derived codes
-/// - `path`: file-system path, for `io_error`
-/// - `retryAfterSeconds`: numeric `Retry-After` hint, or the rounded-up remaining seconds
-///   for a cover request rejected before sending, for `rate_limited`
-/// - `slideIndex`: 1-based position in the Slide Sequence when the error concerns a specific Slide
+/// - `status`: HTTP에서 파생된 코드의 HTTP 응답 상태
+/// - `path`: `io_error`의 파일 시스템 경로
+/// - `retryAfterSeconds`: `rate_limited`의 숫자 `Retry-After` 힌트, 또는 보내기
+///   전에 거부한 표지 요청의 남은 시간을 올림한 초
+/// - `slideIndex`: 오류가 특정 Slide에 관한 것일 때 Slide Sequence의 1부터 세는 위치
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{message}")]
 #[serde(rename_all = "camelCase")]

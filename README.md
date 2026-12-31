@@ -411,13 +411,13 @@ There is one record per Article id; a later completion updates it.
   or `queued` status, commits, then publishes one snapshot and starts the
   claimed jobs. If any write fails the whole batch rolls back, the call
   rejects with `storage_error`, and no snapshot or worker is produced.
-- **Job endings and slots**: when a job completes or fails, its terminal state
-  (plus the Completed History record only for a successful ending) and the
-  rows of every waiting job that claims the freed slot are committed in one
-  transaction before one snapshot is published. Active jobs never exceed two.
-  Claiming also skips a queued job while another active job exists for the
-  same Article, so recovering an unpersisted terminal row can never start two
-  jobs for one Article together.
+- **Job endings and slots**: 작업이 완료되거나 실패하면 그 종료 상태(성공한
+  종료에만 Completed History 기록도 포함)와 비워진 슬롯을 차지하는 모든 대기
+  작업의 행을 하나의 트랜잭션으로 커밋한 뒤 스냅샷을 하나 발행한다. 동시에
+  받는 작업 수는 설정값(기본 2, 1~5)이고, 한도를 내려도 이미 받고 있는 작업은
+  멈추지 않으므로 그동안은 한도보다 많을 수 있다. 슬롯을 차지할 때는 같은
+  Article에 다른 활성 작업이 있으면 대기 작업을 건너뛰므로, 영속화되지 않은
+  종료 행을 복구해도 한 Article의 작업 두 개가 함께 시작되지 않는다.
 - **Durable state is committed before the snapshot is published**, so in the
   normal path the UI never shows a job, setting or completion that a crash
   could lose. Per-Slide progress updates are the deliberate exception: they are
