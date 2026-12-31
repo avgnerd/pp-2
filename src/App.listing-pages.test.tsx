@@ -136,7 +136,7 @@ it('모으는 중에 추가하면 멈추고 누른 때 고른 것만 추가하�
 })
 
 it.each([
-  ['앞에서 읽은 쪽이 되풀이되면', [3, 1]],
+  ['앞에서 읽은 쪽이 순서만 바뀌어 되풀이되면', [2, 1]],
   ['작품이 없는 쪽이 나오면', []],
 ])('%s 목록의 끝으로 보고 더 요청하지 않는다', async (_, last) => {
   const { heard, answer, requested } = await collect([[1, 2], [2, 3], last, [9]])
@@ -150,6 +150,19 @@ it.each([
     '목록을 불러오는 중입니다. 작품 2개 중 2개가 선택되었습니다. 나머지 페이지를 이어서 불러옵니다.',
     '목록의 끝까지 모두 불러왔습니다. 1~2페이지, 작품 3개 중 3개가 선택되었습니다.',
   ])
+})
+
+it.each([
+  ['첫 쪽부터 읽어도', undefined, ['as submitted', 2, 3, 4]],
+  ['그 쪽을 먼저 읽었어도', 3, ['as submitted', 1, 2, 4]],
+])('여러 쪽에서 본 작품만 모인 쪽은 %s 목록의 끝으로 보지 않는다', async (_, at, requests) => {
+  const { user, answer, requested } = await collect([[1, 2], [3, 4], [1, 3], [5, 6]], { at })
+  await answer()
+  if (at) await click(user, button('1페이지부터 불러오기'))
+  await answer(3)
+  expect(requested()).toEqual(requests)
+  expect(shown()).toEqual([1, 2, 3, 4, 5, 6])
+  says('1~4페이지 불러옴 · 목록 끝')
 })
 
 describe('묶음으로 모으기', () => {
@@ -493,7 +506,7 @@ describe('쪽 번호가 붙은 주소', () => {
 
   it('먼저 읽은 뒤쪽에 모두 있던 쪽은 되풀이로 보지 않고, 앞쪽과 같은 쪽에서 끝낸다', async () => {
     const { user, answer, requested } = await collect(
-      [[1], [2], [3], [4], [4, 5], [6], [6, 1], [8]],
+      [[1], [2], [3], [4], [4, 5], [6], [5, 4], [8]],
       { at: 5 },
     )
     await answer()

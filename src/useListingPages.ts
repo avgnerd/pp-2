@@ -113,22 +113,27 @@ function advance(state: State, target: PageRange): State {
 }
 
 /**
- * 읽은 순서와 상관없이 쪽 번호 순서로 살핀다. 그러지 않으면 먼저 읽어 둔 뒤쪽과 겹치는
+ * 읽은 순서와 상관없이 쪽 번호 순서로 살핀다. 그러지 않으면 먼저 읽어 둔 뒤쪽과 같은
  * 앞쪽을 되풀이된 쪽으로 잘못 본다.
  */
 function survey(pages: Listing[]): Pages {
-  const known = new Set<number>()
+  /** 살핀 쪽마다의 작품들. 순서만 다른 쪽은 같은 값이다. */
+  const known = new Set<string>()
   const shown: number[] = []
   let last = Infinity
   for (const { page, candidates, hasNext } of inPageOrder(pages)) {
     const number = page ?? 0
-    // 빈 쪽이거나, 앞쪽이 되풀이된 것이다.
-    if (candidates.every(({ articleId }) => known.has(articleId))) {
+    const articles = candidates
+      .map(({ articleId }) => articleId)
+      .sort((a, b) => a - b)
+      .join()
+    // 여러 쪽에서 본 작품만 모인 쪽은 되풀이가 아니다. 목록에 새 작품이 올라와 밀린 것일 수 있다.
+    if (candidates.length === 0 || known.has(articles)) {
       last = Math.min(last, number - 1)
       continue
     }
     shown.push(number)
-    candidates.forEach(({ articleId }) => known.add(articleId))
+    known.add(articles)
     if (!hasNext) last = Math.min(last, number)
   }
   return { pages, shown, last }
