@@ -1,10 +1,11 @@
 //! 앱 전체의 동시 요청 자리와 공평한 배정.
 //!
-//! 모든 종류의 요청(문서, **Slide**, 표지, **Listing**, 보안 인증 확인, 연결
-//! 확인)이 같은 자리 한도를 쓴다. 자리가 모자라면 쪽마다 따로 만든 대기열에서
-//! 번갈아 하나씩 배정하고, 같은 쪽 안에서는 기다리기 시작한 순서를 지킨다.
-//! 표지 요청은 앱 전체 자리와 별도로 동시에 두 개까지만 나가고, 한 작업은
-//! 앱 전체 자리와 별도로 동시에 정해진 수의 요청만 나간다.
+//! 모든 종류의 요청(문서, **Slide**, 표지, **Listing**, 언어 알아보기, 보안 인증
+//! 확인, 연결 확인)이 같은 자리 한도를 쓴다. 자리가 모자라면 쪽마다 따로 만든
+//! 대기열에서 번갈아 하나씩 배정하고, 같은 쪽 안에서는 기다리기 시작한 순서를
+//! 지킨다. 표지와 언어 알아보기 요청은 앱 전체 자리와 별도로 각각 동시에 두
+//! 개까지만 나가고, 한 작업은 앱 전체 자리와 별도로 동시에 정해진 수의 요청만
+//! 나간다.
 //!
 //! 잠금은 상태를 읽고 쓰는 동안만 잡으며 비동기 대기에 잠금을 쥐지 않는다.
 //! 상태가 바뀔 때마다 깨우는 것은 자리를 실제로 배정받은 요청뿐이다.
@@ -19,12 +20,16 @@ use tokio::sync::Notify;
 /// 표지 요청의 앱 전체 동시 실행 수.
 const MAX_CONCURRENT_COVER_REQUESTS: usize = 2;
 
+/// 언어 알아보기 요청의 앱 전체 동시 실행 수.
+const MAX_CONCURRENT_RESOLVE_REQUESTS: usize = 2;
+
 /// 자리를 기다리는 쪽. 작업 하나와 **Listing** 읽기 하나가 각각 한 쪽이고,
-/// 표지 전체와 인증·연결 확인 전체가 각각 한 쪽이다.
+/// 언어 알아보기 전체, 표지 전체, 인증·연결 확인 전체가 각각 한 쪽이다.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RequestSide {
     Job(String),
     Listing(String),
+    Resolve,
     Cover,
     Check,
 }
@@ -48,6 +53,7 @@ struct SlotState {
     job_limit: usize,
     active: usize,
     active_covers: usize,
+    active_resolves: usize,
     active_jobs: HashMap<String, usize>,
     /// 쪽마다 기다리기 시작한 순서대로 둔 대기열.
     queues: HashMap<RequestSide, VecDeque<Arc<WaitEntry>>>,
@@ -197,6 +203,7 @@ impl RequestSlots {
                 job_limit,
                 active: 0,
                 active_covers: 0,
+                active_resolves: 0,
                 active_jobs: HashMap::new(),
                 queues: HashMap::new(),
                 rotation: VecDeque::new(),
@@ -263,6 +270,9 @@ impl RequestSlots {
                     .expect("rotation only holds sides with queued waiters");
                 let blocked = match &side {
                     RequestSide::Cover => state.active_covers >= MAX_CONCURRENT_COVER_REQUESTS,
+                    RequestSide::Resolve => {
+                        state.active_resolves >= MAX_CONCURRENT_RESOLVE_REQUESTS
+                    }
                     RequestSide::Job(job) => {
                         state.active_jobs.get(job).copied().unwrap_or(0) >= state.job_limit
                     }
@@ -288,6 +298,7 @@ impl RequestSlots {
                 state.active += 1;
                 match &side {
                     RequestSide::Cover => state.active_covers += 1,
+                    RequestSide::Resolve => state.active_resolves += 1,
                     RequestSide::Job(job) => {
                         *state.active_jobs.entry(job.clone()).or_insert(0) += 1;
                     }
@@ -311,6 +322,7 @@ impl RequestSlots {
         state.active -= 1;
         match side {
             RequestSide::Cover => state.active_covers -= 1,
+            RequestSide::Resolve => state.active_resolves -= 1,
             RequestSide::Job(job) => {
                 let active = state
                     .active_jobs

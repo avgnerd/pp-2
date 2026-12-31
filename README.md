@@ -257,13 +257,21 @@ URL로 중복을 없애고 나온 순서와 원래 쿼리의 순서를 지킨다
 첫 쪽부터나 쪽 범위를 고르면 그때부터 묶음으로 읽는다. 다음 쪽이 없거나, 작품이 없는
 쪽이거나, 앞의 어느 한 쪽과 작품이 모두 같은 쪽이면 목록의 끝으로 본다.
 
+화면은 모은 작품을 언어로 거른다. 카드에서 언어를 읽지 못한 작품은 숨기지 않고 따로
+세며, 사용자가 원하면 `resolve_language`로 작품마다 **Article** 문서를 읽어 언어를
+확인한다. 화면은 작품 번호와 요청 ID만 넘기고, 진행 중이거나 기다리는 확인은
+`cancel_resolve_language`로 그만둔다. 문서에 언어가 없으면 실패가 아니라 `missing`이다.
+언어 확인 요청은 앱 전체에서 동시에 2개까지다. 이때 읽은 작품 정보는 읽은 때부터 1시간
+동안 메모리에 두고, 그 작품을 다시 확인하거나 **Download Job**이 시작할 때 문서를 다시
+요청하지 않고 쓴다. `Start over`한 작업은 누르기 전에 읽은 정보를 쓰지 않는다.
+
 `/viewer?articleId={숫자}`(`page`가 있거나 매개변수의 순서가 달라도 같다)와
 `/articles/{숫자}`는 같은 **Article**이며, 작업의 `sourceUrl`은 언제나
 `/articles/{id}`이다. 동시에 진행되는(`resolving`, `downloading`) **Download Job**은
 설정한 수(기본 2, 1~5)까지이며, 나머지는 제출한 순서대로 `queued`에서 기다리다
 자리가 나면 시작한다. 한 작업은 설정한 수(기본 4, 1~10)까지 **Slide**를 함께 받고,
-앱이 보내는 모든 요청(문서, **Slide**, 표지, **Listing**, 보안 인증 확인, 연결
-확인)은 합쳐 앱 전체 한도(기본 8, 8~12)를 넘지 않는다. 요청 자리가 모자라면 받고
+앱이 보내는 모든 요청(문서, **Slide**, 표지, **Listing**, 언어 확인, 보안 인증 확인,
+연결 확인)은 합쳐 앱 전체 한도(기본 8, 8~12)를 넘지 않는다. 요청 자리가 모자라면 받고
 있는 작업들이 번갈아 쓰며, 같은 서버로 가는 **Slide**는 **Slide Sequence** 순서대로
 시작한다. 바꾼 설정값은 다시 켜지 않아도 이미 추가했거나 받고 있는 작업에
 적용되고, 값을 올리면 기다리던 요청이 바로 시작하며, 내려도 이미 보낸 요청은
@@ -276,12 +284,13 @@ rateLimit: RateLimitState | null }`. 스냅샷은 완전하고 순서가 있으�
 revision의 스냅샷은 무시해야 한다.
 
 `RateLimitState = { jobs: { jobId: string, resumeAt: string }[],
-listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의 HTTP
-`429` 대기 때문에 지금 요청을 시작하지 못하고 기다리는 **Download Job**과
-**Listing** 읽기만 싣는다. 표지 요청은 요청 제한 대기를 기다리지 않고 바로
+listings: { requestId: string, resumeAt: string }[],
+resolves: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의 HTTP
+`429` 대기 때문에 지금 요청을 시작하지 못하고 기다리는 **Download Job**,
+**Listing** 읽기, 언어 확인만 싣는다. 표지 요청은 요청 제한 대기를 기다리지 않고 바로
 거부하므로 `rateLimit`에 실리지 않는다. `resumeAt`은 그 요청이 다시 요청을 보낼 수 있는 절대
 시각이다(UTC, RFC 3339). 남은 시간이 줄 때마다 갱신을 보내지 않으며, 대기 시작과
-종료, 재개 시각이 뒤로 밀림, 기다리던 작업·**Listing**이 일시정지·취소·종료로
+종료, 재개 시각이 뒤로 밀림, 기다리던 작업·**Listing**·언어 확인이 일시정지·취소·종료로
 사라질 때만 값이 바뀌고 `revision`이 커진다. 보류(`hold`)와 겹치면 화면은
 사용자가 할 일이 있는 `hold`를 우선 보여 준다. 보류가 풀릴 때 기다리던 요청이
 갈 서버가 이미 `429` 대기 중이면 보류가 풀린 첫 스냅샷에 그 대기가 이미 들어
@@ -307,7 +316,8 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
   "hold": null,
   "rateLimit": {
     "jobs": [{ "jobId": "job-1", "resumeAt": "2026-12-30T07:00:40Z" }],
-    "listings": [{ "requestId": "listing-1", "resumeAt": "2026-12-30T07:00:45Z" }]
+    "listings": [{ "requestId": "listing-1", "resumeAt": "2026-12-30T07:00:45Z" }],
+    "resolves": [{ "requestId": "resolve-1", "resumeAt": "2026-12-30T07:00:45Z" }]
   }
 }
 ```
@@ -315,8 +325,8 @@ listings: { requestId: string, resumeAt: string }[] }`. `rateLimit`은 서버의
 `snapshot()`과 `list_jobs()`는 읽기만 하며 `revision`을 올리거나 이벤트를 보내지
 않는다.
 
-문서·**Slide**·표지·**Listing**·보안 인증 확인·연결 확인 요청이 HTTP `429`를
-받으면, 앱은 그 응답을 보낸 서버(스킴·호스트·포트)로 `Retry-After`가 알려 준
+문서·**Slide**·표지·**Listing**·언어 확인·보안 인증 확인·연결 확인 요청이 HTTP
+`429`를 받으면, 앱은 그 응답을 보낸 서버(스킴·호스트·포트)로 `Retry-After`가 알려 준
 시간 동안 새 요청을 보내지 않는다. 60초보다 긴 `Retry-After`도 그대로 따르며,
 헤더가 없거나 읽을 수 없으면 약 10·20·40초로 늘려 가며 기다린다. 다른 서버로
 가는 요청과 이미 보낸 요청(연결을 기다리기 시작한 요청 포함)은 기다리지 않으며,
@@ -480,11 +490,12 @@ There is one record per Article id; a later completion updates it.
 
 구현한 것: 글에서 URL 찾기와 비슷하지만 다른 주소의 거부, 뷰어 URL 정규화, 한 번의
 제출과 끝나지 않은 작업 안의 중복 제거, **Completed History** 중복 확인과 다시 받기,
-**Listing**의 여러 쪽이나 쪽 범위를 모아 작품을 골라 추가하기, 설정한 수까지 **Download Job**과
-**Slide**를 함께 받고 앱 전체 요청 수를 제한하는 스케줄링, SQLite 저장, 설정,
-**Completed History**, 위의 복구·종료 규칙을 따르는 제출과 종료의 트랜잭션.
+**Listing**의 여러 쪽이나 쪽 범위를 모아 작품을 골라 추가하기, 언어로 거르기와 모르는
+언어 확인, 설정한 수까지 **Download Job**과 **Slide**를 함께 받고 앱 전체 요청 수를
+제한하는 스케줄링, SQLite 저장, 설정, **Completed History**, 위의 복구·종료
+규칙을 따르는 제출과 종료의 트랜잭션.
 
-아직 구현하지 않은 것: 언어로 거르기와 모르는 언어 알아보기(#18), 시스템 트레이(#20).
+아직 구현하지 않은 것: 시스템 트레이(#20).
 
 작업은 `<캡처한 저장 폴더>\.hentaipaw-staging\<무작위 이름>`에 **Slide**를
 `.part`로 써서 검증한 뒤 이름을 바꾸고, 완료되면 캡처한 Output Mode에 따라

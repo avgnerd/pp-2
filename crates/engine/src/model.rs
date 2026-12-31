@@ -153,7 +153,17 @@ pub struct RateLimitListingWait {
     pub resume_at: OffsetDateTime,
 }
 
-/// 요청 제한으로 기다리는 **Download Job**과 **Listing** 읽기.
+/// 요청 제한 때문에 기다리는 언어 알아보기 요청 하나와 다시 시작하는 때.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitResolveWait {
+    pub request_id: String,
+    /// 이 요청이 다시 요청을 보낼 수 있는 때(UTC, RFC 3339).
+    #[serde(with = "time::serde::rfc3339")]
+    pub resume_at: OffsetDateTime,
+}
+
+/// 요청 제한으로 기다리는 **Download Job**, **Listing** 읽기, 언어 알아보기 요청.
 ///
 /// 표지 요청은 요청 제한 대기를 기다리지 않고 바로 거부하므로 `rateLimit`에
 /// 실리지 않는다. 대기 중인 요청이 없어지거나 대기가 끝나면 `null`이 된다.
@@ -164,6 +174,7 @@ pub struct RateLimitListingWait {
 pub struct RateLimitState {
     pub jobs: Vec<RateLimitJobWait>,
     pub listings: Vec<RateLimitListingWait>,
+    pub resolves: Vec<RateLimitResolveWait>,
 }
 
 /// A complete, ordered view of the engine's **Download Jobs** and queue hold.
@@ -174,7 +185,7 @@ pub struct EngineSnapshot {
     pub jobs: Vec<DownloadJob>,
     /// 대기열 보류. 없으면 `null`이다.
     pub hold: Option<QueueHold>,
-    /// 요청 제한으로 기다리는 작업·**Listing** 읽기. 없으면 `null`이다.
+    /// 요청 제한으로 기다리는 작업·**Listing** 읽기·언어 알아보기. 없으면 `null`이다.
     pub rate_limit: Option<RateLimitState>,
 }
 

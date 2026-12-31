@@ -505,7 +505,9 @@ async fn test_inner_with_transport(
         slide_limit_tx,
         hold_present_tx,
         tasks: Mutex::new(Vec::new()),
-        listing_requests: Mutex::new(ListingRequests::default()),
+        listing_requests: Mutex::new(PendingRequests::default()),
+        language_requests: Mutex::new(PendingRequests::default()),
+        article_cache: ArticleMetadataCache::new(),
         lifecycle: Arc::new(tokio::sync::RwLock::new(())),
         db_ops: ActiveDbOps::new(),
         file_ops,
@@ -576,6 +578,7 @@ impl SiteTransport for ListingRaceTransport {
             result: Ok(SiteResponse {
                 bytes: html.into_bytes(),
                 final_url: request.url,
+                sent_at: tokio::time::Instant::now(),
             }),
         }
     }

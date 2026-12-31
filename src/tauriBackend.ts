@@ -4,6 +4,7 @@ import type {
   BackendAdapter,
   ClearanceStatus,
   EngineSnapshot,
+  Language,
   Listing,
   ProgressUpdate,
   Settings,
@@ -19,6 +20,11 @@ export const tauriBackend: BackendAdapter = {
   loadListing: (url, requestId, page) => invoke<Listing>('load_listing', { url, requestId, page }),
   cancelListing: async (requestId) => {
     await invoke('cancel_listing', { requestId })
+  },
+  resolveLanguage: (articleId, requestId) =>
+    invoke<Language>('resolve_language', { articleId, requestId }),
+  cancelResolveLanguage: async (requestId) => {
+    await invoke('cancel_resolve_language', { requestId })
   },
   addListingSelection: (articles) =>
     invoke<SubmissionResult>('add_listing_selection', { articles }),

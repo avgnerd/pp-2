@@ -234,6 +234,8 @@ describe('묶음으로 모으기', () => {
     await user.tab()
     expect(button('페이지 10개 더 불러오기')).toHaveFocus()
     await user.tab()
+    expect(button('언어 확인 (1)')).toHaveFocus()
+    await user.tab()
     expect(box(1)).toHaveFocus()
   })
 })
@@ -290,9 +292,9 @@ describe('모으는 중의 선택', () => {
     await click(user, button('불러오기 멈추기'))
     await click(user, button('페이지 10개 더 불러오기'))
     await answer()
-    expect(box(1)).toHaveAccessibleDescription('알 수 없음#1이미 받은 작품')
-    expect(box(2)).toHaveAccessibleDescription('알 수 없음#2')
-    expect(box(3)).toHaveAccessibleDescription('알 수 없음#3이미 받은 작품')
+    expect(box(1)).toHaveAccessibleDescription('언어 미확인#1이미 받은 작품')
+    expect(box(2)).toHaveAccessibleDescription('언어 미확인#2')
+    expect(box(3)).toHaveAccessibleDescription('언어 미확인#3이미 받은 작품')
     expect(checked()).toEqual([1, 2])
     await click(user, box(3))
     await click(user, button('작품 3개 추가'))
@@ -542,7 +544,7 @@ describe('쪽 번호가 붙은 주소', () => {
     expect(shown()).toEqual([1, 53, 52, 51, 54])
     expect(checked()).toEqual([1, 53, 51, 54])
     expect(box(51)).toHaveFocus()
-    expect(box(53)).toHaveAccessibleDescription('알 수 없음#53이미 받은 작품다시 받기')
+    expect(box(53)).toHaveAccessibleDescription('언어 미확인#53이미 받은 작품다시 받기')
     await click(user, button('작품 4개 추가'))
     expect(backend.selections[0]).toEqual([
       { articleId: 1, redownload: false },
@@ -664,6 +666,30 @@ describe('쪽 번호가 붙은 주소', () => {
   })
 })
 
+it('도구 줄이 길어져 목록에 남는 높이가 모자라면 함께 스크롤하고, 보던 위치를 지킨다', async () => {
+  const outer = () => document.querySelector('.listing-scroll')!
+  const body = () => document.querySelector('.listing-body')!
+  const { backend, user, answer } = await collect([[1, 2, 3], [4]], { batch: 1 })
+  await answer()
+  // jsdom에는 배치가 없으므로 흉내 낸다. 보이는 영역은 500이고, 도구 줄은 보통 100이다.
+  let barsHeight = 100
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(500)
+  vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(10_000)
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(() => barsHeight)
+  await click(user, button('페이지 1개 더 불러오기'))
+  body().scrollTop = 50
+  await settle(() => {
+    barsHeight = 400
+    backend.setQueueHold({ kind: 'networkBlocked' })
+  })
+  expect(outer().scrollTop).toBe(350)
+  await settle(() => {
+    barsHeight = 100
+    backend.setQueueHold(null)
+  })
+  expect(body().scrollTop).toBe(50)
+})
+
 describe.each([
   ['보통 창', false],
   ['도구 줄까지 스크롤되는 낮은 창', true],
@@ -716,6 +742,27 @@ describe.each([
     await answer()
     expect(shown()).toHaveLength(30)
     expect(topOf(26)).toBe(top)
+  })
+
+  it('위의 작품이나 초점을 가진 작품이 다른 언어로 밝혀져 숨어도 그대로다', async () => {
+    const { backend, user, answer } = await collect([ids(1)])
+    await answer()
+    const find = (id: number, code: string) =>
+      settle(() => backend.answerLanguage(id, { kind: 'mapped', name: code, code }))
+    await click(user, button('언어 확인 (10)'))
+    await find(1, 'ko')
+    await click(user, button('한국어 1개'))
+    layOut()
+    box(3).focus()
+    scroller().scrollTop = 430
+    const top = topOf(6)
+    await find(2, 'ja')
+    expect(topOf(6)).toBe(top)
+    expect(box(3)).toHaveFocus()
+    await find(3, 'ja')
+    expect(screen.queryByRole('checkbox', { name: '작품 3' })).toBeNull()
+    expect(topOf(6)).toBe(top)
+    expect(box(4)).toHaveFocus()
   })
 
   type Answer = Awaited<ReturnType<typeof collect>>['answer']

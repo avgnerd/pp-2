@@ -291,15 +291,13 @@
   }
 }
 
-/* 낮은 창에서는 도구 줄이 작품을 가리지 않도록 목록과 함께 스크롤한다. */
-@media (max-height: 500px) {
-  .listing-scroll {
-    display: block;
-    overflow-y: auto;
-  }
-  .listing-scroll > .listing-body {
-    overflow: visible;
-  }
+/* 목록에 남는 높이가 모자라면, 도구 줄이 작품을 가리지 않도록 목록과 함께 스크롤한다. */
+.listing-scroll[data-flowing] {
+  display: block;
+  overflow-y: auto;
+}
+.listing-scroll[data-flowing] > .listing-body {
+  overflow: visible;
 }
 
 .spinner {
@@ -399,13 +397,15 @@
   .queue-tabs {
     border: 1px solid CanvasText;
   }
-  .queue-tabs > [aria-selected='true'] {
+  .queue-tabs > [aria-selected='true'],
+  .listing-lang-chip[aria-pressed='true'] {
     border-color: Highlight;
     background: Highlight;
     color: HighlightText;
     forced-color-adjust: none;
   }
-  .queue-tabs > [aria-selected='true'] > span {
+  .queue-tabs > [aria-selected='true'] > span,
+  .listing-lang-chip[aria-pressed='true'] span {
     color: inherit;
   }
   .dialog-backdrop {
@@ -425,7 +425,9 @@
     background: Canvas;
   }
   .listing-collection-bar,
+  .listing-language-bar,
   .listing-page-hold,
+  .listing-resolve-hold,
   .listing-page-error {
     border-color: CanvasText;
     background: Canvas;

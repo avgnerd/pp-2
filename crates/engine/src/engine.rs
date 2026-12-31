@@ -1,5 +1,8 @@
+mod article_cache;
 mod cleanup;
+mod language_resolve;
 mod listing_requests;
+mod pending_requests;
 mod queue;
 mod requests;
 mod rollback;
@@ -17,8 +20,9 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
+use self::article_cache::ArticleMetadataCache;
 use self::cleanup::cleanup_pending_at_startup;
-use self::listing_requests::ListingRequests;
+use self::pending_requests::PendingRequests;
 use self::requests::ActiveHold;
 use self::rollback::recover_unfinished_replacements_at_startup;
 use self::updates::{progress_ticker, publish_rate_limit_changes, SpeedTracker};
@@ -307,7 +311,11 @@ struct Inner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// 진행 중이거나 보류를 기다리는 **Listing** 요청과 등록 전에 온 취소 기록.
     /// `cancel_listing`과 종료가 같은 깃발로 즉시 멈추게 한다.
-    listing_requests: Mutex<ListingRequests>,
+    listing_requests: Mutex<PendingRequests>,
+    /// 진행 중이거나 보류·요청 제한 대기를 기다리는 언어 알아보기 요청.
+    language_requests: Mutex<PendingRequests>,
+    /// 알아보기로 읽은 **Article** 메타데이터의 메모리 캐시.
+    article_cache: ArticleMetadataCache,
     /// 새 제출·작업 종료·복구를 shutdown 시작과 직렬화한다. 블로킹 closure가
     /// 소유권 있는 read guard를 들고 갈 수 있도록 `Arc`로 공유한다.
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -586,7 +594,9 @@ impl DownloaderEngine {
             slide_limit_tx,
             hold_present_tx,
             tasks: Mutex::new(Vec::new()),
-            listing_requests: Mutex::new(ListingRequests::default()),
+            listing_requests: Mutex::new(PendingRequests::default()),
+            language_requests: Mutex::new(PendingRequests::default()),
+            article_cache: ArticleMetadataCache::new(),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             db_ops: ActiveDbOps::new(),
             file_ops,
@@ -847,6 +857,7 @@ impl DownloaderEngine {
         self.inner.covers.begin_shutdown();
         // 목록 요청도 워커가 아니라 호출자의 future에서 돌므로 즉시 취소한다.
         self.inner.cancel_listing_requests();
+        self.inner.cancel_language_requests();
         // Wait for an in-flight submission to finish creating and registering
         // its worker, and reject later submissions.
         let _lifecycle = self.inner.lifecycle.write().await;
@@ -1048,6 +1059,7 @@ impl Inner {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.covers.begin_shutdown();
         self.cancel_listing_requests();
+        self.cancel_language_requests();
         {
             let state = self.state.lock().expect("engine state mutex poisoned");
             for attempt in state.running.values() {

@@ -6,7 +6,7 @@ use hentaipaw_engine::{
     CompletedHistoryRecord, DuplicateReason, EngineError, EngineSnapshot, ErrorCode, JobProgress,
     JobProgressEntry, JobProgressUpdate, JobStatus, Language, ListingCandidate, ListingKind,
     ListingPage, ListingSelection, OutputMode, RateLimitJobWait, RateLimitListingWait,
-    RateLimitState, Settings, Url,
+    RateLimitResolveWait, RateLimitState, Settings, Url,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -874,6 +874,11 @@ fn serializes_rate_limit_snapshot_contract() {
         &time::format_description::well_known::Rfc3339,
     )
     .expect("listing timestamp");
+    let resolve_time = time::OffsetDateTime::parse(
+        "2026-12-30T07:00:50Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("resolve timestamp");
     let snapshot = EngineSnapshot {
         revision: 9,
         jobs: Vec::new(),
@@ -887,6 +892,10 @@ fn serializes_rate_limit_snapshot_contract() {
                 request_id: "listing-1".to_string(),
                 resume_at: listing_time,
             }],
+            resolves: vec![RateLimitResolveWait {
+                request_id: "resolve-1".to_string(),
+                resume_at: resolve_time,
+            }],
         }),
     };
     assert_eq!(
@@ -897,7 +906,8 @@ fn serializes_rate_limit_snapshot_contract() {
             "hold": null,
             "rateLimit": {
                 "jobs": [{"jobId": "job-1", "resumeAt": "2026-12-30T07:00:40Z"}],
-                "listings": [{"requestId": "listing-1", "resumeAt": "2026-12-30T07:00:45Z"}]
+                "listings": [{"requestId": "listing-1", "resumeAt": "2026-12-30T07:00:45Z"}],
+                "resolves": [{"requestId": "resolve-1", "resumeAt": "2026-12-30T07:00:50Z"}]
             }
         })
     );

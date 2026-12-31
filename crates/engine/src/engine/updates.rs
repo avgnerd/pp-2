@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, watch};
 use super::{Attempt, DownloaderEngine, Inner, State};
 use crate::model::{
     EngineSnapshot, EngineUpdate, JobProgressEntry, JobProgressUpdate, JobStatus, RateLimitJobWait,
-    RateLimitListingWait, RateLimitState,
+    RateLimitListingWait, RateLimitResolveWait, RateLimitState,
 };
 use crate::transport::RateLimitWaiter;
 
@@ -145,6 +145,7 @@ impl Inner {
         }
         let mut jobs = Vec::new();
         let mut listings = Vec::new();
+        let mut resolves = Vec::new();
         for wait in waits {
             match wait.waiter {
                 RateLimitWaiter::Job(job_id) => jobs.push(RateLimitJobWait {
@@ -155,11 +156,20 @@ impl Inner {
                     request_id,
                     resume_at: wait.resume_at.into(),
                 }),
+                RateLimitWaiter::Resolve(request_id) => resolves.push(RateLimitResolveWait {
+                    request_id,
+                    resume_at: wait.resume_at.into(),
+                }),
             }
         }
         jobs.sort_by(|left, right| left.job_id.cmp(&right.job_id));
         listings.sort_by(|left, right| left.request_id.cmp(&right.request_id));
-        Some(RateLimitState { jobs, listings })
+        resolves.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+        Some(RateLimitState {
+            jobs,
+            listings,
+            resolves,
+        })
     }
 
     /// 저장된 대기 상태를 지금 전송 계층의 대기 목록과 맞춘다. 값이 바뀌었으면

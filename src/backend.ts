@@ -126,6 +126,8 @@ export interface RateLimitState {
   jobs: { jobId: string; resumeAt: string }[]
   /** `requestId`는 `loadListing`에 준 것이다. */
   listings: { requestId: string; resumeAt: string }[]
+  /** `requestId`는 `resolveLanguage`에 준 것이다. */
+  resolves: { requestId: string; resumeAt: string }[]
 }
 
 export interface EngineSnapshot {
@@ -289,6 +291,14 @@ export interface BackendAdapter {
   loadListing(url: string, requestId: string, page?: number): Promise<Listing>
   /** `loadListing`에 준 `requestId`의 요청을 그만둔다. 이미 끝났으면 아무 일도 없다. */
   cancelListing(requestId: string): Promise<void>
+  /**
+   * 작품 하나의 문서에서 언어를 알아본다. `missing`은 문서에도 언어가 없다는 뜻이다. 엔진은
+   * 앱 전체에서 두 개씩만 요청한다. 보류되면 `loadListing`처럼 기다리고,
+   * `cancelResolveLanguage`를 부르면 거부되며 끝난다.
+   */
+  resolveLanguage(articleId: number, requestId: string): Promise<Language>
+  /** `resolveLanguage`에 준 `requestId`의 요청을 그만둔다. 이미 끝났으면 아무 일도 없다. */
+  cancelResolveLanguage(requestId: string): Promise<void>
   /**
    * 고른 작품마다 작업을 하나씩, 준 순서대로 추가한다. 그사이 작업이 생긴 것은
    * `duplicates`에, `redownload`가 아닌데 이미 받은 것은 `alreadyDownloaded`에 들어간다.

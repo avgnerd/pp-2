@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use hentaipaw_engine::{
-    DownloaderEngine, EngineError, EngineSnapshot, ErrorCode, ListingPage, ListingSelection,
-    Settings, SubmissionResult,
+    DownloaderEngine, EngineError, EngineSnapshot, ErrorCode, Language, ListingPage,
+    ListingSelection, Settings, SubmissionResult,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
@@ -78,6 +78,34 @@ pub async fn add_listing_selection(
 ) -> Result<SubmissionResult, EngineError> {
     let engine = state.engine.clone();
     engine.add_listing_selection(articles).await
+}
+
+/// 작품 하나의 **Article** 문서를 읽어 언어를 돌려준다.
+///
+/// 화면은 작품 번호와 요청 ID만 정하며 주소는 엔진이 설정된 사이트로 만든다.
+/// 문서에 언어가 없으면 실패가 아니라 `{"kind":"missing"}`이다. 진행 중인
+/// 요청은 `cancel_resolve_language`에 같은 `request_id`를 넘겨 그만둔다.
+#[tauri::command]
+pub async fn resolve_language(
+    state: State<'_, AppState>,
+    article_id: u64,
+    request_id: String,
+) -> Result<Language, EngineError> {
+    let engine = state.engine.clone();
+    engine.resolve_language(article_id, &request_id).await
+}
+
+/// 진행 중이거나 보류·요청 제한 대기를 기다리는 언어 알아보기 요청을 그만둔다.
+/// 아직 등록되지 않은 요청의 취소도 기억해 두었다가 뒤에 온 같은 `request_id`의
+/// `resolve_language`를 거부한다.
+#[tauri::command]
+pub async fn cancel_resolve_language(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), EngineError> {
+    let engine = state.engine.clone();
+    engine.cancel_resolve_language(&request_id);
+    Ok(())
 }
 
 #[tauri::command]

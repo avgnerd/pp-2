@@ -26,6 +26,7 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tokio::time::Instant as TokioInstant;
 use tower_layer::Layer;
 use tower_service::Service;
 use url::Url;
@@ -184,6 +185,8 @@ impl SiteRequest {
 pub struct SiteResponse {
     pub bytes: Vec<u8>,
     pub final_url: Url,
+    /// 이 응답을 준 마지막 요청이 서버로 나간 시각.
+    pub sent_at: TokioInstant,
 }
 
 /// 한 번의 `fetch` 결과와 그 요청에 실제로 쓴 세션의 세대.
@@ -201,9 +204,12 @@ pub enum RateLimitWaiter {
     Job(String),
     /// **Listing** 읽기 하나.
     Listing(String),
+    /// 언어 알아보기 요청 하나.
+    Resolve(String),
 }
 
-/// 요청 제한으로 기다리는 작업·Listing 하나와 그 요청들 가운데 가장 늦은 재개 때.
+/// 요청 제한으로 기다리는 작업·Listing·언어 알아보기 하나와 그 요청들 가운데
+/// 가장 늦은 재개 때.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitWaitSnapshot {
     pub waiter: RateLimitWaiter,
@@ -214,7 +220,8 @@ pub struct RateLimitWaitSnapshot {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestTracking {
     pub waiter: Option<RateLimitWaiter>,
-    /// 같은 작업·Listing의 여러 요청을 구분하는 번호. `waiter`가 있을 때 쓴다.
+    /// 같은 작업·Listing·언어 알아보기의 여러 요청을 구분하는 번호. `waiter`가
+    /// 있을 때 쓴다.
     pub waiter_request: u64,
     /// 이 요청이 대기열 보류를 지켜야 하는지. 표지·인증 확인·연결 확인은
     /// 지키지 않는다.
@@ -252,6 +259,7 @@ fn request_side_from_tracking(tracking: &RequestTracking) -> RequestSide {
     match &tracking.waiter {
         Some(RateLimitWaiter::Job(job_id)) => RequestSide::Job(job_id.clone()),
         Some(RateLimitWaiter::Listing(request_id)) => RequestSide::Listing(request_id.clone()),
+        Some(RateLimitWaiter::Resolve(_)) => RequestSide::Resolve,
         None => RequestSide::Check,
     }
 }
@@ -281,9 +289,9 @@ enum GateBlock {
 struct RateLimitGateState {
     /// 서버(스킴·호스트·포트)마다 다시 요청을 보낼 수 있는 때.
     deadlines: HashMap<String, GateDeadline>,
-    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing마다, 요청을 구분하는
-    /// 번호별로 그 요청이 갈 서버. 재개 시각은 여기 저장하지 않고 `waits()`가
-    /// 그 시점의 `deadlines`에서 가장 늦은 것을 읽는다.
+    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing·언어 알아보기마다,
+    /// 요청을 구분하는 번호별로 그 요청이 갈 서버. 재개 시각은 여기 저장하지
+    /// 않고 `waits()`가 그 시점의 `deadlines`에서 가장 늦은 것을 읽는다.
     waiters: HashMap<RateLimitWaiter, HashMap<u64, String>>,
     next_serial: u64,
 }
@@ -381,9 +389,9 @@ impl RateLimitGate {
         }
     }
 
-    /// 이 작업·Listing의 요청 `request`가 아직 나가지 못했고 갈 서버가
-    /// `origin`임을 기록한다. 같은 요청이 다른 서버로 바뀌면 출처를 갱신하고,
-    /// `None`이면 그 요청의 등록만 지운다.
+    /// 이 작업·Listing·언어 알아보기의 요청 `request`가 아직 나가지 못했고 갈
+    /// 서버가 `origin`임을 기록한다. 같은 요청이 다른 서버로 바뀌면 출처를
+    /// 갱신하고, `None`이면 그 요청의 등록만 지운다.
     fn set_waiter_origin(&self, waiter: &RateLimitWaiter, request: u64, origin: Option<String>) {
         let mut state = self.lock_state();
         let changed = match origin {
@@ -520,20 +528,22 @@ pub trait SiteTransport: Send + Sync {
         None
     }
 
-    /// 지금 요청 제한으로 기다리는 작업·Listing. 기본 구현은 빈 목록이다.
+    /// 지금 요청 제한으로 기다리는 작업·Listing·언어 알아보기. 기본 구현은 빈
+    /// 목록이다.
     fn rate_limit_waits(&self) -> Vec<RateLimitWaitSnapshot> {
         Vec::new()
     }
 
-    /// 아직 보내지 못한 작업·Listing 요청의 대기 표시를 그 요청이 갈 서버의
-    /// 주소 `url`과 함께 등록한다. `request`는 같은 작업·Listing의 여러 요청을
-    /// 구분하는 번호이고, 같은 요청이 다시 등록하면 서버만 갱신한다.
-    /// 기본 구현은 대기 상태를 제공하지 않는 전송이므로 아무것도 하지 않는다.
+    /// 아직 보내지 못한 작업·Listing·언어 알아보기 요청의 대기 표시를 그 요청이
+    /// 갈 서버의 주소 `url`과 함께 등록한다. `request`는 같은 작업·Listing·언어
+    /// 알아보기의 여러 요청을 구분하는 번호이고, 같은 요청이 다시 등록하면 서버만
+    /// 갱신한다. 기본 구현은 대기 상태를 제공하지 않는 전송이므로 아무것도 하지
+    /// 않는다.
     fn register_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _request: u64, _url: &Url) {}
 
-    /// 그 작업·Listing 요청 하나가 더 이상 보내지 못하고 기다리지 않음을
-    /// 표시한다. 같은 작업·Listing의 다른 요청의 대기는 그대로 둔다.
-    /// 기본 구현은 아무것도 하지 않는다.
+    /// 그 작업·Listing·언어 알아보기 요청 하나가 더 이상 보내지 못하고 기다리지
+    /// 않음을 표시한다. 같은 작업·Listing·언어 알아보기의 다른 요청의 대기는
+    /// 그대로 둔다. 기본 구현은 아무것도 하지 않는다.
     fn unregister_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _request: u64) {}
 
     /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.
@@ -994,7 +1004,7 @@ impl ReqwestSiteTransport {
         let mut redirects_followed = 0usize;
         loop {
             self.check_url(&url, false)?;
-            let response = self
+            let (response, sent_at) = self
                 .send_with_retry(&url, request.kind, session_source, &mut send, generation)
                 .await?;
             let status = response.status();
@@ -1080,7 +1090,11 @@ impl ReqwestSiteTransport {
             let bytes = self
                 .read_response_body(response, body.on_body_bytes, body.max_body_bytes)
                 .await?;
-            return Ok(SiteResponse { bytes, final_url });
+            return Ok(SiteResponse {
+                bytes,
+                final_url,
+                sent_at,
+            });
         }
     }
 
@@ -1281,7 +1295,7 @@ impl ReqwestSiteTransport {
         session_source: SessionSource<'_>,
         send: &mut SendState<'_>,
         generation: &mut u64,
-    ) -> Result<reqwest::Response, TransportError> {
+    ) -> Result<(reqwest::Response, TokioInstant), TransportError> {
         let origin = send.connections.origin(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
@@ -1339,7 +1353,7 @@ impl ReqwestSiteTransport {
         retry_delay: Duration,
         send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
         first_request: Option<Arc<FirstRequestTicket>>,
-    ) -> Result<reqwest::Response, SendFailure> {
+    ) -> Result<(reqwest::Response, TokioInstant), SendFailure> {
         let header = HeaderDeadline::new(self.read_timeout);
         let deadlines = header.subscribe();
         let context = ConnectionContext {
@@ -1352,10 +1366,11 @@ impl ReqwestSiteTransport {
         };
         let send = FirstRequestSendRelease {
             inner: Box::pin(send),
-            header,
+            header: Arc::clone(&header),
             ticket: first_request,
         };
-        wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await
+        let result = wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await;
+        result.map(|response| (response, header.sent_at()))
     }
 
     /// 서버별 `429` 대기와 보류가 풀렸는지 확인하고 앱 전체 자리를 얻는다. 자리를
@@ -1653,6 +1668,9 @@ struct HeaderDeadline {
     read_timeout: Duration,
     deadline: watch::Sender<Option<Instant>>,
     detached: AtomicBool,
+    /// 이 전송 시도가 서버로 나간 시각. 나간 때를 정확히 알 수 없으면
+    /// 이 전송 시도를 시작한 때로 둔다.
+    sent_at: StdMutex<TokioInstant>,
 }
 
 impl HeaderDeadline {
@@ -1662,11 +1680,26 @@ impl HeaderDeadline {
             read_timeout,
             deadline,
             detached: AtomicBool::new(false),
+            sent_at: StdMutex::new(TokioInstant::now()),
         })
     }
 
     fn subscribe(&self) -> watch::Receiver<Option<Instant>> {
         self.deadline.subscribe()
+    }
+
+    fn record_sent(&self, sent_at: TokioInstant) {
+        *self
+            .sent_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sent_at;
+    }
+
+    fn sent_at(&self) -> TokioInstant {
+        *self
+            .sent_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 커넥터가 새 연결을 만들기 시작했다. 연결이 준비될 때까지 응답 제한을 푼다.
@@ -1681,6 +1714,7 @@ impl HeaderDeadline {
         if !self.detached.load(Ordering::SeqCst) {
             self.deadline
                 .send_replace(Some(Instant::now() + self.read_timeout));
+            self.record_sent(TokioInstant::now());
         }
     }
 
@@ -1689,6 +1723,7 @@ impl HeaderDeadline {
         if !self.detached.swap(true, Ordering::SeqCst) {
             self.deadline
                 .send_replace(Some(Instant::now() + self.read_timeout));
+            self.record_sent(TokioInstant::now());
         }
     }
 }
@@ -1932,7 +1967,7 @@ impl SiteTransport for ReqwestSiteTransport {
             .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send(), None)
             .await
         {
-            Ok(response) => {
+            Ok((response, _)) => {
                 if response.status() == StatusCode::TOO_MANY_REQUESTS {
                     let retry_after = parse_retry_after(response.headers());
                     self.note_rate_limit(&request.url, retry_after, 0, 0);
