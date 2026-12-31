@@ -14,23 +14,34 @@ struct CachedArticleMetadata {
     expires_at: Instant,
 }
 
+#[derive(Default)]
+struct CacheState {
+    metadata: HashMap<u64, CachedArticleMetadata>,
+    /// 이 작품의 마지막 `Start over` 시각. 이보다 앞서 시작한 알아보기의
+    /// 응답은 캐시에 쓰지 않는다.
+    started_over_at: HashMap<u64, Instant>,
+}
+
 /// 알아보기로 읽은 **Article** 메타데이터의 메모리 캐시.
 ///
 /// 만료된 항목은 읽기와 쓰기 때마다 지워 오래 켜 둔 동안 쌓이지 않게 한다.
 pub(super) struct ArticleMetadataCache {
-    state: Mutex<HashMap<u64, CachedArticleMetadata>>,
+    state: Mutex<CacheState>,
 }
 
 impl ArticleMetadataCache {
     pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(CacheState::default()),
         }
     }
 
-    fn prune(entries: &mut HashMap<u64, CachedArticleMetadata>) {
+    fn prune(state: &mut CacheState) {
         let now = Instant::now();
-        entries.retain(|_, entry| entry.expires_at > now);
+        state.metadata.retain(|_, entry| entry.expires_at > now);
+        state
+            .started_over_at
+            .retain(|_, started_over_at| *started_over_at + ARTICLE_METADATA_CACHE_LIFETIME > now);
     }
 
     pub(super) fn get(&self, article_id: u64) -> Option<ArticleMetadata> {
@@ -39,17 +50,27 @@ impl ArticleMetadataCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::prune(&mut state);
-        state.get(&article_id).map(|entry| entry.metadata.clone())
+        state
+            .metadata
+            .get(&article_id)
+            .map(|entry| entry.metadata.clone())
     }
 
-    pub(super) fn insert(&self, article_id: u64, metadata: ArticleMetadata) {
+    pub(super) fn insert(&self, article_id: u64, metadata: ArticleMetadata, requested_at: Instant) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::prune(&mut state);
+        if state
+            .started_over_at
+            .get(&article_id)
+            .is_some_and(|started_over_at| requested_at < *started_over_at)
+        {
+            return;
+        }
         let expires_at = Instant::now() + ARTICLE_METADATA_CACHE_LIFETIME;
-        state.insert(
+        state.metadata.insert(
             article_id,
             CachedArticleMetadata {
                 metadata,
@@ -59,10 +80,13 @@ impl ArticleMetadataCache {
     }
 
     pub(super) fn remove(&self, article_id: u64) {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&article_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune(&mut state);
+        state.metadata.remove(&article_id);
+        state.started_over_at.insert(article_id, Instant::now());
     }
 }
 
@@ -92,14 +116,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expired_entries_do_not_accumulate_in_memory() {
         let cache = ArticleMetadataCache::new();
-        cache.insert(1, metadata(1));
+        cache.insert(1, metadata(1), Instant::now());
         tokio::time::advance(Duration::from_secs(60 * 60 + 1)).await;
-        cache.insert(2, metadata(2));
+        cache.insert(2, metadata(2), Instant::now());
         let state = cache
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(state.len(), 1);
-        assert!(state.contains_key(&2));
+        assert_eq!(state.metadata.len(), 1);
+        assert!(state.metadata.contains_key(&2));
     }
 }
