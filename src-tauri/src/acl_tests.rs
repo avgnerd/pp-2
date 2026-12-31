@@ -672,6 +672,15 @@ fn listing_commands_are_allowed_from_main_and_rejected_from_the_clearance_window
         }));
         request
     };
+    let load_request_with_page = |url: &str, request_id: &str, page: u32| {
+        let mut request = invoke_request("load_listing");
+        request.body = InvokeBody::Json(serde_json::json!({
+            "url": url,
+            "requestId": request_id,
+            "page": page,
+        }));
+        request
+    };
     let cancel_request = |request_id: &str| {
         let mut request = invoke_request("cancel_listing");
         request.body = InvokeBody::Json(serde_json::json!({ "requestId": request_id }));
@@ -723,6 +732,8 @@ fn listing_commands_are_allowed_from_main_and_rejected_from_the_clearance_window
     let page: ListingPage = response.deserialize().expect("ListingPage payload");
     assert_eq!(page.kind, ListingKind::Artist);
     assert_eq!(page.url, SHELL_LISTING_URL);
+    assert_eq!(page.page, Some(2));
+    assert!(!page.has_next);
     assert_eq!(
         page.snapshot,
         engine.snapshot(),
@@ -735,6 +746,24 @@ fn listing_commands_are_allowed_from_main_and_rejected_from_the_clearance_window
     assert_eq!(
         transport.document_requests(),
         vec![SHELL_LISTING_URL.to_string()]
+    );
+
+    // `page`를 주면 화면이 주소를 조립하지 않아도 그 쪽 번호로 요청한다.
+    let response = get_ipc_response(
+        &main_window,
+        load_request_with_page(SHELL_LISTING_URL, "main-load-page", 3),
+    )
+    .expect("the main window may call load_listing with a page");
+    let page: ListingPage = response.deserialize().expect("ListingPage payload");
+    assert_eq!(page.url, SHELL_LISTING_URL);
+    assert_eq!(page.page, Some(3));
+    assert!(!page.has_next);
+    assert_eq!(
+        transport.document_requests(),
+        vec![
+            SHELL_LISTING_URL.to_string(),
+            "https://hentaipaw.com/artists/100001?page=3".to_string()
+        ]
     );
 
     // 없는 요청 취소는 no-op이며 성공 시 `null`을 돌려준다.

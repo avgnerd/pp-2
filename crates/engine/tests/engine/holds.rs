@@ -1893,7 +1893,7 @@ async fn cancellation_during_the_final_transport_poll_leaves_no_hold_snapshot_or
 
         let error = tokio::time::timeout(
             Duration::from_secs(2),
-            harness.engine.load_listing(&listing_url, request_id),
+            harness.engine.load_listing(&listing_url, request_id, None),
         )
         .await
         .unwrap_or_else(|_| panic!("{label}: cancelled listing must end promptly"))

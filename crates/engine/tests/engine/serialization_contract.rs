@@ -533,6 +533,8 @@ fn serializes_the_listing_page_and_candidate_contract() {
     let page = ListingPage {
         kind: ListingKind::Artist,
         url: "https://hentaipaw.com/artists/100001?page=2".to_string(),
+        page: Some(2),
+        has_next: true,
         candidates: vec![
             ListingCandidate {
                 article_id: 9_100_001,
@@ -574,6 +576,8 @@ fn serializes_the_listing_page_and_candidate_contract() {
         json!({
             "kind": "artist",
             "url": "https://hentaipaw.com/artists/100001?page=2",
+            "page": 2,
+            "hasNext": true,
             "candidates": [
                 {
                     "articleId": 9_100_001,
@@ -605,6 +609,15 @@ fn serializes_the_listing_page_and_candidate_contract() {
             },
         })
     );
+
+    let unreadable = ListingPage {
+        page: None,
+        has_next: false,
+        ..page
+    };
+    let unreadable = serde_json::to_value(&unreadable).expect("직렬화한 쪽 번호 없는 ListingPage");
+    assert_eq!(unreadable["page"], json!(null));
+    assert_eq!(unreadable["hasNext"], json!(false));
 }
 
 /// `add_listing_selection` 명령의 `articles` 항목이 받는 `ListingSelection` 모양.

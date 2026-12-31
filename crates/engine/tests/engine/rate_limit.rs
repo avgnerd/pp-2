@@ -339,8 +339,11 @@ async fn server_rate_limit_blocks_every_request_kind_to_that_server_but_not_anot
 
     let engine = harness.engine.clone();
     let listing_url = site.url(listing_path);
-    let listing_task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "listing-rate-wait").await });
+    let listing_task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, "listing-rate-wait", None)
+            .await
+    });
     let waiting_with_listing =
         wait_for_snapshot(&harness.engine, "the listing's 429 wait", |snapshot| {
             listing_resume_at(snapshot, "listing-rate-wait").is_some()
@@ -944,7 +947,7 @@ async fn four_429s_fail_rate_limited_for_jobs_and_listings_and_last_failure_paus
     site.serve_sequence(listing_path, vec![TestResponse::status(429); 4]);
     let error = harness
         .engine
-        .load_listing(&site.url(listing_path), "listing-four-429")
+        .load_listing(&site.url(listing_path), "listing-four-429", None)
         .await
         .expect_err("four 429 responses end the Listing read");
     assert_eq!(error.code, ErrorCode::RateLimited, "listing four 429s");
@@ -1267,7 +1270,7 @@ async fn hold_and_rate_limit_both_clear_before_a_request_even_when_one_starts_du
     let listing_url = site.url(listing_path);
     let listing_task = tokio::spawn(async move {
         engine
-            .load_listing(&listing_url, "listing-hold-limit")
+            .load_listing(&listing_url, "listing-hold-limit", None)
             .await
     });
     wait_for_condition("all three first requests are held", || {
@@ -1396,8 +1399,11 @@ async fn pausing_cancelling_adding_url_and_closing_listing_during_rate_limit_wai
 
     let engine = harness.engine.clone();
     let listing_url = site.url(listing_path);
-    let listing_task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, "listing-long").await });
+    let listing_task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, "listing-long", None)
+            .await
+    });
     let with_listing = wait_for_snapshot(&harness.engine, "the long listing wait", |snapshot| {
         listing_resume_at(snapshot, "listing-long").is_some()
     })
@@ -1918,8 +1924,11 @@ async fn challenge_with_429_hold_clears_on_a_new_session_with_rate_limit_in_the_
     let second = submit_one_article(&harness.engine, &article_url(&site, second_id)).await;
     let engine = harness.engine.clone();
     let listing_url = site.url(listing_path);
-    let listing_task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, listing_request_id).await });
+    let listing_task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, listing_request_id, None)
+            .await
+    });
     let during_hold = log
         .wait_for_last(
             "the second job and Listing to register against the hold's server wait",
@@ -2216,8 +2225,11 @@ async fn stopping_a_job_listing_or_shutdown_during_a_hold_clears_its_registered_
 
     let engine = harness.engine.clone();
     let listing_url = site.url(listing_path);
-    let listing_task =
-        tokio::spawn(async move { engine.load_listing(&listing_url, listing_request_id).await });
+    let listing_task = tokio::spawn(async move {
+        engine
+            .load_listing(&listing_url, listing_request_id, None)
+            .await
+    });
     let _ = log
         .wait_for_last(
             "the listing to register against the cover's server wait during the hold",
