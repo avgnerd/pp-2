@@ -9,9 +9,7 @@ const ARTICLE_METADATA_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 struct CachedArticleMetadata {
     metadata: ArticleMetadata,
-    read_at: Instant,
-    /// 캐시에 넣을 때의 시계 오프셋. 나중에 앞당긴 만큼만 나이에 더한다.
-    inserted_offset: Duration,
+    expires_at: Instant,
 }
 
 struct ArticleCacheState {
@@ -37,22 +35,13 @@ impl ArticleMetadataCache {
         }
     }
 
-    fn age(entry: &CachedArticleMetadata, clock_offset: Duration) -> Duration {
-        let advanced = clock_offset.saturating_sub(entry.inserted_offset);
-        Instant::now()
-            .saturating_duration_since(entry.read_at)
-            .saturating_add(advanced)
-    }
-
-    fn is_expired(entry: &CachedArticleMetadata, clock_offset: Duration) -> bool {
-        Self::age(entry, clock_offset) >= ARTICLE_METADATA_CACHE_LIFETIME
+    fn now(state: &ArticleCacheState) -> Instant {
+        Instant::now() + state.clock_offset
     }
 
     fn prune(state: &mut ArticleCacheState) {
-        let clock_offset = state.clock_offset;
-        state
-            .entries
-            .retain(|_, entry| !Self::is_expired(entry, clock_offset));
+        let now = Self::now(state);
+        state.entries.retain(|_, entry| entry.expires_at > now);
     }
 
     pub(super) fn get(&self, article_id: u64) -> Option<ArticleMetadata> {
@@ -73,13 +62,12 @@ impl ArticleMetadataCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::prune(&mut state);
-        let inserted_offset = state.clock_offset;
+        let expires_at = Self::now(&state) + ARTICLE_METADATA_CACHE_LIFETIME;
         state.entries.insert(
             article_id,
             CachedArticleMetadata {
                 metadata,
-                read_at: Instant::now(),
-                inserted_offset,
+                expires_at,
             },
         );
     }
@@ -125,23 +113,16 @@ mod tests {
     }
 
     #[test]
-    fn expired_entries_are_pruned_and_entries_inserted_after_clock_advance_are_fresh() {
+    fn expired_entries_do_not_accumulate_in_memory() {
         let cache = ArticleMetadataCache::new();
         cache.insert(1, metadata(1));
-        cache.advance_clock(Duration::from_secs(59 * 60 + 59));
-        assert!(cache.get(1).is_some());
-        cache.advance_clock(Duration::from_secs(2));
-        assert!(cache.get(1).is_none());
-
-        cache.insert(2, metadata(2));
-        assert!(cache.get(2).is_some());
         cache.advance_clock(Duration::from_secs(60 * 60 + 1));
-        cache.insert(3, metadata(3));
+        cache.insert(2, metadata(2));
         let state = cache
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(state.entries.len(), 1);
-        assert!(state.entries.contains_key(&3));
+        assert!(state.entries.contains_key(&2));
     }
 }

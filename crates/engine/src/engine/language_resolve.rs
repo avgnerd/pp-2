@@ -41,11 +41,6 @@ impl DownloaderEngine {
         article_id: u64,
         request_id: &str,
     ) -> Result<Language, EngineError> {
-        if self.inner.shutdown_requested.load(Ordering::SeqCst)
-            || self.inner.shutting_down.load(Ordering::SeqCst)
-        {
-            return Err(shutting_down_error());
-        }
         let (attempt, _worker_done) = Attempt::new(request_id, false);
         let previous = {
             let mut requests = self
@@ -97,9 +92,6 @@ impl DownloaderEngine {
         )
         .await
         .map_err(language_fetch_error)?;
-        if attempt.is_cancelled() {
-            return Err(language_cancelled_error());
-        }
         let html = decode_html(&response.bytes, "Article page")?;
         let metadata = parse_article_metadata(&html, article_id, &response.final_url)
             .map_err(site_layout_job_error)?;
