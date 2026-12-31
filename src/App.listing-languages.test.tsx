@@ -567,6 +567,47 @@ describe('모르는 언어 확인', () => {
       ])
     })
 
+    it('언어 확인만 기다려도 상태마다의 건수를 보여 주고, 모르는 작품을 함께 고르는 초점과 값을 지킨다', async () => {
+      const { backend, user } = await open([page])
+      await click(user, button('한국어 1개'))
+      await click(user, button('언어 확인 (6)'))
+      const include = unknownToo()!
+      await click(user, include)
+      await settle(() => {
+        backend.setClearance('required')
+        backend.setQueueHold(required)
+      })
+      says('언어 확인됨 2 · 확인 중 6')
+      expect(unknownToo()).toBe(include)
+      expect(include).toHaveFocus()
+      expect(include).toBeChecked()
+      expect(document.querySelector('.listing-language-bar .spinner')).toBeNull()
+      expect(dialog().getAllByRole('button', { name: '확인 취소' })).toHaveLength(1)
+      expect(dialog().getAllByRole('button', { name: '인증 창 열기' })).toHaveLength(1)
+      expect(dialog().getAllByText(/언어 확인 대기 중/)).toHaveLength(1)
+
+      await user.keyboard(' ')
+      expect(checked()).toEqual([1])
+      await user.keyboard(' ')
+      expect(checked()).toEqual([1, 3, 4, 5, 6, 7, 8])
+      await user.tab({ shift: true })
+      expect(cancel()).toHaveFocus()
+      await user.tab({ shift: true })
+      expect(button('인증 창 열기')).toHaveFocus()
+      await user.tab()
+      await user.tab()
+      expect(include).toHaveFocus()
+
+      await settle(() => {
+        backend.setClearance('ready')
+        backend.setQueueHold(null)
+      })
+      expect(alone()).toBeNull()
+      expect(unknownToo()).toBe(include)
+      expect(include).toHaveFocus()
+      expect(include).toBeChecked()
+    })
+
     it('함께 보류되면 이유를 한 번만 보이고 읽으며, 불러오기를 멈추면 언어 확인의 이유로 바뀐다', async () => {
       const { backend, user, heard } = await open([page, [[9, ko]], []])
       await click(user, button('언어 확인 (6)'))

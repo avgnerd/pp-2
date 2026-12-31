@@ -1038,7 +1038,8 @@ function OpenFailure({
 
 /**
  * 언어로 거르는 버튼들. 언어를 모르는 작품이 있거나 언어를 확인해 보았으면, 상태마다의
- * 건수와 언어를 확인하는 버튼을 아래에 더한다. 언어 확인만 기다리면 그 자리에 이유가 나온다.
+ * 건수와 언어를 확인하는 버튼을 아래에 더한다. 언어 확인만 기다리면 그 사이에 이유가 나오고,
+ * 확인을 취소하는 버튼도 그리로 옮겨 간다.
  */
 function LanguageBar({
   selection: { items, languages, filter, filtering, includesUnknown },
@@ -1085,7 +1086,7 @@ function LanguageBar({
   const failed = idsOf('failed')
   const unavailable = failed.length + idsOf('none').length
   const states = [
-    waiting && text['listing.resolveHold.waiting'],
+    waiting && !notice && text['listing.resolveHold.waiting'],
     known > 0 && text['listing.lang.stateKnown'](known),
     unknown.length > 0 && text['listing.lang.stateUnknown'](unknown.length),
     resolving && text['listing.lang.stateResolving'](idsOf('resolving').length),
@@ -1152,7 +1153,7 @@ function LanguageBar({
           </div>
         </div>
       )}
-      {notice ? (
+      {notice && (
         <LanguageHold
           key={notice.kind}
           notice={notice}
@@ -1161,37 +1162,38 @@ function LanguageBar({
           below={known > 0}
           onFocusLost={onFocusLost}
         />
-      ) : (
-        (missing.length > 0 || looked) && (
-          <div
-            className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 py-1.5 ${known > 0 ? 'border-t border-divider' : ''}`}
-          >
-            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
-              <p className="flex items-center gap-2 tabular-nums">
-                {resolving && !waiting && (
-                  <span aria-hidden="true" className="spinner shrink-0" />
-                )}
-                {states.filter(Boolean).join(' · ')}
-              </p>
-              {filtering && missing.length > 0 && (
-                <Leaving onFocusLost={onFocusLost} className="flex">
-                  <label
-                    title={text['listing.lang.includeUnknownTooltip']}
-                    className="flex items-center gap-1.5"
-                  >
-                    <input
-                      id="listing-include-unknown"
-                      type="checkbox"
-                      checked={includesUnknown}
-                      disabled={disabled}
-                      onChange={(event) => onIncludeUnknown(event.target.checked)}
-                      className="size-4 shrink-0 accent-accent"
-                    />
-                    {text['listing.lang.includeUnknown']}
-                  </label>
-                </Leaving>
+      )}
+      {(missing.length > 0 || looked) && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-4 py-1.5 ${known > 0 && !notice ? 'border-t border-divider' : ''}`}
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            <p className="flex items-center gap-2 tabular-nums">
+              {resolving && !waiting && (
+                <span aria-hidden="true" className="spinner shrink-0" />
               )}
-            </div>
+              {states.filter(Boolean).join(' · ')}
+            </p>
+            {filtering && missing.length > 0 && (
+              <Leaving onFocusLost={onFocusLost} className="flex">
+                <label
+                  title={text['listing.lang.includeUnknownTooltip']}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    id="listing-include-unknown"
+                    type="checkbox"
+                    checked={includesUnknown}
+                    disabled={disabled}
+                    onChange={(event) => onIncludeUnknown(event.target.checked)}
+                    className="size-4 shrink-0 accent-accent"
+                  />
+                  {text['listing.lang.includeUnknown']}
+                </label>
+              </Leaving>
+            )}
+          </div>
+          {!notice && (
             <Leaving
               key={resolving ? 'cancel' : 'start'}
               onFocusLost={onFocusLost}
@@ -1228,8 +1230,8 @@ function LanguageBar({
                 </>
               )}
             </Leaving>
-          </div>
-        )
+          )}
+        </div>
       )}
     </div>
   )
@@ -1274,8 +1276,7 @@ function LanguageHold({
   return (
     <Leaving
       onFocusLost={onFocusLost}
-      // 바깥의 아래 테두리를 덮는다.
-      className={`listing-resolve-hold -mb-px flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b px-4 py-2 ${below ? 'border-t' : ''} ${described.tone.banner}`}
+      className={`listing-resolve-hold flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b px-4 py-2 ${below ? 'border-t' : ''} ${described.tone.banner}`}
     >
       <div className="min-w-0 flex-[1_1_260px]">
         <BarHold
