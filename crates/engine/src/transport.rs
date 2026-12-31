@@ -205,7 +205,8 @@ pub enum RateLimitWaiter {
     Resolve(String),
 }
 
-/// 요청 제한으로 기다리는 작업·Listing 하나와 그 요청들 가운데 가장 늦은 재개 때.
+/// 요청 제한으로 기다리는 작업·Listing·언어 알아보기 하나와 그 요청들 가운데
+/// 가장 늦은 재개 때.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitWaitSnapshot {
     pub waiter: RateLimitWaiter,
@@ -216,7 +217,8 @@ pub struct RateLimitWaitSnapshot {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestTracking {
     pub waiter: Option<RateLimitWaiter>,
-    /// 같은 작업·Listing의 여러 요청을 구분하는 번호. `waiter`가 있을 때 쓴다.
+    /// 같은 작업·Listing·언어 알아보기의 여러 요청을 구분하는 번호. `waiter`가
+    /// 있을 때 쓴다.
     pub waiter_request: u64,
     /// 이 요청이 대기열 보류를 지켜야 하는지. 표지·인증 확인·연결 확인은
     /// 지키지 않는다.
@@ -284,9 +286,9 @@ enum GateBlock {
 struct RateLimitGateState {
     /// 서버(스킴·호스트·포트)마다 다시 요청을 보낼 수 있는 때.
     deadlines: HashMap<String, GateDeadline>,
-    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing마다, 요청을 구분하는
-    /// 번호별로 그 요청이 갈 서버. 재개 시각은 여기 저장하지 않고 `waits()`가
-    /// 그 시점의 `deadlines`에서 가장 늦은 것을 읽는다.
+    /// 지금 요청을 보내지 못하고 기다리는 작업·Listing·언어 알아보기마다,
+    /// 요청을 구분하는 번호별로 그 요청이 갈 서버. 재개 시각은 여기 저장하지
+    /// 않고 `waits()`가 그 시점의 `deadlines`에서 가장 늦은 것을 읽는다.
     waiters: HashMap<RateLimitWaiter, HashMap<u64, String>>,
     next_serial: u64,
 }
@@ -384,9 +386,9 @@ impl RateLimitGate {
         }
     }
 
-    /// 이 작업·Listing의 요청 `request`가 아직 나가지 못했고 갈 서버가
-    /// `origin`임을 기록한다. 같은 요청이 다른 서버로 바뀌면 출처를 갱신하고,
-    /// `None`이면 그 요청의 등록만 지운다.
+    /// 이 작업·Listing·언어 알아보기의 요청 `request`가 아직 나가지 못했고 갈
+    /// 서버가 `origin`임을 기록한다. 같은 요청이 다른 서버로 바뀌면 출처를
+    /// 갱신하고, `None`이면 그 요청의 등록만 지운다.
     fn set_waiter_origin(&self, waiter: &RateLimitWaiter, request: u64, origin: Option<String>) {
         let mut state = self.lock_state();
         let changed = match origin {
@@ -523,20 +525,22 @@ pub trait SiteTransport: Send + Sync {
         None
     }
 
-    /// 지금 요청 제한으로 기다리는 작업·Listing. 기본 구현은 빈 목록이다.
+    /// 지금 요청 제한으로 기다리는 작업·Listing·언어 알아보기. 기본 구현은 빈
+    /// 목록이다.
     fn rate_limit_waits(&self) -> Vec<RateLimitWaitSnapshot> {
         Vec::new()
     }
 
-    /// 아직 보내지 못한 작업·Listing 요청의 대기 표시를 그 요청이 갈 서버의
-    /// 주소 `url`과 함께 등록한다. `request`는 같은 작업·Listing의 여러 요청을
-    /// 구분하는 번호이고, 같은 요청이 다시 등록하면 서버만 갱신한다.
-    /// 기본 구현은 대기 상태를 제공하지 않는 전송이므로 아무것도 하지 않는다.
+    /// 아직 보내지 못한 작업·Listing·언어 알아보기 요청의 대기 표시를 그 요청이
+    /// 갈 서버의 주소 `url`과 함께 등록한다. `request`는 같은 작업·Listing·언어
+    /// 알아보기의 여러 요청을 구분하는 번호이고, 같은 요청이 다시 등록하면 서버만
+    /// 갱신한다. 기본 구현은 대기 상태를 제공하지 않는 전송이므로 아무것도 하지
+    /// 않는다.
     fn register_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _request: u64, _url: &Url) {}
 
-    /// 그 작업·Listing 요청 하나가 더 이상 보내지 못하고 기다리지 않음을
-    /// 표시한다. 같은 작업·Listing의 다른 요청의 대기는 그대로 둔다.
-    /// 기본 구현은 아무것도 하지 않는다.
+    /// 그 작업·Listing·언어 알아보기 요청 하나가 더 이상 보내지 못하고 기다리지
+    /// 않음을 표시한다. 같은 작업·Listing·언어 알아보기의 다른 요청의 대기는
+    /// 그대로 둔다. 기본 구현은 아무것도 하지 않는다.
     fn unregister_rate_limit_waiter(&self, _waiter: &RateLimitWaiter, _request: u64) {}
 
     /// `Network blocked` 보류 중 연결 확인 요청을 한 번 보낸다.

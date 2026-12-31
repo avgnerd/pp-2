@@ -4,16 +4,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hentaipaw_engine::{
-    ArticleMetadata, DownloaderEngine, EngineSnapshot, ErrorCode, FetchOutcome, JobStatus,
-    Language, ListingSelection, QueueHold, RetryPolicy, SiteRequest, SiteTransport, TagRef, Url,
+    ArticleMetadata, DownloadJob, DownloaderEngine, EngineSnapshot, ErrorCode, FetchOutcome,
+    JobStatus, Language, ListingSelection, QueueHold, RetryPolicy, SiteRequest, SiteTransport,
+    TagRef, Url,
 };
 
 use crate::holds::GateHarness;
 use crate::support::{
     article_url, fast_response_retry_policy, install_verified_session, publish_article,
-    request_arrivals, request_count, submit_one_article, track_snapshots, wait_for_condition,
-    wait_for_hold, wait_for_terminal, EngineHarness, ResponseGate, TestArticle, TestResponse,
-    TestSite, STALL_TIMEOUT, VALID_WEBP,
+    request_arrivals, request_count, save_slide_limit, submit_one_article, track_snapshots,
+    wait_for_condition, wait_for_hold, wait_for_job, wait_for_terminal, EngineHarness,
+    ResponseGate, TestArticle, TestResponse, TestSite, STALL_TIMEOUT, VALID_WEBP,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -83,6 +84,40 @@ async fn fill_seven_app_wide_slots(
     (gates, tasks)
 }
 
+fn assert_job_unchanged(
+    engine: &DownloaderEngine,
+    job_id: &str,
+    before: &DownloadJob,
+    outcome: &str,
+) {
+    let snapshot = engine.snapshot();
+    let after = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .expect("in-progress Download Job");
+    assert_eq!(
+        after.status, before.status,
+        "{outcome} must not change the Download Job status"
+    );
+    assert_eq!(
+        after.progress.completed, before.progress.completed,
+        "{outcome} must not change completed Slides"
+    );
+    assert_eq!(
+        after.progress.total, before.progress.total,
+        "{outcome} must not change the Slide count"
+    );
+    let mut after = after.clone();
+    let mut before = before.clone();
+    after.progress.bytes_per_second = None;
+    before.progress.bytes_per_second = None;
+    assert_eq!(
+        after, before,
+        "{outcome} must not change the in-progress Download Job"
+    );
+}
+
 /// 계약 15·#15 계약 8: 캐시를 쓰는 작업과 쓰지 않는 작업이 함께 시작해도
 /// 첫 요청은 대기열 순서대로 나가고, 앞 작업의 첫 요청 응답을 기다리지 않는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -142,6 +177,12 @@ async fn cache_skipping_job_and_fetching_job_send_first_requests_in_queue_order(
     assert!(
         fetching_started.is_ok(),
         "the fetching job's first request must not wait for the cached job's held response"
+    );
+    let cached_viewer_arrival = request_arrivals(&site, &cached_viewer)[0];
+    let fetching_article_arrival = request_arrivals(&site, &fetching_article)[0];
+    assert!(
+        cached_viewer_arrival <= fetching_article_arrival,
+        "the cached job's viewer must reach the server before the fetching job's Article request: {cached_viewer_arrival:?} > {fetching_article_arrival:?}"
     );
     assert_eq!(
         request_count(&site, &format!("/articles/{cached_id}")),
@@ -549,6 +590,140 @@ async fn cancelling_a_language_resolution_waiting_on_a_hold_and_shutdown_are_imm
     }
 }
 
+/// 계약 13: 언어 알아보기가 성공·실패·취소되어도 진행 중인 **Download Job**의
+/// 상태와 진행률은 바뀌지 않고, 남은 **Slide** 응답을 풀면 작업이 끝난다.
+#[tokio::test]
+async fn language_resolution_outcomes_leave_an_in_progress_job_unchanged() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    save_slide_limit(&harness.engine, 1).await;
+    let site = harness.site.clone();
+    let article_id = 9_960_001u64;
+    let paths = publish_article(&site, article_id, 3);
+    let article_path = format!("/articles/{article_id}");
+    let slide_gate = site.hold_response(&paths[2]);
+
+    let submitted = submit_one_article(&harness.engine, &article_url(&site, article_id)).await;
+    wait_for_job(&harness.engine, &submitted.id, |job| {
+        job.status == JobStatus::Downloading
+            && job.progress.completed == 2
+            && job.progress.total == Some(3)
+    })
+    .await;
+    wait_for_condition("the remaining Slide response is held", || {
+        request_count(&site, &paths[2]) == 1
+    })
+    .await;
+    let before = harness
+        .engine
+        .snapshot()
+        .jobs
+        .into_iter()
+        .find(|job| job.id == submitted.id)
+        .expect("in-progress Download Job");
+    assert_eq!(before.status, JobStatus::Downloading);
+    assert_eq!(before.progress.completed, 2);
+    assert_eq!(before.progress.total, Some(3));
+
+    let mut updated_article = TestArticle::new(article_id);
+    updated_article.language = Some("日本語".to_string());
+    updated_article.slide_urls = paths.iter().map(|path| site.url(path)).collect();
+
+    site.serve_html(
+        &article_path,
+        format!(
+            "<!DOCTYPE html><html><body><main><div id=\"article-details\">\
+             <h1>Broken Metadata</h1><img src=\"/covers/{article_id}.webp\"/></div></main></body></html>"
+        ),
+    );
+    let error = harness
+        .engine
+        .resolve_language(article_id, "job-isolation-failure")
+        .await
+        .expect_err("a missing metadata block is a layout failure");
+    assert_eq!(error.code, ErrorCode::SiteLayoutChanged, "{error:?}");
+    assert_job_unchanged(
+        &harness.engine,
+        &submitted.id,
+        &before,
+        "a failed language resolution",
+    );
+
+    site.serve_html(&article_path, updated_article.article_html());
+    let article_requests = request_count(&site, &article_path);
+    let language_gate = site.hold_response(&article_path);
+    let engine = harness.engine.clone();
+    let mut task = tokio::spawn(async move {
+        engine
+            .resolve_language(article_id, "job-isolation-cancel")
+            .await
+    });
+    wait_for_condition("the held language request reaches the server", || {
+        request_count(&site, &article_path) == article_requests + 1
+    })
+    .await;
+    harness
+        .engine
+        .cancel_resolve_language("job-isolation-cancel");
+    let error = tokio::time::timeout(Duration::from_secs(2), &mut task)
+        .await
+        .expect("cancelling the language request must reject promptly")
+        .expect("join language request")
+        .expect_err("cancelled language request");
+    assert_eq!(error.code, ErrorCode::InternalError);
+    assert!(
+        error.message.to_lowercase().contains("cancel"),
+        "cancelled message: {}",
+        error.message
+    );
+    assert_job_unchanged(
+        &harness.engine,
+        &submitted.id,
+        &before,
+        "a cancelled language resolution",
+    );
+    language_gate.release();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_job_unchanged(
+        &harness.engine,
+        &submitted.id,
+        &before,
+        "a late language response after cancellation",
+    );
+
+    site.serve_html(&article_path, updated_article.article_html());
+    assert_eq!(
+        harness
+            .engine
+            .resolve_language(article_id, "job-isolation-success")
+            .await
+            .expect("resolve language while the Download Job is in progress"),
+        mapped_language("日本語", "ja")
+    );
+    assert_job_unchanged(
+        &harness.engine,
+        &submitted.id,
+        &before,
+        "a successful language resolution",
+    );
+
+    slide_gate.release();
+    let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(completed.progress.completed, 3);
+    assert_eq!(completed.progress.total, Some(3));
+    assert_eq!(
+        completed.metadata.expect("completed metadata").language,
+        mapped_language("中文", "zh")
+    );
+    harness.engine.shutdown().await;
+}
+
 /// 계약 11·#46 계약 1·4·10: 알아보기의 `429` 대기는 그 요청 ID로 표시되고,
 /// 대기가 끝나면 저절로 다시 보낸다. 대기하는 동안 요청 자리를 차지하지 않는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -641,8 +816,15 @@ async fn a_rate_limited_language_resolution_shows_its_request_id_retries_and_rel
 /// Download Job이 시작할 때 재사용하고, 한 시간이 지나면 새로 요청한다.
 /// 캐시를 쓴 작업의 결과물·Metadata Sidecar·저장된 작업 정보는 새로 읽은
 /// 메타데이터와 같다.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_metadata() {
+    // 시간이 멈춘 상태에서 runtime이 idle이 되면 Tokio가 타이머를 깨울 수 있으므로,
+    // 시험이 끝날 때까지 항상 실행 가능한 작업을 둔다.
+    let keep_busy = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
     let harness = EngineHarness::start().await;
     harness.use_id_template().await;
     let site = harness.site.clone();
@@ -659,9 +841,8 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             .expect("resolve before the hour"),
         mapped_language("中文", "zh")
     );
-    harness
-        .engine
-        .advance_article_cache_clock_for_test(Duration::from_secs(59 * 60 + 59));
+    tokio::time::advance(Duration::from_secs(59 * 60 + 59)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         harness
             .engine
@@ -677,9 +858,8 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
     );
     validity.language = Some("日本語".to_string());
     site.serve_html(&validity_path, validity.article_html());
-    harness
-        .engine
-        .advance_article_cache_clock_for_test(Duration::from_secs(2));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         harness
             .engine
@@ -715,9 +895,8 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
             .expect("resolve the cached Article"),
         mapped_language("Español", "es")
     );
-    harness
-        .engine
-        .advance_article_cache_clock_for_test(Duration::from_secs(59 * 60));
+    tokio::time::advance(Duration::from_secs(59 * 60)).await;
+    tokio::task::yield_now().await;
     let submitted = submit_one_article(&harness.engine, &article_url(&site, cached_id)).await;
     let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(
@@ -803,9 +982,8 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
         .expect("resolve before expiry");
     expired.language = Some("日本語".to_string());
     site.serve_html(&expired_path, expired.article_html());
-    harness
-        .engine
-        .advance_article_cache_clock_for_test(Duration::from_secs(60 * 60 + 1));
+    tokio::time::advance(Duration::from_secs(60 * 60 + 1)).await;
+    tokio::task::yield_now().await;
     let submitted = submit_one_article(&harness.engine, &article_url(&site, expired_id)).await;
     let completed = wait_for_terminal(&harness.engine, &submitted.id).await;
     assert_eq!(
@@ -823,6 +1001,7 @@ async fn article_metadata_cache_lasts_one_hour_and_reused_job_matches_fresh_meta
         completed.metadata.expect("completed metadata").language,
         mapped_language("日本語", "ja")
     );
+    keep_busy.abort();
     harness.engine.shutdown().await;
 }
 
