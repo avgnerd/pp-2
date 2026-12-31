@@ -1,6 +1,6 @@
 import { fireEvent, screen, within } from '@testing-library/react'
 import type { UserEvent } from '@testing-library/user-event'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { EngineError } from './backend'
 import { button, click, listen, settle, start, summary, type, urlInput } from './test/app'
 import { MemoryBackend } from './test/memoryBackend'
@@ -661,5 +661,134 @@ describe('쪽 번호가 붙은 주소', () => {
     await enterRange(user, '4294967296', '9007199254740993')
     await answer(2)
     expect(requested()).toEqual(['as submitted', 4294967295])
+  })
+})
+
+describe.each([
+  ['보통 창', false],
+  ['도구 줄까지 스크롤되는 낮은 창', true],
+])('%s에서 보던 위치', (_, isLow) => {
+  const ids = (first: number) => Array.from({ length: 10 }, (_, index) => first + index)
+  const outer = () => document.querySelector('.listing-scroll')!
+  const body = () => document.querySelector('.listing-body')!
+  const scroller = () => (isLow ? outer() : body())
+  const topOf = (id: number) => box(id).closest('li')!.getBoundingClientRect().top
+
+  /**
+   * jsdom에는 배치가 없으므로 흉내 낸다. 도구 줄과 작품은 높이가 모두 100이고, 보이는 영역은
+   * 500까지다. 초점을 받은 요소는 브라우저처럼 보이는 곳까지 스크롤된다.
+   */
+  function layOut() {
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: Element,
+    ) {
+      const list = 100 - scroller().scrollTop
+      const row = this.closest('li')
+      if (row) return new DOMRect(0, list + 100 * [...row.parentElement!.children].indexOf(row), 1, 100)
+      if (this === outer()) return new DOMRect(0, 0, 1, 500)
+      if (this === body()) return isLow ? new DOMRect(0, list, 1, 10_000) : new DOMRect(0, 100, 1, 400)
+      return new DOMRect(0, isLow ? list - 100 : 0, 1, 100)
+    })
+    const focus = HTMLElement.prototype.focus
+    vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (
+      this: HTMLElement,
+      options,
+    ) {
+      focus.call(this, options)
+      if (options?.preventScroll || !scroller().contains(this)) return
+      const { top, bottom } = (this.closest('li') ?? this).getBoundingClientRect()
+      const start = isLow ? 0 : 100
+      if (top < start) scroller().scrollTop += top - start
+      else if (bottom > 500) scroller().scrollTop += bottom - 500
+    })
+  }
+
+  it('앞쪽의 작품이 끼어들어도 그대로다', async () => {
+    const { user, answer } = await collect([ids(1), ids(11), ids(21)], { at: 3 })
+    await answer()
+    layOut()
+    await click(user, button('1페이지부터 불러오기'))
+    scroller().scrollTop = 530
+    const top = topOf(26)
+    await answer()
+    expect(shown()).toHaveLength(20)
+    expect(topOf(26)).toBe(top)
+    await answer()
+    expect(shown()).toHaveLength(30)
+    expect(topOf(26)).toBe(top)
+  })
+
+  type Answer = Awaited<ReturnType<typeof collect>>['answer']
+  const blocked = { kind: 'networkBlocked' } as const
+  const stop = () => button('불러오기 멈추기')
+  it.each<{
+    name: string
+    pages?: number
+    /** 초점을 둘 곳. */
+    from?: () => HTMLElement
+    /** 쪽을 요청하기 전에 할 일. */
+    before?(backend: MemoryBackend): void
+    change(backend: MemoryBackend, answer: Answer): Promise<void>
+    to: () => HTMLElement
+  }>([
+    { name: '목록이 끝나', change: (_, answer) => answer(), to: () => box(1) },
+    {
+      name: '묶음이 쉬어',
+      pages: 3,
+      change: (_, answer) => answer(),
+      to: () => button('페이지 1개 더 불러오기'),
+    },
+    {
+      name: '쪽을 읽지 못해',
+      before: (backend) => backend.failNext('loadListing', locked),
+      change: (_, answer) => answer(),
+      to: () => button('2페이지부터 다시 불러오기'),
+    },
+    {
+      name: '보류되어',
+      change: (backend) => settle(() => backend.setQueueHold(blocked)),
+      to: stop,
+    },
+    {
+      name: '보류가 풀려',
+      before: (backend) => backend.setQueueHold(blocked),
+      change: (backend) => settle(() => backend.setQueueHold(null)),
+      to: stop,
+    },
+    {
+      name: '초점을 가진 작품이 대기열에 있는 것으로 확인되어',
+      from: () => box(2),
+      before(backend) {
+        backend.holdEvents()
+        backend.addJob({ articleId: 2, status: 'paused' })
+      },
+      change: (_, answer) => answer(),
+      to: () => box(3),
+    },
+  ])('$name 초점이 옮겨 가도 그대로다', async ({ pages = 2, from = stop, before, change, to }) => {
+    const { backend, user, answer } = await collect([ids(1), ids(11), ids(21)].slice(0, pages), {
+      batch: 1,
+    })
+    await answer()
+    layOut()
+    await settle(() => before?.(backend))
+    await click(user, button('페이지 1개 더 불러오기'))
+    from().focus()
+    scroller().scrollTop = 530
+    const top = topOf(6)
+    await change(backend, answer)
+    expect(to()).toHaveFocus()
+    expect(topOf(6)).toBe(top)
+  })
+
+  it('사용자가 멈추면 이어받은 버튼이 보이게 한다', async () => {
+    const { user, answer } = await collect([ids(1), ids(11)])
+    await answer()
+    layOut()
+    stop().focus()
+    scroller().scrollTop = 530
+    await type(user, '{Enter}')
+    expect(button('페이지 10개 더 불러오기')).toHaveFocus()
+    expect(scroller().scrollTop).toBe(isLow ? 0 : 530)
   })
 })

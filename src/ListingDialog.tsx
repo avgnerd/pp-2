@@ -247,6 +247,9 @@ function Contents({
   })
   useLayoutEffect(() => focusFirst(), [view])
 
+  /** 바로 앞에 그린 때의 상태. 초점이 사용자의 조작 때문에 옮겨 가는지 가린다. */
+  const before = useRef({ reading, pages: collection.pages })
+
   const barAction = useRef<HTMLButtonElement>(null)
   const rangeButton = useRef<HTMLButtonElement>(null)
   /** 도구 줄이 바뀌면 초점을 받을 버튼. `range`가 없으면 `action`이 받는다. */
@@ -257,8 +260,11 @@ function Contents({
     const range = barFocus.current === 'range' ? rangeButton.current : null
     barFocus.current = null
     if (range) return range.focus()
-    // 앞쪽이 끼어들어도 자리를 지켜 왔으면, 초점을 옮기느라 스크롤하지 않는다.
-    const options = { preventScroll: place.current !== null }
+    // 읽는 동안 사용자가 도구 줄을 바꾸는 방법은 멈추기뿐이다. 나머지는 쪽이 오거나, 읽지
+    // 못했거나, 보류가 바뀐 것이다.
+    const isUnasked = before.current.reading && phase !== 'stopped'
+    // 그때나 앞쪽이 끼어들어도 자리를 지켜 왔으면, 초점을 옮기느라 스크롤하지 않는다.
+    const options = { preventScroll: isUnasked || place.current !== null }
     if (barAction.current) barAction.current.focus(options)
     else focusFirst(options)
   })
@@ -266,8 +272,13 @@ function Contents({
   // 초점을 가진 채 쓸 수 없게 된 작품이나 버튼은 초점을 잃는다.
   useLayoutEffect(() => {
     if (!adding && document.activeElement?.matches('#listing-dialog-contents :disabled')) {
-      focusItems()
+      // 쪽이 오면서 그 작품이 대기열에 있다는 것을 알았으면, 보던 위치를 그대로 둔다.
+      focusItems({ preventScroll: before.current.pages !== collection.pages })
     }
+  })
+
+  useLayoutEffect(() => {
+    before.current = { reading, pages: collection.pages }
   })
 
   // 스크롤바 자리를 정해 두지 않으면, 고른 수가 바뀔 때마다 모든 행을 다시 배치한다.
