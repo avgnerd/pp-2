@@ -1690,8 +1690,10 @@ impl HeaderDeadline {
 }
 
 /// 요청 차례 표를 요청이 전송 단계에 들어가면 넘긴다. 새 연결을 기다리는
-/// 동안에는 차례를 쥐고, 연결이 준비됐거나 이미 있는 연결로 요청을 보내기
-/// 시작하면 넘긴다. 응답 헤더가 오기를 기다리지 않는다.
+/// 동안과 연결 시도가 실패해 다시 시도하는 동안에는 차례를 쥐고, 연결이
+/// 준비됐거나 이미 있는 연결로 요청을 보내기 시작하면 넘긴다. 응답 헤더가
+/// 오기를 기다리지 않는다. 최종 실패나 취소로 더 나가지 않게 되면
+/// `fetch_with_clearance`나 `FirstRequestGuard`가 넘긴다.
 struct FirstRequestSendRelease<F> {
     inner: Pin<Box<F>>,
     header: Arc<HeaderDeadline>,
@@ -1703,7 +1705,7 @@ impl<F: Future> Future for FirstRequestSendRelease<F> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = self.inner.as_mut().poll(cx);
-        let release = matches!(&result, Poll::Ready(_)) || self.header.deadline.borrow().is_some();
+        let release = self.header.deadline.borrow().is_some();
         if release {
             if let Some(ticket) = &self.ticket {
                 ticket.release();
@@ -2563,6 +2565,7 @@ mod tests {
         accepts: Arc<AtomicUsize>,
         max_active: Arc<AtomicUsize>,
         reused: Arc<AtomicUsize>,
+        arrivals: Arc<StdMutex<Vec<(String, Instant)>>>,
         task: JoinHandle<()>,
     }
 
@@ -2605,11 +2608,13 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let reused = Arc::new(AtomicUsize::new(0));
+        let arrivals = Arc::new(StdMutex::new(Vec::new()));
         let (root_der, acceptor) = local_tls_material();
         let task = {
             let accepts = Arc::clone(&accepts);
             let active = Arc::clone(&active);
             let max_active = Arc::clone(&max_active);
+            let arrivals = Arc::clone(&arrivals);
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -2619,6 +2624,7 @@ mod tests {
                     let acceptor = acceptor.clone();
                     let active = Arc::clone(&active);
                     let max_active = Arc::clone(&max_active);
+                    let arrivals = Arc::clone(&arrivals);
                     tokio::spawn(async move {
                         let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
                         max_active.fetch_max(now_active, Ordering::SeqCst);
@@ -2649,6 +2655,16 @@ mod tests {
                                 }
                             }
                         }
+                        let path = String::from_utf8_lossy(&buffer)
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        arrivals
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push((path, Instant::now()));
                         if String::from_utf8_lossy(&buffer).contains(" /slow ") {
                             tokio::time::sleep(slow_delay).await;
                         }
@@ -2669,7 +2685,17 @@ mod tests {
             accepts,
             max_active,
             reused,
+            arrivals,
             task,
+        }
+    }
+
+    impl ScriptedTlsServer {
+        fn arrivals(&self) -> Vec<(String, Instant)> {
+            self.arrivals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
         }
     }
 
@@ -2687,6 +2713,7 @@ mod tests {
         let accepts = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let reused = Arc::new(AtomicUsize::new(0));
+        let arrivals = Arc::new(StdMutex::new(Vec::new()));
         let (root_der, acceptor) = local_tls_material();
         let task = {
             let accepts = Arc::clone(&accepts);
@@ -2747,6 +2774,7 @@ mod tests {
             accepts,
             max_active,
             reused,
+            arrivals,
             task,
         }
     }
@@ -3275,6 +3303,181 @@ mod tests {
         assert!(
             raced_finished.saturating_duration_since(released_at) >= Duration::from_millis(150),
             "the pool-served request must release its first-request turn before its response timeout: released={released_at:?}, finished={raced_finished:?}"
+        );
+    }
+
+    async fn first_request_arrivals_through_cut_handshakes(
+        kind: ResourceKind,
+    ) -> Vec<(String, Instant)> {
+        let server = start_scripted_tls_server(2, Duration::from_millis(20), Duration::ZERO).await;
+        let transport = Arc::new(scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_secs(3),
+                Duration::from_millis(120),
+                Duration::from_millis(500),
+            ),
+        ));
+        let url = |path: &str| {
+            Url::parse(&format!("https://127.0.0.1:{}{path}", server.port))
+                .expect("valid local request URL")
+        };
+        let request = |url: Url| match kind {
+            ResourceKind::Document => SiteRequest::document(url),
+            ResourceKind::Slide => SiteRequest::slide(url),
+        };
+        let order = crate::request_slots::FirstRequestOrder::new();
+        let front_ticket = order.register();
+        let follower_ticket = order.register();
+        let front_tracking = RequestTracking {
+            first_request: Some(Arc::clone(&front_ticket)),
+            ..RequestTracking::default()
+        };
+        let follower_tracking = RequestTracking {
+            first_request: Some(Arc::clone(&follower_ticket)),
+            ..RequestTracking::default()
+        };
+        let front_transport = Arc::clone(&transport);
+        let front_request = request(url("/front"));
+        let front = tokio::spawn(async move {
+            let result =
+                with_request_tracking(front_tracking, front_transport.fetch(front_request)).await;
+            front_ticket.release();
+            result
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.accepts.load(Ordering::SeqCst) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "{kind:?} front request never attempted its first connection"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let follower_transport = Arc::clone(&transport);
+        let follower_request = request(url("/follow"));
+        let follower = tokio::spawn(async move {
+            let result = with_request_tracking(
+                follower_tracking,
+                follower_transport.fetch(follower_request),
+            )
+            .await;
+            follower_ticket.release();
+            result
+        });
+        let (front_result, follower_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            let front_result = front.await.expect("join front request");
+            let follower_result = follower.await.expect("join follower request");
+            (front_result, follower_result)
+        })
+        .await
+        .expect("first requests must finish after the connection retries");
+        for result in [front_result, follower_result] {
+            assert_eq!(
+                result
+                    .result
+                    .expect("a later connection attempt succeeds")
+                    .bytes,
+                b"cleared"
+            );
+        }
+        server.arrivals()
+    }
+
+    /// 앞 첫 요청이 연결을 다시 맺는 동안(시도 사이 간격 포함) 차례를 쥐어,
+    /// 같은 서버로 가는 뒤 첫 요청이 먼저 나가지 않는다(계약 8·10).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn first_request_turn_stays_held_while_the_front_request_reconnects() {
+        for kind in [ResourceKind::Document, ResourceKind::Slide] {
+            let arrivals = first_request_arrivals_through_cut_handshakes(kind).await;
+            let paths: Vec<&str> = arrivals.iter().map(|(path, _)| path.as_str()).collect();
+            assert_eq!(
+                paths,
+                vec!["/front", "/follow"],
+                "the front {kind:?} request must reach the server before the follower: {arrivals:?}"
+            );
+        }
+    }
+
+    /// 차례를 쥔 첫 요청이 연결 예산을 다 써서 최종 실패하면 뒤 요청이 나간다.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_finally_failed_first_request_releases_the_turn() {
+        let server = start_scripted_tls_server(1, Duration::from_millis(10), Duration::ZERO).await;
+        let transport = Arc::new(scripted_tls_transport(
+            &server,
+            RetryPolicy::new(
+                Duration::from_millis(50),
+                Duration::from_millis(200),
+                Duration::from_millis(500),
+            ),
+        ));
+        let url = |path: &str| {
+            Url::parse(&format!("https://127.0.0.1:{}{path}", server.port))
+                .expect("valid local request URL")
+        };
+        let order = crate::request_slots::FirstRequestOrder::new();
+        let front_ticket = order.register();
+        let follower_ticket = order.register();
+        let front_tracking = RequestTracking {
+            first_request: Some(Arc::clone(&front_ticket)),
+            ..RequestTracking::default()
+        };
+        let follower_tracking = RequestTracking {
+            first_request: Some(Arc::clone(&follower_ticket)),
+            ..RequestTracking::default()
+        };
+        let front_transport = Arc::clone(&transport);
+        let front_request = SiteRequest::document(url("/front"));
+        let front = tokio::spawn(async move {
+            let result =
+                with_request_tracking(front_tracking, front_transport.fetch(front_request)).await;
+            front_ticket.release();
+            result
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.accepts.load(Ordering::SeqCst) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the front request never attempted its first connection"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let follower_transport = Arc::clone(&transport);
+        let follower_request = SiteRequest::document(url("/follow"));
+        let follower = tokio::spawn(async move {
+            let result = with_request_tracking(
+                follower_tracking,
+                follower_transport.fetch(follower_request),
+            )
+            .await;
+            follower_ticket.release();
+            result
+        });
+        let (front_result, follower_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            let front_result = front.await.expect("join front request");
+            let follower_result = follower.await.expect("join follower request");
+            (front_result, follower_result)
+        })
+        .await
+        .expect("the follower must not stay blocked after the front request fails");
+        assert!(
+            matches!(
+                front_result.result,
+                Err(TransportError::ConnectionResetExhausted)
+            ),
+            "the front request must exhaust its connection budget: {:?}",
+            front_result.result
+        );
+        assert_eq!(
+            follower_result
+                .result
+                .expect("the follower starts a new connection after the front fails")
+                .bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            2,
+            "the follower must connect only after the front request's final failure"
         );
     }
 
