@@ -200,7 +200,8 @@ impl EngineConfig {
 /// ## Tokio 런타임 계약
 ///
 /// worker는 그 작업에 슬롯을 준 호출의 Tokio 런타임에서 실행된다. 슬롯은
-/// 다음 네 곳에서 주며, 모두 가장 먼저 추가된 대기 작업부터 고른다.
+/// 다음 다섯 곳에서 주며, 모두 현재 `max_concurrent_jobs` 한도 안에서 가장 먼저
+/// 추가된 대기 작업부터 고른다.
 ///
 /// - [`DownloaderEngine::open`]이 예약하는 복구 패스
 /// - [`DownloaderEngine::submit_text`]. 새 작업뿐 아니라 복구된 작업을 포함한
@@ -210,8 +211,10 @@ impl EngineConfig {
 ///   [`DownloaderEngine::start_over_job`]). 빈 슬롯이나 재개·재시도한 작업을
 ///   이 호출의 런타임에서 시작할 수 있다.
 /// - 작업의 종료. 다음 대기 작업은 끝난 worker의 런타임에서 이어진다.
+/// - [`DownloaderEngine::update_settings`]. 값을 올려 저장하면 새 한도 안의
+///   빈 슬롯에 맞춰 기다리던 작업을 이 호출의 런타임에서 시작할 수 있다.
 ///
-/// 따라서 `open`, `submit_text`, 제어 명령을 호출한 런타임은 모두
+/// 따라서 `open`, `submit_text`, 제어 명령, `update_settings`를 호출한 런타임은 모두
 /// [`DownloaderEngine::shutdown`]이 반환되거나 마지막 engine handle이 떨어질
 /// 때까지 살아 있고 계속 구동되어야 한다. 런타임이 먼저 끝나면 그 런타임의
 /// 작업은 메모리에서 active로 남아 큐를 막으며, 다음 `open` 때 복구된다.
@@ -399,8 +402,8 @@ impl DownloaderEngine {
     /// 첫 `snapshot()`을 읽기 전에 클레임과 스냅샷을 발행할 수 있으므로, 첫
     /// 스냅샷이 모두 `queued`인 revision 0이라고 보장하지 않는다. 호출자는
     /// 모두 `queued`인 스냅샷이나 앞쪽 작업이 `resolving`/`downloading`으로
-    /// 클레임된 더 뒤의 스냅샷을 볼 수 있다. 어느 경우에도 활성 작업은 두 개를
-    /// 넘지 않는다.
+    /// 클레임된 더 뒤의 스냅샷을 볼 수 있다. 어느 경우에도 활성 작업 수는
+    /// 저장된 `max_concurrent_jobs`를 넘지 않는다.
     ///
     /// Tokio 런타임 안에서 호출해야 한다. 이 호출이 예약하는 복구 패스와 그
     /// 패스가 시작하는 worker는 이 런타임에서 실행되므로 런타임 계약은
@@ -682,25 +685,39 @@ impl DownloaderEngine {
         })
     }
 
-    /// Validate and save Settings.
+    /// Settings를 검사하고 저장한다.
     ///
-    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 통과한 뒤에만 blocking
-    /// thread에서 저장 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값은
-    /// 이전 설정을 바꾸지 않고, 데이터베이스 실패도 저장된 설정과 활성 설정을
-    /// 모두 그대로 둔다.
+    /// 템플릿 문법과 경로 길이 예산을 먼저 검사하고, 동시 처리 한도 세 값이
+    /// 범위를 벗어나면 저장하지 않는다. 통과한 뒤에만 blocking thread에서 저장
+    /// 폴더를 만들거나 probe 파일을 쓰고 지운다. 거부한 값이나 저장에 실패한
+    /// 값은 이전 설정과 작업 배정을 바꾸지 않는다.
+    ///
+    /// 저장에 성공하면 새 한도를 현재 대기열에 바로 적용한다. 작업 수 한도가
+    /// 늘어 빈 슬롯이 생기면 대기열 순서대로 기다리던 작업을 시작하고, 한도를
+    /// 낮춰도 실행 중인 작업을 멈추지 않는다. 이 호출은 설정 저장 결과만
+    /// 돌려주며 시작한 작업의 진행을 기다리지 않는다. 시작한 worker의 런타임
+    /// 계약은 [`DownloaderEngine`] 문서를 따르라.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings, EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
         {
             return Err(shutting_down_error());
         }
-        let _lifecycle = self.inner.lifecycle.read().await;
+        let lifecycle = Arc::clone(&self.inner.lifecycle).read_owned().await;
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
         {
             return Err(shutting_down_error());
         }
-        self.inner.update_settings(settings).await
+        let inner = Arc::clone(&self.inner);
+        inner
+            .run_db_op(move |inner| {
+                let _lifecycle = lifecycle;
+                let (settings, started) = inner.update_settings_blocking(settings)?;
+                inner.spawn_attempts(started);
+                Ok(settings)
+            })
+            .await
     }
 
     /// Read every **Completed History** record, ordered by Article id.
@@ -865,23 +882,29 @@ impl Inner {
         }
     }
 
-    async fn update_settings(
-        self: &Arc<Self>,
+    fn update_settings_blocking(
+        &self,
         settings: Settings,
-    ) -> Result<Settings, EngineError> {
-        self.run_db_op(move |inner| inner.update_settings_blocking(settings))
-            .await
-    }
-
-    fn update_settings_blocking(&self, settings: Settings) -> Result<Settings, EngineError> {
+    ) -> Result<(Settings, Vec<StartedAttempt>), EngineError> {
         crate::settings::validate_output_settings(&settings)?;
         crate::settings::validate_concurrency_settings(&settings)?;
         crate::settings::validate_download_root(&settings.download_root)?;
-        let connection = self.db.lock();
+        let mut connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
-        state.settings = settings.clone();
-        Ok(settings)
+        let claimed = {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            state.settings = settings.clone();
+            if self.shutdown_requested.load(Ordering::SeqCst)
+                || self.shutting_down.load(Ordering::SeqCst)
+            {
+                Vec::new()
+            } else {
+                let max_active_jobs = state.settings.max_concurrent_jobs;
+                self::queue::plan_claims(&state, None, max_active_jobs)
+            }
+        };
+        let started = self.persist_and_apply_claims(&mut connection, &claimed);
+        Ok((settings, started))
     }
 
     async fn completed_history(

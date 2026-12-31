@@ -1915,9 +1915,9 @@ fn count_verified_slides(
         .map_err(|_| corrupt_job_error(db_path, job_id, "the verified Slide count is invalid"))
 }
 
-/// Persist jobs that were just claimed from the recovered queue. Recovery
-/// claims at most the free slots; if the write fails the engine falls back to
-/// an in-memory claim so recovery never stalls.
+/// 대기열에서 빈 활성 슬롯을 배정받은 작업을 저장한다.
+///
+/// 쓰기에 실패하면 호출자가 메모리 클레임으로 계속해 대기열이 멈추지 않게 한다.
 pub(crate) fn persist_claimed_jobs(
     conn: &mut Connection,
     db_path: &Path,

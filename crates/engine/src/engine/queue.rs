@@ -21,11 +21,9 @@ use crate::model::{
 };
 use crate::storage::{self, EndingOutcome, EndingPersistence};
 
-const MAX_ACTIVE_JOBS: usize = 2;
-
 /// 대기열 후보 하나. `running`은 이 작업의 이전 시도가 아직 완전히 멈추지 않았다는 뜻이다.
 #[derive(Debug, Clone, Copy)]
-struct ClaimCandidate {
+pub(super) struct ClaimCandidate {
     status: JobStatus,
     article_id: u64,
     running: bool,
@@ -33,14 +31,14 @@ struct ClaimCandidate {
 
 /// 대기 중인 작업에 빈 활성 슬롯을 배정하는 유일한 판단 지점이다.
 ///
-/// `jobs`는 대기 순서대로 후보를 담는다. 활성 작업은 [`MAX_ACTIVE_JOBS`]개를
+/// `jobs`는 대기 순서대로 후보를 담는다. 활성 작업은 `max_active_jobs`개를
 /// 넘을 수 없고, 같은 Article에 이미 활성(또는 이번에 배정하려는) 작업이 있으면
 /// 해당 대기 작업은 건너뛴다. 이전 시도가 아직 멈추지 않은 작업도 건너뛴다.
 /// 일시정지된 작업은 활성 슬롯을 차지하지 않는다. 반환된 인덱스는 대기 순서대로
 /// 클레임된다.
-fn plan_claim_indices(jobs: &[ClaimCandidate]) -> Vec<usize> {
+fn plan_claim_indices(jobs: &[ClaimCandidate], max_active_jobs: u32) -> Vec<usize> {
     let mut active_articles: HashSet<u64> = HashSet::new();
-    let mut active = 0usize;
+    let mut active = 0u32;
     for candidate in jobs {
         if matches!(
             candidate.status,
@@ -52,7 +50,7 @@ fn plan_claim_indices(jobs: &[ClaimCandidate]) -> Vec<usize> {
     }
     let mut claimed = Vec::new();
     for (index, candidate) in jobs.iter().enumerate() {
-        if active >= MAX_ACTIVE_JOBS {
+        if active >= max_active_jobs {
             break;
         }
         if candidate.status == JobStatus::Queued
@@ -82,12 +80,16 @@ fn claim_candidates(state: &State) -> Vec<ClaimCandidate> {
 /// 빈 활성 슬롯을 받을 대기 작업을 골라 `resolving` 상태의 복사본으로 돌려준다.
 ///
 /// `ending`은 아직 상태에 반영되지 않은 종료 작업의 후보 값이다.
-fn plan_claims(state: &State, ending: Option<(usize, ClaimCandidate)>) -> Vec<DownloadJob> {
+pub(super) fn plan_claims(
+    state: &State,
+    ending: Option<(usize, ClaimCandidate)>,
+    max_active_jobs: u32,
+) -> Vec<DownloadJob> {
     let mut candidates = claim_candidates(state);
     if let Some((index, candidate)) = ending {
         candidates[index] = candidate;
     }
-    plan_claim_indices(&candidates)
+    plan_claim_indices(&candidates, max_active_jobs)
         .into_iter()
         .map(|index| {
             let mut job = state.jobs[index].clone();
@@ -436,7 +438,8 @@ impl Inner {
             );
             let mut claimed_existing: Vec<DownloadJob> = Vec::new();
             let mut new_claim_flags = vec![false; new_articles.len()];
-            for claimed_index in plan_claim_indices(&candidates) {
+            let max_active_jobs = state.settings.max_concurrent_jobs;
+            for claimed_index in plan_claim_indices(&candidates, max_active_jobs) {
                 if claimed_index < existing_count {
                     let mut claimed = state.jobs[claimed_index].clone();
                     claimed.status = JobStatus::Resolving;
@@ -562,7 +565,7 @@ impl Inner {
     /// 이 패스는 호출자가 `snapshot()`을 처음 읽기 전에 실행을 마칠 수 있어,
     /// 호출자의 첫 조회가 모두 `queued`인 revision 0이거나 이 패스가 클레임을
     /// 발행한 더 뒤의 스냅샷일 수 있다. 어느 경우에도 활성 슬롯과 Article당
-    /// 하나 제한을 지키며 제출 순서대로 최대 두 개만 클레임한다.
+    /// 하나 제한을 지키며 제출 순서대로 현재 설정의 작업 수 한도까지 클레임한다.
     fn claim_recovered_blocking(&self) -> Vec<StartedAttempt> {
         let mut connection = self.db.lock();
         if self.shutdown_requested.load(Ordering::SeqCst)
@@ -572,7 +575,7 @@ impl Inner {
         }
         let claimed = {
             let state = self.state.lock().expect("engine state mutex poisoned");
-            plan_claims(&state, None)
+            plan_claims(&state, None, state.settings.max_concurrent_jobs)
         };
         self.persist_and_apply_claims(&mut connection, &claimed)
     }
@@ -594,7 +597,7 @@ impl Inner {
 
     /// DB 연결 잠금을 쥔 채 대기 작업 클레임을 저장하고 상태에 반영한다.
     /// 저장에 실패해도 메모리 클레임으로 계속해 대기열이 멈추지 않게 한다.
-    fn persist_and_apply_claims(
+    pub(super) fn persist_and_apply_claims(
         &self,
         connection: &mut Connection,
         claimed: &[DownloadJob],
@@ -719,6 +722,7 @@ impl Inner {
                             },
                         )
                     }),
+                    state.settings.max_concurrent_jobs,
                 )
             } else {
                 Vec::new()
@@ -919,6 +923,7 @@ impl Inner {
                         running: state.running.contains_key(job_id),
                     },
                 )),
+                state.settings.max_concurrent_jobs,
             );
             if let Some(position) = claimed_jobs.iter().position(|job| job.id == job_id) {
                 target.status = JobStatus::Resolving;
@@ -1002,7 +1007,10 @@ impl Inner {
     /// `spawn_attempt`가 이미 종료 중이면 `false`를 돌려주므로, 시작을 한
     /// 곳에서 끊고 반복문마다 종료 깃발을 다시 확인하지 않는다. 시작하지 못한
     /// 시도의 완료 신호 수신자는 시도 목록을 버릴 때 함께 닫힌다.
-    fn spawn_attempts(self: &Arc<Self>, attempts: impl IntoIterator<Item = StartedAttempt>) {
+    pub(super) fn spawn_attempts(
+        self: &Arc<Self>,
+        attempts: impl IntoIterator<Item = StartedAttempt>,
+    ) {
         for (attempt, worker_done) in attempts {
             if !self.spawn_attempt(attempt, worker_done) {
                 break;
