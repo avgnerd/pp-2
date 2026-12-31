@@ -19,37 +19,54 @@ interface Choice {
   redownload: boolean
 }
 
-/** **Listing**에서 고른 작품들. 아직 읽지 못했으면 `listing`이 `null`이다. */
-export function useListingSelection(listing: Listing | null, jobs: DownloadJob[]) {
+/** 처음 나온 쪽을 읽은 때의 작품. */
+interface Found {
+  candidate: ListingCandidate
+  /** 그때 이미 완료되어 있던 작업들. */
+  completedBefore: ReadonlySet<string>
+}
+
+/** **Listing**의 읽은 쪽들에서 고른 작품들. 여러 쪽에 나온 작품은 한 번만 둔다. */
+export function useListingSelection(pages: Listing[], jobs: DownloadJob[]) {
   const [choices, setChoices] = useState<ReadonlyMap<number, Choice>>(new Map())
+  /** 사용자가 바꾸지 않은 새 작품을 고른 것으로 친다. `모두 해제`를 누르면 꺼진다. */
+  const [selectsNew, setSelectsNew] = useState(true)
   const [reached, reach] = useState<number | null>(null)
 
+  const found = useMemo(() => {
+    const byArticle = new Map<number, Found>()
+    for (const { candidates, snapshot } of pages) {
+      const completedBefore = new Set(snapshot.jobs.filter(isCompleted).map(({ id }) => id))
+      for (const candidate of candidates) {
+        if (byArticle.has(candidate.articleId)) continue
+        byArticle.set(candidate.articleId, { candidate, completedBefore })
+      }
+    }
+    return [...byArticle.values()]
+  }, [pages])
+
   const items = useMemo(() => {
-    if (!listing) return []
-    // 그때 이미 완료된 것은 `ListingCandidate.completed`가 안다. 기록을 지웠을 수도 있다.
-    const completedBefore = new Set(listing.snapshot.jobs.filter(isCompleted).map(({ id }) => id))
     const active = new Set(jobs.filter(isUnfinished).map(({ articleId }) => articleId))
-    const completed = new Set(
-      jobs
-        .filter((job) => isCompleted(job) && !completedBefore.has(job.id))
-        .map(({ articleId }) => articleId),
-    )
-    return listing.candidates.map((candidate): Item => {
+    const completed = Map.groupBy(jobs.filter(isCompleted), ({ articleId }) => articleId)
+    return found.map(({ candidate, completedBefore }): Item => {
       const { articleId } = candidate
       const choice = choices.get(articleId)
       const isActive = active.has(articleId)
-      const chosen = choice?.checked ?? (!candidate.completed && !candidate.active)
+      const chosen = choice?.checked ?? (selectsNew && !candidate.completed && !candidate.active)
       const selected = chosen && !isActive
       return {
         ...candidate,
         active: isActive,
-        completed: candidate.completed || completed.has(articleId),
+        // 그때 이미 완료된 것은 `candidate.completed`가 안다. 기록을 지웠을 수도 있다.
+        completed:
+          candidate.completed ||
+          (completed.get(articleId)?.some(({ id }) => !completedBefore.has(id)) ?? false),
         chosen,
         selected,
         redownload: selected && (choice?.redownload ?? false),
       }
     })
-  }, [listing, jobs, choices])
+  }, [found, jobs, choices, selectsNew])
 
   const selected = items.filter((item) => item.selected)
   const unselectedNew = items.filter((item) => !item.active && !item.completed && !item.selected)
@@ -77,9 +94,15 @@ export function useListingSelection(listing: Listing | null, jobs: DownloadJob[]
         checked,
       )
     },
-    canSelectNew: unselectedNew.length > 0,
+    canSelectNew: unselectedNew.length > 0 || !selectsNew,
     /** 아직 받지 않은 작품을 모두 고르고, 이제 고른 수를 돌려준다. */
     selectNew() {
+      // 해제된 채 들어와 지금 고를 수 없는 작품은 해제된 채로 둔다.
+      choose(
+        items.filter(({ chosen }) => !chosen),
+        false,
+      )
+      setSelectsNew(true)
       choose(unselectedNew, true)
       return selected.length + unselectedNew.length
     },
@@ -87,6 +110,7 @@ export function useListingSelection(listing: Listing | null, jobs: DownloadJob[]
     deselectAll() {
       // 지금 고를 수 없는 작품도, 다시 고를 수 있게 될 때 선택되어 있지 않게 한다.
       choose(items, false)
+      setSelectsNew(false)
       return 0
     },
   }

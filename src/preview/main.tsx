@@ -378,6 +378,49 @@ const scenarios: Record<string, () => MemoryBackend> = {
     setTimeout(() => backend.setRateLimit(), 76_000)
     return backend
   },
+  // 여러 쪽 모으기. 세 쪽을 읽은 뒤의 일이다.
+  'listing-pages-paused': () => collecting(),
+  'listing-pages-collecting': () =>
+    collecting((backend) => {
+      backend.hold('loadListing')
+      press(threeMore)
+    }),
+  'listing-pages-stopped': () =>
+    collecting((backend) => {
+      backend.hold('loadListing')
+      press(threeMore)
+      press('불러오기 멈추기')
+    }),
+  'listing-pages-complete': () => collecting(undefined, 10, 3),
+  'listing-pages-error': () =>
+    collecting((backend) => {
+      backend.failNext('loadListing', { code: 'network_error', message: 'timed out' })
+      press(threeMore)
+    }),
+  'listing-pages-hold': () =>
+    collecting((backend) => {
+      backend.setClearance('required')
+      backend.setQueueHold(needsClearance)
+      press(threeMore)
+    }),
+  'listing-pages-rate-limit': () =>
+    collecting((backend) => {
+      backend.setRateLimit({ listings: after(75) })
+      press(threeMore)
+    }),
+  /** 작품 400개. 더 불러오면 쪽마다 0.3초씩 걸린다. */
+  'listing-pages-many': () =>
+    collecting(
+      (backend) => {
+        const load = backend.loadListing.bind(backend)
+        backend.loadListing = async (...request) => {
+          await new Promise((resolve) => setTimeout(resolve, 300))
+          return load(...request)
+        }
+      },
+      10,
+      30,
+    ),
   'listing-adding'() {
     const backend = choosing(3)
     backend.hold('addListingSelection')
@@ -764,6 +807,25 @@ function choosing(count: number): MemoryBackend {
     })
   }
   for (const articleId of [4, 20]) backend.addJob({ articleId, status: 'paused' })
+  return backend
+}
+
+const threeMore = '페이지 3개 더 불러오기'
+
+/** `total`쪽짜리 목록을 `batch`쪽 읽은 뒤 `then`을 한다. */
+function collecting(then?: (backend: MemoryBackend) => void, batch = 3, total = 5) {
+  const { url } = listings[2]!
+  const backend = dropping(url)
+  listItems(backend)
+  const first = backend.pages.get(url)!
+  backend.laterPages.set(
+    url,
+    Array.from({ length: total - 1 }, (_, page) =>
+      first.map((article) => ({ ...article, articleId: article.articleId + 40 * (page + 1) })),
+    ),
+  )
+  backend.settings = { ...backend.settings, listingBatchPages: batch }
+  if (then) whenShown(`#listing-item-${40 * Math.min(batch, total)}`, () => then(backend))
   return backend
 }
 

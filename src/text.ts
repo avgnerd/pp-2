@@ -202,7 +202,8 @@ export const text = {
   'listing.selectNewTooltip':
     '이미 받은 작품과 이미 다운로드 작업에 있는 작품은 제외하고 새 작품만 모두 선택합니다.',
   'listing.deselectAll': '모두 해제',
-  'listing.deselectAllTooltip': '선택한 작품을 모두 해제합니다.',
+  'listing.deselectAllTooltip':
+    '선택한 작품을 모두 해제합니다. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.',
   'listing.badge.completed': '이미 받은 작품',
   'listing.badge.completedTooltip':
     '이미 받은 작품입니다. 선택하면 지금 설정으로 다시 받아 기존 파일과 바꿉니다.',
@@ -213,10 +214,27 @@ export const text = {
   'listing.addEmpty': '선택한 작품 추가',
   'listing.addCount': (count: number) => `작품 ${count}개 추가`,
   'listing.adding': '추가 중...',
+  'listing.addWhileCollectingTooltip': '불러오기를 멈추고 지금 선택한 작품만 추가합니다.',
   'listing.close': '닫기',
   'listing.skipCurrent': '이 목록 건너뛰기',
   'listing.closeAll': '남은 목록 모두 닫기',
   'listing.retry': '다시 시도',
+  'listing.pages.collecting': (pages: string, next: number) =>
+    `${pages}페이지 불러옴 · ${next}페이지 불러오는 중...`,
+  'listing.pages.stopped': (pages: string) => `${pages}페이지 불러옴 · 불러오기 멈춤`,
+  'listing.pages.batchPaused': (pages: string) => `${pages}페이지 불러옴 · 이어서 불러올 수 있음`,
+  'listing.pages.complete': (pages: string) => `${pages}페이지 불러옴 · 목록 끝`,
+  'listing.pages.stop': '불러오기 멈추기',
+  'listing.pages.stopTooltip':
+    '지금 진행 중인 페이지 불러오기를 멈춥니다. 이미 불러온 작품과 선택은 그대로 남습니다.',
+  'listing.pages.loadMore': (count: number) => `페이지 ${count}개 더 불러오기`,
+  'listing.pages.loadMoreTooltip': (count: number) =>
+    `아직 불러오지 않은 페이지부터 최대 ${count}개를 이어서 불러옵니다.`,
+  'listing.pages.retryFrom': (page: number) => `${page}페이지부터 다시 불러오기`,
+  'listing.pages.errorSummary': (page: number, message: string) =>
+    `${page}페이지 불러오기 실패: ${message}`,
+  'listing.pages.holdProgress': (pages: string, next: number) =>
+    `${pages}페이지 불러옴 (${next}페이지 대기 중)`,
   'listing.empty.title': '표시할 작품이 없습니다',
   'listing.empty.body':
     '이 목록에 해당하는 작품이 없거나, 범위를 벗어난 페이지일 수 있습니다.',
@@ -464,6 +482,17 @@ export const text = {
   'sr.listingEmpty': '표시할 작품이 없습니다.',
   'sr.listingSelectionChanged': (total: number, selected: number) =>
     `작품 ${total}개 중 ${selected}개 선택됨.`,
+  'sr.listingDeselectedAllMore': (total: number) =>
+    `작품 ${total}개 중 0개 선택됨. 이후 불러오는 작품도 선택하지 않은 상태로 들어옵니다.`,
+  'sr.listingCollectingStarted': (total: number, selected: number) =>
+    `목록을 불러오는 중입니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 나머지 페이지를 이어서 불러옵니다.`,
+  'sr.listingMoreStarted': '페이지를 더 불러오는 중입니다.',
+  'sr.listingStopped': (pages: string, total: number, selected: number) =>
+    `페이지 불러오기를 멈췄습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
+  'sr.listingBatchPaused': (pages: string, total: number, selected: number) =>
+    `${pages}페이지를 불러왔습니다. 작품 ${total}개 중 ${selected}개가 선택되었습니다. 다음 페이지를 더 불러올 수 있습니다.`,
+  'sr.listingCompleted': (pages: string, total: number, selected: number) =>
+    `목록의 끝까지 모두 불러왔습니다. ${pages}페이지, 작품 ${total}개 중 ${selected}개가 선택되었습니다.`,
   'sr.listingAddedAndNext': (added: number, current: number, total: number) =>
     `작품 ${added}건을 추가했습니다. 다음 목록을 불러오는 중입니다. (${current} / ${total})`,
   'sr.listingNext': (current: number, total: number) =>

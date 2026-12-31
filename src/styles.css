@@ -291,6 +291,17 @@
   }
 }
 
+/* 낮은 창에서는 도구 줄이 작품을 가리지 않도록 목록과 함께 스크롤한다. */
+@media (max-height: 500px) {
+  .listing-scroll {
+    display: block;
+    overflow-y: auto;
+  }
+  .listing-scroll > .listing-body {
+    overflow: visible;
+  }
+}
+
 .spinner {
   width: 12px;
   height: 12px;
@@ -412,6 +423,16 @@
   .listing-redownload-notice {
     border: 1px solid CanvasText;
     background: Canvas;
+  }
+  .listing-collection-bar,
+  .listing-page-hold,
+  .listing-page-error {
+    border-color: CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .listing-page-error {
+    border-left-color: ButtonText;
   }
   .confirm-bar {
     border: 2px solid CanvasText;
