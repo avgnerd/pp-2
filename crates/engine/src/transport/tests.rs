@@ -442,11 +442,11 @@ impl Drop for ScriptedTlsServer {
     }
 }
 
-/// 서버가 TLS 핸드셰이크 응답을 쓰기 시작하면 활성 계수에서 빠진다.
-/// 클라이언트는 그 응답을 받고 나서야 핸드셰이크가 끝났다고 보므로, 쓰기 뒤
-/// 서버가 잠깐 멈춰도 끝난 연결이 다음 연결과 겹친 것으로 잡히지 않는다.
-/// 핸드셰이크 지연 구간처럼 연결 수립이 실제로 겹치면 두 연결 모두 계수에
-/// 남아 계속 실패한다.
+/// 서버가 TLS 핸드셰이크 응답 바이트를 쓰기 전에 활성 계수에서 빠진다.
+/// 클라이언트가 그 응답을 받아 핸드셰이크를 끝내고 다음 연결을 시작하기 전에
+/// 계수에서 빠지므로, 쓰기 뒤 서버가 잠깐 멈춰도 끝난 연결이 다음 연결과
+/// 겹친 것으로 잡히지 않는다. 핸드셰이크 지연 구간처럼 연결 수립이 실제로
+/// 겹치면 두 연결 모두 계수에 남아 계속 실패한다.
 struct HandshakeActiveStream {
     inner: tokio::net::TcpStream,
     active: Arc<AtomicUsize>,
@@ -483,11 +483,10 @@ impl AsyncWrite for HandshakeActiveStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
+        if !buf.is_empty() {
             self.release();
         }
-        result
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
