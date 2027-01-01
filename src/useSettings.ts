@@ -5,6 +5,7 @@ import {
   type EngineError,
   isEngineError,
   type OutputMode,
+  type ProxyMode,
   type Settings,
 } from './backend'
 import { explain, type Failure } from './failure'
@@ -12,6 +13,7 @@ import {
   concurrencyErrors,
   downloadRootErrors,
   outputTemplateErrors,
+  proxyAddressErrors,
   settingsErrorText,
   storageErrorText,
   text,
@@ -37,13 +39,19 @@ export type FocusTarget =
   | 'keepEditing'
   | 'resetHistory'
   | 'listingBatchPages'
+  | 'proxyAddress'
   | ConcurrencyLimit
 
 /** **Completed History**를 지우는 일이 어디까지 왔는지. `phase`와 따로 움직인다. */
 type HistoryReset = 'idle' | 'confirming' | 'resetting' | 'done'
 
 /** 엔진이 값을 거부한 항목. */
-type RefusedField = 'downloadRoot' | 'outputTemplate' | 'listingBatchPages' | ConcurrencyLimit
+type RefusedField =
+  | 'downloadRoot'
+  | 'outputTemplate'
+  | 'listingBatchPages'
+  | 'proxyAddress'
+  | ConcurrencyLimit
 
 /** 무엇이 실패했는지. */
 type FailureSource = 'load' | 'picker' | RefusedField | 'save'
@@ -75,6 +83,10 @@ interface State {
   limits: Record<ConcurrencyLimit, number>
   /** 고른 한 번에 불러올 페이지 수. */
   listingBatchPages: number
+  /** 고른 프록시 연결 방식. */
+  proxyMode: ProxyMode
+  /** 프록시 주소 입력란의 글. 입력란이 없는 방식을 고른 동안에도 남겨 둔다. */
+  proxyAddress: string
   /** 새 답이 올 때까지 앞의 답을 둔다. */
   preview: Preview | null
   /** 지금 기다리는 요청의 답이 늦는다. */
@@ -101,6 +113,8 @@ type Action =
   | { type: 'sidecars_changed'; metadataSidecars: boolean }
   | { type: 'limit_changed'; limit: ConcurrencyLimit; value: number }
   | { type: 'batch_pages_changed'; listingBatchPages: number }
+  | { type: 'proxy_mode_changed'; proxyMode: ProxyMode }
+  | { type: 'proxy_address_changed'; proxyAddress: string }
   | { type: 'pick' }
   | { type: 'picked'; folder: string | null }
   | { type: 'pick_failed'; failure: Failure }
@@ -132,6 +146,7 @@ const initialState: State = {
     metadataSidecars: true,
     ...initialLimits,
     listingBatchPages: 10,
+    proxy: { mode: 'system', address: '' },
   },
   downloadRoot: '',
   outputTemplate: '',
@@ -139,6 +154,8 @@ const initialState: State = {
   metadataSidecars: true,
   limits: initialLimits,
   listingBatchPages: 10,
+  proxyMode: 'system',
+  proxyAddress: '',
   preview: null,
   previewSlow: false,
   typing: false,
@@ -163,6 +180,8 @@ function reduce(state: State, action: Action): State {
           maxConcurrentRequests: action.settings.maxConcurrentRequests,
         },
         listingBatchPages: action.settings.listingBatchPages,
+        proxyMode: action.settings.proxy.mode,
+        proxyAddress: action.settings.proxy.address,
         saved: action.settings,
         focus: { target: 'downloadRoot' },
       }
@@ -175,7 +194,12 @@ function reduce(state: State, action: Action): State {
     case 'retry':
       return { ...state, phase: 'retrying', focus: { target: 'dialog' } }
     case 'edited':
-      return { ...edit(state, action.downloadRoot), typing: true }
+      return {
+        ...edit(state, action.downloadRoot),
+        typing: true,
+        // 프록시 주소의 오류는 프록시 설정을 고칠 때까지 남는다.
+        failure: state.failure?.source === 'proxyAddress' ? state.failure : null,
+      }
     case 'template_changed':
       return {
         ...state,
@@ -222,6 +246,20 @@ function reduce(state: State, action: Action): State {
           state.failure?.source === 'save' || state.failure?.source === 'listingBatchPages'
             ? null
             : state.failure,
+      }
+    case 'proxy_mode_changed':
+      return {
+        ...state,
+        phase: 'ready',
+        proxyMode: action.proxyMode,
+        failure: exceptProxyFailure(state.failure),
+      }
+    case 'proxy_address_changed':
+      return {
+        ...state,
+        phase: 'ready',
+        proxyAddress: action.proxyAddress,
+        failure: exceptProxyFailure(state.failure),
       }
     case 'pick':
       // The button that was pressed is disabled now and would drop the focus.
@@ -296,6 +334,13 @@ function exceptLimitFailure(failure: State['failure']): State['failure'] {
   return failure
 }
 
+function exceptProxyFailure(failure: State['failure']): State['failure'] {
+  return failure?.source === 'save' || failure?.source === 'proxyAddress' ? null : failure
+}
+
+/** 프록시 주소를 직접 정하는 방식인지. */
+export const usesProxyAddress = (mode: ProxyMode) => mode === 'http' || mode === 'socks5'
+
 function fail(state: State, failure: Failure, source: FailureSource): State {
   return {
     ...state,
@@ -317,6 +362,8 @@ export interface SettingsEditor extends State {
   setMetadataSidecars(metadataSidecars: boolean): void
   setLimit(limit: ConcurrencyLimit, value: number): void
   setListingBatchPages(listingBatchPages: number): void
+  setProxyMode(proxyMode: ProxyMode): void
+  editProxyAddress(proxyAddress: string): void
   pickFolder(): void
   save(): void
   /** Closes, or asks first if that would lose changes. Does nothing while `busy`. */
@@ -345,7 +392,9 @@ export function useSettings(
   const resetting = state.history === 'resetting'
   const busy = state.phase === 'picking' || state.phase === 'saving' || resetting
   const editing = state.phase === 'ready' || state.phase === 'confirming_discard'
-  const { saved, outputMode, metadataSidecars, limits, listingBatchPages } = state
+  const { saved, outputMode, metadataSidecars, limits, listingBatchPages, proxyMode } = state
+  const needsProxyAddress = usesProxyAddress(proxyMode)
+  const proxyAddress = needsProxyAddress ? state.proxyAddress.trim() : ''
   const draft: Settings = {
     downloadRoot,
     outputTemplate,
@@ -353,6 +402,7 @@ export function useSettings(
     metadataSidecars,
     ...limits,
     listingBatchPages,
+    proxy: { mode: proxyMode, address: proxyAddress },
   }
   const dirty =
     editing &&
@@ -363,8 +413,15 @@ export function useSettings(
       limits.maxConcurrentJobs !== saved.maxConcurrentJobs ||
       limits.maxConcurrentSlidesPerJob !== saved.maxConcurrentSlidesPerJob ||
       limits.maxConcurrentRequests !== saved.maxConcurrentRequests ||
-      listingBatchPages !== saved.listingBatchPages)
-  const canSave = dirty && !resetting && downloadRoot !== '' && outputTemplate !== ''
+      listingBatchPages !== saved.listingBatchPages ||
+      proxyMode !== saved.proxy.mode ||
+      proxyAddress !== saved.proxy.address)
+  const canSave =
+    dirty &&
+    !resetting &&
+    downloadRoot !== '' &&
+    outputTemplate !== '' &&
+    (!needsProxyAddress || proxyAddress !== '')
 
   const historyFailures = useRef(0)
   const [attempt, nextAttempt] = useReducer((count: number) => count + 1, 0)
@@ -434,6 +491,8 @@ export function useSettings(
     setLimit: (limit, value) => dispatch({ type: 'limit_changed', limit, value }),
     setListingBatchPages: (next) =>
       dispatch({ type: 'batch_pages_changed', listingBatchPages: next }),
+    setProxyMode: (next) => dispatch({ type: 'proxy_mode_changed', proxyMode: next }),
+    editProxyAddress: (next) => dispatch({ type: 'proxy_address_changed', proxyAddress: next }),
     async pickFolder() {
       dispatch({ type: 'pick' })
       try {
@@ -483,6 +542,7 @@ function refusedField(reason: unknown): RefusedField | null {
   if (downloadRootErrors.has(reason.code)) return 'downloadRoot'
   if (outputTemplateErrors.has(reason.code)) return 'outputTemplate'
   if (reason.code === 'listing_batch_pages_out_of_range') return 'listingBatchPages'
+  if (proxyAddressErrors.has(reason.code)) return 'proxyAddress'
   return concurrencyErrors.get(reason.code) ?? null
 }
 
