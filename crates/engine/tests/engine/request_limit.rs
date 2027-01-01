@@ -11,10 +11,10 @@ use hentaipaw_engine::{
 use tokio::task::JoinHandle;
 
 use crate::support::{
-    article_url, fast_response_retry_policy, publish_article, request_arrivals, request_count,
-    submit_one_article, track_snapshots, verified_test_session, wait_for_condition, wait_for_hold,
-    wait_for_job, wait_for_terminal, EngineHarness, ResponseGate, TestClearanceProvider,
-    TestResponse, TestSite, STALL_TIMEOUT, VALID_PNG, VALID_WEBP,
+    article_url, fast_response_retry_policy, open_test_engine, publish_article, request_arrivals,
+    request_count, submit_one_article, track_snapshots, verified_test_session, wait_for_condition,
+    wait_for_hold, wait_for_job, wait_for_terminal, EngineHarness, ResponseGate,
+    TestClearanceProvider, TestResponse, TestSite, STALL_TIMEOUT, VALID_PNG, VALID_WEBP,
 };
 
 const ARTIST_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-artist.html");
@@ -1524,7 +1524,7 @@ async fn opening_the_engine_uses_the_saved_request_limit() {
         )
     };
 
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         EngineConfig::new(site.base_url().clone(), downloads.clone()).expect("valid config"),
         data_root.clone(),
         make_transport(),
@@ -1542,7 +1542,7 @@ async fn opening_the_engine_uses_the_saved_request_limit() {
     drop(engine);
 
     let transport = make_transport();
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         EngineConfig::new(site.base_url().clone(), downloads).expect("valid config"),
         data_root,
         transport.clone(),

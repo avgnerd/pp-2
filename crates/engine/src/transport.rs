@@ -6,12 +6,13 @@
 //! 목적지 출처를 다시 비교한다.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::io;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, Once, RwLock, Weak};
@@ -31,7 +32,8 @@ use tower_layer::Layer;
 use tower_service::Service;
 use url::Url;
 
-use crate::error::{TransportError, TransportInitError};
+use crate::error::{EngineError, ErrorCode, TransportError, TransportInitError};
+use crate::proxy::{ProxyKind, ProxyResolver, ProxyRoute, ProxySettings, SystemProxySettings};
 use crate::request_slots::{FirstRequestTicket, RequestSide, RequestSlotPermit, RequestSlots};
 use crate::session::{ClearanceSession, SiteOrigin};
 use crate::settings::{DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB};
@@ -192,7 +194,8 @@ pub struct SiteResponse {
 /// 한 번의 `fetch` 결과와 그 요청에 실제로 쓴 세션의 세대.
 #[derive(Debug)]
 pub struct FetchOutcome {
-    /// 요청을 보낼 때 세션과 함께 읽은 세대. 세션이 없으면 0이다.
+    /// 요청을 시작한 경로 세대. 실제로 보냈으면 그 시도의 세션 세대로 바뀐다.
+    /// 보내지 못하고 끝난 요청도 시작한 경로 세대를 실어 경로 전환과 구분한다.
     pub generation: u64,
     pub result: Result<SiteResponse, TransportError>,
 }
@@ -287,6 +290,9 @@ enum GateBlock {
 
 #[derive(Default)]
 struct RateLimitGateState {
+    /// 지금 유효한 네트워크 경로 세대. 이전 세대가 늦게 기록하는 `429` 마감은
+    /// 무시하고, 경로가 바뀔 때 서버별 마감만 지운다.
+    route_generation: u64,
     /// 서버(스킴·호스트·포트)마다 다시 요청을 보낼 수 있는 때.
     deadlines: HashMap<String, GateDeadline>,
     /// 지금 요청을 보내지 못하고 기다리는 작업·Listing·언어 알아보기마다,
@@ -365,9 +371,20 @@ impl RateLimitGate {
         self.lock_state().deadlines.get(origin).copied()
     }
 
+    /// 경로가 바뀌면 서버별 `429` 마감만 지우고 보류 신호·대기 표시·구독은
+    /// 그대로 둔다. 이후 이전 경로 세대가 기록하는 마감은 무시한다.
+    fn clear_deadlines(&self, route_generation: u64) {
+        let mut state = self.lock_state();
+        state.route_generation = route_generation;
+        if !state.deadlines.is_empty() {
+            state.deadlines.clear();
+        }
+        self.notify_locked(&mut state);
+    }
+
     /// 이 서버의 대기 시각을 `delay` 뒤로 미룬다. 이미 더 늦은 대기가 있으면
     /// 줄이지 않고 그대로 둔다. 너무 큰 값은 여기서 한 번만 제한한다.
-    fn extend_deadline(&self, origin: String, delay: Duration) {
+    fn extend_deadline(&self, origin: String, delay: Duration, route_generation: u64) {
         let delay = delay.min(MAX_RATE_LIMIT_DELAY);
         if delay.is_zero() {
             return;
@@ -377,6 +394,9 @@ impl RateLimitGate {
         let instant = now_instant + delay;
         let resume_at = now_system + delay;
         let mut state = self.lock_state();
+        if state.route_generation != route_generation {
+            return;
+        }
         let should_update = state
             .deadlines
             .get(&origin)
@@ -502,9 +522,37 @@ pub trait SiteTransport: Send + Sync {
     fn response_retry_delay(&self, retry_index: usize, error: &TransportError) -> Option<Duration>;
 
     /// 현재 **Clearance Session**의 세대 번호. 세션이 설치될 때마다 1씩 커지고
-    /// 설치 전에는 0이다. 이전 세대로 보낸 요청이 늦게 받은 챌린지를 지금 세션과
-    /// 구분하는 데 쓴다.
+    /// 경로가 바뀔 때도 1씩 커진다. 경로가 시작된 세대는
+    /// [`Self::generation_status`]로 함께 읽는다.
     fn session_generation(&self) -> u64;
+
+    /// 요청 세대와 현재 경로가 시작된 세대, 세션 존재 여부를 한 번에 읽는다.
+    /// 기본 구현은 세션 세대만 아는 시험용 전송을 위한 것이다.
+    fn generation_status(&self) -> TransportGeneration {
+        let generation = self.session_generation();
+        TransportGeneration {
+            generation,
+            route_start_generation: 0,
+            has_session: generation > 0,
+        }
+    }
+
+    /// 저장하기 전에 새 프록시 경로를 준비한다. 클라이언트 생성처럼 실패할 수
+    /// 있는 작업을 여기서 끝내고, 성공하면 [`Self::apply_proxy_route`]가 그
+    /// 준비를 적용한다. 기본 구현은 프록시를 바꾸지 않는 전송이다.
+    fn prepare_proxy_route(
+        &self,
+        _settings: &ProxySettings,
+        _system: &SystemProxySettings,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// 준비한 프록시 경로를 적용한다. 실제 경로 규칙이 바뀌었으면 새 경로 세대를
+    /// 돌려주고, 바뀌지 않았으면 `None`을 돌려준다.
+    fn apply_proxy_route(&self) -> Option<u64> {
+        None
+    }
 
     /// 세션 세대가 바뀔 때마다 새 값을 받는 구독을 만든다.
     /// 지금 값은 반환된 수신자의 `borrow()`로 읽는다.
@@ -553,12 +601,111 @@ pub trait SiteTransport: Send + Sync {
     async fn probe(&self, request: SiteRequest) -> bool;
 }
 
-/// 설치된 세션과 그 세대. 세션을 바꿀 때 세대도 함께 바꾸고, 요청은 둘을 함께
-/// 읽어 그 요청에 실제로 쓴 세션의 세대를 안다.
-#[derive(Default)]
-struct SessionState {
-    session: Option<ClearanceSession>,
+/// 한 시점의 요청 세대. `generation`은 세션 설치와 경로 전환 때 모두 커지고,
+/// `route_start_generation`은 현재 경로가 시작된 때의 `generation`이다. 따라서
+/// 요청 세대가 `route_start_generation`보다 작으면 경로가 바뀐 것이고, 같거나
+/// 크면서 현재 세대보다 작으면 같은 경로에서 세션만 바뀐 것이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransportGeneration {
+    pub generation: u64,
+    pub route_start_generation: u64,
+    pub has_session: bool,
+}
+
+/// 한 경로 세대가 소유하는 클라이언트와 연결 조정자. 경로가 바뀌면 통째로
+/// 새것으로 바뀌고 이전 세대는 참조가 사라질 때 버려진다.
+struct NetworkGeneration {
+    resolver: ProxyResolver,
+    client: reqwest::Client,
+    /// SOCKS4 목적지 이름을 IPv4로만 푸는 전용 클라이언트. SOCKS4를 고를 수
+    /// 있는 경로에서만 만든다. 직접·HTTP·SOCKS5 경로는 기본 해석기를 쓴다.
+    socks4_client: Option<reqwest::Client>,
+    /// 호스트마다 하나씩 두는 연결 수립 조정자.
+    connections: ConnectionCoordinator,
+    /// 표지 전용 연결 수립 조정자. Slide와 같은 호스트라도 연결 차례와 재시도
+    /// 예산을 다운로드와 나누지 않는다.
+    cover_connections: ConnectionCoordinator,
+}
+
+impl NetworkGeneration {
+    fn client_for_route(&self, route: &ProxyRoute) -> &reqwest::Client {
+        if matches!(
+            route,
+            ProxyRoute::Proxy(endpoint) if endpoint.kind == ProxyKind::Socks4
+        ) {
+            self.socks4_client.as_ref().unwrap_or(&self.client)
+        } else {
+            &self.client
+        }
+    }
+}
+
+type Socks4Lookup = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+#[derive(Clone)]
+enum Socks4ResolverSource {
+    System,
+    Custom(Socks4Lookup),
+}
+
+/// SOCKS4 목적지 이름을 IPv4로만 고르는 해석기.
+///
+/// 프록시 주소 자체의 이름은 시스템 해석 결과를 그대로 두고, 목적지 이름만
+/// IPv4로 거른다. IPv4가 없으면 빈 목록이나 SOCKS4a로 넘기지 않고 오류로
+/// 끝낸다.
+#[derive(Clone)]
+struct Socks4DnsResolver {
+    proxy_hosts: Arc<HashSet<String>>,
+    source: Socks4ResolverSource,
+}
+
+impl reqwest::dns::Resolve for Socks4DnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let proxy_hosts = Arc::clone(&self.proxy_hosts);
+        let source = self.source.clone();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = match source {
+                Socks4ResolverSource::System => tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect(),
+                Socks4ResolverSource::Custom(lookup) => lookup(&host)
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
+            };
+            let preserve_all = proxy_hosts.contains(&host.to_ascii_lowercase());
+            let selected: Vec<SocketAddr> = if preserve_all {
+                addrs
+            } else {
+                addrs.into_iter().filter(SocketAddr::is_ipv4).collect()
+            };
+            if selected.is_empty() && !preserve_all {
+                return Err(Box::new(io::Error::new(
+                    ErrorKind::NotFound,
+                    "no IPv4 address for the SOCKS4 destination",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(selected.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+struct TransportState {
     generation: u64,
+    route_start_generation: u64,
+    network: Arc<NetworkGeneration>,
+    session: Option<ClearanceSession>,
+}
+
+struct RouteSnapshot {
+    network: Arc<NetworkGeneration>,
+    route_generation: u64,
+}
+
+enum PreparedProxy {
+    Unchanged,
+    Replace(Arc<NetworkGeneration>),
 }
 
 static INSTALL_RUSTLS_PROVIDER: Once = Once::new();
@@ -585,6 +732,8 @@ pub struct VerifiedSession {
     session: ClearanceSession,
     /// 이 세션을 확인한 사이트 출처. 다른 출처의 전송에는 설치할 수 없다.
     origin: SiteOrigin,
+    /// 이 세션을 확인한 경로 세대. 경로가 바뀌면 설치하지 않는다.
+    route_generation: u64,
 }
 
 /// 리다이렉트를 따라갈 범위.
@@ -605,6 +754,99 @@ impl fmt::Debug for VerifiedSession {
     }
 }
 
+fn proxy_url_for_route(route: &ProxyRoute) -> Option<Url> {
+    let ProxyRoute::Proxy(endpoint) = route else {
+        return None;
+    };
+    let scheme = match endpoint.kind {
+        ProxyKind::Http => "http",
+        ProxyKind::Socks4 => "socks4",
+        ProxyKind::Socks5 => "socks5h",
+    };
+    Some(
+        Url::parse(&format!("{scheme}://{}:{}", endpoint.host, endpoint.port))
+            .expect("a validated proxy endpoint always forms a URL"),
+    )
+}
+
+fn build_network_generation(
+    loopback_only: bool,
+    resolver: ProxyResolver,
+    extra_roots: &[reqwest::Certificate],
+    socks4_lookup: Option<Socks4Lookup>,
+) -> Result<NetworkGeneration, TransportInitError> {
+    let base_builder = || {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(APP_USER_AGENT)
+            // 응답 제한은 헤더 마감과 본문 읽기에서 따로 건다. 클라이언트의
+            // `read_timeout`은 `send()`부터 재서 연결 차례·수립 시간까지 포함한다.
+            // 리다이렉트는 직접 따라가며 홉마다 출처를 다시 검사한다.
+            .redirect(reqwest::redirect::Policy::none())
+            // 연결 제한과 차례는 커넥터 층 안에서만 건다. 클라이언트의
+            // `connect_timeout`은 차례를 기다리는 시간까지 재므로 쓰지 않는다.
+            .connector_layer(ConnectionTurnLayer);
+        for certificate in extra_roots {
+            builder = builder.add_root_certificate(certificate.clone());
+        }
+        builder
+    };
+    let mut builder = base_builder();
+    if loopback_only {
+        // Loopback fixtures are local; inherited environment/system proxies
+        // must never divert them.
+        builder = builder.no_proxy();
+    } else {
+        // 명시적인 사용자 정의 프록시 하나만 두면 reqwest의 자동 시스템·환경
+        // 프록시가 꺼진다. URL마다 현재 세대의 해석기가 경로를 고른다.
+        let resolver_for_proxy = resolver.clone();
+        builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            proxy_url_for_route(&resolver_for_proxy.route_for(url))
+        }));
+    }
+    let client = builder
+        .build()
+        .map_err(|error| TransportInitError(error.without_url().to_string()))?;
+    let socks4_client = if !loopback_only && resolver.uses_socks4() {
+        let resolver_for_proxy = resolver.clone();
+        let proxy_hosts: HashSet<String> = resolver
+            .proxy_hosts()
+            .into_iter()
+            .map(|host| host.to_ascii_lowercase())
+            .collect();
+        let source = match socks4_lookup {
+            Some(lookup) => Socks4ResolverSource::Custom(lookup),
+            None => Socks4ResolverSource::System,
+        };
+        let socks4_builder = base_builder()
+            .dns_resolver(Socks4DnsResolver {
+                proxy_hosts: Arc::new(proxy_hosts),
+                source,
+            })
+            .proxy(reqwest::Proxy::custom(
+                move |url| match resolver_for_proxy.route_for(url) {
+                    ProxyRoute::Proxy(endpoint) if endpoint.kind == ProxyKind::Socks4 => {
+                        proxy_url_for_route(&ProxyRoute::Proxy(endpoint))
+                    }
+                    _ => None,
+                },
+            ));
+        Some(
+            socks4_builder
+                .build()
+                .map_err(|error| TransportInitError(error.without_url().to_string()))?,
+        )
+    } else {
+        None
+    };
+    Ok(NetworkGeneration {
+        resolver,
+        client,
+        socks4_client,
+        connections: ConnectionCoordinator::default(),
+        cover_connections: ConnectionCoordinator::default(),
+    })
+}
+
 /// `reqwest`와 `rustls`(`ring`)를 쓰는 운영용 [`SiteTransport`].
 ///
 /// 확인을 통과한 [`ClearanceSession`]을 메모리에만 두고 쿠키 항아리는 쓰지
@@ -613,19 +855,28 @@ impl fmt::Debug for VerifiedSession {
 /// [`Self::verify_session`]으로 확인을 통과한 값만 [`Self::install_session`]으로
 /// 설치할 수 있다.
 pub struct ReqwestSiteTransport {
-    client: reqwest::Client,
     site_origin: SiteOrigin,
     loopback_only: bool,
     retry: RetryPolicy,
     read_timeout: Duration,
-    session: RwLock<SessionState>,
-    /// 세대가 바뀔 때마다 새 값을 보낸다.
+    /// 시험에서 로컬 HTTPS 서버를 신뢰시키기 위한 추가 루트. 경로를 바꿔
+    /// 클라이언트를 다시 만들 때도 유지한다.
+    extra_roots: Vec<reqwest::Certificate>,
+    /// 현재 경로 세대·세션·클라이언트를 함께 읽고 바꾸는 잠금.
+    state: RwLock<TransportState>,
+    /// 요청 future의 poll과 경로 적용을 직렬화하는 입장 잠금. 경로 적용은
+    /// 배타 구간에서 상태를 바꾸고, 요청은 poll할 때마다 공유 구간 안에서
+    /// 경로 세대를 확인한 뒤 안쪽 future를 poll한다. await이나 응답 대기
+    /// 동안에는 쥐지 않는다.
+    route_gate: RwLock<()>,
+    /// 세션 설치와 경로 전환 때마다 새 값을 보낸다.
     session_changes: watch::Sender<u64>,
-    /// 호스트마다 하나씩 두는 연결 수립 조정자.
-    connections: ConnectionCoordinator,
-    /// 표지 전용 연결 수립 조정자. Slide와 같은 호스트라도 연결 차례와 재시도
-    /// 예산을 다운로드와 나누지 않는다.
-    cover_connections: ConnectionCoordinator,
+    /// 경로가 바뀔 때마다 새 경로 세대를 보낸다.
+    proxy_changes: watch::Sender<u64>,
+    /// DB에 저장하기 전에 만들어 둔 경로. 엔진의 경로 적용 잠금 안에서만 쓴다.
+    prepared_proxy: StdMutex<Option<PreparedProxy>>,
+    /// 시험에서 SOCKS4 목적지 이름 풀이 순서를 정하기 위한 대체 해석기.
+    socks4_dns: StdMutex<Option<Socks4Lookup>>,
     /// 모든 요청이 함께 쓰는 서버별 `429` 대기 상태와 대기 표시 목록.
     rate_limit_gate: Arc<RateLimitGate>,
     /// 앱 전체 동시 요청 자리와 표지 상한.
@@ -733,37 +984,29 @@ impl ReqwestSiteTransport {
                 )));
             }
         }
-        let mut builder = reqwest::Client::builder()
-            .user_agent(APP_USER_AGENT)
-            // 응답 제한은 헤더 마감과 본문 읽기에서 따로 건다. 클라이언트의
-            // `read_timeout`은 `send()`부터 재서 연결 차례·수립 시간까지 포함한다.
-            // 리다이렉트는 직접 따라가며 홉마다 출처를 다시 검사한다.
-            .redirect(reqwest::redirect::Policy::none())
-            // 연결 제한과 차례는 커넥터 층 안에서만 건다. 클라이언트의
-            // `connect_timeout`은 차례를 기다리는 시간까지 재므로 쓰지 않는다.
-            .connector_layer(ConnectionTurnLayer);
-        if loopback_only {
-            // Loopback fixtures are local; inherited environment/system proxies
-            // must never divert them.
-            builder = builder.no_proxy();
-        }
-        for certificate in extra_roots {
-            builder = builder.add_root_certificate(certificate);
-        }
-        let client = builder
-            .build()
-            .map_err(|error| TransportInitError(error.without_url().to_string()))?;
+        let resolver =
+            ProxyResolver::new(&ProxySettings::default(), &SystemProxySettings::default())
+                .expect("default proxy settings are valid");
+        let network = build_network_generation(loopback_only, resolver, &extra_roots, None)?;
         let (session_changes, _) = watch::channel(0);
+        let (proxy_changes, _) = watch::channel(0);
         Ok(Self {
-            client,
             site_origin,
             loopback_only,
             retry,
             read_timeout,
-            session: RwLock::new(SessionState::default()),
+            extra_roots,
+            state: RwLock::new(TransportState {
+                generation: 0,
+                route_start_generation: 0,
+                network: Arc::new(network),
+                session: None,
+            }),
+            route_gate: RwLock::new(()),
             session_changes,
-            connections: ConnectionCoordinator::default(),
-            cover_connections: ConnectionCoordinator::default(),
+            proxy_changes,
+            prepared_proxy: StdMutex::new(None),
+            socks4_dns: StdMutex::new(None),
             rate_limit_gate: RateLimitGate::new(),
             request_slots: RequestSlots::new(
                 DEFAULT_MAX_CONCURRENT_REQUESTS as usize,
@@ -772,13 +1015,98 @@ impl ReqwestSiteTransport {
         })
     }
 
-    /// 설치된 세션과 세대를 한 잠금 안에서 함께 읽는다.
-    fn session_snapshot(&self) -> (Option<ClearanceSession>, u64) {
+    /// 현재 요청에 쓸 경로 스냅샷과 그 경로 세대를 읽는다.
+    fn route_snapshot(&self) -> RouteSnapshot {
         let state = self
-            .session
+            .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (state.session.clone(), state.generation)
+        RouteSnapshot {
+            network: Arc::clone(&state.network),
+            route_generation: state.route_start_generation,
+        }
+    }
+
+    /// 이 경로 세대가 아직 현재일 때만 세션과 요청 세대를 읽는다.
+    fn session_for_route(
+        &self,
+        route_generation: u64,
+    ) -> Result<(Option<ClearanceSession>, u64), TransportError> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.route_start_generation != route_generation {
+            return Err(TransportError::NetworkChanged);
+        }
+        Ok((state.session.clone(), state.generation))
+    }
+
+    /// 현재 경로가 시작된 세대.
+    pub fn route_generation(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .route_start_generation
+    }
+
+    /// 이 URL에 적용하는 현재 프록시 경로와 그 경로 세대를 한 번에 읽는다.
+    /// 셸은 창 인자, 프로필 폴더, 세션 확인의 기대 세대를 같은 스냅샷에서 고른다.
+    pub fn proxy_route_with_generation(&self, url: &Url) -> (ProxyRoute, u64) {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.network.resolver.route_for(url),
+            state.route_start_generation,
+        )
+    }
+
+    /// 경로가 바뀔 때마다 새 경로 세대를 받는 구독.
+    pub fn proxy_changes(&self) -> watch::Receiver<u64> {
+        self.proxy_changes.subscribe()
+    }
+
+    /// SOCKS4 목적지 이름의 로컬 해석 결과를 시험에서 정한다. 기본은 시스템
+    /// 해석기이며, 이 값은 다음 경로 준비부터 적용된다.
+    #[doc(hidden)]
+    pub fn set_socks4_dns_lookup<F>(&self, lookup: F)
+    where
+        F: Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    {
+        *self
+            .socks4_dns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(lookup));
+    }
+
+    async fn run_on_route<T, F>(
+        &self,
+        route_generation: u64,
+        future: F,
+    ) -> Result<T, TransportError>
+    where
+        F: Future<Output = Result<T, TransportError>>,
+    {
+        let mut changes = self.proxy_changes.subscribe();
+        let _ = *changes.borrow_and_update();
+        if *changes.borrow() != route_generation {
+            return Err(TransportError::NetworkChanged);
+        }
+        let mut route_change = Box::pin(wait_for_route_change(&mut changes, route_generation));
+        let mut future = Box::pin(future);
+        std::future::poll_fn(|cx| {
+            let _guard = self
+                .route_gate
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if route_change.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(TransportError::NetworkChanged));
+            }
+            future.as_mut().poll(cx)
+        })
+        .await
     }
 
     /// 후보 세션으로 `verify_url`에 실제 다운로드용 연결로 요청해 확인한다.
@@ -801,6 +1129,19 @@ impl ReqwestSiteTransport {
         session: ClearanceSession,
         verify_url: &Url,
     ) -> Result<VerifiedSession, TransportError> {
+        let route_generation = self.route_generation();
+        self.verify_session_at(session, verify_url, route_generation)
+            .await
+    }
+
+    /// 지정한 경로 세대에서만 통과하는 세션 확인. 인증을 시작했을 때의 경로
+    /// 세대를 넘기면 그 뒤 경로가 바뀌었을 때 확인이 통과하지 않는다.
+    pub async fn verify_session_at(
+        &self,
+        session: ClearanceSession,
+        verify_url: &Url,
+        expected_route_generation: u64,
+    ) -> Result<VerifiedSession, TransportError> {
         if !session.has_cookies() {
             return Err(TransportError::UnexpectedContent(
                 "the clearance session has no cookies to verify".to_string(),
@@ -816,16 +1157,21 @@ impl ReqwestSiteTransport {
                 "the clearance verification URL is outside the configured site origin".to_string(),
             ));
         }
+        let route = self.route_snapshot();
+        if route.route_generation != expected_route_generation {
+            return Err(TransportError::NetworkChanged);
+        }
         let request = SiteRequest::document(verify_url.clone());
         let waited_for_rate_limit = Arc::new(AtomicBool::new(false));
-        let verification = async {
+        let verification = self.run_on_route(route.route_generation, async {
             let tracking = RequestTracking {
                 rate_limit_waited: Some(Arc::clone(&waited_for_rate_limit)),
                 ..RequestTracking::default()
             };
             with_request_tracking(tracking, async {
-                let mut generation = 0;
+                let mut generation = route.route_generation;
                 self.fetch_with_session(
+                    &route,
                     &request,
                     SessionSource::Fixed(&session),
                     RedirectScope::SiteOriginOnly,
@@ -833,17 +1179,17 @@ impl ReqwestSiteTransport {
                         on_body_bytes: None,
                         max_body_bytes: None,
                     },
-                    &self.connections,
                     &mut generation,
                 )
                 .await?;
                 Ok(VerifiedSession {
                     session,
                     origin: self.site_origin.clone(),
+                    route_generation: route.route_generation,
                 })
             })
             .await
-        };
+        });
         match tokio::time::timeout(self.retry.verification_timeout, verification).await {
             Ok(result) => result,
             Err(_) => {
@@ -886,9 +1232,12 @@ impl ReqwestSiteTransport {
         }
         let generation = {
             let mut state = self
-                .session
+                .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if verified.route_generation != state.route_start_generation {
+                return Err(TransportError::NetworkChanged);
+            }
             state.session = Some(verified.session);
             state.generation += 1;
             state.generation
@@ -907,6 +1256,7 @@ impl ReqwestSiteTransport {
     /// User-Agent를 쓴다.
     fn build_request(
         &self,
+        client: &reqwest::Client,
         url: &Url,
         kind: ResourceKind,
         session: Option<&ClearanceSession>,
@@ -920,8 +1270,7 @@ impl ReqwestSiteTransport {
                 "the User-Agent header value is not valid HTTP".to_string(),
             )
         })?;
-        let mut builder = self
-            .client
+        let mut builder = client
             .get(url.clone())
             .header(USER_AGENT, user_agent)
             .header(ACCEPT_LANGUAGE, ACCEPT_LANGUAGE_VALUE);
@@ -980,14 +1329,16 @@ impl ReqwestSiteTransport {
     /// 바로 끝난다.
     async fn fetch_with_session(
         &self,
+        route: &RouteSnapshot,
         request: &SiteRequest,
         session_source: SessionSource<'_>,
         redirects: RedirectScope,
         body: BodyOptions<'_>,
-        connections: &ConnectionCoordinator,
         generation: &mut u64,
     ) -> Result<SiteResponse, TransportError> {
         const MAX_REDIRECTS: usize = 10;
+        let network = &route.network;
+        let route_generation = route.route_generation;
         let tracking = current_request_tracking();
         let side = if body.max_body_bytes.is_some() {
             RequestSide::Cover
@@ -995,6 +1346,11 @@ impl ReqwestSiteTransport {
             request_side_from_tracking(&tracking)
         };
         let mut slot: Option<RequestSlotPermit> = None;
+        let connections = if body.max_body_bytes.is_some() {
+            &network.cover_connections
+        } else {
+            &network.connections
+        };
         let mut send = SendState {
             connections,
             tracking: &tracking,
@@ -1007,19 +1363,33 @@ impl ReqwestSiteTransport {
         loop {
             self.check_url(&url, false)?;
             let (response, sent_at) = self
-                .send_with_retry(&url, request.kind, session_source, &mut send, generation)
+                .send_with_retry(
+                    route,
+                    &url,
+                    request.kind,
+                    session_source,
+                    &mut send,
+                    generation,
+                )
                 .await?;
             let status = response.status();
             let headers = response.headers().clone();
+            if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                && url.scheme() == "http"
+                && matches!(network.resolver.route_for(&url), ProxyRoute::Proxy(_))
+            {
+                return Err(TransportError::ProxyBlocked);
+            }
             // 429에 챌린지가 함께 오면 챌린지로 분류하되, 응답을 보낸 서버의
             // 대기는 다른 429와 똑같이 기록한다.
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let retry_after = parse_retry_after(&headers);
-                self.note_rate_limit(
+                self.note_rate_limit_for_generation(
                     &url,
                     retry_after,
                     tracking.rate_limit_response_index,
                     tracking.response_retry_index,
+                    route_generation,
                 );
                 if is_challenge(&headers) {
                     return Err(TransportError::ChallengeRequired(url));
@@ -1244,12 +1614,30 @@ impl ReqwestSiteTransport {
     /// 응답을 보낸 서버의 `429` 대기 시각을 기록한다. `Retry-After`가 있으면
     /// 그 값, 없거나 읽을 수 없으면 10·20·40초 백오프를 쓰며, 이미 더 늦은
     /// 대기가 있으면 그대로 둔다.
+    #[cfg(test)]
     fn note_rate_limit(
         &self,
         url: &Url,
         retry_after: Option<Duration>,
         rate_limit_index: u32,
         response_retry_index: usize,
+    ) {
+        self.note_rate_limit_for_generation(
+            url,
+            retry_after,
+            rate_limit_index,
+            response_retry_index,
+            self.route_generation(),
+        );
+    }
+
+    fn note_rate_limit_for_generation(
+        &self,
+        url: &Url,
+        retry_after: Option<Duration>,
+        rate_limit_index: u32,
+        response_retry_index: usize,
+        route_generation: u64,
     ) {
         let origin = origin_key(url);
         let delay = match retry_after {
@@ -1269,7 +1657,8 @@ impl ReqwestSiteTransport {
                 RandomState::new().hash_one((rate_limit_index, origin.as_str())),
             ),
         };
-        self.rate_limit_gate.extend_deadline(origin, delay);
+        self.rate_limit_gate
+            .extend_deadline(origin, delay, route_generation);
     }
 
     /// 요청을 보내고, 연결 수립 중 끊김·시간 초과는 예산 안에서 다시 시도하며,
@@ -1298,12 +1687,15 @@ impl ReqwestSiteTransport {
     /// 취소되고 들고 있던 자리도 놓인다.
     async fn send_with_retry(
         &self,
+        route: &RouteSnapshot,
         url: &Url,
         kind: ResourceKind,
         session_source: SessionSource<'_>,
         send: &mut SendState<'_>,
         generation: &mut u64,
     ) -> Result<(reqwest::Response, TokioInstant), TransportError> {
+        let network = &route.network;
+        let route_generation = route.route_generation;
         let origin = send.connections.origin(url);
         // 이 요청이 재시도 사이에도 들고 있는 예산. 커넥터 층이 합류한 예산으로
         // 바꿔 둔다. 요청이 모두 사라지면 Weak가 죽어 다음 요청이 새 예산을 쓴다.
@@ -1314,10 +1706,19 @@ impl ReqwestSiteTransport {
                 .await?;
             // 대기 뒤에 나가는 요청은 그 시점의 세션과 세대를 쓴다.
             let (session, sent_generation) = match session_source {
-                SessionSource::Current => self.session_snapshot(),
-                SessionSource::Fixed(session) => (Some(session.clone()), self.session_generation()),
+                SessionSource::Current => self.session_for_route(route_generation)?,
+                SessionSource::Fixed(session) => {
+                    let (_, sent_generation) = self.session_for_route(route_generation)?;
+                    (Some(session.clone()), sent_generation)
+                }
             };
-            let request = self.build_request(url, kind, session.as_ref())?;
+            let route = network.resolver.route_for(url);
+            let request = self.build_request(
+                network.client_for_route(&route),
+                url,
+                kind,
+                session.as_ref(),
+            )?;
             *generation = sent_generation;
             let attempt = self
                 .send_in_connection_context(
@@ -1336,26 +1737,30 @@ impl ReqwestSiteTransport {
                         self.read_timeout
                     )));
                 }
-                Err(SendFailure::Request(error)) if is_retryable_connect_failure(&error) => {
-                    let current = budget
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone()
-                        .expect("a retryable connect failure must come from the connector layer");
-                    if Instant::now() >= current.deadline {
-                        return Err(TransportError::ConnectionResetExhausted);
+                Err(SendFailure::Request(error)) => {
+                    if is_retryable_connect_failure(&error) {
+                        let current = budget
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone()
+                            .expect(
+                                "a retryable connect failure must come from the connector layer",
+                            );
+                        if Instant::now() >= current.deadline {
+                            return Err(TransportError::ConnectionResetExhausted);
+                        }
+                        retry_delay = self.retry.interval;
+                    } else if is_proxy_route_failure(&error, &route, url) {
+                        return Err(TransportError::ProxyBlocked);
+                    } else if attempt.reused_connection && is_connection_closed_failure(&error) {
+                        // 다시 쓰는 연결이 응답 헤더 전에 끊긴 경우 같은 요청을 다시
+                        // 보낸다. 응답 자동 재시도 횟수를 쓰지 않고, 다음 반복에서
+                        // 429 대기·보류·자리와 그 시점의 세션을 다시 확인한다.
+                        retry_delay = Duration::ZERO;
+                    } else {
+                        return Err(map_request_error(error));
                     }
-                    retry_delay = self.retry.interval;
                 }
-                Err(SendFailure::Request(error))
-                    if attempt.reused_connection && is_connection_closed_failure(&error) =>
-                {
-                    // 다시 쓰는 연결이 응답 헤더 전에 끊긴 경우 같은 요청을 다시
-                    // 보낸다. 응답 자동 재시도 횟수를 쓰지 않고, 다음 반복에서
-                    // 429 대기·보류·자리와 그 시점의 세션을 다시 확인한다.
-                    retry_delay = Duration::ZERO;
-                }
-                Err(SendFailure::Request(error)) => return Err(map_request_error(error)),
             }
         }
     }
@@ -2005,6 +2410,59 @@ fn connection_cancelled() -> io::Error {
     )
 }
 
+/// 경로가 바뀔 때까지 기다린다. 이미 바뀌었으면 바로 돌아온다.
+async fn wait_for_route_change(changes: &mut watch::Receiver<u64>, route_generation: u64) {
+    loop {
+        if *changes.borrow_and_update() != route_generation {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 이 요청 오류가 프록시 자체에 닿지 못했거나 프록시가 거절한 것인지 판단한다.
+///
+/// HTTP 터널의 `CONNECT` 실패와 SOCKS 연결 실패는 원인 사슬에 드러난다. 일반
+/// HTTP 프록시로 보낸 평문 요청은 프록시에 연결하지 못한 오류가 곧 연결 오류다.
+/// 터널이 열린 뒤의 TLS 인증서 오류처럼 목적지 쪽 실패는 `rustls` 오류가 사슬에
+/// 있어 프록시 실패로 보지 않는다.
+fn is_proxy_route_failure(error: &reqwest::Error, route: &ProxyRoute, url: &Url) -> bool {
+    let ProxyRoute::Proxy(endpoint) = route else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let mut saw_proxy_marker = false;
+    let mut saw_tls_error = false;
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        let text = current.to_string();
+        let debug = format!("{current:?}");
+        if text.starts_with("tunnel error:")
+            || text.contains("error connecting to socks proxy")
+            || text.contains("error resolving for socks proxy")
+            || text.contains("socks proxy destination has no host")
+        {
+            saw_proxy_marker = true;
+        }
+        if current.downcast_ref::<rustls::Error>().is_some()
+            || debug.contains("rustls")
+            || debug.contains("InvalidCertificate")
+            || debug.contains("CertificateError")
+        {
+            saw_tls_error = true;
+        }
+        source = current.source();
+    }
+    match endpoint.kind {
+        ProxyKind::Socks4 | ProxyKind::Socks5 => saw_proxy_marker,
+        ProxyKind::Http => saw_proxy_marker || (error.is_connect() && !saw_tls_error),
+    }
+}
+
 #[async_trait]
 impl SiteTransport for ReqwestSiteTransport {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
@@ -2028,14 +2486,105 @@ impl SiteTransport for ReqwestSiteTransport {
     }
 
     fn session_generation(&self) -> u64 {
-        self.session
+        self.state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .generation
     }
 
+    fn generation_status(&self) -> TransportGeneration {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        TransportGeneration {
+            generation: state.generation,
+            route_start_generation: state.route_start_generation,
+            has_session: state.session.is_some(),
+        }
+    }
+
     fn session_changes(&self) -> watch::Receiver<u64> {
         self.session_changes.subscribe()
+    }
+
+    fn prepare_proxy_route(
+        &self,
+        settings: &ProxySettings,
+        system: &SystemProxySettings,
+    ) -> Result<(), EngineError> {
+        let resolver = ProxyResolver::new(settings, system)?;
+        if self.loopback_only {
+            *self
+                .prepared_proxy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PreparedProxy::Unchanged);
+            return Ok(());
+        }
+        let current_resolver = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .network
+            .resolver
+            .clone();
+        let prepared = if current_resolver == resolver {
+            PreparedProxy::Unchanged
+        } else {
+            let socks4_lookup = self
+                .socks4_dns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let network =
+                build_network_generation(false, resolver, &self.extra_roots, socks4_lookup)
+                    .map_err(|error| {
+                        EngineError::new(
+                            ErrorCode::ConfigurationError,
+                            format!("Could not configure the proxy transport: {error}"),
+                        )
+                    })?;
+            PreparedProxy::Replace(Arc::new(network))
+        };
+        *self
+            .prepared_proxy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prepared);
+        Ok(())
+    }
+
+    fn apply_proxy_route(&self) -> Option<u64> {
+        let prepared = self
+            .prepared_proxy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(PreparedProxy::Replace(network)) = prepared else {
+            return None;
+        };
+        let _route_guard = self
+            .route_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let new_generation = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.network.resolver == network.resolver {
+                return None;
+            }
+            state.generation += 1;
+            let generation = state.generation;
+            state.route_start_generation = generation;
+            state.network = network;
+            state.session = None;
+            self.rate_limit_gate.clear_deadlines(generation);
+            generation
+        };
+        self.proxy_changes.send_replace(new_generation);
+        self.session_changes.send_replace(new_generation);
+        Some(new_generation)
     }
 
     fn connection_probe_interval(&self) -> Duration {
@@ -2073,44 +2622,75 @@ impl SiteTransport for ReqwestSiteTransport {
         if self.check_url(&request.url, false).is_err() {
             return false;
         }
-        let tracking = current_request_tracking();
-        let origin = self.connections.origin(&request.url);
-        let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
-        let mut slot: Option<RequestSlotPermit> = None;
-        if self
-            .ensure_slot_and_gate(
-                &request.url,
-                &tracking,
-                &budget,
-                &RequestSide::Check,
-                &mut slot,
-            )
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        let (session, _) = self.session_snapshot();
-        let builder = match self.build_request(&request.url, request.kind, session.as_ref()) {
-            Ok(builder) => builder,
-            Err(_) => return false,
-        };
-        match self
-            .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send(), None)
-            .await
-            .result
-        {
-            Ok((response, _)) => {
-                if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                    let retry_after = parse_retry_after(response.headers());
-                    self.note_rate_limit(&request.url, retry_after, 0, 0);
-                }
-                drop(response);
-                true
+        let route_snapshot = self.route_snapshot();
+        let network = &route_snapshot.network;
+        let route_generation = route_snapshot.route_generation;
+        self.run_on_route(route_generation, async {
+            let tracking = current_request_tracking();
+            let origin = network.connections.origin(&request.url);
+            let budget: Arc<BudgetSlot> = Arc::new(StdMutex::new(None));
+            let mut slot: Option<RequestSlotPermit> = None;
+            if self
+                .ensure_slot_and_gate(
+                    &request.url,
+                    &tracking,
+                    &budget,
+                    &RequestSide::Check,
+                    &mut slot,
+                )
+                .await
+                .is_err()
+            {
+                return Ok(false);
             }
-            Err(SendFailure::HeaderTimeout) => true,
-            Err(SendFailure::Request(error)) => !error.is_connect(),
-        }
+            let (session, _) = self.session_for_route(route_generation)?;
+            let route = network.resolver.route_for(&request.url);
+            let builder = match self.build_request(
+                network.client_for_route(&route),
+                &request.url,
+                request.kind,
+                session.as_ref(),
+            ) {
+                Ok(builder) => builder,
+                Err(_) => return Ok(false),
+            };
+            match self
+                .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send(), None)
+                .await
+                .result
+            {
+                Ok((response, _)) => {
+                    if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                        && request.url.scheme() == "http"
+                        && matches!(route, ProxyRoute::Proxy(_))
+                    {
+                        return Ok(false);
+                    }
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                        let retry_after = parse_retry_after(response.headers());
+                        self.note_rate_limit_for_generation(
+                            &request.url,
+                            retry_after,
+                            0,
+                            0,
+                            route_generation,
+                        );
+                    }
+                    drop(response);
+                    Ok(true)
+                }
+                Err(SendFailure::HeaderTimeout) => Ok(true),
+                Err(SendFailure::Request(error)) => {
+                    if is_proxy_route_failure(&error, &route, &request.url) {
+                        Ok(false)
+                    } else {
+                        Ok(!error.is_connect())
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -2121,24 +2701,24 @@ impl ReqwestSiteTransport {
         on_body_bytes: Option<&(dyn Fn(u64) + Send + Sync)>,
         cover_max_body_bytes: Option<usize>,
     ) -> FetchOutcome {
-        let connections = if cover_max_body_bytes.is_some() {
-            &self.cover_connections
-        } else {
-            &self.connections
-        };
-        let mut generation = 0;
+        let route = self.route_snapshot();
+        let route_generation = route.route_generation;
+        let mut generation = route_generation;
         let result = self
-            .fetch_with_session(
-                &request,
-                SessionSource::Current,
-                RedirectScope::Any,
-                BodyOptions {
-                    on_body_bytes,
-                    max_body_bytes: cover_max_body_bytes,
-                },
-                connections,
-                &mut generation,
-            )
+            .run_on_route(route_generation, async {
+                self.fetch_with_session(
+                    &route,
+                    &request,
+                    SessionSource::Current,
+                    RedirectScope::Any,
+                    BodyOptions {
+                        on_body_bytes,
+                        max_body_bytes: cover_max_body_bytes,
+                    },
+                    &mut generation,
+                )
+                .await
+            })
             .await;
         FetchOutcome { generation, result }
     }

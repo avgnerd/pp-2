@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::support::{
-    wait_for_terminal, EngineHarness, TestArticle, TestClearanceProvider, TestResponse, TestSite,
-    VALID_WEBP,
+    open_test_engine, wait_for_terminal, EngineHarness, TestArticle, TestClearanceProvider,
+    TestResponse, TestSite, VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloaderEngine, DuplicateArticle, DuplicateReason, EngineConfig, ErrorCode, JobStatus,
@@ -855,7 +855,7 @@ async fn production_harness() -> ProductionHarness {
         ReqwestSiteTransport::loopback_only(origin).expect("build loopback-only transport"),
     );
     let clearance = TestClearanceProvider::new();
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         config,
         downloads.path().join("data"),
         transport,

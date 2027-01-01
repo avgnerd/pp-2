@@ -40,6 +40,7 @@ describe('저장 경로 이름 규칙 저장', () => {
       maxConcurrentSlidesPerJob: 4,
       maxConcurrentRequests: 8,
       listingBatchPages: 10,
+      proxy: { mode: 'system', address: '' },
     })
 
     await user.click(settingsButton())

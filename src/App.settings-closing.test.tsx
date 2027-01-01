@@ -55,6 +55,7 @@ describe('closing Settings with unsaved changes', () => {
   it.each([
     ['메타데이터 파일 저장', sidecarsCheckbox, sidecarsCheckbox],
     ['저장 형식', () => modeRadio('.cbz 파일만'), () => modeRadio('폴더만')],
+    ['프록시', () => modeRadio('직접 연결'), () => modeRadio('시스템 기본값')],
   ])('%s만 바꿔도 묻고, 되돌리면 묻기를 그만둔다', async (_, change, restore) => {
     const user = await startInSettings(new MemoryBackend())
     const before = (change() as HTMLInputElement).checked
@@ -166,6 +167,8 @@ describe('the keyboard in Settings', () => {
     '앱 전체 동시 요청 수',
     '한 번에 불러올 페이지 수',
   ].map((name) => () => limitSelect(name))
+  const proxy = () => modeRadio('시스템 기본값')
+  const proxyAddress = () => screen.getByRole('textbox', { name: '프록시 주소' })
   const resetHistory = () => button('완료 기록 초기화')
   const cancel = () => button('취소')
   const save = () => button('저장')
@@ -181,13 +184,14 @@ describe('the keyboard in Settings', () => {
     await goesThrough(user, [cancel, close, retry])
 
     await user.click(retry())
-    await goesThrough(user, [browse, templateInput, token, mode, sidecarsCheckbox, ...selects, resetHistory, cancel, close, rootInput])
+    await goesThrough(user, [browse, templateInput, token, mode, sidecarsCheckbox, ...selects, proxy, resetHistory, cancel, close, rootInput])
 
     await user.keyboard('2')
-    const forwards = [browse, templateInput, token, mode, sidecarsCheckbox, ...selects, resetHistory, cancel, save, close]
+    const forwards = [browse, templateInput, token, mode, sidecarsCheckbox, ...selects, proxy, resetHistory, cancel, save, close]
     await goesThrough(user, [...forwards, rootInput])
     await goesThrough(user, [...forwards.reverse(), rootInput], { shift: true })
 
+    await user.click(modeRadio('HTTP'))
     await user.type(templateInput(), '2')
     await user.keyboard('{Escape}')
     await goesThrough(user, [
@@ -201,6 +205,8 @@ describe('the keyboard in Settings', () => {
       mode,
       sidecarsCheckbox,
       ...selects,
+      () => modeRadio('HTTP'),
+      proxyAddress,
       resetHistory,
       keepEditing,
     ])

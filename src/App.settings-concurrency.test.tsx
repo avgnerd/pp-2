@@ -108,6 +108,7 @@ describe('동시 다운로드 설정', () => {
       maxConcurrentSlidesPerJob: 10,
       maxConcurrentRequests: 12,
       listingBatchPages: 10,
+      proxy: { mode: 'system', address: '' },
     })
 
     await user.click(settingsButton())

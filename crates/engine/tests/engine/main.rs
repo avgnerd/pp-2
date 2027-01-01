@@ -27,6 +27,7 @@ mod persisted_roots;
 mod persistence;
 mod progress_updates;
 mod proxy;
+mod proxy_modes;
 mod rate_limit;
 mod reconnect;
 mod recovery;

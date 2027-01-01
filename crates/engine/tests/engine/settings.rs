@@ -12,7 +12,8 @@ use crate::support::{
     DurableHarness, ResponseGate, TestArticle, TestResponse, STALL_TIMEOUT, VALID_WEBP,
 };
 use hentaipaw_engine::{
-    DownloaderEngine, EngineSnapshot, ErrorCode, JobStatus, OutputMode, Settings, SubmissionResult,
+    DownloaderEngine, EngineSnapshot, ErrorCode, JobStatus, OutputMode, ProxyMode, ProxySettings,
+    Settings, SubmissionResult,
 };
 
 fn temp_root(harness: &DurableHarness) -> PathBuf {
@@ -33,6 +34,7 @@ fn settings_for(path: &Path) -> Settings {
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
         listing_batch_pages: 10,
+        proxy: Default::default(),
     }
 }
 
@@ -290,6 +292,7 @@ async fn settings_default_to_the_configured_download_root() {
     assert_eq!(settings.max_concurrent_slides_per_job, 4);
     assert_eq!(settings.max_concurrent_requests, 8);
     assert_eq!(settings.listing_batch_pages, 10);
+    assert_eq!(settings.proxy, ProxySettings::default());
     assert_eq!(
         serde_json::to_value(&settings).expect("serialize Settings"),
         json!({
@@ -301,8 +304,9 @@ async fn settings_default_to_the_configured_download_root() {
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
             "listingBatchPages": 10,
+            "proxy": {"mode": "system", "address": ""},
         }),
-        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate, outputMode, maxConcurrentJobs, maxConcurrentSlidesPerJob, maxConcurrentRequests and listingBatchPages"
+        "Settings must be camelCase JSON with downloadRoot, metadataSidecars, outputTemplate, outputMode, maxConcurrentJobs, maxConcurrentSlidesPerJob, maxConcurrentRequests, listingBatchPages and proxy"
     );
     let parsed: Settings = serde_json::from_value(json!({
         "downloadRoot": r"C:\chosen\folder",
@@ -313,6 +317,7 @@ async fn settings_default_to_the_configured_download_root() {
         "maxConcurrentSlidesPerJob": 6,
         "maxConcurrentRequests": 10,
         "listingBatchPages": 25,
+        "proxy": {"mode": "http", "address": "proxy.example:80"},
     }))
     .expect("parse Settings");
     assert_eq!(parsed.download_root, PathBuf::from(r"C:\chosen\folder"));
@@ -323,6 +328,8 @@ async fn settings_default_to_the_configured_download_root() {
     assert_eq!(parsed.max_concurrent_slides_per_job, 6);
     assert_eq!(parsed.max_concurrent_requests, 10);
     assert_eq!(parsed.listing_batch_pages, 25);
+    assert_eq!(parsed.proxy.mode, ProxyMode::Http);
+    assert_eq!(parsed.proxy.address, "proxy.example:80");
     assert!(
         !harness.default_download_root.exists(),
         "opening an engine must not create the default download root"
@@ -873,6 +880,11 @@ PRAGMA user_version = 8;
         settings.listing_batch_pages, 10,
         "schema 8 settings use the default Listing batch size"
     );
+    assert_eq!(
+        settings.proxy,
+        ProxySettings::default(),
+        "schema 8 settings use the default system proxy"
+    );
 
     let snapshot = harness.engine().snapshot();
     assert_eq!(snapshot.jobs.len(), 1);
@@ -908,7 +920,359 @@ PRAGMA user_version = 8;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read migrated schema version");
-        assert_eq!(version, 9, "schema 8 database migrates to schema 9");
+        assert_eq!(version, 10, "schema 8 database migrates to schema 10");
+    }
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn proxy_settings_are_saved_with_explicit_ports_and_invalid_values_keep_the_previous_settings(
+) {
+    let mut harness = DurableHarness::start_pristine().await;
+    harness.open().await;
+    let root = temp_root(&harness).join("proxy-settings-root");
+
+    let mut previous = settings_for(&root);
+    previous.proxy = ProxySettings {
+        mode: ProxyMode::System,
+        address: String::new(),
+    };
+    assert_eq!(
+        harness
+            .engine()
+            .update_settings(previous.clone())
+            .await
+            .expect("save the initial system proxy settings"),
+        previous
+    );
+
+    for proxy in [
+        ProxySettings {
+            mode: ProxyMode::Direct,
+            address: String::new(),
+        },
+        ProxySettings {
+            mode: ProxyMode::Http,
+            address: "proxy.example:443".to_string(),
+        },
+        ProxySettings {
+            mode: ProxyMode::Socks5,
+            address: "[2001:db8::1]:1080".to_string(),
+        },
+        ProxySettings {
+            mode: ProxyMode::Http,
+            address: "proxy.example:80".to_string(),
+        },
+    ] {
+        let mut next = previous.clone();
+        next.proxy = proxy.clone();
+        let saved = harness
+            .engine()
+            .update_settings(next)
+            .await
+            .expect("save valid proxy settings");
+        assert_eq!(
+            saved.proxy, proxy,
+            "valid proxy settings must be kept verbatim"
+        );
+        previous = saved;
+    }
+    assert_eq!(
+        previous.proxy.address, "proxy.example:80",
+        "an explicit default HTTP port must stay in the stored address"
+    );
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings().proxy,
+        previous.proxy,
+        "the saved proxy settings must survive a restart"
+    );
+
+    let rejected_root = temp_root(&harness).join("proxy-must-not-create-root");
+    let invalid_cases = [
+        (
+            ProxyMode::Http,
+            " proxy.example:8080",
+            ErrorCode::ProxyAddressInvalid,
+        ),
+        (
+            ProxyMode::Http,
+            "proxy.example:notaport",
+            ErrorCode::ProxyPortInvalid,
+        ),
+        (
+            ProxyMode::Http,
+            "user:S3cretMarker19@proxy.example:8080",
+            ErrorCode::ProxyCredentialsUnsupported,
+        ),
+    ];
+    for (mode, address, expected_code) in invalid_cases {
+        let mut invalid = previous.clone();
+        invalid.proxy = ProxySettings {
+            mode,
+            address: address.to_string(),
+        };
+        invalid.metadata_sidecars = !previous.metadata_sidecars;
+        invalid.download_root = rejected_root.clone();
+        let error = harness
+            .engine()
+            .update_settings(invalid)
+            .await
+            .expect_err("an invalid proxy address must be rejected");
+        assert_eq!(error.code, expected_code, "{mode:?} {address:?}: {error:?}");
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            !rendered.contains("S3cretMarker19")
+                && (address.is_empty() || !rendered.contains(address))
+                && !rendered.contains("user@"),
+            "proxy rejection must not echo the address or credentials: {rendered}"
+        );
+        assert_eq!(
+            harness.engine().settings(),
+            previous,
+            "a rejected proxy save must leave the active settings untouched"
+        );
+    }
+    assert!(
+        !rejected_root.exists(),
+        "a save rejected for its proxy settings must not create its download folder"
+    );
+    harness.reopen().await;
+    assert_eq!(
+        harness.engine().settings(),
+        previous,
+        "rejected proxy saves must leave the persisted settings untouched"
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn rejects_damaged_persisted_proxy_settings_at_open_without_echoing_credentials() {
+    let mut harness = DurableHarness::start_pristine().await;
+    harness.open().await;
+    let root = temp_root(&harness).join("proxy-corrupt-root");
+    let settings = settings_for(&root);
+    harness
+        .engine()
+        .update_settings(settings)
+        .await
+        .expect("save initial settings");
+    harness.close().await;
+
+    for (mode, address) in [
+        ("http", "user:S3cretMarker19@proxy.example:8080"),
+        ("http", "proxy.example:8080;--disable-web-security"),
+        ("system", "proxy.example:8080"),
+    ] {
+        {
+            let connection = Connection::open(harness.database_path()).expect("open database");
+            connection
+                .execute(
+                    "UPDATE settings SET proxy_mode = ?1, proxy_address = ?2 WHERE id = 1",
+                    rusqlite::params![mode, address],
+                )
+                .expect("damage the stored proxy settings");
+        }
+        let error = match harness.try_open().await {
+            Ok(engine) => {
+                let _ = engine.settings();
+                panic!("a damaged persisted proxy setting must be rejected at open");
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
+        assert_eq!(
+            error.path.as_deref(),
+            Some(harness.database_path().to_string_lossy().as_ref())
+        );
+        let lower = error.message.to_lowercase();
+        assert!(lower.contains("proxy"), "{}", error.message);
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            !rendered.contains("S3cretMarker19")
+                && !rendered.contains(address)
+                && !rendered.contains("user@"),
+            "stored proxy refusal must not echo the address or credentials: {rendered}"
+        );
+    }
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open database");
+        connection
+            .execute(
+                "UPDATE settings SET proxy_mode = 'system', proxy_address = '' WHERE id = 1",
+                [],
+            )
+            .expect("repair the stored proxy settings");
+    }
+    harness.open().await;
+    assert_eq!(
+        harness.engine().settings().proxy,
+        ProxySettings::default(),
+        "a repaired system proxy loads as the default"
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn opening_a_schema_nine_database_adds_default_proxy_and_keeps_existing_data() {
+    const SCHEMA_V9: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'paused', 'completed', 'failed', 'cancelled')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL,
+    staging_folder TEXT,
+    final_folder TEXT,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '{id}',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    output_archive TEXT,
+    is_replacement INTEGER NOT NULL DEFAULT 0 CHECK (is_replacement IN (0, 1)),
+    replacement_backup_folder TEXT,
+    replacement_backup_archive TEXT
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+CREATE TABLE job_slides (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    slide_index INTEGER NOT NULL CHECK (slide_index >= 1),
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    byte_count INTEGER CHECK (byte_count IS NULL OR byte_count >= 0),
+    crc32 INTEGER CHECK (crc32 IS NULL OR (crc32 >= 0 AND crc32 <= 4294967295)),
+    PRIMARY KEY (job_id, slide_index)
+);
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '[{artist}] {title} ({id})',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    max_concurrent_jobs INTEGER NOT NULL DEFAULT 2
+        CHECK (max_concurrent_jobs BETWEEN 1 AND 5),
+    max_concurrent_slides_per_job INTEGER NOT NULL DEFAULT 4
+        CHECK (max_concurrent_slides_per_job BETWEEN 1 AND 10),
+    max_concurrent_requests INTEGER NOT NULL DEFAULT 8
+        CHECK (max_concurrent_requests BETWEEN 8 AND 12),
+    listing_batch_pages INTEGER NOT NULL DEFAULT 10
+        CHECK (listing_batch_pages BETWEEN 1 AND 50)
+);
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT,
+    output_archive TEXT,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+CREATE TABLE pending_cleanup (
+    path TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    download_root TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('backup_folder', 'backup_archive', 'staging_folder'))
+);
+PRAGMA user_version = 9;
+"#;
+    let mut harness = DurableHarness::start_pristine().await;
+    let root = harness.default_download_root.clone();
+    let old_archive = root.join("9430001.cbz");
+    std::fs::create_dir_all(&root).expect("create download root");
+    std::fs::write(&old_archive, b"schema nine archive bytes").expect("write old archive");
+    {
+        std::fs::create_dir_all(&harness.data_root).expect("create data root");
+        let connection =
+            Connection::open(harness.database_path()).expect("create schema 9 database");
+        connection
+            .execute_batch(SCHEMA_V9)
+            .expect("apply schema 9 SQL");
+        connection
+            .execute(
+                "INSERT INTO settings
+                     (id, download_root, metadata_sidecars, output_template, output_mode,
+                      max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests,
+                      listing_batch_pages)
+                 VALUES (1, ?1, 0, '{title}', 'cbz', 3, 6, 10, 37)",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 9 settings");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode)
+                 VALUES ('job-1', 9430001, 'https://hentaipaw.com/articles/9430001', 'completed',
+                         2, 2, NULL, NULL, ?2, NULL, ?1, NULL, NULL, 0, '{title}', 'cbz')",
+                rusqlite::params![
+                    root.to_string_lossy().into_owned(),
+                    old_archive.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert schema 9 completed job");
+        connection
+            .execute(
+                "INSERT INTO completed_history
+                     (article_id, title, source_url, output_folder, output_archive,
+                      slide_count, completed_at)
+                 VALUES (9430001, 'Schema 9 Kept', 'https://hentaipaw.com/articles/9430001',
+                         NULL, ?1, 2, '2026-01-02T03:04:05Z')",
+                [old_archive.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 9 history");
+    }
+
+    harness.open().await;
+    let settings = harness.engine().settings();
+    assert_eq!(settings.download_root, root);
+    assert!(!settings.metadata_sidecars);
+    assert_eq!(settings.output_template, "{title}");
+    assert_eq!(settings.output_mode, OutputMode::Cbz);
+    assert_eq!(settings.max_concurrent_jobs, 3);
+    assert_eq!(settings.max_concurrent_slides_per_job, 6);
+    assert_eq!(settings.max_concurrent_requests, 10);
+    assert_eq!(settings.listing_batch_pages, 37);
+    assert_eq!(settings.proxy, ProxySettings::default());
+
+    let snapshot = harness.engine().snapshot();
+    assert_eq!(snapshot.jobs.len(), 1);
+    let job = &snapshot.jobs[0];
+    assert_eq!(job.id, "job-1");
+    assert_eq!(job.article_id, 9_430_001);
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(job.progress.completed, 2);
+    assert_eq!(job.progress.total, Some(2));
+    assert_eq!(job.output_archive.as_deref(), Some(old_archive.as_path()));
+
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read schema 9 Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].article_id, 9_430_001);
+    assert_eq!(history[0].title, "Schema 9 Kept");
+    assert_eq!(history[0].slide_count, 2);
+    assert_eq!(
+        history[0].output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read migrated schema version");
+        assert_eq!(version, 10, "schema 9 database migrates to schema 10");
     }
     harness.close().await;
 }

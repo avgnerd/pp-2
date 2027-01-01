@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use tokio::sync::{broadcast, watch};
@@ -35,6 +36,7 @@ use crate::model::{
 };
 use crate::naming::{self, DEFAULT_OUTPUT_TEMPLATE};
 use crate::output::{self, OutputOpener};
+use crate::proxy::{read_system_proxy_settings, ProxyMode, ProxySettings, SystemProxySettings};
 use crate::request_slots::{FirstRequestGuard, FirstRequestOrder};
 use crate::session::SiteOrigin;
 use crate::storage::{self, Database, LoadedJob};
@@ -43,6 +45,9 @@ use crate::trash::{TrashBin, WindowsTrashBin};
 
 /// 진행률을 포함한 모든 엔진 갱신을 구독자에게 전달하는 채널 용량.
 const UPDATE_CHANNEL_CAPACITY: usize = 256;
+
+/// Windows 수동 프록시 설정을 다시 읽는 간격. 계약의 10초 안에 전환되도록 1초다.
+const SYSTEM_PROXY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 한 작업 시도. 상태와 worker가 같은 `Arc`를 공유한다.
 ///
@@ -295,6 +300,18 @@ struct Inner {
     clearance: Arc<dyn ClearanceProvider>,
     covers: Arc<CoverService>,
     state: Mutex<State>,
+    /// 경로 적용 결정을 직렬화한다. 기본 잠금 획득 순서는
+    /// `proxy_control → DB 연결 → 엔진 state → 전송 입장 → 전송 state → RateLimitGate state`
+    /// 이다. 경로 적용은 `proxy_control`을 쥔 채 전송 입장의 배타 구간에서
+    /// 전송 상태를 바꾸고, 입장을 놓은 뒤에 엔진 `state`의 이전 보류를 정리한다.
+    /// 요청 future를 poll하는 동안에는 전송 입장의 공유 구간을 쥐고, 그 안에서
+    /// 응답 본문 진행률 콜백이 엔진 `state`를 잡을 수 있다(전송 입장 → 엔진
+    /// state). 엔진 `state`를 쥔 코드는 전송 입장을 기다리지 않으며,
+    /// `report_challenge`·`record_session_success`는 엔진 `state` 안에서 전송
+    /// 상태만 읽는다. DB를 쥔 코드는 `proxy_control`을 다시 잡지 않고, 엔진
+    /// `state`를 쥔 코드는 DB나 `proxy_control`을 잡지 않는다.
+    proxy_control: Mutex<ProxyControl>,
+    system_proxy_reader: Arc<dyn Fn() -> Result<SystemProxySettings, String> + Send + Sync>,
     /// 상태 변경의 전체 스냅샷만 보내는 기존 구독 채널.
     snapshot_tx: watch::Sender<EngineSnapshot>,
     /// 전체 스냅샷과 진행률 갱신을 발행 순서대로 보내는 채널. 구독자는
@@ -348,6 +365,14 @@ struct Inner {
     /// `shutting_down` is set later under the lifecycle write gate.
     shutdown_requested: AtomicBool,
     shutting_down: AtomicBool,
+}
+
+struct ProxyControl {
+    proxy: ProxySettings,
+    system: SystemProxySettings,
+    /// 저장이나 감시 적용이 경로 결정을 바꿀 때마다 올린다. 감시가 잠금 밖에서
+    /// 읽은 시스템 값이 그 사이 저장과 겹쳤는지 판단한다.
+    revision: u64,
 }
 
 pub(crate) struct ActiveDbOps {
@@ -496,6 +521,28 @@ impl DownloaderEngine {
         clearance: Arc<dyn ClearanceProvider>,
         trash: Arc<dyn TrashBin>,
     ) -> Result<Self, EngineError> {
+        Self::open_with_trash_and_proxy_reader(
+            config,
+            data_root,
+            transport,
+            clearance,
+            trash,
+            Arc::new(read_system_proxy_settings),
+        )
+        .await
+    }
+
+    /// [`Self::open_with_trash`]와 같지만 시스템 프록시 값을 읽는 곳을 바꿔 끼운다.
+    /// 시험은 실제 Windows 설정 대신 결정적인 값을 읽게 한다.
+    #[doc(hidden)]
+    pub async fn open_with_trash_and_proxy_reader(
+        config: EngineConfig,
+        data_root: impl Into<PathBuf>,
+        transport: Arc<dyn SiteTransport>,
+        clearance: Arc<dyn ClearanceProvider>,
+        trash: Arc<dyn TrashBin>,
+        system_proxy_reader: Arc<dyn Fn() -> Result<SystemProxySettings, String> + Send + Sync>,
+    ) -> Result<Self, EngineError> {
         let data_root = data_root.into();
         let site_origin = SiteOrigin::from_url(config.site_base_url()).map_err(|error| {
             configuration_error(format!(
@@ -534,6 +581,24 @@ impl DownloaderEngine {
             .await
             .map_err(|error| join_error(&database_path, error))??
         };
+        // 전송은 DB보다 먼저 만들어졌으므로, 복구 작업을 띄우기 전에 저장된
+        // 설정을 지금 경로에 적용해야 다시 시작한 뒤 첫 요청부터 같은 경로를 쓴다.
+        let saved_proxy = settings.proxy.clone();
+        let initial_system = if saved_proxy.mode == ProxyMode::System {
+            match system_proxy_reader() {
+                Ok(system) => system,
+                Err(error) => {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not read Windows proxy settings at startup; using a direct connection until the next read succeeds: {error}"
+                    );
+                    SystemProxySettings::default()
+                }
+            }
+        } else {
+            SystemProxySettings::default()
+        };
+        transport.prepare_proxy_route(&saved_proxy, &initial_system)?;
+        transport.apply_proxy_route();
         let has_staging_cleanup = loaded_jobs
             .iter()
             .any(|job| matches!(job.status, JobStatus::Completed | JobStatus::Cancelled));
@@ -571,6 +636,12 @@ impl DownloaderEngine {
             transport,
             clearance,
             covers,
+            proxy_control: Mutex::new(ProxyControl {
+                proxy: saved_proxy,
+                system: initial_system,
+                revision: 0,
+            }),
+            system_proxy_reader,
             state: Mutex::new(State {
                 revision: 0,
                 jobs: loaded_jobs,
@@ -613,6 +684,9 @@ impl DownloaderEngine {
             let mut tasks = inner.tasks.lock().expect("engine tasks mutex poisoned");
             tasks
                 .push(tokio::runtime::Handle::current().spawn(progress_ticker(Arc::clone(&inner))));
+            tasks.push(
+                tokio::runtime::Handle::current().spawn(watch_system_proxy(Arc::clone(&inner))),
+            );
         }
         if let Some(changes) = inner.transport.rate_limit_changes() {
             let mut tasks = inner.tasks.lock().expect("engine tasks mutex poisoned");
@@ -737,6 +811,45 @@ impl DownloaderEngine {
             .expect("engine state mutex poisoned")
             .settings
             .clone()
+    }
+
+    /// 인증 프로필 정리에서 지워서는 안 되는 경로를 모은다.
+    ///
+    /// 지금 저장 폴더, 작업 목록과 완료 기록에 남은 결과물 경로, 끝나지 않은
+    /// 작업의 staging 폴더를 돌려준다. 저장된 기록을 읽지 못하면 `Err`를
+    /// 돌려주며, 호출자는 그때는 아무 프로필도 지우지 않아야 한다.
+    pub fn clearance_cleanup_protected_paths(&self) -> Result<Vec<PathBuf>, EngineError> {
+        let mut paths = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            let mut paths = vec![state.settings.download_root.clone()];
+            for job in &state.jobs {
+                if let Some(folder) = &job.output_folder {
+                    paths.push(folder.clone());
+                }
+                if let Some(archive) = &job.output_archive {
+                    paths.push(archive.clone());
+                }
+            }
+            paths
+        };
+        let connection = self.inner.db.lock();
+        for record in storage::read_completed_history(&connection, self.inner.db.path())? {
+            if let Some(folder) = record.output_folder {
+                paths.push(folder);
+            }
+            if let Some(archive) = record.output_archive {
+                paths.push(archive);
+            }
+        }
+        paths.extend(storage::unfinished_staging_folders(
+            &connection,
+            self.inner.db.path(),
+        )?);
+        Ok(paths)
     }
 
     /// 저장 폴더와 템플릿으로 예시 작품의 최종 결과물 절대 경로를 계산한다.
@@ -977,7 +1090,37 @@ impl Inner {
         crate::settings::validate_output_settings(&settings)?;
         crate::settings::validate_concurrency_settings(&settings)?;
         crate::settings::validate_listing_batch_pages(&settings)?;
+        crate::proxy::validate_proxy_settings(&settings.proxy)?;
         crate::settings::validate_download_root(&settings.download_root)?;
+        // 경로 적용은 저장·감시와 같은 잠금으로 직렬화한다. 준비(클라이언트
+        // 생성)를 DB 저장 전에 끝내 실패한 설정이 저장되지 않게 한다.
+        let mut control = self
+            .proxy_control
+            .lock()
+            .expect("proxy control mutex poisoned");
+        let system = if settings.proxy.mode == ProxyMode::System {
+            match (self.system_proxy_reader)() {
+                Ok(system) => system,
+                Err(error) if control.proxy.mode != ProxyMode::System => {
+                    return Err(EngineError::new(
+                        ErrorCode::InternalError,
+                        format!(
+                            "Could not read Windows proxy settings while switching to the system proxy mode: {error}"
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not read Windows proxy settings; keeping the last route: {error}"
+                    );
+                    control.system.clone()
+                }
+            }
+        } else {
+            control.system.clone()
+        };
+        self.transport
+            .prepare_proxy_route(&settings.proxy, &system)?;
         let mut connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
         let claimed = {
@@ -993,6 +1136,14 @@ impl Inner {
             }
         };
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
+        drop(connection);
+        let switched = self.transport.apply_proxy_route();
+        control.proxy = settings.proxy.clone();
+        control.system = system;
+        control.revision += 1;
+        if let Some(route_generation) = switched {
+            self.on_network_switched(route_generation);
+        }
         self.transport.set_request_limits(
             settings.max_concurrent_requests,
             settings.max_concurrent_slides_per_job,
@@ -1000,6 +1151,65 @@ impl Inner {
         self.slide_limit_tx
             .send_replace(settings.max_concurrent_slides_per_job);
         Ok((settings, started))
+    }
+
+    fn refresh_system_proxy(&self) {
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        loop {
+            let revision = {
+                let control = self
+                    .proxy_control
+                    .lock()
+                    .expect("proxy control mutex poisoned");
+                if control.proxy.mode != ProxyMode::System {
+                    return;
+                }
+                control.revision
+            };
+            let system = match (self.system_proxy_reader)() {
+                Ok(system) => system,
+                Err(error) => {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not read Windows proxy settings; keeping the last route: {error}"
+                    );
+                    return;
+                }
+            };
+            let mut control = self
+                .proxy_control
+                .lock()
+                .expect("proxy control mutex poisoned");
+            if self.shutdown_requested.load(Ordering::SeqCst)
+                || self.shutting_down.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if control.revision != revision {
+                if control.proxy.mode != ProxyMode::System {
+                    return;
+                }
+                // 읽는 사이 저장이 들어왔다. 새 저장 설정으로 다시 판단한다.
+                continue;
+            }
+            if control.system == system {
+                return;
+            }
+            if let Err(error) = self.transport.prepare_proxy_route(&control.proxy, &system) {
+                eprintln!("HentaiPaw Downloader: could not apply Windows proxy settings: {error}");
+                return;
+            }
+            let switched = self.transport.apply_proxy_route();
+            control.system = system;
+            control.revision += 1;
+            if let Some(route_generation) = switched {
+                self.on_network_switched(route_generation);
+            }
+            return;
+        }
     }
 
     async fn completed_history(
@@ -1071,6 +1281,25 @@ impl Inner {
     }
 }
 
+async fn watch_system_proxy(inner: Arc<Inner>) {
+    let mut interval = tokio::time::interval(SYSTEM_PROXY_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 첫 tick은 즉시 돌아오므로 초기 적용 뒤에는 한 주기 기다린다.
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        if inner.shutdown_requested.load(Ordering::SeqCst)
+            || inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        // 감시의 읽기와 경로 적용은 DB 저장과 같은 잠금을 기다릴 수 있으므로
+        // Tokio 작업 스레드가 아니라 blocking 풀에서 실행한다.
+        let refresh = Arc::clone(&inner);
+        let _ = tokio::task::spawn_blocking(move || refresh.refresh_system_proxy()).await;
+    }
+}
+
 struct StartupState {
     jobs: Vec<DownloadJob>,
     job_settings: HashMap<String, JobSettings>,
@@ -1092,6 +1321,7 @@ fn load_startup_state(
         max_concurrent_slides_per_job: crate::settings::DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB,
         max_concurrent_requests: crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS,
         listing_batch_pages: crate::settings::DEFAULT_LISTING_BATCH_PAGES,
+        proxy: Default::default(),
     });
     recover_unfinished_replacements_at_startup(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;

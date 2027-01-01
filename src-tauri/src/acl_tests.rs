@@ -69,7 +69,8 @@ fn preview_request() -> InvokeRequest {
             "maxConcurrentJobs": 2,
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
-            "listingBatchPages": 10
+            "listingBatchPages": 10,
+            "proxy": {"mode": "system", "address": ""}
         }
     }));
     request
@@ -128,7 +129,13 @@ struct NoClearance;
 
 #[async_trait]
 impl ClearanceProvider for NoClearance {
-    async fn challenge_received(self: Arc<Self>, _challenged_url: url::Url, _rejected: bool) {}
+    async fn challenge_received(
+        self: Arc<Self>,
+        _challenged_url: url::Url,
+        _rejected: bool,
+        _route_generation: u64,
+    ) {
+    }
 }
 
 /// `{ jobId }`로 부르는 제어 명령이 메인 창에서는 핸들러까지 닿고 인증 창에서는

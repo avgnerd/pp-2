@@ -28,7 +28,7 @@ use hentaipaw_engine::{
 use tauri::Manager;
 use tokio::sync::broadcast::error::RecvError;
 
-use clearance::ClearanceCoordinator;
+use clearance::{cleanup_unused_clearance_profiles, clearance_profile_dir, ClearanceCoordinator};
 use commands::AppState;
 use config::{AppConfig, ConfigInputs};
 use events::{emit_to_main_window, JobsBridge};
@@ -203,6 +203,25 @@ fn start() -> Result<(), StartupError> {
         error,
         database_path: database_path(&config.data_root),
     })?;
+    // 저장된 설정이 적용된 뒤, WebView를 열기 전에 현재 경로가 쓰지 않는 인증
+    // 프로필을 정리한다. 지울 수 없는 항목은 건너뛰고 다음 시작에 다시 시도한다.
+    let (current_route, _) =
+        transport.proxy_route_with_generation(config.engine_config.site_base_url());
+    let current_profile = clearance_profile_dir(&config.clearance_data_dir, &current_route);
+    let protected_paths = match engine.clearance_cleanup_protected_paths() {
+        Ok(paths) => Some(paths),
+        Err(error) => {
+            eprintln!(
+                "Clearance: could not read saved settings and records; skipping profile cleanup: {error}"
+            );
+            None
+        }
+    };
+    cleanup_unused_clearance_profiles(
+        &config.clearance_data_dir,
+        &current_profile,
+        protected_paths.as_deref(),
+    );
     let webview_data_dir = config.webview_data_dir.clone();
     let state = AppState {
         engine,

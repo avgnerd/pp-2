@@ -278,6 +278,101 @@ async fn reset_completed_history_clears_only_completed_history_and_allows_resubm
 }
 
 #[tokio::test]
+async fn clearance_cleanup_protected_paths_include_root_outputs_history_and_unfinished_staging() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    settings_for(&harness, "{id}", OutputMode::FolderAndCbz, true).await;
+    let old_root = harness.default_download_root.clone();
+
+    let history_job = complete_article(&harness, 9_604_801, &[VALID_WEBP]).await;
+    assert_eq!(
+        history_job.status,
+        JobStatus::Completed,
+        "{:?}",
+        history_job.error
+    );
+    let history_folder = history_job.output_folder.clone().expect("history folder");
+    let history_archive = history_job.output_archive.clone().expect("history archive");
+    let removed = harness
+        .engine()
+        .remove_job(&history_job.id)
+        .await
+        .expect("remove completed job from the list");
+    assert!(
+        removed.jobs.iter().all(|job| job.id != history_job.id),
+        "the completed job must leave the list while its history remains"
+    );
+
+    let listed_job = complete_article(&harness, 9_604_802, &[VALID_WEBP]).await;
+    assert_eq!(
+        listed_job.status,
+        JobStatus::Completed,
+        "{:?}",
+        listed_job.error
+    );
+    let listed_folder = listed_job.output_folder.clone().expect("listed folder");
+    let listed_archive = listed_job.output_archive.clone().expect("listed archive");
+
+    let failed = failed_job_with_one_slide(&harness, 9_604_803).await;
+    let staging = staging_folder(&harness.database_path(), &failed.id);
+    assert!(
+        staging.starts_with(&old_root),
+        "the failed job staging must be under the captured download root"
+    );
+
+    let new_root = old_root
+        .parent()
+        .expect("download root parent")
+        .join("moved-downloads");
+    let mut settings = harness.engine().settings();
+    settings.download_root = new_root.clone();
+    harness
+        .engine()
+        .update_settings(settings)
+        .await
+        .expect("move the current download root");
+
+    let paths = harness
+        .engine()
+        .clearance_cleanup_protected_paths()
+        .expect("collect protected paths");
+    for (label, expected) in [
+        ("current download root", new_root),
+        ("listed output folder", listed_folder),
+        ("listed output archive", listed_archive),
+        ("history output folder", history_folder),
+        ("history output archive", history_archive),
+        ("unfinished job staging", staging),
+    ] {
+        assert!(
+            paths.iter().any(|path| path == &expected),
+            "{label} {} missing from {paths:?}",
+            expected.display()
+        );
+    }
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn clearance_cleanup_protected_paths_fail_when_saved_records_cannot_be_read() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let connection = rusqlite::Connection::open(harness.database_path())
+        .expect("open database to make history unreadable");
+    connection
+        .execute_batch("ALTER TABLE completed_history RENAME TO completed_history_unreadable;")
+        .expect("make Completed History unreadable");
+    drop(connection);
+
+    let error = harness
+        .engine()
+        .clearance_cleanup_protected_paths()
+        .expect_err("unreadable saved records must not be treated as empty");
+    assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
+    harness.close().await;
+}
+
+#[tokio::test]
 async fn reset_completed_history_storage_failure_leaves_history_jobs_and_files_intact() {
     let mut harness = DurableHarness::start().await;
     harness.open().await;

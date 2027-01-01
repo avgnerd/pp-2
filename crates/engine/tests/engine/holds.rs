@@ -18,10 +18,10 @@ use hentaipaw_engine::{
 use tokio::sync::watch;
 
 use crate::support::{
-    article_url, fast_response_retry_policy, install_verified_session, publish_article,
-    request_count, save_slide_limit, slide_facts, submit_one_article, verified_test_session,
-    wait_for_hold, wait_for_terminal, EngineHarness, TestClearanceProvider, TestResponse, TestSite,
-    STALL_TIMEOUT,
+    article_url, fast_response_retry_policy, install_verified_session, open_test_engine,
+    publish_article, request_count, save_slide_limit, slide_facts, submit_one_article,
+    verified_test_session, wait_for_hold, wait_for_terminal, EngineHarness, TestClearanceProvider,
+    TestResponse, TestSite, STALL_TIMEOUT,
 };
 
 fn fast_retry_with_probe_interval(interval: Duration) -> RetryPolicy {
@@ -914,7 +914,7 @@ impl GateHarness {
         let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
             .expect("engine config");
         let clearance = TestClearanceProvider::new();
-        let engine = DownloaderEngine::open(
+        let engine = open_test_engine(
             config,
             downloads.path().join("data"),
             gate.clone(),
@@ -966,6 +966,7 @@ async fn an_exhausted_connection_budget_holds_the_queue_and_recovers_through_pro
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("save test settings");
@@ -1065,6 +1066,7 @@ async fn concurrent_slide_connection_exhaustion_shares_one_hold_and_one_probe() 
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("save test settings");
@@ -1182,6 +1184,7 @@ async fn pausing_the_probing_job_hands_the_connection_check_to_another_waiting_j
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("save test settings");
@@ -1300,7 +1303,7 @@ impl ScriptedEngine {
         let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
             .expect("engine config");
         let clearance = TestClearanceProvider::new();
-        let engine = DownloaderEngine::open(
+        let engine = open_test_engine(
             config,
             downloads.path().join("data"),
             transport,
@@ -1318,6 +1321,7 @@ impl ScriptedEngine {
                 max_concurrent_slides_per_job: 4,
                 max_concurrent_requests: 8,
                 listing_batch_pages: 10,
+                proxy: Default::default(),
             })
             .await
             .expect("save test settings");

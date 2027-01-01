@@ -51,7 +51,7 @@ describe('목록 설정', () => {
     expect(preview).not.toHaveBeenCalled()
   })
 
-  it('폴더를 고르고 저장하는 동안 바꿀 수 없고, 여덟 값을 함께 저장한다', async () => {
+  it('폴더를 고르고 저장하는 동안 바꿀 수 없고, 아홉 값을 함께 저장한다', async () => {
     const backend = new MemoryBackend()
     backend.folderToPick = 'E:\\만화'
     const user = await startInSettings(backend)
@@ -80,6 +80,7 @@ describe('목록 설정', () => {
       maxConcurrentSlidesPerJob: 4,
       maxConcurrentRequests: 8,
       listingBatchPages: 50,
+      proxy: { mode: 'system', address: '' },
     })
 
     await user.click(settingsButton())

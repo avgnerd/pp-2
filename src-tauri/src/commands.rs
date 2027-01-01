@@ -239,10 +239,14 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 #[tauri::command]
 pub async fn update_settings(
     state: State<'_, AppState>,
+    clearance: State<'_, Arc<ClearanceCoordinator>>,
     settings: Settings,
 ) -> Result<Settings, EngineError> {
     let engine = state.engine.clone();
-    engine.update_settings(settings).await
+    let clearance = Arc::clone(clearance.inner());
+    let saved = engine.update_settings(settings).await?;
+    clearance.finish_settings_save().await;
+    Ok(saved)
 }
 
 /// 저장 폴더와 템플릿으로 예시 작품의 최종 폴더 절대 경로를 돌려준다.
@@ -418,6 +422,7 @@ mod tests {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         };
         let preview = preview_output_path(settings).expect("the example preview resolves");
         let root_text = root.to_string_lossy();
@@ -437,6 +442,7 @@ mod tests {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         };
         let folder = preview_output_path(settings(hentaipaw_engine::OutputMode::Folder))
             .expect("folder preview resolves");
@@ -460,6 +466,7 @@ mod tests {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         };
 
         let error = preview_output_path(settings(PathBuf::new(), "{id}")).expect_err("empty root");

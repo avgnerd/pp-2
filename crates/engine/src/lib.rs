@@ -21,6 +21,7 @@ mod listing;
 mod model;
 mod naming;
 mod output;
+mod proxy;
 mod replacement;
 mod request_slots;
 mod session;
@@ -47,13 +48,17 @@ pub use model::{
     RateLimitState, Settings, SubmissionResult, TagRef,
 };
 pub use output::OutputOpener;
+pub use proxy::{
+    ProxyEndpoint, ProxyKind, ProxyMode, ProxyRoute, ProxySettings, SystemProxySettings,
+};
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,
 };
 pub use transport::{
     is_loopback_host, FetchOutcome, RateLimitWaitSnapshot, RateLimitWaiter, ReqwestSiteTransport,
-    ResourceKind, RetryPolicy, SiteRequest, SiteResponse, SiteTransport, VerifiedSession,
+    ResourceKind, RetryPolicy, SiteRequest, SiteResponse, SiteTransport, TransportGeneration,
+    VerifiedSession,
 };
 pub use trash::{TrashBin, WindowsTrashBin};
 pub use trash_journal::{trash_journal_path, TRASH_JOURNAL_FILE_NAME};

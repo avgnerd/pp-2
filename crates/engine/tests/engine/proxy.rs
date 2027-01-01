@@ -5,12 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::support::{
-    submit_one_article, wait_for_terminal, ProxyRecorder, TestArticle, TestClearanceProvider,
-    TestResponse, TestSite, VALID_WEBP,
+    open_test_engine, submit_one_article, wait_for_terminal, ProxyRecorder, TestArticle,
+    TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
 };
-use hentaipaw_engine::{
-    DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, Settings, SiteOrigin, Url,
-};
+use hentaipaw_engine::{EngineConfig, JobStatus, ReqwestSiteTransport, Settings, SiteOrigin, Url};
 
 const CHILD_TEST_NAME: &str = "proxy::proxy_child_download";
 const CHILD_MARKER: &str = "HENTAIPAW_PROXY_CHILD_CASE";
@@ -61,7 +59,7 @@ async fn run_child_download(case: &str) {
     .expect("build child transport");
     let config =
         EngineConfig::new(site_base.clone(), &download_root).expect("valid child engine config");
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         config,
         download_root.join("data"),
         Arc::new(transport),
@@ -79,6 +77,7 @@ async fn run_child_download(case: &str) {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("save child output template");
@@ -267,7 +266,7 @@ async fn loopback_only_transport_ignores_http_proxy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn normal_transport_still_uses_http_proxy() {
+async fn normal_transport_ignores_http_proxy_environment_variable() {
     let article_id = 9_200_002;
     let (proxy, site, downloads, slide_path) = prepare_proxy_case(article_id).await;
     let run = run_proxy_child("normal", &proxy, &site, downloads.path(), article_id).await;
@@ -275,19 +274,15 @@ async fn normal_transport_still_uses_http_proxy() {
     assert_child_ran_and_passed(&run, "normal");
     let targets = proxy.request_targets();
     assert!(
-        targets.iter().any(|target| target.ends_with(&slide_path)),
-        "normal transport must pick up HTTP_PROXY; proxy saw {targets:?}\n--- child stdout ---\n{}",
+        targets.is_empty(),
+        "normal transport must ignore HTTP_PROXY; proxy saw {targets:?}\n--- child stdout ---\n{}",
         run.stdout
-    );
-    assert_eq!(
-        targets.len(),
-        3,
-        "Article, viewer and Slide must all go through the proxy: {targets:?}"
     );
     assert_eq!(
         site.request_paths().len(),
         3,
-        "the proxy must forward all three requests to the fixture"
+        "the fixture must receive all three requests directly"
     );
+    assert_eq!(site.request_paths()[2], slide_path);
     assert_saved_slide(downloads.path(), article_id);
 }

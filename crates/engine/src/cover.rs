@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::engine::ActiveDbOps;
-use crate::error::{EngineError, ErrorCode};
+use crate::error::{EngineError, ErrorCode, TransportError};
 use crate::transport::{SiteRequest, SiteTransport};
 
 /// 데이터 루트 아래 표지 폴더 이름.
@@ -128,7 +128,13 @@ impl Flight {
 #[derive(Default)]
 struct CoverState {
     in_flight: HashMap<u64, Arc<Flight>>,
-    failures: HashMap<u64, Instant>,
+    failures: HashMap<u64, CoverFailure>,
+}
+
+#[derive(Clone, Copy)]
+struct CoverFailure {
+    at: Instant,
+    route_generation: u64,
 }
 
 /// 표지 저장소와 진행 중 요청을 조율한다.
@@ -202,9 +208,12 @@ impl CoverService {
         if let Some(flight) = state.in_flight.get(&article_id).cloned() {
             return Ok(flight.result_rx.clone());
         }
+        let current_route = self.transport.generation_status().route_start_generation;
         let now = Instant::now();
-        if let Some(failed_at) = state.failures.get(&article_id) {
-            if now.duration_since(*failed_at) < COVER_FAILURE_RETRY_DELAY {
+        if let Some(failure) = state.failures.get(&article_id).copied() {
+            if failure.route_generation == current_route
+                && now.duration_since(failure.at) < COVER_FAILURE_RETRY_DELAY
+            {
                 return Err(EngineError::new(
                     ErrorCode::NetworkError,
                     format!(
@@ -314,7 +323,12 @@ async fn run_flight(
     cover_url: Url,
     flight: Arc<Flight>,
 ) {
-    let outcome = service.fetch_and_store(article_id, &cover_url).await;
+    let (mut outcome, mut route_generation) = service.fetch_and_store(article_id, &cover_url).await;
+    while outcome.is_err()
+        && service.transport.generation_status().route_start_generation != route_generation
+    {
+        (outcome, route_generation) = service.fetch_and_store(article_id, &cover_url).await;
+    }
     {
         let mut state = service.lock_state();
         match &outcome {
@@ -323,7 +337,13 @@ async fn run_flight(
             }
             Err(error) if error.code == ErrorCode::RateLimited && error.status.is_none() => {}
             Err(_) => {
-                state.failures.insert(article_id, Instant::now());
+                state.failures.insert(
+                    article_id,
+                    CoverFailure {
+                        at: Instant::now(),
+                        route_generation,
+                    },
+                );
             }
         }
         if state
@@ -338,22 +358,49 @@ async fn run_flight(
 }
 
 impl CoverService {
-    async fn fetch_and_store(self: &Arc<Self>, article_id: u64, cover_url: &Url) -> CoverResult {
+    async fn fetch_and_store(
+        self: &Arc<Self>,
+        article_id: u64,
+        cover_url: &Url,
+    ) -> (CoverResult, u64) {
         // 첫 읽기와 요청 등록 사이에 다른 요청이 저장을 마쳤을 수 있다.
-        if let Some(image) = self.read_saved(article_id).await? {
-            return Ok(image);
+        let route_generation = self.transport.generation_status().route_start_generation;
+        match self.read_saved(article_id).await {
+            Ok(Some(image)) => return (Ok(image), route_generation),
+            Err(error) => return (Err(error), route_generation),
+            Ok(None) => {}
         }
         let request = SiteRequest::slide(cover_url.clone());
-        let outcome = self.transport.fetch_cover(request, MAX_COVER_BYTES).await;
-        let response = match outcome.result {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(error.into_engine_error(&format!("cover for Article {article_id}")));
+        let (result, route_generation) = loop {
+            let route_generation = self.transport.generation_status().route_start_generation;
+            let outcome = self
+                .transport
+                .fetch_cover(request.clone(), MAX_COVER_BYTES)
+                .await;
+            let current_route = self.transport.generation_status().route_start_generation;
+            match outcome.result {
+                Err(TransportError::NetworkChanged) => continue,
+                Err(_) if outcome.generation < current_route => continue,
+                result => break (result, route_generation),
             }
         };
-        let image = cover_from_bytes(article_id, response.bytes)?;
-        self.write_saved(article_id, &image.bytes).await?;
-        Ok(image)
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                return (
+                    Err(error.into_engine_error(&format!("cover for Article {article_id}"))),
+                    route_generation,
+                );
+            }
+        };
+        let image = match cover_from_bytes(article_id, response.bytes) {
+            Ok(image) => image,
+            Err(error) => return (Err(error), route_generation),
+        };
+        if let Err(error) = self.write_saved(article_id, &image.bytes).await {
+            return (Err(error), route_generation);
+        }
+        (Ok(image), route_generation)
     }
 }
 
@@ -565,11 +612,14 @@ fn cover_shutdown_error() -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
 
     use crate::engine::ActiveDbOps;
     use crate::session::SiteOrigin;
-    use crate::transport::ReqwestSiteTransport;
+    use crate::transport::{FetchOutcome, ReqwestSiteTransport, SiteResponse, TransportGeneration};
+    use async_trait::async_trait;
 
     const VALID_JPEG: &[u8] = include_bytes!("../tests/fixtures/images/slide.jpg");
     const VALID_PNG: &[u8] = include_bytes!("../tests/fixtures/images/slide.png");
@@ -648,5 +698,176 @@ mod tests {
             .expect_err("종료가 시작되면 쓰기를 거부한다");
         assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
         assert!(!temp.path().join(COVERS_DIR_NAME).exists());
+    }
+
+    type ScriptedCoverOutcome = Result<Vec<u8>, TransportError>;
+
+    struct ScriptedCoverTransport {
+        route_generation: Arc<AtomicU64>,
+        fetch_calls: Arc<AtomicUsize>,
+        outcomes: Arc<StdMutex<VecDeque<ScriptedCoverOutcome>>>,
+        block_first_fetch: bool,
+        entered: watch::Sender<bool>,
+        release: watch::Sender<bool>,
+    }
+
+    impl ScriptedCoverTransport {
+        fn new(outcomes: Vec<ScriptedCoverOutcome>, block_first_fetch: bool) -> Self {
+            let (entered, _) = watch::channel(false);
+            let (release, _) = watch::channel(false);
+            Self {
+                route_generation: Arc::new(AtomicU64::new(0)),
+                fetch_calls: Arc::new(AtomicUsize::new(0)),
+                outcomes: Arc::new(StdMutex::new(VecDeque::from(outcomes))),
+                block_first_fetch,
+                entered,
+                release,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SiteTransport for ScriptedCoverTransport {
+        async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
+            self.fetch_cover(request, usize::MAX).await
+        }
+
+        async fn fetch_cover(&self, request: SiteRequest, _max_body_bytes: usize) -> FetchOutcome {
+            let call = self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.send_replace(true);
+            if self.block_first_fetch && call == 0 {
+                let mut release = self.release.subscribe();
+                while !*release.borrow_and_update() {
+                    if release.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let result = self
+                .outcomes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front()
+                .unwrap_or(Err(TransportError::NotFound))
+                .map(|bytes| SiteResponse {
+                    bytes,
+                    final_url: request.url.clone(),
+                    sent_at: Instant::now(),
+                });
+            FetchOutcome {
+                generation: self.route_generation.load(Ordering::SeqCst),
+                result,
+            }
+        }
+
+        fn response_retry_delay(
+            &self,
+            _retry_index: usize,
+            _error: &TransportError,
+        ) -> Option<Duration> {
+            None
+        }
+
+        fn session_generation(&self) -> u64 {
+            self.route_generation.load(Ordering::SeqCst)
+        }
+
+        fn generation_status(&self) -> TransportGeneration {
+            let generation = self.route_generation.load(Ordering::SeqCst);
+            TransportGeneration {
+                generation,
+                route_start_generation: generation,
+                has_session: false,
+            }
+        }
+
+        fn session_changes(&self) -> watch::Receiver<u64> {
+            let (_sender, receiver) = watch::channel(0);
+            receiver
+        }
+
+        fn connection_probe_interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+
+        async fn probe(&self, _request: SiteRequest) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_route_cover_failure_finishing_after_switch_does_not_delay_the_new_route() {
+        let temp = tempfile::tempdir().expect("temp");
+        let concrete = Arc::new(ScriptedCoverTransport::new(
+            vec![
+                Err(TransportError::HttpError { status: 500 }),
+                Ok(VALID_PNG.to_vec()),
+            ],
+            true,
+        ));
+        let transport: Arc<dyn SiteTransport> = concrete.clone();
+        let service = CoverService::new(temp.path(), ActiveDbOps::new(), transport);
+        let url = Url::parse("http://127.0.0.1:1/covers/1.webp").expect("cover URL");
+        let mut first_result = service
+            .join_or_start(1, url.clone())
+            .expect("start first flight");
+        let mut entered = concrete.entered.subscribe();
+        while !*entered.borrow_and_update() {
+            entered.changed().await.expect("first fetch enters");
+        }
+        let state = service.lock_state();
+        concrete.release.send_replace(true);
+        std::thread::sleep(Duration::from_millis(100));
+        concrete.route_generation.store(1, Ordering::SeqCst);
+        drop(state);
+        while first_result.borrow_and_update().is_none() {
+            first_result.changed().await.expect("first flight finishes");
+        }
+        let second = tokio::time::timeout(Duration::from_secs(2), service.get(1, &url))
+            .await
+            .expect("new route cover request must not be delayed");
+        let image = second.expect("new route cover must be fetched");
+        assert_eq!(image.bytes, VALID_PNG);
+        assert_eq!(
+            concrete.fetch_calls.load(Ordering::SeqCst),
+            2,
+            "new route must start its own cover fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn cover_failure_delay_applies_only_to_the_generation_that_recorded_it() {
+        let temp = tempfile::tempdir().expect("temp");
+        let concrete = Arc::new(ScriptedCoverTransport::new(
+            vec![
+                Err(TransportError::HttpError { status: 500 }),
+                Ok(VALID_PNG.to_vec()),
+            ],
+            false,
+        ));
+        concrete.route_generation.store(1, Ordering::SeqCst);
+        let transport: Arc<dyn SiteTransport> = concrete.clone();
+        let service = CoverService::new(temp.path(), ActiveDbOps::new(), transport);
+        let url = Url::parse("http://127.0.0.1:1/covers/2.webp").expect("cover URL");
+        let first = service.get(2, &url).await;
+        assert!(first.is_err(), "first new-route fetch fails");
+        assert_eq!(concrete.fetch_calls.load(Ordering::SeqCst), 1);
+        let delayed = tokio::time::timeout(Duration::from_secs(1), service.get(2, &url))
+            .await
+            .expect("new-route failure keeps the retry delay instead of starting immediately");
+        let error = delayed.expect_err("the new route must still be in its failure delay");
+        assert_eq!(error.code, ErrorCode::NetworkError);
+        assert_eq!(
+            concrete.fetch_calls.load(Ordering::SeqCst),
+            1,
+            "the same route generation must keep its failure delay"
+        );
+        concrete.route_generation.store(2, Ordering::SeqCst);
+        let fetched = service
+            .get(2, &url)
+            .await
+            .expect("a later route generation must not inherit the old failure delay");
+        assert_eq!(fetched.bytes, VALID_PNG);
+        assert_eq!(concrete.fetch_calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -62,19 +62,27 @@ struct GatedFrontRetryTransport {
     front_fetches: AtomicUsize,
     retries_entered: watch::Sender<usize>,
     release_retry: tokio::sync::Notify,
+    proxy_block_first: bool,
 }
 
 impl GatedFrontRetryTransport {
-    async fn gate_if_needed(&self, request: &SiteRequest) {
+    async fn gate_if_needed(&self, request: &SiteRequest) -> Option<FetchOutcome> {
         if request.url.path() != self.front_path {
-            return;
+            return None;
         }
         let call = self.front_fetches.fetch_add(1, Ordering::SeqCst);
         if call == 0 {
-            return;
+            if self.proxy_block_first {
+                return Some(FetchOutcome {
+                    generation: self.inner.generation_status().route_start_generation,
+                    result: Err(TransportError::ProxyBlocked),
+                });
+            }
+            return None;
         }
         self.retries_entered.send_replace(call);
         self.release_retry.notified().await;
+        None
     }
 
     fn release_retry(&self) {
@@ -85,7 +93,9 @@ impl GatedFrontRetryTransport {
 #[async_trait]
 impl SiteTransport for GatedFrontRetryTransport {
     async fn fetch(&self, request: SiteRequest) -> FetchOutcome {
-        self.gate_if_needed(&request).await;
+        if let Some(outcome) = self.gate_if_needed(&request).await {
+            return outcome;
+        }
         self.inner.fetch(request).await
     }
 
@@ -94,7 +104,9 @@ impl SiteTransport for GatedFrontRetryTransport {
         request: SiteRequest,
         on_body_bytes: &(dyn Fn(u64) + Send + Sync),
     ) -> FetchOutcome {
-        self.gate_if_needed(&request).await;
+        if let Some(outcome) = self.gate_if_needed(&request).await {
+            return outcome;
+        }
         self.inner.fetch_with_progress(request, on_body_bytes).await
     }
 
@@ -104,6 +116,10 @@ impl SiteTransport for GatedFrontRetryTransport {
 
     fn session_generation(&self) -> u64 {
         self.inner.session_generation()
+    }
+
+    fn generation_status(&self) -> crate::transport::TransportGeneration {
+        self.inner.generation_status()
     }
 
     fn session_changes(&self) -> watch::Receiver<u64> {
@@ -126,6 +142,18 @@ impl SiteTransport for GatedFrontRetryTransport {
         request.url.set_path("/probe");
         self.inner.probe(request).await
     }
+
+    fn prepare_proxy_route(
+        &self,
+        settings: &crate::proxy::ProxySettings,
+        system: &crate::proxy::SystemProxySettings,
+    ) -> Result<(), EngineError> {
+        self.inner.prepare_proxy_route(settings, system)
+    }
+
+    fn apply_proxy_route(&self) -> Option<u64> {
+        self.inner.apply_proxy_route()
+    }
 }
 
 struct OrderedRequestHarness {
@@ -142,6 +170,14 @@ struct OrderedRequestHarness {
 
 impl OrderedRequestHarness {
     async fn start(fail_connections: &[usize]) -> Self {
+        Self::start_with_proxy_block(fail_connections, false).await
+    }
+
+    async fn start_proxy_blocked() -> Self {
+        Self::start_with_proxy_block(&[], true).await
+    }
+
+    async fn start_with_proxy_block(fail_connections: &[usize], proxy_block_first: bool) -> Self {
         let server = start_scripted_tls_server_failing_connections(
             fail_connections,
             Duration::from_millis(170),
@@ -164,6 +200,7 @@ impl OrderedRequestHarness {
             front_fetches: AtomicUsize::new(0),
             retries_entered,
             release_retry: tokio::sync::Notify::new(),
+            proxy_block_first,
         });
         let origin =
             Url::parse(&format!("https://127.0.0.1:{}/", server.port)).expect("valid TLS origin");
@@ -360,6 +397,89 @@ async fn repeated_network_blocked_holds_keep_the_front_first_request_turn() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_blocked_front_request_keeps_its_turn_until_the_retry_is_sent() {
+    for kind in [ResourceKind::Document, ResourceKind::Slide] {
+        let harness = OrderedRequestHarness::start_proxy_blocked().await;
+        let mut entered = harness.gated.retries_entered.subscribe();
+        let order = FirstRequestOrder::new();
+        let front_ticket = order.register();
+        let follower_ticket = order.register();
+        let front = harness.spawn_front(kind, Arc::clone(&front_ticket));
+        wait_for_network_hold(&harness.inner).await;
+        let follower = harness.spawn_follower(kind, Arc::clone(&follower_ticket));
+        wait_for_front_retry(&mut entered, 1).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let arrived = harness.non_probe_arrivals();
+        assert!(
+            arrived.is_empty(),
+            "the follower {kind:?} must not reach the server while the proxy-blocked front request still holds its turn: {arrived:?}"
+        );
+        harness.gated.release_retry();
+        let (front_result, follower_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                front.await.expect("join front request"),
+                follower.await.expect("join follower request"),
+            )
+        })
+        .await
+        .expect("both ordered requests must finish");
+        assert_eq!(
+            successful_response(front_result, "the front request").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            successful_response(follower_result, "the follower request").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            harness.non_probe_arrivals(),
+            vec!["/front", "/follow"],
+            "the proxy-blocked front {kind:?} request must reach the server before the follower"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_proxy_blocked_front_request_releases_its_turn_for_the_follower() {
+    for abandon in [false, true] {
+        let harness = OrderedRequestHarness::start_proxy_blocked().await;
+        let order = FirstRequestOrder::new();
+        let front_ticket = order.register();
+        let follower_ticket = order.register();
+        let front = harness.spawn_front(ResourceKind::Slide, Arc::clone(&front_ticket));
+        wait_for_network_hold(&harness.inner).await;
+        let follower = harness.spawn_follower(ResourceKind::Slide, Arc::clone(&follower_ticket));
+        if abandon {
+            front.abort();
+            match front.await {
+                Err(join_error) => assert!(join_error.is_cancelled()),
+                Ok(_) => panic!("the aborted front request must be cancelled"),
+            }
+        } else {
+            harness.front_attempt.cancel();
+            let stopped = tokio::time::timeout(Duration::from_secs(2), front)
+                .await
+                .expect("cancelling the front request during the hold is immediate")
+                .expect("join front request");
+            assert!(matches!(stopped, Err(JobError::Stopped)));
+        }
+        let follower_result = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("the follower must not stay blocked after the front request stops")
+            .expect("join follower request");
+        assert_eq!(
+            successful_response(follower_result, "the follower request").bytes,
+            b"cleared"
+        );
+        assert_eq!(
+            harness.non_probe_arrivals(),
+            vec!["/follow"],
+            "the stopped proxy-blocked front request must not reach the server"
+        );
+    }
+}
+
 /// 계약 13: 앞 첫 요청이 Network blocked 보류 중에 일시정지·취소되거나
 /// 태스크가 폐기되면 차례를 놓아 뒤 요청이 이어서 나간다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -411,7 +531,13 @@ struct UnusedClearance;
 
 #[async_trait]
 impl ClearanceProvider for UnusedClearance {
-    async fn challenge_received(self: Arc<Self>, _challenged_url: Url, _rejected: bool) {}
+    async fn challenge_received(
+        self: Arc<Self>,
+        _challenged_url: Url,
+        _rejected: bool,
+        _route_generation: u64,
+    ) {
+    }
 }
 
 struct UnusedTrash;
@@ -459,6 +585,7 @@ async fn test_inner_with_transport(
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
         listing_batch_pages: 10,
+        proxy: Default::default(),
     };
     let (snapshot_tx, _snapshot_rx) = watch::channel(EngineSnapshot {
         revision: 0,
@@ -482,6 +609,12 @@ async fn test_inner_with_transport(
             Arc::clone(&file_ops),
             Arc::new(UnusedTransport),
         ),
+        proxy_control: Mutex::new(ProxyControl {
+            proxy: Default::default(),
+            system: Default::default(),
+            revision: 0,
+        }),
+        system_proxy_reader: Arc::new(crate::proxy::read_system_proxy_settings),
         state: Mutex::new(State {
             revision: 0,
             jobs: Vec::new(),

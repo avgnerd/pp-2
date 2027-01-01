@@ -52,6 +52,7 @@ fn settings_for(download_root: &Path, output_template: &str) -> Settings {
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
         listing_batch_pages: 10,
+        proxy: Default::default(),
     }
 }
 

@@ -261,6 +261,7 @@ async fn open_accepts_absolute_persisted_roots_on_a_disconnected_drive() {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         }
     );
     let snapshot = engine.snapshot();

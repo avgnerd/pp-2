@@ -326,6 +326,12 @@ fn serializes_every_error_code_as_a_stable_snake_case_string() {
             ErrorCode::ListingBatchPagesOutOfRange,
             "listing_batch_pages_out_of_range",
         ),
+        (ErrorCode::ProxyAddressInvalid, "proxy_address_invalid"),
+        (ErrorCode::ProxyPortInvalid, "proxy_port_invalid"),
+        (
+            ErrorCode::ProxyCredentialsUnsupported,
+            "proxy_credentials_unsupported",
+        ),
         (ErrorCode::StorageError, "storage_error"),
         (ErrorCode::InternalError, "internal_error"),
         (
@@ -669,6 +675,7 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
         listing_batch_pages: 10,
+        proxy: Default::default(),
     };
     let settings_json = serde_json::to_value(&settings).expect("serialize Settings");
     assert_eq!(
@@ -682,6 +689,7 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
             "maxConcurrentSlidesPerJob": 4,
             "maxConcurrentRequests": 8,
             "listingBatchPages": 10,
+            "proxy": {"mode": "system", "address": ""},
         })
     );
     let parsed: Settings = serde_json::from_value(settings_json).expect("deserialize Settings");
@@ -725,6 +733,45 @@ fn serializes_output_mode_settings_and_completed_history_output_contract() {
         .is_err(),
         "listingBatchPages is part of the Settings payload; a missing value must be rejected"
     );
+    assert!(
+        serde_json::from_value::<Settings>(json!({
+            "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+            "metadataSidecars": true,
+            "outputTemplate": "[{artist}] {title} ({id})",
+            "outputMode": "folderAndCbz",
+            "maxConcurrentJobs": 2,
+            "maxConcurrentSlidesPerJob": 4,
+            "maxConcurrentRequests": 8,
+            "listingBatchPages": 10,
+        }))
+        .is_err(),
+        "proxy is part of the Settings payload; a missing value must be rejected"
+    );
+    for (mode, expected) in [
+        (hentaipaw_engine::ProxyMode::System, "system"),
+        (hentaipaw_engine::ProxyMode::Direct, "direct"),
+        (hentaipaw_engine::ProxyMode::Http, "http"),
+        (hentaipaw_engine::ProxyMode::Socks5, "socks5"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(mode).expect("serialize proxy mode"),
+            expected
+        );
+    }
+    let proxied: Settings = serde_json::from_value(json!({
+        "downloadRoot": r"C:\Downloads\HentaiPaw Downloader",
+        "metadataSidecars": true,
+        "outputTemplate": "[{artist}] {title} ({id})",
+        "outputMode": "folderAndCbz",
+        "maxConcurrentJobs": 2,
+        "maxConcurrentSlidesPerJob": 4,
+        "maxConcurrentRequests": 8,
+        "listingBatchPages": 10,
+        "proxy": {"mode": "socks5", "address": "[2001:db8::1]:1080"},
+    }))
+    .expect("parse Settings with proxy");
+    assert_eq!(proxied.proxy.mode, hentaipaw_engine::ProxyMode::Socks5);
+    assert_eq!(proxied.proxy.address, "[2001:db8::1]:1080");
 
     let record =
         |output_folder: Option<&str>, output_archive: Option<&str>| CompletedHistoryRecord {

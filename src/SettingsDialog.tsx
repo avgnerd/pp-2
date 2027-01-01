@@ -11,7 +11,7 @@ import { Dialog } from './Dialog'
 import { FailureCallout } from './ErrorDetails'
 import { isComposing } from './keyboard'
 import { text } from './text'
-import { type FocusTarget, type SettingsEditor, useSettings } from './useSettings'
+import { type FocusTarget, type SettingsEditor, useSettings, usesProxyAddress } from './useSettings'
 
 /** 설정. 호출하는 쪽이 `inert`로 만든 메인 창 위에 연다. */
 export function SettingsDialog({
@@ -91,6 +91,7 @@ const focusIds: Record<Exclude<FocusTarget, 'dialog'>, string> = {
   maxConcurrentSlidesPerJob: 'settings-concurrency-slides-input',
   maxConcurrentRequests: 'settings-concurrency-requests-input',
   listingBatchPages: 'settings-listing-batch-pages-input',
+  proxyAddress: 'settings-proxy-address-input',
 }
 
 function Actions({ settings }: { settings: SettingsEditor }) {
@@ -185,6 +186,7 @@ function SettingsForm({ settings }: { settings: SettingsEditor }) {
       <StorageGroup settings={settings} />
       <ConcurrencyGroup settings={settings} />
       <ListingGroup settings={settings} />
+      <ProxyGroup settings={settings} />
       {settings.failure?.source === 'save' && (
         <div className="mt-4">
           <Callout id="settings-save-error" settings={settings} />
@@ -346,6 +348,89 @@ function ListingGroup({ settings }: { settings: SettingsEditor }) {
   )
 }
 
+const proxyModes = ['system', 'direct', 'http', 'socks5'] as const
+
+function ProxyGroup({ settings }: { settings: SettingsEditor }) {
+  return (
+    <section aria-labelledby="settings-group-proxy" className="mt-5 border-t border-divider pt-5">
+      <h3 id="settings-group-proxy" className="mb-1 text-row-title">
+        {text['settings.group.proxy']}
+      </h3>
+      <p id="settings-proxy-scope-help" className="mb-4 text-meta text-secondary">
+        {text['settings.proxy.scopeHelp']}
+      </p>
+      <fieldset aria-describedby="settings-proxy-scope-help" className="min-w-0">
+        <legend className="mb-1.5 text-meta font-medium text-secondary">
+          {text['settings.proxy.mode.label']}
+        </legend>
+        <div className="flex flex-col gap-2">
+          {proxyModes.map((mode) => (
+            <Choice
+              key={mode}
+              type="radio"
+              name="proxy-mode"
+              value={mode}
+              id={`settings-proxy-mode-${mode}`}
+              label={text[`settings.proxy.mode.${mode}.label`]}
+              help={
+                mode === 'system' || mode === 'direct'
+                  ? text[`settings.proxy.mode.${mode}.help`]
+                  : undefined
+              }
+              checked={settings.proxyMode === mode}
+              disabled={settings.busy}
+              onChange={() => settings.setProxyMode(mode)}
+            />
+          ))}
+        </div>
+      </fieldset>
+      {usesProxyAddress(settings.proxyMode) && <ProxyAddressField settings={settings} />}
+    </section>
+  )
+}
+
+function ProxyAddressField({ settings }: { settings: SettingsEditor }) {
+  const { proxyAddress, busy, failure } = settings
+  const id = 'settings-proxy-address'
+  const refused = failure?.source === 'proxyAddress'
+
+  return (
+    <div className="mt-4">
+      <label
+        htmlFor={`${id}-input`}
+        className="mb-1.5 block w-fit text-meta font-medium text-secondary"
+      >
+        {text['settings.proxy.address.label']}
+      </label>
+      <input
+        id={`${id}-input`}
+        type="text"
+        dir="ltr"
+        spellCheck={false}
+        autoComplete="off"
+        autoCapitalize="off"
+        placeholder={text['settings.proxy.address.placeholder']}
+        title={proxyAddress}
+        aria-invalid={refused || undefined}
+        aria-describedby={refused ? `${id}-error ${id}-help` : `${id}-help`}
+        value={proxyAddress}
+        readOnly={busy}
+        onChange={(event) => settings.editProxyAddress(event.target.value)}
+        onKeyDown={(event) => saveOnEnter(event, settings)}
+        className={`${pathInput} w-full placeholder:text-muted`}
+      />
+      <p id={`${id}-help`} className="mt-1.5 text-meta text-secondary">
+        {text['settings.proxy.address.help']}
+      </p>
+      {refused && (
+        <div className="mt-2">
+          <Callout id={`${id}-error`} settings={settings} />
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** 왼쪽에 레이블과 설명, 오른쪽에 숫자를 고르는 선택 상자가 있는 행. */
 function SelectRow({
   id,
@@ -484,7 +569,7 @@ function OutputModeField({ settings }: { settings: SettingsEditor }) {
   )
 }
 
-/** 설명이 딸린 체크 상자나 라디오. */
+/** 체크 상자나 라디오. 설명이 딸릴 수 있다. */
 function Choice({
   type,
   name,
@@ -501,7 +586,7 @@ function Choice({
   value?: string
   id: string
   label: string
-  help: string
+  help?: string
   checked: boolean
   disabled: boolean
   onChange(checked: boolean): void
@@ -513,7 +598,7 @@ function Choice({
         type={type}
         name={name}
         value={value}
-        aria-describedby={`${id}-help`}
+        aria-describedby={help && `${id}-help`}
         checked={checked}
         disabled={disabled}
         onChange={(event) => onChange(event.target.checked)}
@@ -527,9 +612,11 @@ function Choice({
         >
           {label}
         </label>
-        <p id={`${id}-help`} className="mt-0.5 text-meta text-secondary">
-          {help}
-        </p>
+        {help && (
+          <p id={`${id}-help`} className="mt-0.5 text-meta text-secondary">
+            {help}
+          </p>
+        )}
       </div>
     </div>
   )

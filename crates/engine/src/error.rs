@@ -26,6 +26,13 @@ pub enum TransportError {
     /// Connection establishment was reset repeatedly.
     #[error("connection establishment was reset repeatedly")]
     ConnectionResetExhausted,
+    /// 내부용: 요청을 보내는 동안 네트워크 경로 세대가 바뀌었다. 엔진은 이
+    /// 요청을 새 경로로 다시 보낸다.
+    #[error("the network route changed before the request completed")]
+    NetworkChanged,
+    /// 프록시에 연결하지 못했거나 프록시가 연결을 거절했다.
+    #[error("the proxy blocked the request")]
+    ProxyBlocked,
     /// 내부용: 대기열 보류 때문에 새 요청을 보내지 않았다. 엔진이 보류를
     /// 기다린 뒤 같은 요청을 다시 보낸다.
     #[error("the new request was blocked by a queue hold")]
@@ -61,6 +68,8 @@ impl fmt::Debug for TransportError {
             Self::ChallengeRequired(_) => f.write_str("ChallengeRequired(<URL redacted>)"),
             Self::AccessDenied => f.write_str("AccessDenied"),
             Self::ConnectionResetExhausted => f.write_str("ConnectionResetExhausted"),
+            Self::NetworkChanged => f.write_str("NetworkChanged"),
+            Self::ProxyBlocked => f.write_str("ProxyBlocked"),
             Self::HoldBlocked => f.write_str("HoldBlocked"),
             Self::RateLimited { retry_after } => write!(f, "RateLimited({retry_after:?})"),
             Self::RateLimitUnsent { retry_after } => write!(f, "RateLimitUnsent({retry_after:?})"),
@@ -139,6 +148,13 @@ pub enum ErrorCode {
     MaxConcurrentRequestsOutOfRange,
     /// 한 묶음의 **Listing** 쪽 수가 허용 범위(1~50)를 벗어났다.
     ListingBatchPagesOutOfRange,
+    /// 직접 지정한 프록시 주소의 형식이 잘못됐다. 빈 값, 공백·따옴표·구분자·경로가
+    /// 섞인 값, `호스트:포트` 형식이 아닌 값이 해당한다.
+    ProxyAddressInvalid,
+    /// 직접 지정한 프록시 주소에 포트가 없거나 포트가 1~65535 밖이다.
+    ProxyPortInvalid,
+    /// 직접 지정한 프록시 주소에 계정 정보가 들어 있다.
+    ProxyCredentialsUnsupported,
     /// SQLite 저장이나 휴지통 기록 파일 쓰기에 실패했다. 위치를 알 수 있으면 `path`를 싣는다.
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.
@@ -259,6 +275,14 @@ impl TransportError {
                 format!(
                     "The connection was reset repeatedly while fetching the {subject}. Check your network or proxy and try again."
                 ),
+            ),
+            TransportError::NetworkChanged => EngineError::new(
+                ErrorCode::NetworkError,
+                format!("The network route changed while fetching the {subject}."),
+            ),
+            TransportError::ProxyBlocked => EngineError::new(
+                ErrorCode::NetworkError,
+                format!("The proxy blocked the {subject}. Check the proxy settings and try again."),
             ),
             TransportError::HoldBlocked => EngineError::new(
                 ErrorCode::InternalError,
