@@ -33,20 +33,11 @@ pub enum ProxyMode {
 /// `mode`가 `system` 또는 `direct`이면 `address`는 빈 문자열이다. 직접 지정한
 /// 프록시의 `address`는 `호스트:포트` 또는 `[IPv6]:포트`이며 저장한 문자열을
 /// 그대로 보존한다.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettings {
     pub mode: ProxyMode,
     pub address: String,
-}
-
-impl Default for ProxySettings {
-    fn default() -> Self {
-        Self {
-            mode: ProxyMode::System,
-            address: String::new(),
-        }
-    }
 }
 
 impl fmt::Debug for ProxySettings {
@@ -151,9 +142,9 @@ impl ProxyResolver {
         settings: &ProxySettings,
         system: &SystemProxySettings,
     ) -> Result<Self, EngineError> {
-        validate_proxy_settings(settings)?;
         let mode = match settings.mode {
             ProxyMode::System => {
+                validate_proxy_settings(settings)?;
                 let rules = SystemRules::parse(system);
                 if rules.has_proxy() {
                     ResolverMode::System(rules)
@@ -161,7 +152,10 @@ impl ProxyResolver {
                     ResolverMode::Direct
                 }
             }
-            ProxyMode::Direct => ResolverMode::Direct,
+            ProxyMode::Direct => {
+                validate_proxy_settings(settings)?;
+                ResolverMode::Direct
+            }
             ProxyMode::Http => ResolverMode::Explicit(parse_user_proxy_endpoint(
                 &settings.address,
                 ProxyKind::Http,
@@ -186,43 +180,29 @@ impl ProxyResolver {
     /// 이 해석기가 고를 수 있는 프록시 호스트. SOCKS4 로컬 풀이에서 프록시
     /// 주소 자체의 이름은 기본 해석 결과를 그대로 써야 한다.
     pub(crate) fn proxy_hosts(&self) -> Vec<String> {
-        let endpoints: Vec<&ProxyEndpoint> = match &self.mode {
-            ResolverMode::Direct => Vec::new(),
-            ResolverMode::Explicit(endpoint) => vec![endpoint],
-            ResolverMode::System(rules) => [
-                rules.single.as_ref(),
-                rules.http.as_ref(),
-                rules.https.as_ref(),
-                rules.socks.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        };
-        endpoints
-            .into_iter()
+        self.endpoints()
             .map(|endpoint| endpoint.host.trim_matches(['[', ']']).to_ascii_lowercase())
             .collect()
     }
 
     /// 이 해석기가 SOCKS4 프록시를 고를 수 있는지.
     pub(crate) fn uses_socks4(&self) -> bool {
-        let endpoints: Vec<&ProxyEndpoint> = match &self.mode {
-            ResolverMode::Direct => Vec::new(),
-            ResolverMode::Explicit(endpoint) => vec![endpoint],
+        self.endpoints()
+            .any(|endpoint| endpoint.kind == ProxyKind::Socks4)
+    }
+
+    fn endpoints(&self) -> impl Iterator<Item = &ProxyEndpoint> + '_ {
+        let endpoints: [Option<&ProxyEndpoint>; 4] = match &self.mode {
+            ResolverMode::Direct => [None; 4],
+            ResolverMode::Explicit(endpoint) => [Some(endpoint), None, None, None],
             ResolverMode::System(rules) => [
                 rules.single.as_ref(),
                 rules.http.as_ref(),
                 rules.https.as_ref(),
                 rules.socks.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
+            ],
         };
-        endpoints
-            .into_iter()
-            .any(|endpoint| endpoint.kind == ProxyKind::Socks4)
+        endpoints.into_iter().flatten()
     }
 }
 
@@ -429,48 +409,21 @@ fn parse_user_proxy_endpoint(address: &str, kind: ProxyKind) -> Result<ProxyEndp
 }
 
 fn has_forbidden_address_character(address: &str) -> bool {
-    address.chars().any(|character| {
-        character.is_whitespace()
-            || character.is_control()
-            || matches!(
-                character,
-                '"' | '\''
-                    | ';'
-                    | ','
-                    | '/'
-                    | '\\'
-                    | '?'
-                    | '#'
-                    | '='
-                    | '<'
-                    | '>'
-                    | '|'
-                    | '^'
-                    | '`'
-                    | '{'
-                    | '}'
-                    | '$'
-                    | '!'
-                    | '&'
-                    | '*'
-                    | '('
-                    | ')'
-                    | '+'
-                    | '~'
-                    | '%'
-            )
+    !address.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ':' | '[' | ']')
     })
 }
 
-fn parse_required_port(text: &str) -> Result<u16, EngineError> {
+fn parse_port(text: &str) -> Option<u16> {
     if text.is_empty() || text.len() > 5 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(proxy_port_invalid());
+        return None;
     }
-    let port: u32 = text.parse().map_err(|_| proxy_port_invalid())?;
-    if !(1..=65535).contains(&port) {
-        return Err(proxy_port_invalid());
-    }
-    Ok(port as u16)
+    let port: u32 = text.parse().ok()?;
+    (1..=65535).contains(&port).then_some(port as u16)
+}
+
+fn parse_required_port(text: &str) -> Result<u16, EngineError> {
+    parse_port(text).ok_or_else(proxy_port_invalid)
 }
 
 fn canonical_host(host: &str) -> Option<String> {
@@ -642,7 +595,7 @@ fn parse_system_proxy_token(token: &str, default_kind: ProxyKind) -> Option<Prox
             if port_text.is_empty() {
                 default_port
             } else {
-                parse_optional_system_port(port_text)?
+                parse_port(port_text)?
             }
         };
         (format!("[{ip}]"), port)
@@ -656,7 +609,7 @@ fn parse_system_proxy_token(token: &str, default_kind: ProxyKind) -> Option<Prox
             let port = if port_text.is_empty() {
                 default_port
             } else {
-                parse_optional_system_port(port_text)?
+                parse_port(port_text)?
             };
             (host, port)
         } else {
@@ -665,14 +618,6 @@ fn parse_system_proxy_token(token: &str, default_kind: ProxyKind) -> Option<Prox
         }
     };
     Some(ProxyEndpoint { kind, host, port })
-}
-
-fn parse_optional_system_port(text: &str) -> Option<u16> {
-    if text.is_empty() || text.len() > 5 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let port: u32 = text.parse().ok()?;
-    (1..=65535).contains(&port).then_some(port as u16)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -724,7 +669,7 @@ fn parse_bypass_rule(raw: &str) -> Option<BypassRule> {
             None
         } else {
             let port_text = after.strip_prefix(':')?;
-            Some(parse_optional_system_port(port_text)?)
+            Some(parse_port(port_text)?)
         };
         (format!("[{ip}]"), port)
     } else {
@@ -735,7 +680,7 @@ fn parse_bypass_rule(raw: &str) -> Option<BypassRule> {
         } else if colon_count == 1 {
             let (host, port_text) = rest.split_once(':').expect("one colon was counted");
             let host_pattern = normalize_bypass_host_pattern(host)?;
-            (host_pattern, Some(parse_optional_system_port(port_text)?))
+            (host_pattern, Some(parse_port(port_text)?))
         } else {
             (normalize_bypass_host_pattern(rest)?, None)
         }
@@ -1140,9 +1085,15 @@ mod tests {
         for (address, code) in [
             ("", ErrorCode::ProxyAddressInvalid),
             (" proxy.example:8080", ErrorCode::ProxyAddressInvalid),
+            ("proxy.example:8080 ", ErrorCode::ProxyAddressInvalid),
             ("\"proxy.example\":8080", ErrorCode::ProxyAddressInvalid),
+            ("'proxy.example':8080", ErrorCode::ProxyAddressInvalid),
             (
                 "proxy.example:8080;--no-proxy-server",
+                ErrorCode::ProxyAddressInvalid,
+            ),
+            (
+                "proxy.example:8080;http=other.example:80",
                 ErrorCode::ProxyAddressInvalid,
             ),
             (

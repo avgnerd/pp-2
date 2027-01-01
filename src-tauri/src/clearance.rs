@@ -401,22 +401,12 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
             eprintln!("Clearance: the app handle was attached more than once");
             return;
         }
-        let (open_generation, window_to_destroy, before, status) = {
-            let mut runtime = self.lock_runtime();
-            let sync = self.sync_route_locked(&mut runtime);
-            let open_generation = runtime
+        let open_generation = self.sync_route_and_apply(|runtime| {
+            runtime
                 .auto_open_generation
                 .take()
-                .filter(|generation| *generation == runtime.route_generation);
-            (
-                open_generation,
-                sync.window_to_destroy,
-                sync.before,
-                runtime.machine.status(),
-            )
-        };
-        destroy_window_handle(window_to_destroy);
-        self.publish_if_changed(before, &status);
+                .filter(|generation| *generation == runtime.route_generation)
+        });
         if let Some(generation) = open_generation {
             self.spawn_auto_open(generation);
         }
@@ -456,13 +446,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     /// 전송의 현재 경로·세대에 셸 상태를 맞추고, 바뀌었으면 이전 창을 없애고
     /// 화면에 알린다. 상태 잠금을 쥐지 않은 곳에서 부른다.
     async fn sync_route_now(self: &Arc<Self>) {
-        let (before, status, window_to_destroy) = {
-            let mut runtime = self.lock_runtime();
-            let sync = self.sync_route_locked(&mut runtime);
-            (sync.before, sync.status, sync.window_to_destroy)
-        };
-        destroy_window_handle(window_to_destroy);
-        self.publish_if_changed(before, &status);
+        self.sync_route_and_apply(|_| ());
     }
 
     /// 상태 잠금 안에서 전송의 현재 경로 세대를 읽어 셸을 맞춘다. 세대가
@@ -486,6 +470,56 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
             status: runtime.machine.status(),
             window_to_destroy,
         }
+    }
+
+    /// 상태 잠금 안에서 경로 세대가 아직 이 시도의 세대인지 본다.
+    fn route_generation_is_current(&self, runtime: &Runtime, route_generation: u64) -> bool {
+        runtime.route_generation == route_generation
+            && self.current_transport_generation() == route_generation
+    }
+
+    /// 창을 여는 도중 경로가 바뀌었으면 상태를 맞추고 창 등록을 지운다.
+    /// 호출자는 잠금 밖에서 돌려받은 이전 창을 없애고 상태를 알린다.
+    fn abandon_stale_open(
+        &self,
+        runtime: &mut Runtime,
+        route_generation: u64,
+        window_id: u64,
+    ) -> Option<RouteSync> {
+        if self.route_generation_is_current(runtime, route_generation) {
+            return None;
+        }
+        let sync = self.sync_route_locked(runtime);
+        runtime.clear_window_registration(window_id);
+        Some(sync)
+    }
+
+    /// 상태 잠금 안에서 경로 세대를 맞추고 `apply`를 실행한 뒤, 잠금 밖에서
+    /// 이전 경로의 창을 없애고 바뀐 상태를 알린다. 경로 전환과 `apply`의 상태
+    /// 변화가 같은 잠금 안에서 이어져도 전환 전 revision과 마지막 상태를 비교해
+    /// 알림이 빠지지 않는다.
+    fn sync_route_and_apply<T>(&self, apply: impl FnOnce(&mut Runtime) -> T) -> T {
+        self.sync_route_and_apply_then(apply, |_| {})
+    }
+
+    /// [`Self::sync_route_and_apply`]와 같고, 잠금 밖에서 알리기 전에 `apply`가
+    /// 돌려준 값에서 창을 꺼내 정리할 수 있다.
+    fn sync_route_and_apply_then<T>(
+        &self,
+        apply: impl FnOnce(&mut Runtime) -> T,
+        before_publish: impl FnOnce(&mut T),
+    ) -> T {
+        let (before, status, window_to_destroy, mut result) = {
+            let mut runtime = self.lock_runtime();
+            let sync = self.sync_route_locked(&mut runtime);
+            let result = apply(&mut runtime);
+            let status = runtime.machine.status();
+            (sync.before, status, sync.window_to_destroy, result)
+        };
+        before_publish(&mut result);
+        destroy_window_handle(window_to_destroy);
+        self.publish_if_changed(before, &status);
+        result
     }
 
     /// 현재 화면용 상태 복제본. 이벤트 없이 명령 응답으로 쓴다.
@@ -550,9 +584,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     {
         let window_id = {
             let mut runtime = self.lock_runtime();
-            if runtime.route_generation != route_generation
-                || self.current_transport_generation() != route_generation
-            {
+            if !self.route_generation_is_current(&runtime, route_generation) {
                 return Err(OpenWindowFailure::RouteChanged(None));
             }
             runtime.register_window_for_open()
@@ -564,68 +596,52 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
                 return Err(OpenWindowFailure::Engine(window_build_error(&reason), None));
             }
         };
-        let (stale_before_show, old_window, sync_publication) = {
+        let stale = {
             let mut runtime = self.lock_runtime();
-            if runtime.route_generation != route_generation
-                || self.current_transport_generation() != route_generation
-            {
-                let sync = self.sync_route_locked(&mut runtime);
-                runtime.clear_window_registration(window_id);
-                (
-                    true,
-                    sync.window_to_destroy,
-                    Some((sync.before, sync.status)),
-                )
-            } else {
-                (false, None, None)
-            }
+            self.abandon_stale_open(&mut runtime, route_generation, window_id)
         };
-        destroy_window_handle(old_window);
-        if let Some((before, status)) = sync_publication {
-            self.publish_if_changed(before, &status);
-        }
-        if stale_before_show {
+        if let Some(sync) = stale {
+            destroy_window_handle(sync.window_to_destroy);
+            self.publish_if_changed(sync.before, &sync.status);
             return Err(OpenWindowFailure::RouteChanged(Some(window)));
         }
         let shown = show(&window);
         let (before, outcome, old_window) = {
             let mut runtime = self.lock_runtime();
             let before = runtime.machine.status().revision;
-            let stale = runtime.route_generation != route_generation
-                || self.current_transport_generation() != route_generation;
-            if stale {
-                let sync = self.sync_route_locked(&mut runtime);
-                runtime.clear_window_registration(window_id);
-                (
+            match self.abandon_stale_open(&mut runtime, route_generation, window_id) {
+                Some(sync) => (
                     before,
                     Err(OpenWindowFailure::RouteChanged(None)),
                     sync.window_to_destroy,
-                )
-            } else {
-                let outcome: Result<ClearanceStatus, OpenWindowFailure<W>> = match shown {
-                    Err(reason) => {
-                        runtime.clear_window_registration(window_id);
-                        Err(OpenWindowFailure::Engine(window_show_error(&reason), None))
-                    }
-                    Ok(()) => {
-                        match runtime.window_opened(window_id, new_window, Box::new(window.clone()))
-                        {
-                            Some(status) => Ok(status),
-                            None => Err(OpenWindowFailure::Engine(
-                                window_show_error(
-                                    "the clearance window closed before it could be shown",
-                                ),
-                                None,
-                            )),
+                ),
+                None => {
+                    let outcome: Result<ClearanceStatus, OpenWindowFailure<W>> = match shown {
+                        Err(reason) => {
+                            runtime.clear_window_registration(window_id);
+                            Err(OpenWindowFailure::Engine(window_show_error(&reason), None))
                         }
-                    }
-                };
-                (before, outcome, None)
+                        Ok(()) => {
+                            match runtime.window_opened(
+                                window_id,
+                                new_window,
+                                Box::new(window.clone()),
+                            ) {
+                                Some(status) => Ok(status),
+                                None => Err(OpenWindowFailure::Engine(
+                                    window_show_error(
+                                        "the clearance window closed before it could be shown",
+                                    ),
+                                    None,
+                                )),
+                            }
+                        }
+                    };
+                    (before, outcome, None)
+                }
             }
         };
-        if let Some(old_window) = old_window {
-            destroy_window_handle(Some(old_window));
-        }
+        destroy_window_handle(old_window);
         match outcome {
             Ok(status) => {
                 self.publish_if_changed(before, &status);
@@ -681,11 +697,6 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         // 닫기 처리가 끝날 때까지 기다린 뒤 다시 계획한다.
         loop {
             self.sync_route_now().await;
-            if let OpenIntent::Auto(expected) = intent {
-                if self.lock_runtime().route_generation != expected {
-                    return Ok(());
-                }
-            }
             // 닫기 처리(쿠키 읽기·창 제거·최종 상태 반영)가 끝나기를 기다린다.
             // 이 사이 상태가 바뀌었을 수 있으므로 계획도 매번 다시 세운다. 이
             // 재확인이 없으면 늦은 finalize_close가 새 창의 상태를 덮어쓴다.
@@ -1056,24 +1067,12 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         let Some(observation) = self.read_observation(&event_window, verify_url).await else {
             return;
         };
-        let (before, status, window_to_destroy) = {
-            let mut runtime = self.lock_runtime();
-            let sync = self.sync_route_locked(&mut runtime);
-            let before = sync.before;
-            let window_to_destroy = sync.window_to_destroy;
-            if !runtime.is_current_window(window_id) {
-                let status = runtime.machine.status();
-                drop(runtime);
-                destroy_window_handle(window_to_destroy);
-                self.publish_if_changed(before, &status);
-                return;
+        self.sync_route_and_apply(|runtime| {
+            if runtime.is_current_window(window_id) {
+                let outcome = runtime.machine.page_load_observed(observation);
+                self.apply_check_instruction(runtime, outcome.instruction);
             }
-            let outcome = runtime.machine.page_load_observed(observation);
-            self.apply_check_instruction(&mut runtime, outcome.instruction);
-            (before, outcome.status, window_to_destroy)
-        };
-        destroy_window_handle(window_to_destroy);
-        self.publish_if_changed(before, &status);
+        });
     }
 
     /// 상태 기계가 돌려준 지시 중 확인 시작을 실행한다. 호출자는 런타임 잠금을
@@ -1127,65 +1126,48 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
             .transport
             .verify_session_at(session, &verify_url, route_generation)
             .await;
-        let (before, status, window_to_close, route_window) = {
-            let mut runtime = self.lock_runtime();
-            let sync = self.sync_route_locked(&mut runtime);
-            let before = sync.before;
-            let mut route_window = sync.window_to_destroy;
-            if runtime.route_generation != route_generation
-                || matches!(&verified, Err(TransportError::NetworkChanged))
-            {
-                // 경로가 바뀌었거나 바뀌는 중에 끝난 확인이다. 실패로 반영하지 않고
-                // 현재 전송 경로에 맞춘 상태만 내보낸다.
-                let status = runtime.machine.status();
-                drop(runtime);
-                destroy_window_handle(route_window);
-                self.publish_if_changed(before, &status);
-                return;
-            }
-            let check_result = match &verified {
-                Ok(_) => Ok(()),
-                Err(error) => Err(error.clone()),
-            };
-            let outcome = runtime.machine.check_finished(check_id, check_result);
-            // 취소되었거나 다른 확인으로 대체된 결과는 세션을 바꾸지 않는다.
-            // 받아들인 통과 결과만 같은 상태 잠금 안에서 설치한다.
-            if outcome.accepted {
-                if let Ok(verified) = verified {
-                    match self.transport.install_session(verified) {
-                        Ok(()) => {}
-                        Err(TransportError::NetworkChanged) => {
-                            // 확인과 설치는 통과했지만 그 사이 경로가 바뀌었다.
-                            // ready를 내보내지 않고 경로 전환으로 정리한다.
-                            let resync = self.sync_route_locked(&mut runtime);
-                            route_window = route_window.or(resync.window_to_destroy);
-                            let status = runtime.machine.status();
-                            drop(runtime);
-                            destroy_window_handle(route_window);
-                            self.publish_if_changed(before, &status);
-                            return;
-                        }
-                        Err(error) => {
-                            eprintln!("Clearance: could not install the verified session: {error}");
+        self.sync_route_and_apply_then(
+            |runtime| {
+                if runtime.route_generation != route_generation
+                    || matches!(&verified, Err(TransportError::NetworkChanged))
+                {
+                    // 경로가 바뀌었거나 바뀌는 중에 끝난 확인이다. 실패로 반영하지 않고
+                    // 현재 전송 경로에 맞춘 상태만 내보낸다.
+                    return None;
+                }
+                let check_result = match &verified {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error.clone()),
+                };
+                let outcome = runtime.machine.check_finished(check_id, check_result);
+                // 취소되었거나 다른 확인으로 대체된 결과는 세션을 바꾸지 않는다.
+                // 받아들인 통과 결과만 같은 상태 잠금 안에서 설치한다.
+                if outcome.accepted {
+                    if let Ok(verified) = verified {
+                        match self.transport.install_session(verified) {
+                            Ok(()) => {}
+                            Err(TransportError::NetworkChanged) => {
+                                // 확인과 설치는 통과했지만 그 사이 경로가 바뀌었다.
+                                // ready를 내보내지 않고 경로 전환으로 정리한다.
+                                let resync = self.sync_route_locked(runtime);
+                                return resync.window_to_destroy;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "Clearance: could not install the verified session: {error}"
+                                );
+                            }
                         }
                     }
                 }
-            }
-            let window = if outcome.instruction == Some(Instruction::CloseWindow) {
-                runtime.open_window.take().and_then(|window| window.handle)
-            } else {
-                None
-            };
-            (before, outcome.status, window, route_window)
-        };
-        if let Some(window) = window_to_close {
-            // 챌린지 때문에 연 창이 통과했다. 이 창만 없앤다.
-            if let Err(error) = window.destroy() {
-                eprintln!("Clearance: could not close the clearance window: {error}");
-            }
-        }
-        destroy_window_handle(route_window);
-        self.publish_if_changed(before, &status);
+                if outcome.instruction == Some(Instruction::CloseWindow) {
+                    runtime.open_window.take().and_then(|window| window.handle)
+                } else {
+                    None
+                }
+            },
+            |window| destroy_window_handle(window.take()),
+        );
     }
 
     /// 쿠키와 WebView2 User-Agent를 읽어 관찰값을 만든다.
@@ -1257,29 +1239,22 @@ impl<R: TauriRuntime> ClearanceProvider for ClearanceCoordinator<R> {
         rejected: bool,
         route_generation: u64,
     ) {
-        let (before, status, auto_open_generation, window_to_destroy) = {
-            let mut runtime = self.lock_runtime();
-            let sync = self.sync_route_locked(&mut runtime);
-            let before = sync.before;
-            let window_to_destroy = sync.window_to_destroy;
+        let auto_open_generation = self.sync_route_and_apply(|runtime| {
             if route_generation != runtime.route_generation {
                 // 이전 경로에서 낸 늦은 알림이다. 상태를 바꾸거나 창을 열지 않는다.
-                (before, runtime.machine.status(), None, window_to_destroy)
-            } else {
-                let status = runtime.machine.challenge_received(challenged_url);
-                let mut auto_open_generation = None;
-                if !rejected {
-                    if self.app.get().is_some() {
-                        auto_open_generation = Some(runtime.route_generation);
-                    } else {
-                        runtime.auto_open_generation = Some(runtime.route_generation);
-                    }
-                }
-                (before, status, auto_open_generation, window_to_destroy)
+                return None;
             }
-        };
-        destroy_window_handle(window_to_destroy);
-        self.publish_if_changed(before, &status);
+            runtime.machine.challenge_received(challenged_url);
+            if rejected {
+                return None;
+            }
+            if self.app.get().is_some() {
+                Some(runtime.route_generation)
+            } else {
+                runtime.auto_open_generation = Some(runtime.route_generation);
+                None
+            }
+        });
         if let Some(generation) = auto_open_generation {
             self.spawn_auto_open(generation);
         }
