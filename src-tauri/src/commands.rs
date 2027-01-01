@@ -239,10 +239,14 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 #[tauri::command]
 pub async fn update_settings(
     state: State<'_, AppState>,
+    clearance: State<'_, Arc<ClearanceCoordinator>>,
     settings: Settings,
 ) -> Result<Settings, EngineError> {
     let engine = state.engine.clone();
-    engine.update_settings(settings).await
+    let clearance = Arc::clone(clearance.inner());
+    let saved = engine.update_settings(settings).await?;
+    clearance.finish_settings_save().await;
+    Ok(saved)
 }
 
 /// 저장 폴더와 템플릿으로 예시 작품의 최종 폴더 절대 경로를 돌려준다.

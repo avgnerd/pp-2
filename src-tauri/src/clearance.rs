@@ -18,6 +18,7 @@
 //!   않는다.
 //! - 쿠키 이름·값과 세션은 로그·오류·상태 어디에도 내보내지 않는다.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -25,8 +26,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    ClearanceProvider, ClearanceSession, EngineError, ErrorCode, ProxyKind, ProxyRoute,
-    ReqwestSiteTransport, SiteOrigin, TransportError, Url,
+    is_loopback_host, ClearanceProvider, ClearanceSession, EngineError, ErrorCode, ProxyKind,
+    ProxyRoute, ReqwestSiteTransport, SiteOrigin, TransportError, Url,
 };
 use sha2::{Digest, Sha256};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
@@ -67,12 +68,24 @@ const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// autoplay 정책도 함께 들어간다. 추가 인자를 줄 때는 이 기본값을 그대로 유지한다.
 const WRY_DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
 
+/// 시험용 주소에서 인증 창의 모든 HTTP(S)·WebSocket 요청을 막는 로컬 블랙홀
+/// 프록시. Chromium 기본 암시적 우회 규칙은 localhost뿐 아니라 link-local과
+/// unspecified IP도 직접 연결하므로 `<-loopback>`으로 암시적 규칙을 빼되 시험용
+/// loopback만 명시적으로 우회시킨다. 그 밖의 호스트 이름과 모든 IP 리터럴은 이
+/// 닫힌 loopback 포트로 가므로 외부로 나가지 않는다.
+const LOOPBACK_ONLY_BROWSER_ARGS: &str =
+    "--proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback>;localhost;127.0.0.0/8;[::1]";
+
 /// 인증 창에 넘기는 WebView2 추가 인자를 경로 하나로 정한다.
 ///
 /// wry의 기본 인자를 유지하고, 프록시 경로면 `--proxy-server`를, 직접 경로면
 /// `--no-proxy-server`를 덧붙인다. 프록시 주소는 이미 검사된 `ProxyRoute`에서만
-/// 나오며 포트는 항상 적는다.
-fn clearance_browser_args(route: &ProxyRoute) -> String {
+/// 나오며 포트는 항상 적는다. 시험용 주소일 때는 하위 리소스까지 loopback 밖으로
+/// 나가지 않도록 로컬 블랙홀 프록시로 고정한다.
+fn clearance_browser_args(route: &ProxyRoute, site_origin: &SiteOrigin) -> String {
+    if is_loopback_host(&site_origin.root_url()) {
+        return format!("{WRY_DEFAULT_BROWSER_ARGS} {LOOPBACK_ONLY_BROWSER_ARGS}");
+    }
     let route_arg = match route {
         ProxyRoute::Direct => "--no-proxy-server".to_string(),
         ProxyRoute::Proxy(endpoint) => {
@@ -143,10 +156,56 @@ fn remove_clearance_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `clearance` 바로 아래에서 현재 경로의 프로필 폴더만 남기고 나머지 항목을
-/// 지운다. 이전 버전이 만든 `EBWebView` 같은 파일·폴더도 포함한다. 지울 수 없는
-/// 항목은 건너뛰고 앱 시작을 막지 않으며 다음 시작 때 다시 시도한다.
-/// `clearance` 자체가 다른 곳을 가리키는 링크·정션이면 아무것도 지우지 않는다.
+fn is_clearance_profile_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(hash) = name.strip_prefix("p-") else {
+        return false;
+    };
+    hash.len() == 32
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_webview2_data_directory(metadata: &std::fs::Metadata) -> bool {
+    metadata.is_dir() || is_reparse_point(metadata)
+}
+
+/// 앱이 만든 경로별 프로필 폴더 안에서는 WebView2가 만든 `EBWebView` 데이터만
+/// 지운다. 그 밖의 사용자 파일·폴더가 남아 있으면 프로필 폴더도 그대로 둔다.
+/// WebView2 데이터를 지운 뒤 폴더가 비어 있으면 앱이 만든 빈 폴더이므로 지운다.
+fn cleanup_profile_dir(profile_dir: &Path) {
+    let webview_data = profile_dir.join("EBWebView");
+    match std::fs::symlink_metadata(&webview_data) {
+        Ok(metadata) => {
+            if !is_webview2_data_directory(&metadata) {
+                // WebView2 데이터가 아닌 같은 이름의 파일은 건드리지 않는다.
+                return;
+            }
+            if let Err(error) = remove_clearance_entry(&webview_data) {
+                eprintln!("Clearance: could not remove WebView2 data: {error}");
+                return;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!("Clearance: could not inspect WebView2 data: {error}");
+            return;
+        }
+    }
+    // 남은 사용자 파일·폴더가 있으면 remove_dir가 실패해 그대로 남는다.
+    let _ = std::fs::remove_dir(profile_dir);
+}
+
+/// `clearance` 바로 아래에서 앱이 만든 인증 프로필의 WebView2 데이터만 지운다.
+/// 현재 경로의 프로필 폴더는 어떤 항목도 건드리지 않는다. 경로별 프로필 폴더
+/// (`p-` + 소문자 16진수 32자리)와 이전 버전이 `clearance` 바로 아래에 만든
+/// `EBWebView`만 대상으로 하며, 이름이 비슷한 다른 파일·폴더와 사용자 데이터는
+/// 그대로 둔다. 지울 수 없는 항목은 건너뛰고 앱 시작을 막지 않으며 다음 시작 때
+/// 다시 시도한다. `clearance` 자체가 다른 곳을 가리키는 링크·정션이면 아무것도
+/// 지우지 않는다.
 pub(crate) fn cleanup_unused_clearance_profiles(clearance_root: &Path, current_profile: &Path) {
     let Ok(metadata) = std::fs::symlink_metadata(clearance_root) else {
         return;
@@ -159,23 +218,50 @@ pub(crate) fn cleanup_unused_clearance_profiles(clearance_root: &Path, current_p
         return;
     };
     for entry in entries.flatten() {
-        if Some(entry.file_name().as_os_str()) == current_name {
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == current_name {
             continue;
         }
-        if let Err(error) = remove_clearance_entry(&entry.path()) {
-            eprintln!("Clearance: could not remove an unused clearance profile entry: {error}");
+        let path = entry.path();
+        if name.to_str() == Some("EBWebView") {
+            if let Ok(entry_metadata) = std::fs::symlink_metadata(&path) {
+                if is_webview2_data_directory(&entry_metadata) {
+                    if let Err(error) = remove_clearance_entry(&path) {
+                        eprintln!("Clearance: could not remove legacy WebView2 data: {error}");
+                    }
+                }
+            }
+            continue;
+        }
+        if !is_clearance_profile_name(&name) {
+            continue;
+        }
+        let Ok(entry_metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&entry_metadata) {
+            if let Err(error) = remove_clearance_entry(&path) {
+                eprintln!("Clearance: could not remove an unused clearance profile link: {error}");
+            }
+        } else if entry_metadata.is_dir() {
+            cleanup_profile_dir(&path);
         }
     }
 }
 
 /// 인증 창의 이동 허용 목록.
 ///
-/// 설정된 사이트 출처(스킴·호스트·포트가 모두 같아야 함)와
-/// `https://challenges.cloudflare.com`만 허용한다. 그 밖의 주소, 하위 도메인,
-/// 다른 포트, http로 내려간 챌린지 주소는 모두 막는다.
+/// 설정된 사이트 출처(스킴·호스트·포트가 모두 같아야 함)와, 시험용 주소가 아닐
+/// 때만 `https://challenges.cloudflare.com`을 허용한다. 시험용 주소
+/// (`HENTAIPAW_SITE_BASE_URL`)는 loopback 출처이므로 그때는 사이트 출처 밖으로
+/// 나가지 않는다. 그 밖의 주소, 하위 도메인, 다른 포트, http로 내려간 챌린지
+/// 주소는 모두 막는다.
 pub fn is_allowed_clearance_navigation(candidate: &Url, site_origin: &SiteOrigin) -> bool {
     if site_origin.matches(candidate) {
         return true;
+    }
+    if is_loopback_host(&site_origin.root_url()) {
+        return false;
     }
     candidate.scheme() == CHALLENGE_ORIGIN_SCHEME
         && candidate.host_str() == Some(CHALLENGE_ORIGIN_HOST)
@@ -221,6 +307,9 @@ struct Runtime {
     next_close_id: u64,
     /// 다음에 만들 창에 붙일 번호. 창을 만들기 전에 발급한다.
     next_window_id: u64,
+    /// 창 번호별로 그 창을 만든 경로 세대. 창이 실제로 사라지거나 만들기에
+    /// 실패할 때까지 남겨, 현재 경로보다 앞선 세대의 창이 모두 사라졌는지 본다.
+    tracked_windows: HashMap<u64, u64>,
     /// 앱 핸들이 붙기 전에 받은 챌린지로 미뤄 둔 자동 열기의 경로 세대.
     /// `setup`에서 핸들을 붙일 때 이 세대가 아직 현재일 때만 한 번 연다.
     auto_open_generation: Option<u64>,
@@ -237,6 +326,7 @@ impl Runtime {
             closing_owner: None,
             next_close_id: 0,
             next_window_id: 0,
+            tracked_windows: HashMap::new(),
             auto_open_generation: None,
         }
     }
@@ -250,13 +340,14 @@ impl Runtime {
     /// 창을 만들기 전에 새 번호를 발급해 등록한다. 페이지 로드·창 이벤트 콜백은
     /// 이 번호를 들고 다니며, 표시 중 도착하는 닫기·파괴 이벤트도 이 번호로
     /// 현재 창을 알아본다.
-    fn register_window_for_open(&mut self) -> u64 {
+    fn register_window_for_open(&mut self, route_generation: u64) -> u64 {
         self.next_window_id += 1;
         let window_id = self.next_window_id;
         self.open_window = Some(RuntimeWindow {
             id: window_id,
             handle: None,
         });
+        self.tracked_windows.insert(window_id, route_generation);
         window_id
     }
 
@@ -369,6 +460,9 @@ pub struct ClearanceCoordinator<R: TauriRuntime = tauri::Wry> {
     close_done: tokio::sync::Notify,
     /// 경로 세대가 바뀔 때마다 새 값을 보낸다. 닫기 중 관찰을 중단하는 데 쓴다.
     route_generation_tx: tokio::sync::watch::Sender<u64>,
+    /// 추적 중인 창이 제거될 때마다 알린다. 창이 사라지기를 기다리는 작업이
+    /// 잠금 밖에서 깨어나 다시 확인하는 데 쓴다.
+    window_changes: tokio::sync::watch::Sender<()>,
 }
 
 impl<R: TauriRuntime> ClearanceCoordinator<R> {
@@ -390,6 +484,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
             window_gate: tokio::sync::Mutex::new(()),
             close_done: tokio::sync::Notify::new(),
             route_generation_tx: tokio::sync::watch::channel(0).0,
+            window_changes: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -565,6 +660,77 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
             .1
     }
 
+    fn notify_window_change(&self) {
+        self.window_changes.send_replace(());
+    }
+
+    /// 저장 명령이 설정 저장에 성공한 뒤 부른다. 지금 전송 경로 세대보다 앞선
+    /// 세대로 만든 창이 아직 남아 있으면 모두 사라질 때까지 상한을 두고
+    /// 기다린다. 그런 창이 없으면 상태만 맞추고 바로 돌아온다.
+    pub async fn finish_settings_save(&self) {
+        self.sync_route_and_apply(|_| ());
+        self.wait_for_older_generation_windows().await;
+    }
+
+    /// 창이 사라지기를 기다리는 공통 반복. `done`이 참이 되면 바로 돌아오고,
+    /// 상한을 넘으면 거짓을 돌려준다. 셸 상태 잠금은 확인하는 동안만 잡는다.
+    async fn wait_until_window_condition(&self, mut done: impl FnMut(&Runtime) -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + WINDOW_GONE_TIMEOUT;
+        let mut changes = self.window_changes.subscribe();
+        let _ = *changes.borrow_and_update();
+        loop {
+            if done(&self.lock_runtime()) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => return false,
+            }
+        }
+    }
+
+    /// 현재 전송 세대보다 앞선 세대로 만든 추적 중 창이 모두 사라질 때까지
+    /// 기다린다. 상한을 넘으면 성공으로 돌아오고, 창 파괴와 이동 차단은 각자의
+    /// 경로에서 계속된다.
+    async fn wait_for_older_generation_windows(&self) {
+        self.wait_until_window_condition(|runtime| {
+            let current_generation = self.current_transport_generation();
+            !runtime
+                .tracked_windows
+                .values()
+                .any(|generation| *generation < current_generation)
+        })
+        .await;
+    }
+
+    /// 이 번호의 창이 추적 목록에서 사라질 때까지 기다린다. 라벨이 같은 새 창이
+    /// 열려도 번호가 다르면 이전 창의 사라짐으로 세지 않는다.
+    async fn wait_until_tracked_window_gone(&self, window_id: u64) -> bool {
+        self.wait_until_window_condition(|runtime| {
+            !runtime.tracked_windows.contains_key(&window_id)
+        })
+        .await
+    }
+
+    /// 인증 창의 이동을 허용할지 판단한다. 호출자는 메인 스레드일 수 있다.
+    /// 셸 상태 잠금은 잡지 않고 전송의 현재 경로 세대만 짧게 읽는다.
+    fn navigation_is_allowed(
+        &self,
+        candidate: &Url,
+        site_origin: &SiteOrigin,
+        window_route_generation: u64,
+    ) -> bool {
+        is_allowed_clearance_navigation(candidate, site_origin)
+            && self.current_transport_generation() == window_route_generation
+    }
+
     /// 번호 등록 → 만들기 → 표시 → 상태 반영을 한 곳에서 실행한다. 만들기·표시는
     /// 상태 잠금 밖에서 부르고, 표시가 성공하면 같은 잠금 안에서
     /// [`Runtime::window_opened`]가 창 핸들을 저장하며 `verifying`으로 바꾼다.
@@ -587,12 +753,19 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
             if !self.route_generation_is_current(&runtime, route_generation) {
                 return Err(OpenWindowFailure::RouteChanged(None));
             }
-            runtime.register_window_for_open()
+            runtime.register_window_for_open(route_generation)
         };
         let window = match build(window_id) {
             Ok(window) => window,
             Err(reason) => {
-                self.lock_runtime().clear_window_registration(window_id);
+                let removed = {
+                    let mut runtime = self.lock_runtime();
+                    runtime.clear_window_registration(window_id);
+                    runtime.tracked_windows.remove(&window_id).is_some()
+                };
+                if removed {
+                    self.notify_window_change();
+                }
                 return Err(OpenWindowFailure::Engine(window_build_error(&reason), None));
             }
         };
@@ -779,37 +952,48 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
 
             // 번호 등록부터 상태 반영까지 open_window_in_order_at이 처리한다.
             let build_url = new_window.url.clone();
-            let opened = self.open_window_in_order_at(
-                new_window,
-                route_generation,
-                |window_id| {
-                    let window =
-                        self.build_window(&app, &build_url, window_id, &route, &profile_dir)?;
-                    if let Some(position) = app
-                        .get_webview_window(MAIN_WINDOW_LABEL)
-                        .and_then(|main| clearance_window_placement(&main))
-                    {
-                        if let Err(error) = window.set_position(position) {
-                            eprintln!(
-                                "Clearance: could not position the clearance window: {error}"
-                            );
+            let (opened, opened_window_id) = {
+                let window_id_slot = std::cell::Cell::new(0u64);
+                let opened = self.open_window_in_order_at(
+                    new_window,
+                    route_generation,
+                    |window_id| {
+                        window_id_slot.set(window_id);
+                        let window = self.build_window(
+                            &app,
+                            &build_url,
+                            window_id,
+                            route_generation,
+                            &route,
+                            &profile_dir,
+                        )?;
+                        if let Some(position) = app
+                            .get_webview_window(MAIN_WINDOW_LABEL)
+                            .and_then(|main| clearance_window_placement(&main))
+                        {
+                            if let Err(error) = window.set_position(position) {
+                                eprintln!(
+                                    "Clearance: could not position the clearance window: {error}"
+                                );
+                            }
                         }
-                    }
-                    Ok(window)
-                },
-                |window| window.show().map_err(|error| error.to_string()),
-            );
+                        Ok(window)
+                    },
+                    |window| window.show().map_err(|error| error.to_string()),
+                );
+                (opened, window_id_slot.get())
+            };
             let (_, window) = match opened {
                 Ok(opened) => opened,
                 Err(OpenWindowFailure::Engine(error, window)) => {
                     if let Some(window) = window {
-                        discard_unshown_window(&app, &window).await;
+                        self.discard_unshown_window(&window, opened_window_id).await;
                     }
                     return Err(error);
                 }
                 Err(OpenWindowFailure::RouteChanged(window)) => {
                     if let Some(window) = window {
-                        discard_unshown_window(&app, &window).await;
+                        self.discard_unshown_window(&window, opened_window_id).await;
                     }
                     match intent {
                         OpenIntent::Manual => continue,
@@ -822,6 +1006,16 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
                 eprintln!("Clearance: could not focus the clearance window: {error}");
             }
             return Ok(());
+        }
+    }
+
+    /// 표시하지 못했거나 경로가 바뀌어 버린 창을 없애고, 그 창 번호의 기록이
+    /// 사라질 때까지 기다린다. 라벨이 같은 새 창이 열려도 이전 창을 기다린다.
+    async fn discard_unshown_window(&self, window: &WebviewWindow<R>, window_id: u64) {
+        if let Err(error) = window.destroy() {
+            eprintln!("Clearance: could not destroy the unshown clearance window: {error}");
+        } else if !self.wait_until_tracked_window_gone(window_id).await {
+            eprintln!("Clearance: the unshown clearance window did not disappear in time");
         }
     }
 
@@ -851,12 +1045,14 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         app: &AppHandle<R>,
         url: &Url,
         window_id: u64,
+        route_generation: u64,
         route: &ProxyRoute,
         profile_dir: &Path,
     ) -> Result<WebviewWindow<R>, String> {
         let site_origin = self.site_origin.clone();
         let page_load_coordinator = Arc::clone(self);
-        let browser_args = clearance_browser_args(route);
+        let navigation_coordinator = Arc::clone(self);
+        let browser_args = clearance_browser_args(route, &self.site_origin);
         let builder = WebviewWindowBuilder::new(
             app,
             CLEARANCE_WINDOW_LABEL,
@@ -875,7 +1071,9 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         .center()
         .additional_browser_args(&browser_args)
         .data_directory(profile_dir.to_path_buf())
-        .on_navigation(move |candidate| is_allowed_clearance_navigation(candidate, &site_origin))
+        .on_navigation(move |candidate| {
+            navigation_coordinator.navigation_is_allowed(candidate, &site_origin, route_generation)
+        })
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
         .on_download(|_webview, _event| false)
         .on_page_load(move |window, payload| {
@@ -951,7 +1149,9 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
                 let coordinator = Arc::clone(self);
                 let window = window.clone();
                 tauri::async_runtime::spawn(async move {
-                    coordinator.finish_close(window, verify_url, close_id).await;
+                    coordinator
+                        .finish_close(window, verify_url, close_id, window_id)
+                        .await;
                 });
             }
         }
@@ -966,6 +1166,7 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         window: WebviewWindow<R>,
         verify_url: Url,
         close_id: u64,
+        window_id: u64,
     ) {
         let mut route_changes = self.route_generation_tx.subscribe();
         let _ = *route_changes.borrow_and_update();
@@ -982,11 +1183,10 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
         } else {
             None
         };
-        let app = window.app_handle().clone();
         // 쿠키·UA를 읽은 뒤 창을 없앤다. 확인은 창이 없는 상태에서 시작한다.
         if let Err(error) = window.destroy() {
             eprintln!("Clearance: could not destroy the clearance window: {error}");
-        } else if !wait_until_window_gone(&app).await {
+        } else if !self.wait_until_tracked_window_gone(window_id).await {
             eprintln!("Clearance: the clearance window did not disappear in time");
         }
 
@@ -1020,25 +1220,34 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
 }
 
 impl<R: TauriRuntime> ClearanceCoordinator<R> {
-    /// 창이 실제로 사라졌을 때. 닫기 흐름에서 이미 넘긴 창이거나 새 창으로 대체된
-    /// 옛 창이면 아무 일도 없다(진행 중인 최종 확인과 새 창을 건드리지 않는다).
-    /// 지금 창이 예상 밖으로 파괴됐으면 확인을 취소하고 `verifying`·`checking`을
-    /// `required`/`idle`로 되돌린다.
+    /// 창이 실제로 사라졌을 때. 창 번호 기록은 현재 창인지와 무관하게 먼저 지운다.
+    /// 닫기 흐름에서 이미 넘긴 창이거나 새 창으로 대체된 옛 창이면 상태 기계와
+    /// 진행 중인 확인은 건드리지 않는다. 지금 창이 예상 밖으로 파괴됐으면 확인을
+    /// 취소하고 `verifying`·`checking`을 `required`/`idle`로 되돌린다.
     fn on_destroyed(self: &Arc<Self>, window_id: u64) {
-        let (before, status) = {
+        let (before, status, tracked_removed) = {
             let mut runtime = self.lock_runtime();
+            let tracked_removed = runtime.tracked_windows.remove(&window_id).is_some();
             if !runtime.is_current_window(window_id) {
-                return;
+                (0, None, tracked_removed)
+            } else {
+                runtime.open_window = None;
+                let before = runtime.machine.status().revision;
+                match runtime.machine.window_destroyed() {
+                    Some(outcome) => {
+                        runtime.cancel_check();
+                        (before, Some(outcome.status), tracked_removed)
+                    }
+                    None => (before, None, tracked_removed),
+                }
             }
-            runtime.open_window = None;
-            let before = runtime.machine.status().revision;
-            let Some(outcome) = runtime.machine.window_destroyed() else {
-                return;
-            };
-            runtime.cancel_check();
-            (before, outcome.status)
         };
-        self.publish_if_changed(before, &status);
+        if tracked_removed {
+            self.notify_window_change();
+        }
+        if let Some(status) = status {
+            self.publish_if_changed(before, &status);
+        }
     }
 }
 
@@ -1274,15 +1483,6 @@ async fn wait_until_window_gone<R: TauriRuntime>(app: &AppHandle<R>) -> bool {
     true
 }
 
-/// 보여 주지 못한 창을 없애고 사라지기를 기다린다. 실패는 기록만 한다.
-async fn discard_unshown_window<R: TauriRuntime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
-    if let Err(error) = window.destroy() {
-        eprintln!("Clearance: could not destroy the unshown clearance window: {error}");
-    } else if !wait_until_window_gone(app).await {
-        eprintln!("Clearance: the unshown clearance window did not disappear in time");
-    }
-}
-
 /// 확보한 창을 앞으로 가져온다. 위치·크기는 건드리지 않고 최소화만 되돌린다.
 /// 숨김은 되돌리지 않는다: 숨겨진 창은 닫는 중이므로 열기 요청은 새 창을 기다린다.
 fn focus_clearance_window<R: TauriRuntime>(window: &WebviewWindow<R>) -> Result<(), EngineError> {
@@ -1464,6 +1664,36 @@ mod tests {
                 !is_allowed_clearance_navigation(&url(blocked), &site),
                 "{blocked}"
             );
+        }
+    }
+
+    #[test]
+    fn the_test_site_override_keeps_clearance_navigation_inside_loopback() {
+        for (raw, allowed) in [
+            (
+                "http://127.0.0.1:48777/",
+                "http://127.0.0.1:48777/articles/1",
+            ),
+            (
+                "http://localhost:48777/",
+                "http://localhost:48777/articles/1",
+            ),
+            ("http://[::1]:48777/", "http://[::1]:48777/articles/1"),
+        ] {
+            let site = origin(raw);
+            assert!(is_allowed_clearance_navigation(&url(allowed), &site));
+            assert!(!is_allowed_clearance_navigation(
+                &url("https://challenges.cloudflare.com/"),
+                &site
+            ));
+            assert!(!is_allowed_clearance_navigation(
+                &url("https://challenges.cloudflare.com/turnstile/v0/api.js"),
+                &site
+            ));
+            assert!(!is_allowed_clearance_navigation(
+                &url("https://hentaipaw.com/articles/1"),
+                &site
+            ));
         }
     }
 
@@ -3015,30 +3245,60 @@ mod tests {
         // 설치된 wry 0.58.2 `webview2/mod.rs`의 기본 인자와 `src/lib.rs`의
         // autoplay 기본값(true)에서 읽은 고정 문자열이다.
         const DEFAULTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+        let production = origin("https://hentaipaw.com/");
         assert_eq!(
-            clearance_browser_args(&ProxyRoute::Direct),
+            clearance_browser_args(&ProxyRoute::Direct, &production),
             format!("{DEFAULTS} --no-proxy-server")
         );
         assert_eq!(
-            clearance_browser_args(&endpoint_route(ProxyKind::Http, "proxy.example", 80)),
+            clearance_browser_args(
+                &endpoint_route(ProxyKind::Http, "proxy.example", 80),
+                &production,
+            ),
             format!("{DEFAULTS} --proxy-server=http://proxy.example:80")
         );
         assert_eq!(
-            clearance_browser_args(&endpoint_route(ProxyKind::Socks4, "127.0.0.1", 1080)),
+            clearance_browser_args(
+                &endpoint_route(ProxyKind::Socks4, "127.0.0.1", 1080),
+                &production,
+            ),
             format!("{DEFAULTS} --proxy-server=socks4://127.0.0.1:1080")
         );
         assert_eq!(
-            clearance_browser_args(&endpoint_route(ProxyKind::Socks5, "[2001:db8::1]", 1080)),
+            clearance_browser_args(
+                &endpoint_route(ProxyKind::Socks5, "[2001:db8::1]", 1080),
+                &production,
+            ),
             format!("{DEFAULTS} --proxy-server=socks5://[2001:db8::1]:1080")
         );
     }
 
     #[test]
-    fn loopback_only_transport_uses_direct_clearance_args() {
+    fn test_site_clearance_browser_args_route_all_requests_through_a_closed_loopback_proxy() {
+        const EXPECTED: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback>;localhost;127.0.0.0/8;[::1]";
+        for raw in [
+            "http://127.0.0.1:48777/",
+            "http://localhost:48777/",
+            "http://[::1]:48777/",
+        ] {
+            let site = origin(raw);
+            assert_eq!(clearance_browser_args(&ProxyRoute::Direct, &site), EXPECTED);
+            assert_eq!(
+                clearance_browser_args(
+                    &endpoint_route(ProxyKind::Http, "proxy.example", 8080),
+                    &site,
+                ),
+                EXPECTED
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_only_transport_uses_direct_route_with_loopback_blocking_clearance_args() {
         let site = url("http://127.0.0.1:48777/");
         let site_origin = SiteOrigin::from_url(&site).expect("origin");
         let transport =
-            ReqwestSiteTransport::loopback_only(site_origin).expect("loopback transport");
+            ReqwestSiteTransport::loopback_only(site_origin.clone()).expect("loopback transport");
         let settings = ProxySettings {
             mode: ProxyMode::Http,
             address: "proxy.example:8080".to_string(),
@@ -3052,8 +3312,8 @@ mod tests {
         assert_eq!(route, ProxyRoute::Direct);
         assert_eq!(generation, 0);
         assert_eq!(
-            clearance_browser_args(&route),
-            format!("{WRY_DEFAULT_BROWSER_ARGS} --no-proxy-server")
+            clearance_browser_args(&route, &site_origin),
+            format!("{WRY_DEFAULT_BROWSER_ARGS} {LOOPBACK_ONLY_BROWSER_ARGS}")
         );
     }
 
@@ -3093,18 +3353,49 @@ mod tests {
     async fn manual_open_after_route_change_uses_new_route_before_the_watcher_runs() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (app, coordinator) = mock_route_coordinator(temp.path());
-        coordinator.attach_app(app.handle().clone());
-        let _ = apply_http_route(&coordinator);
+        coordinator
+            .app
+            .set(app.handle().clone())
+            .expect("attach an app handle without starting the watcher");
+        let before = coordinator.lock_runtime().route_generation;
+        let after = apply_http_route(&coordinator);
+        assert_eq!(after, before + 1);
+        assert_eq!(
+            coordinator.lock_runtime().route_generation,
+            before,
+            "no watcher is running to process the route change"
+        );
         coordinator
             .open_window()
             .await
             .expect("manual open continues on the new route");
         assert_eq!(coordinator.status().state, ClearanceState::Verifying);
         assert!(app.get_webview_window(CLEARANCE_WINDOW_LABEL).is_some());
-        let entries = std::fs::read_dir(temp.path())
+        let new_profile = clearance_profile_dir(
+            temp.path(),
+            &endpoint_route(ProxyKind::Http, "proxy.example", 8080),
+        );
+        let old_profile = clearance_profile_dir(temp.path(), &ProxyRoute::Direct);
+        assert!(
+            new_profile.is_dir(),
+            "the new route profile folder must be selected"
+        );
+        assert!(
+            !old_profile.exists(),
+            "the old route profile folder must not be created"
+        );
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
             .expect("clearance root")
-            .count();
-        assert_eq!(entries, 1, "the new route profile folder is used");
+            .map(|entry| entry.expect("clearance entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![new_profile
+                .file_name()
+                .expect("new profile name")
+                .to_os_string()],
+            "only the new route profile folder exists"
+        );
     }
 
     fn mock_route_coordinator_for(
@@ -3200,18 +3491,22 @@ mod tests {
         std::fs::write(path, content).expect("write test file");
     }
 
+    fn clearance_profile_for_test(root: &Path, suffix: u8) -> PathBuf {
+        root.join(format!("p-{suffix:032x}"))
+    }
+
     #[test]
-    fn cleanup_removes_unused_and_legacy_profiles_and_keeps_the_current_one() {
+    fn cleanup_removes_unused_and_legacy_webview_data_and_keeps_other_entries() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("clearance");
-        let current = root.join("p-current");
+        let current = clearance_profile_for_test(&root, 0x11);
         write_test_file(&current.join("EBWebView").join("current.bin"), b"keep");
-        write_test_file(
-            &root.join("p-old").join("EBWebView").join("old.bin"),
-            b"old",
-        );
+        let old = clearance_profile_for_test(&root, 0x22);
+        write_test_file(&old.join("EBWebView").join("old.bin"), b"old");
         write_test_file(&root.join("EBWebView").join("legacy.bin"), b"legacy");
         write_test_file(&root.join("legacy-file.txt"), b"legacy");
+        let user_like = root.join("p-user");
+        write_test_file(&user_like.join("EBWebView").join("keep.bin"), b"keep-user");
         let outside = temp.path().join("outside.txt");
         write_test_file(&outside, b"outside");
 
@@ -3221,14 +3516,78 @@ mod tests {
             std::fs::read(current.join("EBWebView").join("current.bin")).expect("current kept"),
             b"keep"
         );
-        assert!(!root.join("p-old").exists());
+        assert!(!old.exists());
         assert!(!root.join("EBWebView").exists());
-        assert!(!root.join("legacy-file.txt").exists());
+        assert_eq!(
+            std::fs::read(root.join("legacy-file.txt")).expect("unrelated file kept"),
+            b"legacy"
+        );
+        assert_eq!(
+            std::fs::read(user_like.join("EBWebView").join("keep.bin"))
+                .expect("name-like user folder kept"),
+            b"keep-user"
+        );
         assert_eq!(
             std::fs::read(&outside).expect("outside untouched"),
             b"outside"
         );
         cleanup_unused_clearance_profiles(&temp.path().join("missing"), &current);
+    }
+
+    #[test]
+    fn cleanup_removes_only_webview_data_from_app_created_profile_folders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("clearance");
+        let current = clearance_profile_for_test(&root, 0x11);
+        let old = clearance_profile_for_test(&root, 0x22);
+        write_test_file(&old.join("EBWebView").join("old.bin"), b"webview");
+        write_test_file(&old.join("user-download.zip"), b"user-file");
+        write_test_file(&old.join("notes").join("readme.txt"), b"user-folder");
+
+        cleanup_unused_clearance_profiles(&root, &current);
+
+        assert!(
+            !old.join("EBWebView").exists(),
+            "WebView2 data in an old profile is removed"
+        );
+        assert_eq!(
+            std::fs::read(old.join("user-download.zip")).expect("user file kept"),
+            b"user-file"
+        );
+        assert_eq!(
+            std::fs::read(old.join("notes").join("readme.txt")).expect("user folder kept"),
+            b"user-folder"
+        );
+        assert!(old.exists(), "the folder remains while it holds user files");
+
+        let empty_webview = clearance_profile_for_test(&root, 0x33);
+        std::fs::create_dir_all(empty_webview.join("EBWebView")).expect("empty WebView folder");
+        let empty_folder = clearance_profile_for_test(&root, 0x44);
+        std::fs::create_dir_all(&empty_folder).expect("empty profile folder");
+        cleanup_unused_clearance_profiles(&root, &current);
+        assert!(!empty_webview.exists());
+        assert!(
+            !empty_folder.exists(),
+            "an empty folder with an app profile name is removed"
+        );
+
+        for name in [
+            "p-short",
+            "p-0123456789abcdef0123456789abcde",
+            "p-0123456789abcdef0123456789abcdef0",
+            "p-0123456789ABCDEF0123456789ABCDEF",
+            "p-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let name_like = root.join(name);
+            write_test_file(&name_like.join("EBWebView").join("keep.bin"), b"keep");
+            cleanup_unused_clearance_profiles(&root, &current);
+            assert_eq!(
+                std::fs::read(name_like.join("EBWebView").join("keep.bin"))
+                    .expect("name-like user folder kept"),
+                b"keep",
+                "{name} must not be treated as an app profile"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -3238,9 +3597,9 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("clearance");
-        let current = root.join("p-current");
+        let current = clearance_profile_for_test(&root, 0x11);
         std::fs::create_dir_all(&current).expect("current profile");
-        let old = root.join("p-old");
+        let old = clearance_profile_for_test(&root, 0x22);
         let locked = old.join("EBWebView").join("locked.bin");
         write_test_file(&locked, b"locked");
         let handle = std::fs::OpenOptions::new()
@@ -3273,18 +3632,21 @@ mod tests {
     fn cleanup_removes_junction_entries_without_touching_their_targets() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("clearance");
-        let current = root.join("p-current");
+        let current = clearance_profile_for_test(&root, 0x11);
         std::fs::create_dir_all(&current).expect("current profile");
         let outside_inside = temp.path().join("outside-inside");
         let outside_direct = temp.path().join("outside-direct");
+        let outside_legacy = temp.path().join("outside-legacy");
         write_test_file(&outside_inside.join("sentinel.txt"), b"inside-target");
         write_test_file(&outside_direct.join("sentinel.txt"), b"direct-target");
-        let old_profile = root.join("p-old");
+        write_test_file(&outside_legacy.join("sentinel.txt"), b"legacy-target");
+        let old_profile = clearance_profile_for_test(&root, 0x22);
         std::fs::create_dir_all(old_profile.join("EBWebView")).expect("old profile");
         create_junction(
             &old_profile.join("EBWebView").join("inside-link"),
             &outside_inside,
         );
+        create_junction(&root.join("EBWebView"), &outside_legacy);
         create_junction(&root.join("direct-link"), &outside_direct);
 
         cleanup_unused_clearance_profiles(&root, &current);
@@ -3294,8 +3656,12 @@ mod tests {
             "old profile containing a junction is removed"
         );
         assert!(
-            std::fs::symlink_metadata(root.join("direct-link")).is_err(),
-            "a junction directly under clearance is removed"
+            std::fs::symlink_metadata(root.join("EBWebView")).is_err(),
+            "the legacy WebView data junction is removed as a link"
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join("direct-link")).is_ok(),
+            "a junction that is not an auth profile is preserved"
         );
         assert_eq!(
             std::fs::read(outside_inside.join("sentinel.txt")).expect("inside target kept"),
@@ -3305,6 +3671,11 @@ mod tests {
             std::fs::read(outside_direct.join("sentinel.txt")).expect("direct target kept"),
             b"direct-target"
         );
+        assert_eq!(
+            std::fs::read(outside_legacy.join("sentinel.txt")).expect("legacy target kept"),
+            b"legacy-target"
+        );
+        std::fs::remove_dir(root.join("direct-link")).expect("remove test junction");
     }
 
     #[cfg(windows)]
@@ -3342,20 +3713,25 @@ mod tests {
             .get_webview_window(CLEARANCE_WINDOW_LABEL)
             .expect("clearance window is registered");
         let verify_url = url("http://127.0.0.1:48777/");
-        let old_close_id = {
+        let (window_id, old_close_id) = {
             let mut runtime = coordinator.lock_runtime();
+            let window_id = runtime
+                .open_window
+                .as_ref()
+                .expect("clearance window is open")
+                .id;
             assert!(matches!(
                 runtime.begin_close(),
                 CloseRequest::HideAndObserve { .. }
             ));
-            runtime.closing_owner.expect("closing owner")
+            (window_id, runtime.closing_owner.expect("closing owner"))
         };
         let old_task = {
             let coordinator = Arc::clone(&coordinator);
             let window = window.clone();
             tauri::async_runtime::spawn(async move {
                 coordinator
-                    .finish_close(window, verify_url, old_close_id)
+                    .finish_close(window, verify_url, old_close_id, window_id)
                     .await;
             })
         };
@@ -3371,6 +3747,7 @@ mod tests {
             "the route switch to clear the old closing flow",
         )
         .await;
+        coordinator.on_destroyed(window_id);
 
         let new_close_id = {
             let mut runtime = coordinator.lock_runtime();
@@ -3381,7 +3758,8 @@ mod tests {
                 OpenPlan::Create(window) => window,
                 other => panic!("expected Create, got {other:?}"),
             };
-            let window_id = runtime.register_window_for_open();
+            let route_generation = runtime.route_generation;
+            let window_id = runtime.register_window_for_open(route_generation);
             let status = runtime
                 .window_opened(window_id, plan, Box::new(TestWindow::new(999)))
                 .expect("new route window opens");
@@ -3405,6 +3783,389 @@ mod tests {
             runtime.machine.status().state,
             ClearanceState::Verifying,
             "the stale flow must not overwrite the new route's state"
+        );
+    }
+
+    async fn assert_settings_save_still_waiting(
+        wait: &mut tokio::task::JoinHandle<()>,
+        message: &str,
+    ) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut *wait)
+                .await
+                .is_err(),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_settings_save_waits_for_a_window_that_became_stale_while_building() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        let route_generation = coordinator.lock_runtime().route_generation;
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let (stale_window, window_id) = match coordinator.open_window_in_order_at(
+            plan,
+            route_generation,
+            |window_id| {
+                let _ = apply_http_route(&coordinator);
+                Ok(TestWindow::new(window_id))
+            },
+            |_| Ok(()),
+        ) {
+            Err(OpenWindowFailure::RouteChanged(Some(window))) => {
+                let id = window.id;
+                (window, id)
+            }
+            _ => panic!("expected the stale building window to be discarded"),
+        };
+
+        let mut wait = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move {
+                coordinator.finish_settings_save().await;
+            }
+        });
+        assert_settings_save_still_waiting(
+            &mut wait,
+            "the save wait must not finish before the stale building window disappears",
+        )
+        .await;
+        stale_window
+            .destroy()
+            .expect("the stale window is discarded");
+        coordinator.on_destroyed(window_id);
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .expect("the save wait must finish after the window disappears")
+            .expect("save wait task");
+    }
+
+    #[tokio::test]
+    async fn finish_settings_save_waits_after_the_watcher_took_the_window_handle() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let (window_id, window) = coordinator
+            .open_window_in_order(plan, |id| Ok(TestWindow::new(id)), |_| Ok(()))
+            .expect("the clearance window opens");
+        let after = apply_http_route(&coordinator);
+        wait_for_condition(
+            || {
+                let runtime = coordinator.lock_runtime();
+                runtime.route_generation == after && runtime.open_window.is_none()
+            },
+            "the watcher to take the old window handle",
+        )
+        .await;
+        assert_eq!(
+            window.destroys(),
+            1,
+            "the watcher must already have requested destruction"
+        );
+
+        let mut wait = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move {
+                coordinator.finish_settings_save().await;
+            }
+        });
+        assert_settings_save_still_waiting(
+            &mut wait,
+            "the save wait must still wait after the watcher took the handle",
+        )
+        .await;
+        coordinator.on_destroyed(window_id);
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .expect("the save wait must finish after the window disappears")
+            .expect("save wait task");
+    }
+
+    #[tokio::test]
+    async fn finish_settings_save_waits_for_a_hidden_window_being_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        coordinator
+            .open_window()
+            .await
+            .expect("open clearance window");
+        let window = app
+            .get_webview_window(CLEARANCE_WINDOW_LABEL)
+            .expect("clearance window is registered");
+        let (window_id, close_id) = {
+            let mut runtime = coordinator.lock_runtime();
+            let window_id = runtime
+                .open_window
+                .as_ref()
+                .expect("clearance window is open")
+                .id;
+            assert!(matches!(
+                runtime.begin_close(),
+                CloseRequest::HideAndObserve { .. }
+            ));
+            (window_id, runtime.closing_owner.expect("closing owner"))
+        };
+        window.hide().expect("hide the closing window");
+        let verify_url = url("http://127.0.0.1:48777/");
+        let finish_task = {
+            let coordinator = Arc::clone(&coordinator);
+            let window = window.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .finish_close(window, verify_url, close_id, window_id)
+                    .await;
+            })
+        };
+        let _ = apply_http_route(&coordinator);
+
+        let mut wait = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move {
+                coordinator.finish_settings_save().await;
+            }
+        });
+        assert_settings_save_still_waiting(
+            &mut wait,
+            "the save wait must wait for the hidden closing window",
+        )
+        .await;
+        coordinator.on_destroyed(window_id);
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .expect("the save wait must finish after the hidden window disappears")
+            .expect("save wait task");
+        tokio::time::timeout(Duration::from_secs(1), finish_task)
+            .await
+            .expect("the closing flow must finish after the window disappears")
+            .expect("finish_close task");
+    }
+
+    #[tokio::test]
+    async fn finish_settings_save_returns_at_the_deadline_when_a_window_never_disappears() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let (window_id, window) = coordinator
+            .open_window_in_order(plan, |id| Ok(TestWindow::new(id)), |_| Ok(()))
+            .expect("the clearance window opens");
+        let _ = apply_http_route(&coordinator);
+        coordinator.sync_route_now().await;
+        assert_eq!(window.destroys(), 1);
+
+        let started = std::time::Instant::now();
+        coordinator.finish_settings_save().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= WINDOW_GONE_TIMEOUT - Duration::from_millis(200),
+            "the save wait returned before the window-gone deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "the save wait exceeded the window-gone deadline: {elapsed:?}"
+        );
+        coordinator.on_destroyed(window_id);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_does_not_leave_a_window_record_for_the_next_route_save() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_app, coordinator) = mock_route_coordinator(temp.path());
+        let plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let route_generation = coordinator.lock_runtime().route_generation;
+        let result = coordinator.open_window_in_order_at(
+            plan,
+            route_generation,
+            |_window_id: u64| -> Result<TestWindow, String> {
+                Err("simulated build failure".to_string())
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        {
+            let runtime = coordinator.lock_runtime();
+            assert!(runtime.open_window.is_none());
+            assert!(
+                runtime.tracked_windows.is_empty(),
+                "a failed build has no native window and must not leave a record"
+            );
+        }
+        let _ = apply_http_route(&coordinator);
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            coordinator.finish_settings_save(),
+        )
+        .await
+        .expect("a failed build must not delay the next route save");
+    }
+
+    #[tokio::test]
+    async fn finish_settings_save_leaves_the_window_untouched_when_the_route_did_not_change() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        coordinator
+            .open_window()
+            .await
+            .expect("open clearance window");
+        let window_id = {
+            let runtime = coordinator.lock_runtime();
+            let window = runtime.open_window.as_ref().expect("open window");
+            assert!(window.handle.is_some());
+            window.id
+        };
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            coordinator.finish_settings_save(),
+        )
+        .await
+        .expect("an unchanged route save must not wait");
+        {
+            let runtime = coordinator.lock_runtime();
+            assert!(runtime.is_current_window(window_id));
+            assert!(runtime
+                .open_window
+                .as_ref()
+                .is_some_and(|window| window.handle.is_some()));
+            assert_eq!(runtime.machine.status().state, ClearanceState::Verifying);
+        }
+        assert!(app.get_webview_window(CLEARANCE_WINDOW_LABEL).is_some());
+
+        let close_id = {
+            let mut runtime = coordinator.lock_runtime();
+            assert!(matches!(
+                runtime.begin_close(),
+                CloseRequest::HideAndObserve { .. }
+            ));
+            runtime.closing_owner.expect("closing owner")
+        };
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            coordinator.finish_settings_save(),
+        )
+        .await
+        .expect("an unchanged route save must not wait while a window is closing");
+        {
+            let runtime = coordinator.lock_runtime();
+            assert!(runtime.closing);
+            assert_eq!(runtime.closing_owner, Some(close_id));
+            assert!(runtime.open_window.is_none());
+        }
+        coordinator.on_destroyed(window_id);
+    }
+
+    #[tokio::test]
+    async fn finish_settings_save_waits_only_for_older_generation_windows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        let old_plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let (old_id, old_window) = coordinator
+            .open_window_in_order(old_plan, |id| Ok(TestWindow::new(id)), |_| Ok(()))
+            .expect("the old route window opens");
+        let _ = apply_http_route(&coordinator);
+        coordinator.sync_route_now().await;
+        assert_eq!(old_window.destroys(), 1);
+
+        let new_plan = {
+            let mut runtime = coordinator.lock_runtime();
+            match runtime.machine.begin_open() {
+                OpenPlan::Create(window) => window,
+                other => panic!("expected Create, got {other:?}"),
+            }
+        };
+        let (new_id, new_window) = coordinator
+            .open_window_in_order(new_plan, |id| Ok(TestWindow::new(id)), |_| Ok(()))
+            .expect("the new route window opens");
+        assert_ne!(new_id, old_id);
+        assert_eq!(coordinator.status().state, ClearanceState::Verifying);
+        assert!(coordinator.lock_runtime().is_current_window(new_id));
+
+        let mut wait = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move {
+                coordinator.finish_settings_save().await;
+            }
+        });
+        assert_settings_save_still_waiting(
+            &mut wait,
+            "the save wait must not be fooled by a newer window with the same label",
+        )
+        .await;
+        coordinator.on_destroyed(old_id);
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .expect("the save wait must finish when only the older window disappears")
+            .expect("save wait task");
+        assert_eq!(
+            new_window.destroys(),
+            0,
+            "the new route window must not be destroyed by the old route wait"
+        );
+        let runtime = coordinator.lock_runtime();
+        assert!(runtime.is_current_window(new_id));
+        assert_eq!(runtime.machine.status().state, ClearanceState::Verifying);
+    }
+
+    #[test]
+    fn stale_route_window_navigation_is_rejected_and_current_route_is_allowed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, coordinator) = mock_route_coordinator(temp.path());
+        coordinator.attach_app(app.handle().clone());
+        let site = url("http://127.0.0.1:48777/articles/42");
+        let site_origin = origin("http://127.0.0.1:48777/");
+        assert!(coordinator.navigation_is_allowed(&site, &site_origin, 0));
+        let new_generation = apply_http_route(&coordinator);
+        assert_eq!(new_generation, 1);
+        assert!(
+            !coordinator.navigation_is_allowed(&site, &site_origin, 0),
+            "a window built for the previous route generation must reject navigation"
+        );
+        assert!(
+            coordinator.navigation_is_allowed(&site, &site_origin, new_generation),
+            "a window built for the current route generation must allow navigation"
+        );
+        assert!(
+            !coordinator.navigation_is_allowed(
+                &url("http://127.0.0.1:48778/articles/42"),
+                &site_origin,
+                new_generation,
+            ),
+            "the origin allowlist still applies to current generation windows"
         );
     }
 }
