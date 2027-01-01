@@ -2137,6 +2137,45 @@ pub(crate) fn terminal_staging_cleanups(
     Ok(cleanups)
 }
 
+/// 완료·취소되지 않은 작업이 기록해 둔 staging 폴더 경로.
+///
+/// 저장된 경로를 읽을 수 없으면 빈 목록으로 넘기지 않고 오류를 돌려준다.
+/// 호출자가 이 오류를 무시하고 정리를 진행하면 아직 필요한 임시 폴더가 들어
+/// 있는 프로필을 지울 수 있기 때문이다.
+pub(crate) fn unfinished_staging_folders(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<Vec<PathBuf>, EngineError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, staging_folder FROM jobs
+             WHERE staging_folder IS NOT NULL
+               AND status NOT IN ('completed', 'cancelled')
+             ORDER BY seq",
+        )
+        .map_err(|error| path_error(db_path, "read unfinished staging folders from", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| path_error(db_path, "read unfinished staging folders from", error))?;
+    let mut folders = Vec::new();
+    for row in rows {
+        let (job_id, raw) = row.map_err(|error| {
+            path_error(db_path, "read an unfinished staging folder from", error)
+        })?;
+        let Some(path) = parse_persisted_download_root(&raw) else {
+            return Err(corrupt_job_error(
+                db_path,
+                &job_id,
+                "the staging folder is empty or not an absolute path",
+            ));
+        };
+        folders.push(path);
+    }
+    Ok(folders)
+}
+
 /// 제어 명령의 상태 전이와 그로 인해 새로 클레임한 작업을 한 Immediate
 /// 트랜잭션으로 저장한다.
 ///

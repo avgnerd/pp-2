@@ -208,7 +208,20 @@ fn start() -> Result<(), StartupError> {
     let (current_route, _) =
         transport.proxy_route_with_generation(config.engine_config.site_base_url());
     let current_profile = clearance_profile_dir(&config.clearance_data_dir, &current_route);
-    cleanup_unused_clearance_profiles(&config.clearance_data_dir, &current_profile);
+    let protected_paths = match engine.clearance_cleanup_protected_paths() {
+        Ok(paths) => Some(paths),
+        Err(error) => {
+            eprintln!(
+                "Clearance: could not read saved settings and records; skipping profile cleanup: {error}"
+            );
+            None
+        }
+    };
+    cleanup_unused_clearance_profiles(
+        &config.clearance_data_dir,
+        &current_profile,
+        protected_paths.as_deref(),
+    );
     let webview_data_dir = config.webview_data_dir.clone();
     let state = AppState {
         engine,

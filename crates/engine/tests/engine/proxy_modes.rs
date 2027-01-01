@@ -883,6 +883,117 @@ fn proxy_uses_address(route: ProxyRoute, address: &str) -> bool {
     authority == address
 }
 
+fn stored_settings_row(database_path: &std::path::Path) -> Vec<String> {
+    rusqlite::Connection::open(database_path)
+        .expect("open database for stored settings")
+        .query_row(
+            "SELECT download_root, metadata_sidecars, output_template, output_mode,
+                    max_concurrent_jobs, max_concurrent_slides_per_job,
+                    max_concurrent_requests, listing_batch_pages,
+                    proxy_mode, proxy_address
+             FROM settings WHERE id = 1",
+            [],
+            |row| {
+                (0..10)
+                    .map(|index| {
+                        row.get::<_, rusqlite::types::Value>(index)
+                            .map(|value| format!("{value:?}"))
+                    })
+                    .collect()
+            },
+        )
+        .expect("read stored settings")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saving_system_mode_with_unreadable_windows_proxy_refuses_without_changing_state() {
+    let site = TestSite::start().await;
+    let base = site.base_url().clone();
+    let probe_url = Url::parse("http://example.test/").expect("non-loopback URL");
+    let first = TestHttpProxy::start().await;
+    let current = Arc::new(Mutex::new(Ok(system_proxy(&first.address()))));
+    let reader = {
+        let current = Arc::clone(&current);
+        Arc::new(move || current.lock().expect("system proxy lock").clone())
+    };
+    let harness =
+        EngineHarness::with_site_base_and_proxy_reader(site, base.clone(), proxy_policy(), reader)
+            .await;
+    harness.use_id_template().await;
+    save_proxy(&harness.engine, direct_proxy()).await;
+    let site = &harness.site;
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    site.serve("/cookie-check", TestResponse::bytes(b"ok".to_vec()));
+    site.challenge_unless_cookie("cf_clearance", "session");
+    install_verified_session(&harness.transport, &site.url("/verify-ok"), "session").await;
+
+    let settings_before = harness.engine.settings();
+    let db_before = stored_settings_row(&harness.database_path());
+    let route_before = harness.transport.proxy_route_with_generation(&probe_url);
+    let session_before = harness.transport.session_generation();
+    assert!(
+        matches!(route_before.0, ProxyRoute::Direct),
+        "the saved direct route must be active before the failed save"
+    );
+
+    *current.lock().expect("system proxy lock") = Err("registry read failed".to_string());
+    let mut draft = settings_before.clone();
+    draft.proxy = ProxySettings {
+        mode: ProxyMode::System,
+        address: String::new(),
+    };
+    draft.max_concurrent_jobs = if settings_before.max_concurrent_jobs == 3 {
+        2
+    } else {
+        3
+    };
+    let result = harness.engine.update_settings(draft).await;
+    assert_eq!(
+        result.as_ref().map(|_| ()).map_err(|error| error.code),
+        Err(ErrorCode::InternalError),
+        "시스템 기본값으로 전환하며 Windows 프록시 설정을 읽지 못하면 internal_error로 저장을 거절해야 한다"
+    );
+    assert_eq!(
+        harness.engine.settings(),
+        settings_before,
+        "a refused save must not change the in-memory Settings"
+    );
+    assert_eq!(
+        stored_settings_row(&harness.database_path()),
+        db_before,
+        "a refused save must not change the stored Settings"
+    );
+    assert_eq!(
+        harness.transport.proxy_route_with_generation(&probe_url),
+        route_before,
+        "a refused save must not change the route or its generation"
+    );
+    assert_eq!(
+        harness.transport.session_generation(),
+        session_before,
+        "a refused save must not discard the installed session"
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        harness.transport.fetch(SiteRequest::document(
+            Url::parse(&site.url("/cookie-check")).expect("cookie check URL"),
+        )),
+    )
+    .await
+    .expect("request with the retained session finishes")
+    .result
+    .expect("the retained session must satisfy the server cookie check");
+    assert_eq!(response.bytes, b"ok");
+    assert!(
+        site.requests()
+            .iter()
+            .any(|request| request.path == "/cookie-check"
+                && request.has_cookie("cf_clearance", "session")),
+        "the server must still receive the retained session cookie after the refused save"
+    );
+    shutdown(&harness.engine).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn socks5_sends_domain_names_to_the_proxy() {
     let site = TestSite::start().await;

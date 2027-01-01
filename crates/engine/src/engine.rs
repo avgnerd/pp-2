@@ -813,6 +813,45 @@ impl DownloaderEngine {
             .clone()
     }
 
+    /// 인증 프로필 정리에서 지워서는 안 되는 경로를 모은다.
+    ///
+    /// 지금 저장 폴더, 작업 목록과 완료 기록에 남은 결과물 경로, 끝나지 않은
+    /// 작업의 staging 폴더를 돌려준다. 저장된 기록을 읽지 못하면 `Err`를
+    /// 돌려주며, 호출자는 그때는 아무 프로필도 지우지 않아야 한다.
+    pub fn clearance_cleanup_protected_paths(&self) -> Result<Vec<PathBuf>, EngineError> {
+        let mut paths = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .expect("engine state mutex poisoned");
+            let mut paths = vec![state.settings.download_root.clone()];
+            for job in &state.jobs {
+                if let Some(folder) = &job.output_folder {
+                    paths.push(folder.clone());
+                }
+                if let Some(archive) = &job.output_archive {
+                    paths.push(archive.clone());
+                }
+            }
+            paths
+        };
+        let connection = self.inner.db.lock();
+        for record in storage::read_completed_history(&connection, self.inner.db.path())? {
+            if let Some(folder) = record.output_folder {
+                paths.push(folder);
+            }
+            if let Some(archive) = record.output_archive {
+                paths.push(archive);
+            }
+        }
+        paths.extend(storage::unfinished_staging_folders(
+            &connection,
+            self.inner.db.path(),
+        )?);
+        Ok(paths)
+    }
+
     /// 저장 폴더와 템플릿으로 예시 작품의 최종 결과물 절대 경로를 계산한다.
     ///
     /// `.cbz`만 만드는 모드면 `<이름>.cbz`, 나머지는 폴더 경로다. 실제 저장과
@@ -1062,6 +1101,14 @@ impl Inner {
         let system = if settings.proxy.mode == ProxyMode::System {
             match (self.system_proxy_reader)() {
                 Ok(system) => system,
+                Err(error) if control.proxy.mode != ProxyMode::System => {
+                    return Err(EngineError::new(
+                        ErrorCode::InternalError,
+                        format!(
+                            "Could not read Windows proxy settings while switching to the system proxy mode: {error}"
+                        ),
+                    ));
+                }
                 Err(error) => {
                     eprintln!(
                         "HentaiPaw Downloader: could not read Windows proxy settings; keeping the last route: {error}"

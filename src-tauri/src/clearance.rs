@@ -173,11 +173,55 @@ fn is_webview2_data_directory(metadata: &std::fs::Metadata) -> bool {
     metadata.is_dir() || is_reparse_point(metadata)
 }
 
+/// 디스크를 조회하지 않고 비교하기 위한 대소문자 무시 경로 키.
+///
+/// [`std::path::absolute`]가 `.`과 `..`, 구간 끝의 점과 공백을 정리하며,
+/// Windows에서는 구분자도 맞춘다. Windows 확장 길이 접두사(`\\?\`)가 붙은
+/// 드라이브·UNC 표기도 접두사가 없는 표기와 같은 경로로 본다. 저장된 경로는
+/// 존재 여부를 확인하지 않는다.
+fn clearance_path_key(path: &Path) -> String {
+    #[cfg(windows)]
+    let raw = strip_windows_verbatim_prefix(&path.to_string_lossy().replace('/', "\\"));
+    #[cfg(not(windows))]
+    let raw = path.to_string_lossy();
+    let raw: &str = raw.as_ref();
+    let normalized = std::path::absolute(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw));
+    normalized.to_string_lossy().to_uppercase()
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path.to_string();
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return rest.to_string();
+    }
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return format!(r"\\{unc}");
+    }
+    path.to_string()
+}
+
+/// `protected_paths` 중 하나가 `target`과 같거나 그 하위 경로인지 본다.
+fn clearance_path_is_protected(target: &Path, protected_paths: &[PathBuf]) -> bool {
+    let target_key = clearance_path_key(target);
+    let target_key = Path::new(&target_key);
+    protected_paths.iter().any(|protected| {
+        let protected_key = clearance_path_key(protected);
+        Path::new(&protected_key).starts_with(target_key)
+    })
+}
+
 /// 앱이 만든 경로별 프로필 폴더 안에서는 WebView2가 만든 `EBWebView` 데이터만
 /// 지운다. 그 밖의 사용자 파일·폴더가 남아 있으면 프로필 폴더도 그대로 둔다.
 /// WebView2 데이터를 지운 뒤 폴더가 비어 있으면 앱이 만든 빈 폴더이므로 지운다.
-fn cleanup_profile_dir(profile_dir: &Path) {
+fn cleanup_profile_dir(profile_dir: &Path, protected_paths: &[PathBuf]) {
     let webview_data = profile_dir.join("EBWebView");
+    if clearance_path_is_protected(&webview_data, protected_paths) {
+        return;
+    }
     match std::fs::symlink_metadata(&webview_data) {
         Ok(metadata) => {
             if !is_webview2_data_directory(&metadata) {
@@ -205,8 +249,17 @@ fn cleanup_profile_dir(profile_dir: &Path) {
 /// `EBWebView`만 대상으로 하며, 이름이 비슷한 다른 파일·폴더와 사용자 데이터는
 /// 그대로 둔다. 지울 수 없는 항목은 건너뛰고 앱 시작을 막지 않으며 다음 시작 때
 /// 다시 시도한다. `clearance` 자체가 다른 곳을 가리키는 링크·정션이면 아무것도
-/// 지우지 않는다.
-pub(crate) fn cleanup_unused_clearance_profiles(clearance_root: &Path, current_profile: &Path) {
+/// 지우지 않는다. `protected_paths`의 경로가 지우려는 `EBWebView` 폴더와 같거나
+/// 그 안에 있으면 그 폴더를 지우지 않고 그대로 둔다. `None`은 보호 경로를
+/// 판단할 수 없다는 뜻이므로 아무것도 지우지 않는다.
+pub(crate) fn cleanup_unused_clearance_profiles(
+    clearance_root: &Path,
+    current_profile: &Path,
+    protected_paths: Option<&[PathBuf]>,
+) {
+    let Some(protected_paths) = protected_paths else {
+        return;
+    };
     let Ok(metadata) = std::fs::symlink_metadata(clearance_root) else {
         return;
     };
@@ -224,6 +277,9 @@ pub(crate) fn cleanup_unused_clearance_profiles(clearance_root: &Path, current_p
         }
         let path = entry.path();
         if name.to_str() == Some("EBWebView") {
+            if clearance_path_is_protected(&path, protected_paths) {
+                continue;
+            }
             if let Ok(entry_metadata) = std::fs::symlink_metadata(&path) {
                 if is_webview2_data_directory(&entry_metadata) {
                     if let Err(error) = remove_clearance_entry(&path) {
@@ -244,7 +300,7 @@ pub(crate) fn cleanup_unused_clearance_profiles(clearance_root: &Path, current_p
                 eprintln!("Clearance: could not remove an unused clearance profile link: {error}");
             }
         } else if entry_metadata.is_dir() {
-            cleanup_profile_dir(&path);
+            cleanup_profile_dir(&path, protected_paths);
         }
     }
 }
@@ -3509,7 +3565,7 @@ mod tests {
         let outside = temp.path().join("outside.txt");
         write_test_file(&outside, b"outside");
 
-        cleanup_unused_clearance_profiles(&root, &current);
+        cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
 
         assert_eq!(
             std::fs::read(current.join("EBWebView").join("current.bin")).expect("current kept"),
@@ -3530,7 +3586,7 @@ mod tests {
             std::fs::read(&outside).expect("outside untouched"),
             b"outside"
         );
-        cleanup_unused_clearance_profiles(&temp.path().join("missing"), &current);
+        cleanup_unused_clearance_profiles(&temp.path().join("missing"), &current, Some(&[]));
     }
 
     #[test]
@@ -3543,7 +3599,7 @@ mod tests {
         write_test_file(&old.join("user-download.zip"), b"user-file");
         write_test_file(&old.join("notes").join("readme.txt"), b"user-folder");
 
-        cleanup_unused_clearance_profiles(&root, &current);
+        cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
 
         assert!(
             !old.join("EBWebView").exists(),
@@ -3563,7 +3619,7 @@ mod tests {
         std::fs::create_dir_all(empty_webview.join("EBWebView")).expect("empty WebView folder");
         let empty_folder = clearance_profile_for_test(&root, 0x44);
         std::fs::create_dir_all(&empty_folder).expect("empty profile folder");
-        cleanup_unused_clearance_profiles(&root, &current);
+        cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
         assert!(!empty_webview.exists());
         assert!(
             !empty_folder.exists(),
@@ -3579,7 +3635,7 @@ mod tests {
         ] {
             let name_like = root.join(name);
             write_test_file(&name_like.join("EBWebView").join("keep.bin"), b"keep");
-            cleanup_unused_clearance_profiles(&root, &current);
+            cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
             assert_eq!(
                 std::fs::read(name_like.join("EBWebView").join("keep.bin"))
                     .expect("name-like user folder kept"),
@@ -3607,11 +3663,11 @@ mod tests {
             .open(&locked)
             .expect("lock the file");
 
-        cleanup_unused_clearance_profiles(&root, &current);
+        cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
         assert!(old.exists(), "an in-use profile is skipped");
 
         drop(handle);
-        cleanup_unused_clearance_profiles(&root, &current);
+        cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
         assert!(!old.exists(), "the next start removes the skipped profile");
     }
 
@@ -3648,7 +3704,7 @@ mod tests {
         create_junction(&root.join("EBWebView"), &outside_legacy);
         create_junction(&root.join("direct-link"), &outside_direct);
 
-        cleanup_unused_clearance_profiles(&root, &current);
+        cleanup_unused_clearance_profiles(&root, &current, Some(&[]));
 
         assert!(
             !old_profile.exists(),
@@ -3686,7 +3742,7 @@ mod tests {
         let link = temp.path().join("clearance");
         create_junction(&link, &target);
 
-        cleanup_unused_clearance_profiles(&link, &link.join("p-current"));
+        cleanup_unused_clearance_profiles(&link, &link.join("p-current"), Some(&[]));
 
         assert_eq!(
             std::fs::read(target.join("EBWebView").join("keep.bin")).expect("target kept"),
@@ -3697,6 +3753,148 @@ mod tests {
             "the clearance junction itself is left alone"
         );
         std::fs::remove_dir(&link).expect("remove junction link");
+    }
+
+    #[test]
+    fn cleanup_keeps_webview_data_that_contains_protected_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("clearance");
+        let current = clearance_profile_for_test(&root, 0x11);
+        write_test_file(&current.join("EBWebView").join("current.bin"), b"current");
+        let legacy_saved = root.join("EBWebView").join("saved");
+        write_test_file(
+            &legacy_saved.join("folder").join("001.webp"),
+            b"legacy-folder",
+        );
+        write_test_file(&legacy_saved.join("archive.cbz"), b"legacy-archive");
+        let old = clearance_profile_for_test(&root, 0x22);
+        let old_saved = old.join("EBWebView").join("saved");
+        write_test_file(&old_saved.join("folder").join("001.webp"), b"old-folder");
+        write_test_file(&old_saved.join("archive.cbz"), b"old-archive");
+        let old_itself = clearance_profile_for_test(&root, 0x44);
+        write_test_file(
+            &old_itself.join("EBWebView").join("saved.bin"),
+            b"old-itself",
+        );
+        let unused = clearance_profile_for_test(&root, 0x33);
+        write_test_file(&unused.join("EBWebView").join("unused.bin"), b"unused");
+        let sibling = temp.path().join("outside").join("saved");
+        write_test_file(&sibling.join("keep.bin"), b"outside");
+        let protected = vec![
+            legacy_saved.clone(),
+            old_saved.join("folder"),
+            old_saved.join("archive.cbz"),
+            old_itself.join("EBWebView"),
+            unused.join("EBWebView-copy").join("saved"),
+            sibling.clone(),
+        ];
+
+        cleanup_unused_clearance_profiles(&root, &current, Some(&protected));
+
+        assert_eq!(
+            std::fs::read(legacy_saved.join("folder").join("001.webp"))
+                .expect("legacy saved folder kept"),
+            b"legacy-folder"
+        );
+        assert_eq!(
+            std::fs::read(legacy_saved.join("archive.cbz")).expect("legacy saved archive kept"),
+            b"legacy-archive"
+        );
+        assert_eq!(
+            std::fs::read(old_saved.join("folder").join("001.webp"))
+                .expect("old profile saved folder kept"),
+            b"old-folder"
+        );
+        assert_eq!(
+            std::fs::read(old_saved.join("archive.cbz")).expect("old profile saved archive kept"),
+            b"old-archive"
+        );
+        assert_eq!(
+            std::fs::read(old_itself.join("EBWebView").join("saved.bin"))
+                .expect("protected EBWebView itself kept"),
+            b"old-itself"
+        );
+        assert_eq!(
+            std::fs::read(current.join("EBWebView").join("current.bin"))
+                .expect("current profile kept"),
+            b"current"
+        );
+        assert!(
+            !unused.exists(),
+            "an unused profile is still removed when only a name-prefix sibling is protected"
+        );
+        assert_eq!(
+            std::fs::read(sibling.join("keep.bin")).expect("outside path untouched"),
+            b"outside"
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_every_profile_when_protected_paths_are_unknown() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("clearance");
+        let current = clearance_profile_for_test(&root, 0x11);
+        write_test_file(&current.join("EBWebView").join("current.bin"), b"current");
+        write_test_file(&root.join("EBWebView").join("legacy.bin"), b"legacy");
+        let old = clearance_profile_for_test(&root, 0x22);
+        write_test_file(&old.join("EBWebView").join("old.bin"), b"old");
+        let unused = clearance_profile_for_test(&root, 0x33);
+        write_test_file(&unused.join("EBWebView").join("unused.bin"), b"unused");
+
+        cleanup_unused_clearance_profiles(&root, &current, None);
+
+        assert_eq!(
+            std::fs::read(root.join("EBWebView").join("legacy.bin")).expect("legacy kept"),
+            b"legacy"
+        );
+        assert_eq!(
+            std::fs::read(old.join("EBWebView").join("old.bin")).expect("old profile kept"),
+            b"old"
+        );
+        assert_eq!(
+            std::fs::read(unused.join("EBWebView").join("unused.bin")).expect("unused kept"),
+            b"unused"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_matches_protected_paths_across_windows_case_separators_and_parent_segments() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("clearance");
+        let current = clearance_profile_for_test(&root, 0x11);
+        let legacy_saved = root.join("EBWebView").join("saved");
+        write_test_file(&legacy_saved.join("keep.bin"), b"legacy");
+        let old = clearance_profile_for_test(&root, 0x22);
+        let old_saved = old.join("EBWebView").join("saved");
+        write_test_file(&old_saved.join("keep.bin"), b"old");
+        let verbatim = clearance_profile_for_test(&root, 0x55);
+        let verbatim_saved = verbatim.join("EBWebView").join("saved");
+        write_test_file(&verbatim_saved.join("keep.bin"), b"verbatim");
+        let variant = |path: &Path| {
+            let raw = path.to_string_lossy().replace('\\', "/").to_lowercase();
+            PathBuf::from(format!("{raw}/nested/../"))
+        };
+        let protected = vec![
+            variant(&legacy_saved),
+            variant(&old_saved),
+            PathBuf::from(format!(r"\\?\{}", verbatim_saved.display())),
+        ];
+
+        cleanup_unused_clearance_profiles(&root, &current, Some(&protected));
+
+        assert_eq!(
+            std::fs::read(legacy_saved.join("keep.bin")).expect("legacy kept"),
+            b"legacy"
+        );
+        assert_eq!(
+            std::fs::read(old_saved.join("keep.bin")).expect("old profile kept"),
+            b"old"
+        );
+        assert_eq!(
+            std::fs::read(verbatim_saved.join("keep.bin")).expect("verbatim-prefixed profile kept"),
+            b"verbatim"
+        );
     }
 
     #[tokio::test]
