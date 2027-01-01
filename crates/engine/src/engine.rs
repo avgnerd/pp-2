@@ -977,6 +977,7 @@ impl Inner {
         crate::settings::validate_output_settings(&settings)?;
         crate::settings::validate_concurrency_settings(&settings)?;
         crate::settings::validate_listing_batch_pages(&settings)?;
+        crate::proxy::validate_proxy_settings(&settings.proxy)?;
         crate::settings::validate_download_root(&settings.download_root)?;
         let mut connection = self.db.lock();
         storage::save_settings(&connection, self.db.path(), &settings)?;
@@ -1092,6 +1093,7 @@ fn load_startup_state(
         max_concurrent_slides_per_job: crate::settings::DEFAULT_MAX_CONCURRENT_SLIDES_PER_JOB,
         max_concurrent_requests: crate::settings::DEFAULT_MAX_CONCURRENT_REQUESTS,
         listing_batch_pages: crate::settings::DEFAULT_LISTING_BATCH_PAGES,
+        proxy: Default::default(),
     });
     recover_unfinished_replacements_at_startup(&connection, database_path)?;
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;

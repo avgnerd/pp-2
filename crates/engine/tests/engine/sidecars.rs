@@ -380,6 +380,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("turn Metadata Sidecars off");
@@ -417,6 +418,7 @@ async fn metadata_sidecar_choice_is_captured_at_enqueue_and_survives_restart() {
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("turn Metadata Sidecars back on");

@@ -459,6 +459,7 @@ async fn test_inner_with_transport(
         max_concurrent_slides_per_job: 4,
         max_concurrent_requests: 8,
         listing_batch_pages: 10,
+        proxy: Default::default(),
     };
     let (snapshot_tx, _snapshot_rx) = watch::channel(EngineSnapshot {
         revision: 0,

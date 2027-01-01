@@ -139,6 +139,13 @@ pub enum ErrorCode {
     MaxConcurrentRequestsOutOfRange,
     /// 한 묶음의 **Listing** 쪽 수가 허용 범위(1~50)를 벗어났다.
     ListingBatchPagesOutOfRange,
+    /// 직접 지정한 프록시 주소의 형식이 잘못됐다. 빈 값, 공백·따옴표·구분자·경로가
+    /// 섞인 값, `호스트:포트` 형식이 아닌 값이 해당한다.
+    ProxyAddressInvalid,
+    /// 직접 지정한 프록시 주소에 포트가 없거나 포트가 1~65535 밖이다.
+    ProxyPortInvalid,
+    /// 직접 지정한 프록시 주소에 계정 정보가 들어 있다.
+    ProxyCredentialsUnsupported,
     /// SQLite 저장이나 휴지통 기록 파일 쓰기에 실패했다. 위치를 알 수 있으면 `path`를 싣는다.
     StorageError,
     /// Defensive failure: a Download Job disappeared before its worker started.

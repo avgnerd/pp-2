@@ -555,6 +555,7 @@ impl BlockedFinalMove {
                 max_concurrent_slides_per_job: 4,
                 max_concurrent_requests: 8,
                 listing_batch_pages: 10,
+                proxy: Default::default(),
             })
             .await
             .expect("save the nested output template");
@@ -961,6 +962,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             max_concurrent_slides_per_job: 1,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("save captured settings");
@@ -1113,6 +1115,7 @@ async fn changed_slide_sequence_fails_as_article_changed_and_start_over_download
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("change current settings");

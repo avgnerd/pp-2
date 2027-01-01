@@ -18,6 +18,7 @@ use crate::model::{
     OutputMode, Settings,
 };
 use crate::naming;
+use crate::proxy::{ProxyMode, ProxySettings};
 use crate::replacement::ReplacementBackups;
 use crate::staging::{self, OwnedFinalFolder, OwnedStagingFolder, SlideRecord};
 
@@ -29,7 +30,7 @@ pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 
 /// Latest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRIVE_REMOTE: u32 = 4;
@@ -438,6 +439,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (7, MIGRATION_7),
     (8, MIGRATION_8),
     (9, MIGRATION_9),
+    (10, MIGRATION_10),
 ];
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
@@ -648,6 +650,16 @@ ALTER TABLE settings ADD COLUMN listing_batch_pages INTEGER NOT NULL DEFAULT 10
     CHECK (listing_batch_pages BETWEEN 1 AND 50);
 "#;
 
+/// 프록시 설정을 설정 테이블에 더한다.
+///
+/// 기존 설정 행은 시스템 기본값(`system`, 빈 주소)으로 이어지고 다른 설정·작업·
+/// 진행률·완료 기록은 그대로 둔다.
+const MIGRATION_10: &str = r#"
+ALTER TABLE settings ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT 'system'
+    CHECK (proxy_mode IN ('system', 'direct', 'http', 'socks5'));
+ALTER TABLE settings ADD COLUMN proxy_address TEXT NOT NULL DEFAULT '';
+"#;
+
 /// 완료 트랜잭션이 끝난 뒤 정리해야 할 경로의 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingCleanupKind {
@@ -751,6 +763,25 @@ fn parse_output_mode(raw: &str) -> Option<OutputMode> {
         "folder" => Some(OutputMode::Folder),
         "cbz" => Some(OutputMode::Cbz),
         "folderAndCbz" => Some(OutputMode::FolderAndCbz),
+        _ => None,
+    }
+}
+
+fn proxy_mode_as_str(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::System => "system",
+        ProxyMode::Direct => "direct",
+        ProxyMode::Http => "http",
+        ProxyMode::Socks5 => "socks5",
+    }
+}
+
+fn parse_proxy_mode(raw: &str) -> Option<ProxyMode> {
+    match raw {
+        "system" => Some(ProxyMode::System),
+        "direct" => Some(ProxyMode::Direct),
+        "http" => Some(ProxyMode::Http),
+        "socks5" => Some(ProxyMode::Socks5),
         _ => None,
     }
 }
@@ -2235,7 +2266,7 @@ pub(crate) fn load_settings(
         .query_row(
             "SELECT download_root, metadata_sidecars, output_template, output_mode,
                     max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests,
-                    listing_batch_pages
+                    listing_batch_pages, proxy_mode, proxy_address
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -2248,6 +2279,8 @@ pub(crate) fn load_settings(
                     row.get::<_, u32>(5)?,
                     row.get::<_, u32>(6)?,
                     row.get::<_, u32>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
                 ))
             },
         )
@@ -2264,6 +2297,8 @@ pub(crate) fn load_settings(
             max_concurrent_slides_per_job,
             max_concurrent_requests,
             listing_batch_pages,
+            raw_proxy_mode,
+            proxy_address,
         )) => {
             let output_mode = parse_output_mode(&raw_output_mode).ok_or_else(|| {
                 storage_error(format!(
@@ -2272,6 +2307,25 @@ pub(crate) fn load_settings(
                 ))
                 .with_path(db_path.to_string_lossy())
             })?;
+            let proxy_mode = parse_proxy_mode(&raw_proxy_mode).ok_or_else(|| {
+                storage_error(format!(
+                    "The stored Settings proxy mode in {} is unknown (stored value: {raw_proxy_mode:?}).",
+                    db_path.display()
+                ))
+                .with_path(db_path.to_string_lossy())
+            })?;
+            let proxy = ProxySettings {
+                mode: proxy_mode,
+                address: proxy_address,
+            };
+            if let Err(error) = crate::proxy::validate_proxy_settings(&proxy) {
+                return Err(storage_error(format!(
+                    "The stored Settings proxy in {} is invalid: {}",
+                    db_path.display(),
+                    error.message
+                ))
+                .with_path(db_path.to_string_lossy()));
+            }
             match parse_persisted_download_root(&raw) {
                 Some(download_root) => Ok(Some(Settings {
                     download_root,
@@ -2282,6 +2336,7 @@ pub(crate) fn load_settings(
                     max_concurrent_slides_per_job,
                     max_concurrent_requests,
                     listing_batch_pages,
+                    proxy,
                 })),
                 None => Err(storage_error(format!(
                     "The stored Settings download root in {} is empty or not an absolute path (stored value: {raw:?}).",
@@ -2303,8 +2358,8 @@ pub(crate) fn save_settings(
         "INSERT INTO settings
              (id, download_root, metadata_sidecars, output_template, output_mode,
               max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests,
-              listing_batch_pages)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+              listing_batch_pages, proxy_mode, proxy_address)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
              download_root = excluded.download_root,
              metadata_sidecars = excluded.metadata_sidecars,
@@ -2313,7 +2368,9 @@ pub(crate) fn save_settings(
              max_concurrent_jobs = excluded.max_concurrent_jobs,
              max_concurrent_slides_per_job = excluded.max_concurrent_slides_per_job,
              max_concurrent_requests = excluded.max_concurrent_requests,
-             listing_batch_pages = excluded.listing_batch_pages",
+             listing_batch_pages = excluded.listing_batch_pages,
+             proxy_mode = excluded.proxy_mode,
+             proxy_address = excluded.proxy_address",
         rusqlite::params![
             saved,
             settings.metadata_sidecars,
@@ -2323,6 +2380,8 @@ pub(crate) fn save_settings(
             settings.max_concurrent_slides_per_job,
             settings.max_concurrent_requests,
             settings.listing_batch_pages,
+            proxy_mode_as_str(settings.proxy.mode),
+            settings.proxy.address,
         ],
     )
     .map_err(|error| path_error(db_path, "save Settings to", error))?;

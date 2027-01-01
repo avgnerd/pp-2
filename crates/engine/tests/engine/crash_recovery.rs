@@ -117,6 +117,7 @@ async fn run_crash_child(case: &str) {
                     max_concurrent_slides_per_job: 1,
                     max_concurrent_requests: 8,
                     listing_batch_pages: 10,
+                    proxy: Default::default(),
                 })
                 .await
                 .expect("save child output template");
@@ -1751,6 +1752,7 @@ async fn seed_old_redownload_output(
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect("save redownload test settings");

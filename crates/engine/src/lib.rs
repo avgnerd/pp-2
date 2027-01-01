@@ -21,6 +21,7 @@ mod listing;
 mod model;
 mod naming;
 mod output;
+mod proxy;
 mod replacement;
 mod request_slots;
 mod session;
@@ -47,6 +48,10 @@ pub use model::{
     RateLimitState, Settings, SubmissionResult, TagRef,
 };
 pub use output::OutputOpener;
+pub use proxy::{
+    read_system_proxy_settings, ProxyEndpoint, ProxyKind, ProxyMode, ProxyResolver, ProxyRoute,
+    ProxySettings, SystemProxySettings,
+};
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{
     database_path, CURRENT_SCHEMA_VERSION, DATABASE_FILE_NAME, MINIMUM_SQLITE_VERSION,

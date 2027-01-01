@@ -826,6 +826,7 @@ async fn a_shut_down_engine_rejects_new_submissions_without_persisting_or_publis
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         })
         .await
         .expect_err("Settings updates must be rejected after shutdown");
@@ -945,6 +946,7 @@ async fn a_cancelled_shutdown_while_a_submission_waits_still_rejects_new_work() 
             max_concurrent_slides_per_job: 4,
             max_concurrent_requests: 8,
             listing_batch_pages: 10,
+            proxy: Default::default(),
         }),
     )
     .await
