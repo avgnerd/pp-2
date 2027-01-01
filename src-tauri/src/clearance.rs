@@ -677,7 +677,6 @@ impl<R: TauriRuntime> ClearanceCoordinator<R> {
     async fn wait_until_window_condition(&self, mut done: impl FnMut(&Runtime) -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + WINDOW_GONE_TIMEOUT;
         let mut changes = self.window_changes.subscribe();
-        let _ = *changes.borrow_and_update();
         loop {
             if done(&self.lock_runtime()) {
                 return true;
