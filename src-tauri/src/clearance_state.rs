@@ -257,6 +257,20 @@ impl ClearanceMachine {
         self.status.clone()
     }
 
+    /// 경로가 바뀌었을 때 이전 경로의 인증 상태를 모두 버리고 `idle`로 돌린다.
+    ///
+    /// 창·닫기·진행 중인 확인·기록한 챌린지·마지막으로 통과한 세션 기록을 지운다.
+    /// 상태가 이미 `idle`이고 오류도 없으면 revision은 그대로다.
+    pub fn reset_for_route(&mut self) -> ClearanceStatus {
+        self.challenge_url = None;
+        self.window = None;
+        self.closing = None;
+        self.check = None;
+        self.last_verified = None;
+        self.set_status(ClearanceState::Idle, None);
+        self.status.clone()
+    }
+
     /// 열려 있는 창의 확인 URL. 쿠키를 읽을 주소로 쓴다.
     ///
     /// 창을 연 뒤 사이트 출처의 챌린지를 받았으면 그 기록한 URL을 먼저 쓴다.
@@ -2084,5 +2098,58 @@ mod tests {
         let _ = replaced.page_load_observed(with_cf("v2"));
         let stale = replaced.check_finished(first_id, Ok(()));
         assert!(!stale.accepted, "대체된 확인은 받아들이지 않는다");
+    }
+
+    #[test]
+    fn reset_for_route_clears_challenge_window_and_check_records() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let outcome = machine.page_load_observed(with_cf("v1"));
+        let (check_id, _, _) = started_check(&outcome);
+        assert_eq!(machine.status().state, ClearanceState::Checking);
+        let before = machine.status().revision;
+
+        let status = machine.reset_for_route();
+
+        assert_eq!(status.state, ClearanceState::Idle);
+        assert!(status.error.is_none());
+        assert_eq!(status.revision, before + 1);
+        assert!(machine.verification_url().is_none());
+        let late = machine.check_finished(check_id, Ok(()));
+        assert!(!late.accepted, "an old check result is ignored after reset");
+        match machine.begin_open() {
+            OpenPlan::Create(window) => {
+                assert_eq!(window.url, home());
+                assert!(!window.auto_close);
+            }
+            other => panic!("expected a new manual window plan, got {other:?}"),
+        }
+        let revision = machine.status().revision;
+        assert_eq!(machine.reset_for_route().revision, revision);
+    }
+
+    #[test]
+    fn reset_for_route_forgets_the_last_verified_session() {
+        let mut machine = new_machine();
+        open_window(&mut machine);
+        let observation = with_cf("same");
+        let outcome = machine.page_load_observed(observation.clone());
+        let (check_id, _, _) = started_check(&outcome);
+        let outcome = machine.check_finished(check_id, Ok(()));
+        assert_eq!(outcome.status.state, ClearanceState::Ready);
+
+        machine.reset_for_route();
+        open_window(&mut machine);
+        let outcome = machine.page_load_observed(observation);
+
+        assert_eq!(
+            outcome.status.state,
+            ClearanceState::Checking,
+            "the same cookies must be verified again on the new route"
+        );
+        assert!(matches!(
+            outcome.instruction,
+            Some(Instruction::StartCheck { .. })
+        ));
     }
 }

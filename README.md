@@ -154,11 +154,9 @@ one, the engine uses the default resolved by `AppConfig` (including a valid
 override on later starts. The saved root is not touched at startup: if its drive
 is unavailable, the app still starts and reports that root from `get_settings()`.
 
-Configuration resolution builds the validated `EngineConfig` (origin shape is
-still checked by `EngineConfig::new`) before startup creates any directory or
-takes the instance lock. The loopback-only transport is fixed when built:
-normal mode keeps reqwest's inherited proxy behaviour (proxy configuration is
-owned by #19), while loopback mode ignores every proxy.
+설정 해석은 디렉터리를 만들거나 단일 실행 잠금을 얻기 전에 검증된 `EngineConfig`를 만든다(출처 모양은 여전히 `EngineConfig::new`가 검사한다). 다운로드용 전송과 인증 창은 사이트 주소에 대해 같은 프록시 경로를 쓴다. 저장된 프록시 설정은 엔진을 열 때 적용되어 첫 요청부터 쓰이며, 직접 연결은 시스템 프록시와 환경 변수를 모두 무시하고 인증 창에 `--no-proxy-server`를 넘긴다. HTTP·SOCKS4·SOCKS5 프록시는 인증 창에 `--proxy-server=<방식>://<호스트>:<포트>`를 넘기고, wry 0.58.2의 기본 인자(`--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required`)를 그대로 유지한다. `HENTAIPAW_SITE_BASE_URL`로 만든 loopback 전용 전송은 모든 프록시를 무시하고 인증 창에도 직접 연결 인자를 준다.
+
+인증 창의 WebView2 프로필은 경로마다 `<data root>\clearance\p-<해시>`로 나뉜다. 폴더 이름은 정규화한 경로의 SHA-256 앞 16바이트라 프록시 주소를 드러내지 않고, 같은 경로면 재시작 뒤에도 같은 폴더를 쓴다. 시작할 때 단일 실행 잠금과 저장 설정 적용 뒤 WebView를 열기 전에 현재 경로가 쓰지 않는 프로필 폴더와 이전 버전의 `clearance\EBWebView`를 정리한다. 지울 수 없는 항목은 건너뛰고 앱은 정상으로 시작하며 다음 시작에 다시 시도하고, `clearance` 밖이나 링크·정션이 가리키는 대상의 내용은 지우지 않는다.
 
 `WEBVIEW2_USER_DATA_FOLDER` is not an app setting: it is removed as the first
 action of `run()`, before any thread exists, because WebView2 would otherwise

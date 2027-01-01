@@ -21,6 +21,7 @@ async-trait.workspace = true
 dirs.workspace = true
 hentaipaw-engine = { path = "../crates/engine" }
 serde.workspace = true
+sha2 = "0.11"
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = "2.9"
 thiserror.workspace = true

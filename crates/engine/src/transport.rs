@@ -1051,12 +1051,20 @@ impl ReqwestSiteTransport {
     /// 현재 설정이 이 URL에 적용하는 프록시 경로. 셸은 사이트 주소로 불러
     /// 인증 창과 프로필을 고른다.
     pub fn proxy_route(&self, url: &Url) -> ProxyRoute {
-        self.state
+        self.proxy_route_with_generation(url).0
+    }
+
+    /// 이 URL에 적용하는 현재 프록시 경로와 그 경로 세대를 한 번에 읽는다.
+    /// 셸은 창 인자, 프로필 폴더, 세션 확인의 기대 세대를 같은 스냅샷에서 고른다.
+    pub fn proxy_route_with_generation(&self, url: &Url) -> (ProxyRoute, u64) {
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .network
-            .resolver
-            .route_for(url)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.network.resolver.route_for(url),
+            state.route_start_generation,
+        )
     }
 
     /// 경로가 바뀔 때마다 새 경로 세대를 받는 구독.

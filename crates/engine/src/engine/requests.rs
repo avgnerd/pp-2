@@ -110,7 +110,7 @@ impl Inner {
         };
         self.spawn_clearance_watcher(hold.serial, hold.route_generation, generation);
         Arc::clone(&self.clearance)
-            .challenge_received(challenged_url, rejected)
+            .challenge_received(challenged_url, rejected, hold.route_generation)
             .await;
         Ok(())
     }

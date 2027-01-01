@@ -411,7 +411,13 @@ struct UnusedClearance;
 
 #[async_trait]
 impl ClearanceProvider for UnusedClearance {
-    async fn challenge_received(self: Arc<Self>, _challenged_url: Url, _rejected: bool) {}
+    async fn challenge_received(
+        self: Arc<Self>,
+        _challenged_url: Url,
+        _rejected: bool,
+        _route_generation: u64,
+    ) {
+    }
 }
 
 struct UnusedTrash;

@@ -689,7 +689,12 @@ impl TestClearanceProvider {
 
 #[async_trait]
 impl ClearanceProvider for TestClearanceProvider {
-    async fn challenge_received(self: Arc<Self>, challenged_url: Url, rejected: bool) {
+    async fn challenge_received(
+        self: Arc<Self>,
+        challenged_url: Url,
+        rejected: bool,
+        _route_generation: u64,
+    ) {
         self.started.fetch_add(1, Ordering::SeqCst);
         let gate = self
             .challenge_gate
