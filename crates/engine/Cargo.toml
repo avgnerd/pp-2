@@ -9,7 +9,10 @@ description = "Tauri-independent download engine for HentaiPaw Downloader"
 async-trait.workspace = true
 base64 = "0.23"
 crc32fast = "1"
+# h2·hyper 오류 종류를 타입으로 구분하려고 직접 의존한다.
+h2 = { version = "0.4.21", default-features = false }
 httpdate.workspace = true
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
