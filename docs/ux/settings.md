@@ -1,11 +1,11 @@
 # Settings UX specification
 
-- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31)), **Issue #17 (목록 한 번에 불러올 페이지 수 설정 — 확정(#17, 2026-12-31))**
+- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31)), Issue #17 (목록 한 번에 불러올 페이지 수 설정 — 확정(#17, 2026-12-31)), **Issue #19 (프록시 설정 — 제안(#19))**
 - **상위 명세:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다.
-- **도메인 용어:** 본 문서의 설명에는 `GLOSSARY.md`의 영어 용어(**Download Job**, **Article**, **Slide**, **Listing**, **Metadata Sidecar**, **Output Mode**)를 쓰고, 화면 문구에는 [main-window.md](./main-window.md#korean-display-terminology-glossary-mapping)의 확정 한국어 표시 용어(`다운로드 작업`, `작품`, `이미지`, `목록`, `완료 기록`, `저장 형식`, `메타데이터 파일` 등)와 `downloadRoot`의 확정 표시 용어 **`저장 폴더`**(개별 **Download Job**의 `저장 위치:` / `outputFolder`와 구분)를 쓴다.
+- **도메인 용어:** 본 문서의 설명에는 `GLOSSARY.md`의 영어 용어(**Download Job**, **Article**, **Slide**, **Listing**, **Clearance Session**, **Metadata Sidecar**, **Output Mode**)를 쓰고, 화면 문구에는 [main-window.md](./main-window.md#korean-display-terminology-glossary-mapping)의 확정 한국어 표시 용어(`다운로드 작업`, `작품`, `이미지`, `목록`, `완료 기록`, `보안 인증`, `저장 형식`, `메타데이터 파일` 등)와 `downloadRoot`의 확정 표시 용어 **`저장 폴더`**(개별 **Download Job**의 `저장 위치:` / `outputFolder`와 구분)를 쓴다.
 
 ---
 
@@ -48,14 +48,16 @@ Settings opens as a centered modal dialog above the main window, leaving the sin
     - `저장` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. 묶음 제목(`<h3 id="settings-group-concurrency">`) 바로 아래에 즉시 적용·감소 시 비중단·요청 제한 안내(`#settings-concurrency-scope-help`)를 두고, 세 네이티브 `<select>` 항목(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)을 `gap: 16px` 세로 스택으로 쌓는다. 엔진이 동시 다운로드 범위 오류로 거부했을 때의 오류 자리(`#settings-concurrency-error`)를 세 번째 항목 아래에 둔다.
   - **묶음 3 — `목록` (`<section aria-labelledby="settings-group-listing">`, 확정(#17, 2026-12-31)):**
     - `동시 다운로드` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. `저장`·`동시 다운로드`와 적용 시점이 다르므로(**Listing**에서 새로 시작하는 불러오기부터 적용) 별도 묶음으로 나눈다. 묶음 제목(`<h3 id="settings-group-listing">`) 아래에 네이티브 `<select>` 항목 1개(`한 번에 불러올 페이지 수`, `1~50`, 기본 `10`)와 엔진 범위 오류 자리(`#settings-listing-batch-pages-error`)를 둔다.
-  - 향후 `저장` 버튼으로 함께 저장하는 `네트워크`(#19) 묶음도 같은 `<form id="settings-form">` 안의 다음 `<section>`으로 이어 붙인다.
+  - **묶음 4 — `프록시` (`<section aria-labelledby="settings-group-proxy">`, 제안(#19)):**
+    - `목록` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. 묶음 제목(`<h3 id="settings-group-proxy">`) 바로 아래에 저장 시 즉시 적용·진행 중 요청 재전송·인증 창 닫힘·재인증 가능성 안내(`#settings-proxy-scope-help`)를 두고, `연결 방식` 네이티브 라디오 버튼 4개(`시스템 기본값`, `직접 연결`, `HTTP`, `SOCKS5`)를 세로로 쌓는다. `HTTP`나 `SOCKS5`를 골랐을 때만 바로 아래에 `프록시 주소` 입력란(`호스트:포트` 한 칸), 형식 도움말(`#settings-proxy-address-help`), 엔진 거부 오류 자리(`#settings-proxy-address-error`)를 표시한다.
   - **일반 저장 오류 자리 (`#settings-save-error`):** `storage_error`·알 수 없는 코드·IPC 실패 시 `<form id="settings-form">` 맨 아래(마지막 저장 대상 묶음 바로 아래, `margin-top: 16px`)에 표시한다.
 - **`<form id="settings-form">` 바깥의 즉시 관리 묶음:** `저장` 버튼과 무관하게 즉시 실행하는 관리 묶음은 `<form id="settings-form">` 바깥 아래쪽에 구분선(`margin-top: 20px; padding-top: 20px`)을 두고 형제 `<section>`으로 붙인다. `완료 기록`(#12)은 [redownload.md 4절](./redownload.md#4-완료-기록-초기화-설정-모달-완료-기록-묶음)(확정(#12, 2026-12-28))에 명세되어 있으며 `<form id="settings-form">` 바로 아래 `<section aria-labelledby="settings-group-history">`로 붙는다.
 - **`560 × 440` 최소 창과 `860 × 620` 기본 창에서의 배치:**
   - `560 × 440` 최소 창에서 대화상자는 너비 `520px`(세로 스크롤바가 나타날 때 본문 가용 폭 약 `469px`), 최대 높이 `408px`로 열리며, 머리글(`53px`)과 기본 바닥글(`61px`)을 뺀 본문 가용 높이는 `292px`다.
-  - `저장` 묶음 네 항목(#4 + #9 + #11 + #10)의 기본 총 콘텐츠 높이는 약 `615–645px`(상하 패딩 `32px` 포함 `647–677px`), `동시 다운로드` 묶음(#15, 구분선·제목·공통 안내·세 행)은 약 `275–285px`, `목록` 묶음(#17, 구분선·제목·한 행)은 약 `105–115px`다. 기본 창(`860 × 620`, 본문 가용 높이 `474px`)과 최소 창(`560 × 440`, 본문 가용 높이 `292px`) 모두에서 본문(`overflow-y: auto`)만 세로 스크롤되고 머리글(`설정`, `×`)과 바닥글(`취소`/`저장`)은 고정된다.
+  - `저장` 묶음 네 항목(#4 + #9 + #11 + #10)의 기본 총 콘텐츠 높이는 약 `615–645px`(상하 패딩 `32px` 포함 `647–677px`), `동시 다운로드` 묶음(#15, 구분선·제목·공통 안내·세 행)은 약 `275–285px`, `목록` 묶음(#17, 구분선·제목·한 행)은 약 `105–115px`, `프록시` 묶음(#19, 구분선·제목·공통 안내·라디오 4개)은 `시스템 기본값`·`직접 연결`에서 약 `325–345px`, `HTTP`·`SOCKS5`(주소 입력란·도움말 포함)에서 약 `445–465px`다. 기본 창(`860 × 620`, 본문 가용 높이 `474px`)과 최소 창(`560 × 440`, 본문 가용 높이 `292px`) 모두에서 본문(`overflow-y: auto`)만 세로 스크롤되고 머리글(`설정`, `×`)과 바닥글(`취소`/`저장`)은 고정된다.
   - `저장 형식`을 `예시 작품 저장 경로` 바로 아래(`16px` 간격)에 두었으므로, 미리보기 상자(`약 60–86px`)와 `저장 형식` 라디오 묶음(`약 155–185px`)의 합계 높이는 `약 231–287px`다. 최소 창(`560 × 440`, 본문 가용 높이 `292px`)에서도 두 영역이 한 화면에 함께 들어와, 라디오를 바꿀 때 위쪽 미리보기 변화를 곧바로 볼 수 있다.
   - `동시 다운로드` 묶음(`약 275–285px`)과 `목록` 묶음(`약 105–115px`) 모두 각 행이 왼쪽 텍스트 열(`flex: 1; min-width: 0`, 가용 폭 약 `373px`)과 오른쪽 `<select>`(`min-width: 84px; flex-shrink: 0`) 사이 `12px` 간격으로 놓여, `560 × 440`에서도 레이블과 선택 상자가 겹치거나 가로 스크롤이 생기지 않는다.
+  - `프록시` 묶음에서 `HTTP`·`SOCKS5`를 고르면 주소 입력란(`width: 100%; min-width: 0; dir="ltr"`)이 본문 가용 폭(`약 469px`)을 온전히 써서 IPv6 주소(`[::1]:7890` 등)나 긴 호스트 이름도 가로 스크롤 없이 입력할 수 있으며, `560 × 440`에서도 아래 두 라디오(`HTTP`·`SOCKS5`)와 주소 입력란·도움말·오류 상자가 한 화면(`292px`) 안에 함께 들어온다.
   - 모든 플렉스 자식에 `min-width: 0`을 유지하고, 토큰 막대는 `flex-wrap: wrap`, 라디오·체크 상자·동시 다운로드 텍스트 열은 `min-width: 0; flex: 1`, 미리보기 경로는 `.path`(`word-break: break-all; overflow-wrap: anywhere`)로 줄바꿈해 `560 × 440`에서도 가로 스크롤이나 버튼 찌그러짐이 생기지 않는다.
 
 ---
@@ -68,16 +70,16 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 | --- | --- | --- | --- | --- |
 | **`loading`** | Modal just opened and initial `get_settings()` is pending. | Centered muted line `설정을 불러오는 중...` (`aria-busy="true"`, `padding: 24px 0`). | `취소` enabled; `저장` disabled. | Close immediately; ignore any late `get_settings()` settlement. |
 | **`load_error`** | `get_settings()` rejected (`EngineError` or IPC failure). | Inline error block with primary Korean message (`role="alert"`), optional `문제 경로:` when `error.path` is present, secondary technical detail (`lang="en"`, outside alert), and primary button `다시 불러오기` (`min-width: 112px`, changes to `불러오는 중...` and disables while retrying). | `취소` enabled; `저장` disabled. | Close immediately. |
-| **`ready` (clean)** | `get_settings()`가 성공했고 `저장` 묶음 네 항목(`downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`), `동시 다운로드` 묶음 세 항목(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), `목록` 묶음 한 항목(`listingBatchPages`)이 모두 `saved`와 같을 때. | `<form id="settings-form">` 안의 `저장`, `동시 다운로드`, `목록` 묶음(및 폼 바깥의 `완료 기록` 묶음). | `취소` 활성, `저장` 비활성. | 즉시 닫기. |
-| **`ready` (dirty, savable)** | `isDirty`가 참이고(여덟 항목 중 하나 이상 변경) `draftDownloadRoot.trim().length > 0`이며 `draftOutputTemplate.trim().length > 0`일 때. | 위와 같음. 실시간 미리보기나 마지막 저장이 거부되었으면 해당 오류 자리(`#settings-download-root-error`, `#settings-output-template-error`, `#settings-concurrency-error`, `#settings-listing-batch-pages-error`, `#settings-save-error`)를 함께 표시. | `취소` 활성, `저장` 활성. | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
-| **`ready` (dirty, empty required)** | `draftDownloadRoot.trim() === ""` 또는 `draftOutputTemplate.trim() === ""`일 때(다른 항목 변경 여부와 무관). | 위와 같음. `저장 폴더`가 비면 미리보기 자리에 중립 안내를, 이름 규칙이 비면 `#settings-output-template-error`를 표시한다. 묶음 범위 안내는 그대로 유지. | `취소` 활성, `저장` 비활성(`Enter` 무시). | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
-| **`picking`** | 네이티브 Windows 폴더 선택 창이 열려 `pick_download_root()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`(절대 `disabled` 금지), `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개·`#settings-listing-batch-pages-input`은 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `저장`, `×` 모두 비활성. | 무시(폴더 선택 창이 끝날 때까지 반응 없음). |
-| **`saving`** | `update_settings()` 응답을 기다리는 동안. | `#settings-download-root-input`과 `#settings-output-template-input`은 `readOnly`, `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개·`#settings-listing-batch-pages-input`은 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `×` 비활성. `저장`은 `저장 중...`과 `12px` 스피너로 바꾸고 비활성. | 무시(`update_settings()`가 끝날 때까지 반응 없음). |
-| **`confirmingDiscard`** | `isDirty`가 참인 상태에서(여덟 항목 중 하나만 바꾼 경우 포함) 닫기를 시도했을 때. | 본문은 그대로 보이고 조작 가능. 여덟 항목 중 어느 것이든 편집·전환·선택하거나 토큰 삽입·기본값 되돌리기를 실행하면 즉시 `confirmingDiscard`에서 빠져나옴. | 바닥글이 경고 막대로 바뀜: `저장하지 않은 변경 사항이 있습니다.` + `계속 편집`(초점) + `저장하지 않고 닫기`. | `Escape`나 `계속 편집`은 확인을 취소하고 `#settings-download-root-input`에 초점. `저장하지 않고 닫기`는 모든 임시 변경을 버리고 닫기. 배경 클릭은 무시. |
+| **`ready` (clean)** | `get_settings()`가 성공했고 `저장` 묶음 네 항목(`downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`), `동시 다운로드` 묶음 세 항목(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), `목록` 묶음 한 항목(`listingBatchPages`), `프록시` 묶음(`proxy` — `HTTP`·`SOCKS5`일 때 주소 포함)이 모두 `saved`와 같을 때. | `<form id="settings-form">` 안의 `저장`, `동시 다운로드`, `목록`, `프록시` 묶음(및 폼 바깥의 `완료 기록` 묶음). | `취소` 활성, `저장` 비활성. | 즉시 닫기. |
+| **`ready` (dirty, savable)** | `isDirty`가 참이고(아홉 항목 중 하나 이상 변경) `draftDownloadRoot.trim().length > 0`, `draftOutputTemplate.trim().length > 0`이며, `HTTP`·`SOCKS5` 프록시일 때 `draftProxyAddress.trim().length > 0`일 때. | 위와 같음. 실시간 미리보기나 마지막 저장이 거부되었으면 해당 오류 자리(`#settings-download-root-error`, `#settings-output-template-error`, `#settings-concurrency-error`, `#settings-listing-batch-pages-error`, `#settings-proxy-address-error`, `#settings-save-error`)를 함께 표시. | `취소` 활성, `저장` 활성. | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
+| **`ready` (dirty, empty required)** | `draftDownloadRoot.trim() === ""`, `draftOutputTemplate.trim() === ""`, 또는 `(draftProxyMode === 'http' || draftProxyMode === 'socks5') && draftProxyAddress.trim() === ""`일 때(다른 항목 변경 여부와 무관). | 위와 같음. `저장 폴더`가 비면 미리보기 자리에 중립 안내를, 이름 규칙이 비면 `#settings-output-template-error`를 표시한다. 묶음 범위 안내는 그대로 유지. | `취소` 활성, `저장` 비활성(`Enter` 무시). | 바닥글에 `confirmingDiscard` 인라인 확인 막대 표시. |
+| **`picking`** | 네이티브 Windows 폴더 선택 창이 열려 `pick_download_root()` 응답을 기다리는 동안. | `#settings-download-root-input`, `#settings-output-template-input`, (표시 중일 때) `#settings-proxy-address-input`은 `readOnly`(절대 `disabled` 금지), `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개·`#settings-listing-batch-pages-input`·`프록시` 라디오 버튼 4개는 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `저장`, `×` 모두 비활성. | 무시(폴더 선택 창이 끝날 때까지 반응 없음). |
+| **`saving`** | `update_settings()` 응답을 기다리는 동안. | `#settings-download-root-input`, `#settings-output-template-input`, (표시 중일 때) `#settings-proxy-address-input`은 `readOnly`, `찾아보기...`·`기본값으로 되돌리기`·토큰 버튼 8개·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개·`#settings-listing-batch-pages-input`·`프록시` 라디오 버튼 4개는 `disabled`, 폼은 `aria-busy="true"`. | `취소`, `×` 비활성. `저장`은 `저장 중...`과 `12px` 스피너로 바꾸고 비활성. | 무시(`update_settings()`가 끝날 때까지 반응 없음). |
+| **`confirmingDiscard`** | `isDirty`가 참인 상태에서(아홉 항목 중 하나만 바꾼 경우 포함) 닫기를 시도했을 때. | 본문은 그대로 보이고 조작 가능. 아홉 항목 중 어느 것이든 편집·전환·선택하거나 토큰 삽입·기본값 되돌리기를 실행하면 즉시 `confirmingDiscard`에서 빠져나옴. | 바닥글이 경고 막대로 바뀜: `저장하지 않은 변경 사항이 있습니다.` + `계속 편집`(초점) + `저장하지 않고 닫기`. | `Escape`나 `계속 편집`은 확인을 취소하고 `#settings-download-root-input`에 초점. `저장하지 않고 닫기`는 모든 임시 변경을 버리고 닫기. 배경 클릭은 무시. |
 
 ---
 
-## 3. 편집, 저장 경로 이름 규칙, 저장 형식, 메타데이터 파일 저장, 동시 다운로드, 목록, 폴더 선택, 저장 실패, 미저장 확인
+## 3. 편집, 저장 경로 이름 규칙, 저장 형식, 메타데이터 파일 저장, 동시 다운로드, 목록, 프록시, 폴더 선택, 저장 실패, 미저장 확인
 
 ### `저장` 묶음 구조와 공통 적용 범위 안내
 
@@ -236,24 +238,68 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 | --- | --- | --- | --- | --- | --- |
 | 한 묶음의 쪽 수 (`listingBatchPages`) | `settings-listing-batch-pages-input` | `10` | `1`~`50` | `한 번에 불러올 페이지 수` | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` |
 
+### `프록시` 묶음 구조와 항목 (제안(#19))
+
+`<form id="settings-form" noValidate>` 안에서 `목록` 묶음 바로 아래에 구분선(`border-top: 1px solid var(--border-subtle); margin-top: 20px; padding-top: 20px`)을 두고 네 번째 `<section aria-labelledby="settings-group-proxy">`로 배치한다. 바닥글 `저장` 버튼으로 `저장`·`동시 다운로드`·`목록` 묶음과 함께 저장되며, 미저장 변경 확인(`confirmingDiscard`)도 함께 받는다.
+
+- **컨트롤 선택 이유 (세로 네이티브 라디오 4개 + 조건부 주소 입력란):**
+  1. 선택지가 `시스템 기본값`, `직접 연결`, `HTTP`, `SOCKS5` 네 가지로 적고, `시스템 기본값`의 실제 범위(Windows 수동 프록시와 예외 목록 적용, 자동 프록시 설정 미지원)와 `직접 연결`의 차이를 사용자가 고르기 전에 한눈에 읽을 수 있어야 한다.
+  2. `저장` 묶음의 `저장 형식`(`outputMode`)과 같은 `<fieldset>`·`<legend>` + 세로 네이티브 `<input type="radio">` 패턴을 재사용해 시각 구조, 키보드 조작(Tab 정류장 1개, 화살표 순환), Windows 고대비 동작을 일관되게 유지한다.
+  3. `시스템 기본값`과 `직접 연결`에서는 주소를 쓰지 않으므로 `프록시 주소` 입력란을 DOM에서 숨겨 불필요한 입력·혼동과 스크롤 높이를 줄인다.
+- **묶음 상단 배치:**
+  1. **묶음 제목:** `<h3 id="settings-group-proxy" class="text-row-title">프록시</h3>` (`margin-bottom: 4px`).
+  2. **묶음 공통 안내 (`#settings-proxy-scope-help`):** 묶음 제목 바로 아래에 한 번만 둔다(`margin-bottom: 16px`, `text-meta`, `--text-secondary`). 저장했을 때 진행 중 요청이 끊기지 않고 새 설정으로 다시 나간다는 점과 열려 있던 인증 창이 닫히고 **Clearance Session**을 다시 거쳐야 할 수 있다는 점을 미리 알려, 사용자가 실패나 오작동으로 오해하지 않게 한다. (프록시와 무관한 설정만 저장할 때는 연결과 인증 창을 건드리지 않는다는 점도 `"프록시 설정을 바꿔 저장하면"`에 자연스럽게 담는다.)
+     - 문구: `프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은 닫히고, 보안 인증이 다시 필요할 수 있습니다.`
+- **항목 1: `연결 방식` 라디오 묶음 (`<fieldset aria-describedby="settings-proxy-scope-help">`):**
+  - 기본 테두리·여백을 제거(`border: 0; margin: 0; padding: 0; min-width: 0`)하고, `<legend class="mb-1.5 text-meta font-medium text-secondary">연결 방식</legend>` 아래에 `display: flex; flex-direction: column; gap: 8px`로 네 선택지를 쌓는다.
+  - 각 선택지는 `저장 형식`과 동일한 가로 플렉스(`16 × 16px` 네이티브 `<input type="radio" name="proxy-mode">`, `margin-top: 2px`, `accent-color: var(--accent)`, `disabled={busy}`) + 오른쪽 텍스트 열(`flex: 1; min-width: 0`, `<label>` + `<label>` 바깥의 짧은 설명 `<p id="settings-proxy-mode-{mode}-help">`)로 구성한다.
+
+| 값 (`proxy.mode`) | DOM `id` | 선택지 이름 | 짧은 설명 (`aria-describedby`) |
+| --- | --- | --- | --- |
+| `system` *(기본)* | `settings-proxy-mode-system-input` | `시스템 기본값` | `Windows에 수동으로 설정한 프록시와 예외 목록을 따릅니다. 자동 프록시 설정은 지원하지 않습니다.` |
+| `direct` | `settings-proxy-mode-direct-input` | `직접 연결` | `시스템 프록시 설정을 무시하고 사이트에 직접 연결합니다.` |
+| `http` | `settings-proxy-mode-http-input` | `HTTP` | `지정한 HTTP 프록시를 통해 연결합니다.` |
+| `socks5` | `settings-proxy-mode-socks5-input` | `SOCKS5` | `지정한 SOCKS5 프록시를 통해 연결합니다.` |
+
+- **항목 2: `프록시 주소` 입력란 (`HTTP` 또는 `SOCKS5` 선택 시에만 표시, `margin-top: 16px`):**
+  - **레이블:** `<label htmlFor="settings-proxy-address-input">프록시 주소</label>` (`text-meta`, weight `500`, `--text-secondary`, `margin-bottom: 6px`, `display: block; width: fit-content`).
+  - **입력란:** `<input id="settings-proxy-address-input" type="text" dir="ltr" spellCheck={false} autoComplete="off" autoCapitalize="off" placeholder="127.0.0.1:7890" title={draftProxyAddress} readOnly={busy} />`
+    - `#settings-output-template-input`과 같은 전체 폭 단일 줄 입력란(`width: 100%`, `min-width: 0`, `height: 36px`, `--font-mono`, `text-body`, `padding: 0 11px`, `border: 1px solid var(--border-control)`, `--radius-md`; `aria-invalid="true"`일 때 `border: 2px solid var(--status-failed-border)`, `padding: 0 10px`).
+    - `picking`·`saving`·`완료 기록 초기화` 중에는 `readOnly`를 유지한다(절대 `disabled` 금지).
+  - **형식 도움말 (`#settings-proxy-address-help`):** 입력란 바로 아래(`margin-top: 6px`, `text-meta`, `--text-secondary`)에 영구 표시한다.
+    - 문구: `호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890) 계정이 필요한 프록시는 지원하지 않습니다.`
+  - **항목 오류 자리 (`#settings-proxy-address-error`, `proxy_*` 거부 시에만 표시):** 도움말 바로 아래(`margin-top: 8px`)에 표준 `.callout` 실패 상자로 표시한다.
+- **선택지를 바꿨다가 돌아올 때 입력하던 주소 유지 규칙:**
+  - 대화상자가 열려 있는 동안 임시 주소(`draftProxyAddress`)는 `HTTP`와 `SOCKS5`가 함께 쓰는 단일 문자열로 유지하며, `시스템 기본값`이나 `직접 연결`로 바꿨다가 돌아와도 지우지 않는다.
+    - `HTTP`에 주소를 입력하다가 `SOCKS5`로 바꿔도 주소를 다시 칠 필요 없이 포트만 고치거나 그대로 쓸 수 있다.
+    - 원래 `HTTP`·`SOCKS5`로 저장되어 있던 상태에서 실수로 `시스템 기본값`·`직접 연결`을 눌렀다가 원래 선택지로 돌아오면 저장된 주소가 그대로 남아 `isDirty`가 자동으로 `false`로 돌아간다.
+  - 반대로 `시스템 기본값`이나 `직접 연결`이 선택되어 있는 동안에는 숨겨 보관 중인 `draftProxyAddress`를 `isDirty`, `canSave`, `update_settings` 페이로드 모두에서 무시한다(저장할 때 주소를 보내지 않는다).
+  - 대화상자를 닫고(저장·취소·버리기) 다시 열면 모달의 임시 상태는 초기화되어 `get_settings()`가 돌려준 저장 값으로 다시 채워진다(`system`·`direct`로 저장되어 있으면 빈 문자열 `""`).
+- **계약 범위 밖 항목 금지:** 계정(아이디·비밀번호) 입력란, 자동 구성 스크립트(PAC)·자동 검색(WPAD) 설정, HTTPS 프록시·SOCKS4 선택지, 사이트별 프록시, 저장 전 연결 시험 버튼은 넣지 않는다.
+
 #### 일반 저장 오류 자리 (`#settings-save-error`)
 
-`storage_error`, 알 수 없는 미래 `ErrorCode`, 프런트엔드 IPC 실패처럼 특정 항목(`저장 폴더`, `저장 경로 이름 규칙`, `동시 다운로드`, `목록`)의 잘못이 아닌 저장 실패가 발생하면 `<form id="settings-form">` 맨 아래(`목록` 묶음 아래, `완료 기록` 묶음 위, `margin-top: 16px`)에 표준 `.callout` 실패 상자를 표시한다.
+`storage_error`, 알 수 없는 미래 `ErrorCode`, 프런트엔드 IPC 실패처럼 특정 항목(`저장 폴더`, `저장 경로 이름 규칙`, `동시 다운로드`, `목록`, `프록시`)의 잘못이 아닌 저장 실패가 발생하면 `<form id="settings-form">` 맨 아래(`프록시` 묶음 아래, `완료 기록` 묶음 위, `margin-top: 16px`)에 표준 `.callout` 실패 상자를 표시한다.
 
 ### 변경 감지(`isDirty`)와 저장 가능(`canSave`) 조건
 
 - `normalizedDownloadRoot = draftDownloadRoot.trim()`
 - `normalizedOutputTemplate = draftOutputTemplate.trim()`
-- `isDirty = normalizedDownloadRoot !== saved.downloadRoot || normalizedOutputTemplate !== saved.outputTemplate || draftOutputMode !== saved.outputMode || draftMetadataSidecars !== saved.metadataSidecars || draftMaxConcurrentJobs !== saved.maxConcurrentJobs || draftMaxConcurrentSlidesPerJob !== saved.maxConcurrentSlidesPerJob || draftMaxConcurrentRequests !== saved.maxConcurrentRequests || draftListingBatchPages !== saved.listingBatchPages`
-- `canSave = isDirty && normalizedDownloadRoot.length > 0 && normalizedOutputTemplate.length > 0 && !busy` (네 `<select>`는 항상 허용 범위 안의 정수 값을 가지므로 별도 빈 값·범위 검사가 필요 없다. 단, `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 동시 다운로드나 목록 페이지 수를 바꿔도 `저장`은 비활성이다.)
-- **`저장` 버튼과 실시간 미리보기의 관계:** `canSave`는 비동기 미리보기 응답에 묶지 않는다. 두 입력란이 모두 비어 있지 않고 여덟 항목 중 변경이 있으면 `저장`이 활성 상태를 유지해, 타이핑 중 버튼이 깜박이지 않으며 `저장`을 눌렀을 때 엔진이 확정한 오류를 `role="alert"`로 바로 들을 수 있다. 어느 항목이든 바꿨다가 원래 저장된 값으로 되돌리면(다른 항목 미변경 시) `isDirty === false`가 되어 `저장`이 다시 비활성화된다.
+- `needsProxyAddress = draftProxyMode === 'http' || draftProxyMode === 'socks5'`
+- `normalizedProxyAddress = draftProxyAddress.trim()`
+- `proxyDirty = draftProxyMode !== savedProxyMode || (needsProxyAddress && normalizedProxyAddress !== savedProxyAddress)` (`system`·`direct` 선택 중에는 숨겨 보관 중인 `draftProxyAddress`를 비교하지 않는다.)
+- `isDirty = normalizedDownloadRoot !== saved.downloadRoot || normalizedOutputTemplate !== saved.outputTemplate || draftOutputMode !== saved.outputMode || draftMetadataSidecars !== saved.metadataSidecars || draftMaxConcurrentJobs !== saved.maxConcurrentJobs || draftMaxConcurrentSlidesPerJob !== saved.maxConcurrentSlidesPerJob || draftMaxConcurrentRequests !== saved.maxConcurrentRequests || draftListingBatchPages !== saved.listingBatchPages || proxyDirty`
+- `canSave = isDirty && normalizedDownloadRoot.length > 0 && normalizedOutputTemplate.length > 0 && (!needsProxyAddress || normalizedProxyAddress.length > 0) && !busy` (네 `<select>`는 항상 허용 범위 안의 정수 값을 가지므로 별도 빈 값·범위 검사가 필요 없다. `저장 폴더`, `저장 경로 이름 규칙`, 또는 `HTTP`·`SOCKS5` 선택 시 `프록시 주소`가 공백이면 다른 항목을 바꿔도 `저장`은 비활성이다. `시스템 기본값`이나 `직접 연결`에서는 숨겨진 임시 주소가 비어 있어도 `저장`을 막지 않는다.)
+- **`저장` 버튼과 실시간 미리보기의 관계:** `canSave`는 비동기 미리보기 응답에 묶지 않는다. 필수 입력란이 모두 비어 있지 않고 아홉 항목 중 변경이 있으면 `저장`이 활성 상태를 유지해, 타이핑 중 버튼이 깜박이지 않으며 `저장`을 눌렀을 때 엔진이 확정한 오류를 `role="alert"`로 바로 들을 수 있다. 어느 항목이든 바꿨다가 원래 저장된 값으로 되돌리면(다른 항목 미변경 시) `isDirty === false`가 되어 `저장`이 다시 비활성화된다.
 - **편집 시 상태 정리:**
   - `#settings-download-root-input`의 `onChange`: `draftDownloadRoot`를 갱신하고, `#settings-download-root-error`·`#settings-save-error`와 저장 거부 `role="alert"` 상태 및 `confirmingDiscard`를 해제한 뒤, 디바운스 미리보기를 예약한다.
-  - `#settings-output-template-input`의 `onChange`(및 토큰 삽입·`기본값으로 되돌리기`): `draftOutputTemplate`을 갱신하고, `#settings-output-template-error`의 저장 거부 `role="alert"` 상태·`#settings-save-error`·`confirmingDiscard`를 해제한 뒤 미리보기를 갱신한다. 단, `저장 폴더` 항목 오류(`#settings-download-root-error`), `#settings-concurrency-error`, `#settings-listing-batch-pages-error`는 해당 값을 고치기 전까지 유지한다.
-  - `저장 형식` 라디오의 `onChange`: `draftOutputMode`를 갱신하고, `#settings-output-template-error`의 저장 거부 `role="alert"` 상태·`#settings-save-error`·`confirmingDiscard`를 해제한 뒤 **디바운스 없이 즉시 미리보기를 다시 요청**한다. 단, `#settings-download-root-error`·`#settings-concurrency-error`·`#settings-listing-batch-pages-error`는 해당 값을 고치기 전까지 유지한다.
+  - `#settings-output-template-input`의 `onChange`(및 토큰 삽입·`기본값으로 되돌리기`): `draftOutputTemplate`을 갱신하고, `#settings-output-template-error`의 저장 거부 `role="alert"` 상태·`#settings-save-error`·`confirmingDiscard`를 해제한 뒤 미리보기를 갱신한다. 단, `저장 폴더` 항목 오류(`#settings-download-root-error`), `#settings-concurrency-error`, `#settings-listing-batch-pages-error`, `#settings-proxy-address-error`는 해당 값을 고치기 전까지 유지한다.
+  - `저장 형식` 라디오의 `onChange`: `draftOutputMode`를 갱신하고, `#settings-output-template-error`의 저장 거부 `role="alert"` 상태·`#settings-save-error`·`confirmingDiscard`를 해제한 뒤 **디바운스 없이 즉시 미리보기를 다시 요청**한다. 단, `#settings-download-root-error`·`#settings-concurrency-error`·`#settings-listing-batch-pages-error`·`#settings-proxy-address-error`는 해당 값을 고치기 전까지 유지한다.
   - `#settings-metadata-sidecars-input`의 `onChange`: `draftMetadataSidecars`를 갱신하고, `confirmingDiscard`와 `#settings-save-error`를 해제한다. 다른 항목 오류는 유지하며 미리보기를 다시 호출하지 않는다.
   - `동시 다운로드` `<select>` 3개의 `onChange`: 해당 임시 값을 갱신하고, `confirmingDiscard`·`#settings-concurrency-error`·`#settings-save-error`를 해제한다. 다른 항목 오류는 유지하며 미리보기를 다시 호출하지 않는다.
   - `#settings-listing-batch-pages-input`의 `onChange`: `draftListingBatchPages`를 갱신하고, `confirmingDiscard`·`#settings-listing-batch-pages-error`·`#settings-save-error`를 해제한다. 다른 항목 오류는 유지하며 미리보기를 다시 호출하지 않는다.
+  - `프록시` 연결 방식 라디오 4개의 `onChange`: `draftProxyMode`를 갱신하고(`draftProxyAddress`는 유지), `confirmingDiscard`·`#settings-proxy-address-error`·`#settings-save-error`를 해제한다. 초점은 방금 고른 라디오에 그대로 두고 `#settings-proxy-address-input`으로 옮기지 않는다(화살표 키 탐색 유지). 다른 항목 오류는 유지하며 미리보기를 다시 호출하지 않는다.
+  - `#settings-proxy-address-input`의 `onChange`: `draftProxyAddress`를 갱신하고, `confirmingDiscard`·`#settings-proxy-address-error`·`#settings-save-error`를 해제한다. 다른 항목 오류는 유지하며 미리보기를 다시 호출하지 않는다.
 
 ### Very long paths
 
@@ -268,7 +314,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 
 1. Clicking `찾아보기...` enters `picking` state and invokes `pick_download_root()`. It does **not** save anything.
 2. **경로가 반환된 경우 (`string`):**
-   - `draftDownloadRoot`만 반환된 경로로 바꾸고, `draftOutputTemplate`·`draftOutputMode`·`draftMetadataSidecars`와 `동시 다운로드` 세 임시 값 및 `draftListingBatchPages`는 사용자가 바꿔 둔 값을 그대로 유지한다.
+   - `draftDownloadRoot`만 반환된 경로로 바꾸고, `draftOutputTemplate`·`draftOutputMode`·`draftMetadataSidecars`와 `동시 다운로드` 세 임시 값, `draftListingBatchPages`, `프록시` 임시 값(`draftProxyMode`·`draftProxyAddress`)은 사용자가 바꿔 둔 값을 그대로 유지한다.
    - 표시 중인 저장·폴더 선택 오류, `aria-invalid`, `confirmingDiscard`를 지우고, 새 `downloadRoot`와 현재 `draftOutputTemplate`·`draftOutputMode`로 미리보기를 즉시 다시 요청한다.
    - `picking` 상태를 끝내고 `#settings-download-root-input`으로 초점을 옮겨 커서를 끝으로 스크롤한다(화면 낭독기가 새로 고른 경로를 바로 읽고, 키보드 사용자가 `Enter`로 저장할 수 있게 함).
 3. **Resolved with `null` (user cancelled the OS dialog):**
@@ -280,14 +326,14 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 
 ### 저장(`update_settings`)과 실패 처리
 
-1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `저장` 묶음 네 값(`downloadRoot.trim()`, `outputTemplate.trim()`, `outputMode`, `metadataSidecars`), `동시 다운로드` 세 값(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), `목록` 한 값(`listingBatchPages`)을 모두 함께 `update_settings({ settings })`로 호출한다.
+1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`·`#settings-proxy-address-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `저장` 묶음 네 값(`downloadRoot.trim()`, `outputTemplate.trim()`, `outputMode`, `metadataSidecars`), `동시 다운로드` 세 값(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), `목록` 한 값(`listingBatchPages`), `프록시` 값(`system`·`direct`는 주소 없이, `http`·`socks5`는 `draftProxyAddress.trim()` 포함)을 모두 함께 `update_settings({ settings })`로 호출한다.
 2. **성공 시:**
    - 설정 모달을 즉시 닫는다.
    - 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 초점을 되돌린다.
-   - 단일 공유 polite 알림 영역으로 `sr.settingsSaved`(`설정이 저장되었습니다.`)를 발화한다(4절 참조).
+   - 단일 공유 polite 알림 영역으로 `sr.settingsSaved`(`설정이 저장되었습니다.`)를 발화한다(4절 참조). 프록시 설정 변경으로 열려 있던 인증 창이 닫히거나 대기열 보류가 풀려 배경 상태가 바뀌면 4절과 [clearance.md](./clearance.md#4-키보드-초점-화면-읽기-wcag-21-aa)·[main-window.md](./main-window.md#5-accessibility-wcag-21-aa)의 기존 지연 알림 순서를 그대로 따른다.
 3. **거부 시 (`EngineError` 또는 프런트엔드 IPC 실패):**
-   - 모달을 `ready` 상태로 열어 두고, 사용자가 입력·선택한 여덟 항목의 임시 값을 모두 그대로 유지한다. `saved` 값은 바꾸지 않으므로 `isDirty`·`canSave`는 참을 유지한다.
-   - 오류 성격에 따라 다섯 자리 중 **정확히 한 곳**에만 표시하고 `aria-invalid`·초점을 구분한다:
+   - 모달을 `ready` 상태로 열어 두고, 사용자가 입력·선택한 아홉 항목의 임시 값을 모두 그대로 유지한다. `saved` 값은 바꾸지 않으므로 `isDirty`·`canSave`는 참을 유지한다.
+   - 오류 성격에 따라 여섯 자리 중 **정확히 한 곳**에만 표시하고 `aria-invalid`·초점을 구분한다:
      - **`download_root_*` 오류** (`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable` — 다른 항목만 바꿨더라도 기존 `저장 폴더`가 그사이 접근 불가·쓰기 불가로 바뀌었으면 백엔드가 이 코드로 거부할 수 있다):
        - `저장 폴더` 아래 `#settings-download-root-error` 자리에 `.callout`을 표시한다.
        - `#settings-download-root-input`에 `aria-invalid="true"`와 `aria-describedby="settings-download-root-error settings-storage-scope-help"`를 설정하고, 초점을 `#settings-download-root-input`으로 옮긴다. `download_root_not_absolute`일 때 미리보기 자리는 중립 안내만 유지해 오류를 중복 표시하지 않는다.
@@ -300,12 +346,16 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
      - **목록 페이지 수 범위 오류** (`listing_batch_pages_out_of_range`, 확정(#17, 2026-12-31)):
        - `목록` 묶음 항목 아래 `#settings-listing-batch-pages-error` 자리에 `.callout`을 표시한다.
        - `#settings-listing-batch-pages-input`에 `aria-invalid="true"`와 `aria-describedby="settings-listing-batch-pages-error settings-listing-batch-pages-help"`를 설정하고, 초점을 `#settings-listing-batch-pages-input`으로 옮긴다.
+     - **프록시 주소 오류** (`proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`, 제안(#19)):
+       - `프록시 주소` 도움말 바로 아래 `#settings-proxy-address-error` 자리에 `.callout`을 표시한다.
+       - `#settings-proxy-address-input`에 `aria-invalid="true"`와 `aria-describedby="settings-proxy-address-error settings-proxy-address-help"`를 설정하고, 초점을 `#settings-proxy-address-input`으로 옮긴다.
+       - **계정 정보 비노출:** 한국어 오류 문구와 화면 낭독기 알림에 사용자가 입력한 `draftProxyAddress` 문자열을 그대로 끼워 넣지 않는다(엔진도 `proxy_credentials_unsupported`의 영문 상세에 계정 정보를 싣지 않는다).
      - **일반 저장 오류** (`storage_error`, 알 수 없는 미래 `ErrorCode`, 프런트엔드 IPC 실패):
        - 폼 맨 아래 `#settings-save-error` 자리에 `.callout`을 표시한다.
        - 어떤 입력란·`<select>`에도 `aria-invalid="true"`를 붙이지 않는다.
        - 초점을 다시 활성화된 `저장` 버튼으로 옮겨 키보드 사용자가 바로 재시도하거나 `Shift+Tab`으로 항목을 고칠 수 있게 한다.
-   - `.callout` 내부 구성(다섯 자리 공통):
-     - `<p key={errorId} id="settings-download-root-error | settings-output-template-error | settings-concurrency-error | settings-listing-batch-pages-error | settings-save-error" role="alert">` 안에는 `error.code`에 대응하는 **한국어 문구만** 넣는다(저장 거부 시 매번 `key`를 증가시켜 같은 오류가 반복되어도 다시 읽히게 하며, 입력 중 미리보기 오류에서는 `role="alert"`와 `key`를 생략한다):
+   - `.callout` 내부 구성(여섯 자리 공통):
+     - `<p key={errorId} id="settings-download-root-error | settings-output-template-error | settings-concurrency-error | settings-listing-batch-pages-error | settings-proxy-address-error | settings-save-error" role="alert">` 안에는 `error.code`에 대응하는 **한국어 문구만** 넣는다(저장 거부 시 매번 `key`를 증가시켜 같은 오류가 반복되어도 다시 읽히게 하며, 입력 중 미리보기 오류에서는 `role="alert"`와 `key`를 생략한다):
        - `download_root_not_absolute` → `저장 폴더는 전체 경로여야 합니다. (예: C:\Downloads)`
        - `download_root_not_a_folder` → `지정한 경로는 폴더가 아니라 파일입니다.`
        - `download_root_unavailable` → `지정한 저장 폴더에 접근할 수 없습니다. 드라이브 연결 상태나 폴더 경로를 확인해 주세요.`
@@ -315,6 +365,9 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
        - `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` → `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.`
        - `listing_batch_pages_out_of_range` *(확정(#17, 2026-12-31))* → `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.`
+       - `proxy_address_invalid` *(제안(#19))* → `프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)`
+       - `proxy_port_invalid` *(제안(#19))* → `프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)`
+       - `proxy_credentials_unsupported` *(제안(#19))* → `아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
        - 프런트엔드 IPC 실패(`EngineError` 아님) → `다운로더 서비스가 응답하지 않습니다.`
@@ -334,9 +387,9 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
     - Destructive-secondary button `저장하지 않고 닫기` (`min-width: 132px`, `--status-failed-bg` fill, `--status-failed-text` label, `1px solid var(--status-failed-border)`, hover `--danger-hover-bg`).
 - **Narrow `560px` behavior:** If the message and two buttons do not fit on one line, the message wraps onto line 1 and the two right-aligned buttons wrap cleanly onto line 2 (`flex-wrap: wrap`).
 - **확인 막대 닫기:**
-  - `계속 편집` 또는 `Escape`는 `취소` / `저장` 바닥글을 되돌리고 `#settings-download-root-input`으로 초점을 옮긴다(`저장` 묶음 네 값, `동시 다운로드` 세 값, `목록` 한 값 모두 유지).
-  - 여덟 항목 중 하나를 편집·전환·선택하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 해당 입력란·컨트롤의 초점을 뺏지 않고 `취소` / `저장` 바닥글을 되돌린다(원래 저장된 값으로 돌아가면 `isDirty`가 거짓이 되어 `저장`도 함께 비활성화된다).
-  - `저장하지 않고 닫기`는 `저장`·`동시 다운로드`·`목록` 묶음의 모든 임시 변경을 버리고(`update_settings` 호출 없음) 모달을 닫은 뒤 헤더의 `설정` 버튼으로 초점을 되돌린다.
+  - `계속 편집` 또는 `Escape`는 `취소` / `저장` 바닥글을 되돌리고 `#settings-download-root-input`으로 초점을 옮긴다(`저장` 묶음 네 값, `동시 다운로드` 세 값, `목록` 한 값, `프록시` 임시 값 모두 유지).
+  - 아홉 항목 중 하나를 편집·전환·선택하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 해당 입력란·컨트롤의 초점을 뺏지 않고 `취소` / `저장` 바닥글을 되돌린다(원래 저장된 값으로 돌아가면 `isDirty`가 거짓이 되어 `저장`도 함께 비활성화된다).
+  - `저장하지 않고 닫기`는 `저장`·`동시 다운로드`·`목록`·`프록시` 묶음의 모든 임시 변경을 버리고(`update_settings` 호출 없음) 모달을 닫은 뒤 헤더의 `설정` 버튼으로 초점을 되돌린다.
   - `confirmingDiscard`가 이미 열린 상태에서 배경을 클릭해도 아무 일도 일어나지 않는다(실수 더블클릭으로 변경이 버려지지 않게 함).
 
 ---
@@ -360,6 +413,9 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
     - `#settings-concurrency-jobs-input`(묶음 첫 항목): `aria-describedby`는 기본 `"settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정해 사용자가 `동시 다운로드` 묶음에 들어올 때 즉시 적용·감소 시 비중단·요청 제한 안내가 한 번 읽히게 한다. `#settings-concurrency-error`가 이 항목을 가리킬 때는 `"settings-concurrency-error settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정한다.
     - `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`: `aria-describedby`는 기본 각 항목 설명(`"settings-concurrency-slides-help"`, `"settings-concurrency-requests-help"`)만 연결해 묶음 공통 안내가 중복 낭독되지 않게 한다. `#settings-concurrency-error`가 해당 항목을 가리킬 때만 맨 앞에 `settings-concurrency-error`를 덧붙인다.
   - **`목록` `<select>` (`#settings-listing-batch-pages-input`, 확정(#17, 2026-12-31)):** `<label htmlFor="settings-listing-batch-pages-input">한 번에 불러올 페이지 수</label>`로 이름을 연결하고, `aria-describedby`는 기본 `"settings-listing-batch-pages-help"`, `#settings-listing-batch-pages-error`가 보일 때는 `"settings-listing-batch-pages-error settings-listing-batch-pages-help"`로 설정한다.
+  - **`프록시` 라디오 묶음과 주소 입력란 (제안(#19)):**
+    - `<fieldset aria-describedby="settings-proxy-scope-help">`와 `<legend>연결 방식</legend>` 안에 같은 `name="proxy-mode"`를 공유하는 네이티브 `<input type="radio">` 4개를 둔다. `aria-describedby="settings-proxy-scope-help"`를 `<fieldset>`에 두어 묶음에 처음 들어올 때 저장 시 즉시 적용·인증 창 닫힘·재인증 안내가 한 번 읽히고, 라디오 사이를 화살표로 옮겨 다닐 때는 반복 낭독되지 않게 한다. 각 라디오에는 `aria-describedby="settings-proxy-mode-{system|direct|http|socks5}-help"`로 선택지별 짧은 설명을 연결한다. 묶음 전체가 Tab 순서에서 정류장 1개(현재 선택된 라디오)만 차지한다.
+    - `#settings-proxy-address-input`(`HTTP`·`SOCKS5` 선택 시에만 존재): `<label htmlFor="settings-proxy-address-input">프록시 주소</label>`로 이름을 연결하고, `aria-describedby`는 기본 `"settings-proxy-address-help"`, `#settings-proxy-address-error`가 보일 때는 `"settings-proxy-address-error settings-proxy-address-help"`로 설정한다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
   2. `get_settings()` 성공 (`ready`) → `#settings-download-root-input`.
@@ -367,13 +423,13 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
   4. `pick_download_root()` 경로 반환 → `#settings-download-root-input`(커서를 끝으로 이동); `null` 반환 → `찾아보기...`; 거부 → `#settings-download-root-input`.
   5. 토큰 삽입 또는 `기본값으로 되돌리기` 실행 → `#settings-output-template-input`(삽입된 토큰 뒤 또는 문자열 끝으로 커서 이동).
   6. `update_settings()` 시작 (`saving`) → `#settings-download-root-input`(`readOnly` 유지).
-  7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, `max_concurrent_*_out_of_range` 오류이면 해당 `<select>`, `listing_batch_pages_out_of_range` 오류이면 `#settings-listing-batch-pages-input`, 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
+  7. `update_settings()` 거부 → `download_root_*` 오류이면 `#settings-download-root-input`, `output_template_*`·`output_path_too_long` 오류이면 `#settings-output-template-input`, `max_concurrent_*_out_of_range` 오류이면 해당 `<select>`, `listing_batch_pages_out_of_range` 오류이면 `#settings-listing-batch-pages-input`, `proxy_address_invalid`·`proxy_port_invalid`·`proxy_credentials_unsupported` 오류이면 `#settings-proxy-address-input`, 일반 저장 오류(`storage_error`, 알 수 없는 코드, IPC 실패)이면 `저장` 버튼.
   8. 변경이 있는 상태에서 닫기 시도 (`confirmingDiscard`) → `계속 편집`.
   9. 모달 닫힘(저장, 취소, 버리기) → 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 동기 복귀.
-- **초점 가두기(Focus trap):** `Tab`은 마지막 활성 컨트롤에서 첫 컨트롤(`×`)로, `Shift+Tab`은 첫 컨트롤에서 마지막으로 순환한다. 초점 가두기 대상에 `<select>`를 포함하고 `tabIndex < 0`인 비활성 roving 토큰 버튼은 제외하며(`:is(button, input, select):enabled:not([tabindex="-1"])`), `저장 형식` 라디오 묶음은 브라우저 기본 Tab 이동대로 선택된 라디오 1개만 정류장이 된다.
-  - `ready` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `저장 형식` 라디오 묶음(선택된 라디오 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `#settings-concurrency-jobs-input` → `#settings-concurrency-slides-input` → `#settings-concurrency-requests-input` → `#settings-listing-batch-pages-input` → *(폼 바깥 `완료 기록 초기화`, [redownload.md](./redownload.md#7-접근성-wcag-21-aa-키보드-고대비-좁은-창) 참조)* → `취소` → `저장`(비활성일 때 건너뜀).
-  - `confirmingDiscard` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `저장 형식` 라디오 묶음(선택된 라디오 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `#settings-concurrency-jobs-input` → `#settings-concurrency-slides-input` → `#settings-concurrency-requests-input` → `#settings-listing-batch-pages-input` → *(폼 바깥 `완료 기록 초기화`)* → `계속 편집` → `저장하지 않고 닫기`.
-  - `saving` 상태 Tab 순서: `readOnly`인 `#settings-download-root-input`과 `#settings-output-template-input`만 활성(나머지 버튼·토큰·라디오·체크 상자·`<select>`는 모두 `disabled`).
+- **초점 가두기(Focus trap):** `Tab`은 마지막 활성 컨트롤에서 첫 컨트롤(`×`)로, `Shift+Tab`은 첫 컨트롤에서 마지막으로 순환한다. 초점 가두기 대상에 `<select>`를 포함하고 `tabIndex < 0`인 비활성 roving 토큰 버튼은 제외하며(`:is(button, input, select):enabled:not([tabindex="-1"])`), `저장 형식`과 `프록시` 라디오 묶음은 브라우저 기본 Tab 이동대로 각각 선택된 라디오 1개만 정류장이 된다.
+  - `ready` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `저장 형식` 라디오 묶음(선택된 라디오 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `#settings-concurrency-jobs-input` → `#settings-concurrency-slides-input` → `#settings-concurrency-requests-input` → `#settings-listing-batch-pages-input` → `프록시` 연결 방식 라디오 묶음(선택된 라디오 1개) → `#settings-proxy-address-input`(`HTTP`·`SOCKS5`일 때만) → *(폼 바깥 `완료 기록 초기화`, [redownload.md](./redownload.md#7-접근성-wcag-21-aa-키보드-고대비-좁은-창) 참조)* → `취소` → `저장`(비활성일 때 건너뜀).
+  - `confirmingDiscard` 상태 Tab 순서: `×` (`닫기`) → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기`(비활성일 때 건너뜀) → `#settings-output-template-input` → 토큰 삽입 막대(활성 토큰 1개) → `저장 형식` 라디오 묶음(선택된 라디오 1개) → `#settings-metadata-sidecars-input` (`메타데이터 파일 저장`) → `#settings-concurrency-jobs-input` → `#settings-concurrency-slides-input` → `#settings-concurrency-requests-input` → `#settings-listing-batch-pages-input` → `프록시` 연결 방식 라디오 묶음(선택된 라디오 1개) → `#settings-proxy-address-input`(`HTTP`·`SOCKS5`일 때만) → *(폼 바깥 `완료 기록 초기화`)* → `계속 편집` → `저장하지 않고 닫기`.
+  - `saving` 상태 Tab 순서: `readOnly`인 `#settings-download-root-input`, `#settings-output-template-input`, (표시 중일 때) `#settings-proxy-address-input`만 활성(나머지 버튼·토큰·라디오·체크 상자·`<select>`는 모두 `disabled`).
   - `load_error` 상태 Tab 순서: `×` (`닫기`) → `다시 불러오기` → `취소`.
 - **열린 동안 전역 단축키 억제:** 설정이 열린 동안 메인 창의 `Ctrl+L`은 동작하지 않는다.
 
@@ -383,12 +439,13 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
 
 | 키 | 위치 | 동작 |
 | --- | --- | --- |
-| `Enter` | `#settings-download-root-input`, `#settings-output-template-input` | `canSave`가 참이고 IME 조합 중이 아니면 제출·저장한다. 그 외에는 무시한다. |
+| `Enter` | `#settings-download-root-input`, `#settings-output-template-input`, `#settings-proxy-address-input` | `canSave`가 참이고 IME 조합 중이 아니면 제출·저장한다. 그 외에는 무시한다. |
 | `ArrowRight` / `ArrowDown`, `ArrowLeft` / `ArrowUp`, `Home` / `End` | 토큰 삽입 막대 안 토큰 버튼 | 다음·이전·첫·마지막 토큰 버튼으로 초점과 `tabIndex={0}`을 옮긴다(끝과 처음은 순환). |
 | `Enter` / `Space` | 토큰 삽입 막대 안 토큰 버튼 | 해당 토큰을 `#settings-output-template-input`의 마지막 커서·선택 위치에 삽입하고 입력란(토큰 바로 뒤)으로 초점을 옮긴다. |
 | `Enter` / `Space` | `기본값으로 되돌리기` | `draftOutputTemplate`을 기본값 `[{artist}] {title} ({id})`로 되돌리고 `#settings-output-template-input` 끝으로 초점을 옮긴다. |
 | `ArrowDown` / `ArrowRight`, `ArrowUp` / `ArrowLeft` | `저장 형식` 라디오 버튼 3개 | 다음·이전 선택지로 초점과 선택을 옮긴다(끝과 처음은 순환, 네이티브 라디오 동작). `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`·일반 저장 오류·이름 규칙 저장 거부 alert를 해제하며, 디바운스 없이 즉시 미리보기를 다시 요청한다. |
-| `Enter` | `저장 형식` 라디오 버튼 3개 | 아무 동작도 하지 않는다(브라우저 기본 동작인 폼 제출을 막아, 선택 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
+| `ArrowDown` / `ArrowRight`, `ArrowUp` / `ArrowLeft` | `프록시` 연결 방식 라디오 버튼 4개 | 다음·이전 선택지로 초점과 선택을 옮긴다(끝과 처음은 순환, 네이티브 라디오 동작). `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`·`#settings-proxy-address-error`·`#settings-save-error`를 해제하며 경로 미리보기는 호출하지 않는다. `HTTP`·`SOCKS5`로 옮겨 가도 초점을 `#settings-proxy-address-input`으로 자동 이동하지 않는다. |
+| `Enter` | `저장 형식` 라디오 버튼 3개, `프록시` 연결 방식 라디오 버튼 4개 | 아무 동작도 하지 않는다(브라우저 기본 동작인 폼 제출을 막아, 선택 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
 | `Space` | `#settings-metadata-sidecars-input` | 체크 상태를 전환한다(네이티브 체크 상자 동작). `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`나 일반 저장 오류를 해제한다. |
 | `Enter` | `#settings-metadata-sidecars-input` | 아무 동작도 하지 않는다(브라우저 기본 동작인 폼 제출을 막아, 체크 전환 의도로 `Enter`를 눌렀을 때 의도치 않게 저장되는 일을 막는다). |
 | `ArrowUp` / `ArrowDown` / `Home` / `End` / 숫자 키 / `Space` / `Alt+ArrowDown` | `동시 다운로드` `<select>` 3개, `목록` `<select>` 1개 | 네이티브 콤보 상자 동작으로 허용 범위 안의 값을 바꾼다. `isDirty`·`canSave`를 즉시 갱신하고 `confirmingDiscard`·해당 묶음 범위 오류·`#settings-save-error`를 해제하며 경로 미리보기는 호출하지 않는다. |
@@ -417,13 +474,14 @@ Keep **exactly one** visually hidden polite live region (`<div role="status" ari
   - Backdrop uses `background: Canvas; opacity: 0.75` (or solid scrim behind dialog) and dialog surface sets `border: 2px solid CanvasText` so modal boundaries stay unmistakable.
   - 모든 버튼(`설정`, `×`, `찾아보기...`, `기본값으로 되돌리기`, 토큰 버튼 8개, `취소`, `저장`, `계속 편집`, `저장하지 않고 닫기`)은 `1px solid ButtonText`를 유지하고, `:focus-visible`은 `2px solid Highlight`를 쓴다.
   - `.path-preview` 상자는 `border: 1px solid CanvasText`를 유지해 미리보기 경계가 분명히 보이게 한다.
-  - `저장 형식` 라디오 버튼 3개와 `#settings-metadata-sidecars-input`은 네이티브 `<input type="radio">`·`<input type="checkbox">`이므로 Windows 고대비 시스템 색(`ButtonText` / `Highlight`)과 선택 표시를 그대로 따른다(`input:not([type='checkbox'], [type='radio'])`로 강제 테두리가 네이티브 선택 표시를 가리지 않게 한다).
+  - `저장 형식` 라디오 버튼 3개, `프록시` 라디오 버튼 4개, `#settings-metadata-sidecars-input`은 네이티브 `<input type="radio">`·`<input type="checkbox">`이므로 Windows 고대비 시스템 색(`ButtonText` / `Highlight`)과 선택 표시를 그대로 따른다(`input:not([type='checkbox'], [type='radio'])`로 강제 테두리가 네이티브 선택 표시를 가리지 않게 한다).
+  - `#settings-proxy-address-input`은 다른 텍스트 `<input>`과 동일하게 `1px solid ButtonText` 테두리를 유지하고 `aria-invalid="true"`일 때 `border-width: 2px`, `:focus-visible`일 때 `2px solid Highlight`를 적용한다.
   - `동시 다운로드` `<select>` 3개와 `목록` `<select>` 1개(`#settings-listing-batch-pages-input`)는 `textarea`·텍스트 `<input>`과 함께 `1px solid ButtonText` 테두리를 유지하며, `select:disabled`는 `GrayText`, `select[aria-invalid='true']`는 `border-width: 2px`를 적용한다.
   - Inline discard confirmation bar uses `border-top: 2px solid CanvasText` and `background: Canvas`.
 - **모션 감소 (`@media (prefers-reduced-motion: reduce)`):**
   - Backdrop and modal appear immediately (`--duration-fast: 0ms`); no scale/fade animation.
   - `저장 중...` spinner does not rotate (label stays visible).
-  - 미리보기 계산 상태(`계산 중...`)와 라디오·체크 상자·`<select>` 전환에는 별도 애니메이션을 넣지 않으므로 추가 규칙이 필요 없다.
+  - 미리보기 계산 상태(`계산 중...`), 라디오·체크 상자·`<select>` 전환, `프록시 주소` 입력란 표시·숨김에는 별도 애니메이션을 넣지 않으므로 추가 규칙이 필요 없다.
 
 ---
 
@@ -453,7 +511,7 @@ Reuse every base token from [main-window.md Section 6](./main-window.md#6-visual
   - 토큰 삽입 버튼: 배경 `--bg-subtle`, 테두리 `--border-control`(`--bg-card` 대비 `3.31:1` / `3.34:1`), 토큰 `--text-primary`(`16.84:1` / `13.06:1`), 한국어 뜻 `--text-secondary`(`7.17:1` / `7.83:1`), 호버 `--bg-hover`(`--text-secondary` `6.67:1` / `7.10:1`), 비활성 `--disabled-bg` / `--disabled-text`(`4.83:1` / `4.89:1`).
   - 미리보기 상자(`.path-preview`): 배경 `--bg-subtle`, 테두리 `--border-subtle`, 제목·`folderAndCbz` 보조 안내 `--text-secondary`(`7.17:1` / `7.83:1`), 경로 `--text-primary`(`16.84:1` / `13.06:1`), 계산 중·중립 안내 `--text-muted`(`5.79:1` / `5.24:1`).
   - 라디오 버튼·체크 상자: `--accent`(`6.31:1` / `6.19:1`), `--text-primary`(`17.74:1` / `14.29:1`), `--text-secondary`(`7.56:1` / `8.57:1`), `--focus-ring`.
-  - `동시 다운로드`·`목록` `<select>` (Issue #15 · #17): 새 CSS 색 토큰과 새 글꼴을 추가하지 않는다. 기존 입력란·보조 버튼과 같은 `--bg-card`, `--bg-hover`, `--border-control`(`3.31:1` / `3.34:1`), `--border-subtle`, `--text-primary`(`17.74:1` / `14.29:1`), `--text-secondary`(`7.56:1` / `8.57:1`), `--disabled-bg` / `--disabled-text`(`4.83:1` / `4.89:1`), `--status-failed-border`(`4.23:1` / `5.58:1`), `--focus-ring`을 그대로 쓴다.
+  - `동시 다운로드`·`목록` `<select>` (Issue #15 · #17) 및 `프록시` 묶음 (Issue #19): 새 CSS 색 토큰과 새 글꼴을 추가하지 않는다. 기존 입력란·라디오·보조 버튼·`.callout`과 같은 `--bg-card`, `--bg-hover`, `--border-control`(`3.31:1` / `3.34:1`), `--border-subtle`, `--text-primary`(`17.74:1` / `14.29:1`), `--text-secondary`(`7.56:1` / `8.57:1`), `--text-muted`(`6.10:1` / `5.73:1`, placeholder), `--disabled-bg` / `--disabled-text`(`4.83:1` / `4.89:1`), `--accent`(`6.31:1` / `6.19:1`), `--status-failed-border`(`4.23:1` / `5.58:1`), `--focus-ring`을 그대로 쓴다.
 
 ---
 
@@ -513,6 +571,20 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.group.listing` *(확정(#17, 2026-12-31))* | `목록` | `목록` 묶음 `<h3>` 제목 |
 | `settings.listing.batchPages.label` *(확정(#17, 2026-12-31))* | `한 번에 불러올 페이지 수` | 목록 한 번에 불러올 페이지 수 `<select>` `<label>` |
 | `settings.listing.batchPages.help` *(확정(#17, 2026-12-31))* | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` | 목록 한 번에 불러올 페이지 수 짧은 설명(`aria-describedby`) |
+| `settings.group.proxy` *(제안(#19))* | `프록시` | `프록시` 묶음 `<h3>` 제목 |
+| `settings.proxy.scopeHelp` *(제안(#19))* | `프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은 닫히고, 보안 인증이 다시 필요할 수 있습니다.` | `프록시` 묶음 상단 안내(즉시 적용·진행 중 요청 재전송·인증 창 닫힘·재인증 가능성) |
+| `settings.proxy.mode.label` *(제안(#19))* | `연결 방식` | 프록시 연결 방식 라디오 묶음 `<legend>` |
+| `settings.proxy.mode.system.label` *(제안(#19))* | `시스템 기본값` | `system` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.system.help` *(제안(#19))* | `Windows에 수동으로 설정한 프록시와 예외 목록을 따릅니다. 자동 프록시 설정은 지원하지 않습니다.` | `system` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.proxy.mode.direct.label` *(제안(#19))* | `직접 연결` | `direct` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.direct.help` *(제안(#19))* | `시스템 프록시 설정을 무시하고 사이트에 직접 연결합니다.` | `direct` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.proxy.mode.http.label` *(제안(#19))* | `HTTP` | `http` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.http.help` *(제안(#19))* | `지정한 HTTP 프록시를 통해 연결합니다.` | `http` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.proxy.mode.socks5.label` *(제안(#19))* | `SOCKS5` | `socks5` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.socks5.help` *(제안(#19))* | `지정한 SOCKS5 프록시를 통해 연결합니다.` | `socks5` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.proxy.address.label` *(제안(#19))* | `프록시 주소` | `HTTP`·`SOCKS5` 선택 시 표시하는 주소 입력란 `<label>` |
+| `settings.proxy.address.placeholder` *(제안(#19))* | `127.0.0.1:7890` | 프록시 주소 입력란 `placeholder` |
+| `settings.proxy.address.help` *(제안(#19))* | `호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890) 계정이 필요한 프록시는 지원하지 않습니다.` | 프록시 주소 입력란 아래 도움말(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -535,6 +607,9 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
 | `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` *(확정(#15, 2026-12-31), `error.settings.concurrencyOutOfRange`)* | `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.` | 동시 다운로드 세 값 중 하나가 허용 범위를 벗어나 엔진이 `update_settings`를 거부할 때(셋 다 같은 문구 사용) |
 | `listing_batch_pages_out_of_range` *(확정(#17, 2026-12-31), `error.settings.listingBatchPagesOutOfRange`)* | `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.` | 한 번에 불러올 페이지 수가 허용 범위(`1~50`)를 벗어나 엔진이 `update_settings`를 거부할 때 |
+| `proxy_address_invalid` *(제안(#19))* | `프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)` | 프록시 주소 형식이 틀리거나 비어 있어 `update_settings`가 거부될 때 |
+| `proxy_port_invalid` *(제안(#19))* | `프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)` | 프록시 포트가 없거나 `1~65535` 범위를 벗어나 `update_settings`가 거부될 때 |
+| `proxy_credentials_unsupported` *(제안(#19))* | `아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.` | 프록시 주소에 계정 정보가 있어 `update_settings`가 거부될 때(계정 정보는 오류 문구·로그에 노출하지 않음) |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
 | `error.settings.loadUnknown` | `알 수 없는 오류로 설정을 불러오지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `get_settings()` |
@@ -621,6 +696,23 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         | 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다.       |         |
 |         | (1~50)                                                 |         |
 |         | ------------------------------------------------------ |         |
+|         | 프록시                                                 |         |
+|         | 프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인   |         |
+|         | 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은  |         |
+|         | 닫히고, 보안 인증이 다시 필요할 수 있습니다.           |         |
+|         |                                                        |         |
+|         | 연결 방식                                              |         |
+|         | (●) 시스템 기본값                                      |         |
+|         |     Windows에 수동으로 설정한 프록시와 예외 목록을     |         |
+|         |     따릅니다. 자동 프록시 설정은 지원하지 않습니다.    |         |
+|         | ( ) 직접 연결                                          |         |
+|         |     시스템 프록시 설정을 무시하고 사이트에 직접        |         |
+|         |     연결합니다.                                        |         |
+|         | ( ) HTTP                                               |         |
+|         |     지정한 HTTP 프록시를 통해 연결합니다.              |         |
+|         | ( ) SOCKS5                                             |         |
+|         |     지정한 SOCKS5 프록시를 통해 연결합니다.            |         |
+|         | ------------------------------------------------------ |         |
 |         | 완료 기록 (폼 바깥 즉시 관리 묶음 — redownload.md)     |         |
 |         +--------------------------------------------------------+         |
 |         |                                     [ 취소 ]  [ 저장 ] |         |
@@ -671,6 +763,43 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | |  허용 범위 안에서 값을 다시 선택해 주세요.           |
 | |  listing_batch_pages_out_of_range · ...              |
 +--------------------------------------------------------+
+```
+
+### `프록시` 묶음 — `HTTP`·`SOCKS5` 주소 입력(왼쪽) vs 엔진 주소 오류 거부 `#settings-proxy-address-error`(오른쪽, `#19`)
+
+```text
++--------------------------------------------------+  +--------------------------------------------------+
+| 프록시                                           |  | 프록시                                           |
+| 프록시 설정을 바꿔 저장하면 바로 적용되며,       |  | 프록시 설정을 바꿔 저장하면 바로 적용되며,       |
+| 진행 중인 요청은 새 설정으로 다시 보냅니다.      |  | 진행 중인 요청은 새 설정으로 다시 보냅니다.      |
+| 열려 있던 인증 창은 닫히고, 보안 인증이 다시     |  | 열려 있던 인증 창은 닫히고, 보안 인증이 다시     |
+| 필요할 수 있습니다.                              |  | 필요할 수 있습니다.                              |
+|                                                  |  |                                                  |
+| 연결 방식                                        |  | 연결 방식                                        |
+| ( ) 시스템 기본값                                |  | ( ) 시스템 기본값                                |
+|     Windows에 수동으로 설정한 프록시와 예외      |  |     Windows에 수동으로 설정한 프록시와 예외      |
+|     목록을 따릅니다. 자동 프록시 설정은 지원하지 |  |     목록을 따릅니다. 자동 프록시 설정은 지원하지 |
+|     않습니다.                                    |  |     않습니다.                                    |
+| ( ) 직접 연결                                    |  | ( ) 직접 연결                                    |
+|     시스템 프록시 설정을 무시하고 사이트에 직접  |  |     시스템 프록시 설정을 무시하고 사이트에 직접  |
+|     연결합니다.                                  |  |     연결합니다.                                  |
+| (●) HTTP                                         |  | ( ) HTTP                                         |
+|     지정한 HTTP 프록시를 통해 연결합니다.        |  |     지정한 HTTP 프록시를 통해 연결합니다.        |
+| ( ) SOCKS5                                       |  | (●) SOCKS5                                       |
+|     지정한 SOCKS5 프록시를 통해 연결합니다.      |  |     지정한 SOCKS5 프록시를 통해 연결합니다.      |
+|                                                  |  |                                                  |
+| 프록시 주소                                      |  | 프록시 주소                                      |
+| +----------------------------------------------+ |  | +==============================================+ |
+| | 127.0.0.1:7890                               | |  | | 127.0.0.1                                    | |
+| +----------------------------------------------+ |  | +==============================================+ |
+| 호스트:포트 형식으로 입력해 주세요.              |  | 호스트:포트 형식으로 입력해 주세요.              |
+| (예: 127.0.0.1:7890, IPv6는 [::1]:7890)          |  | (예: 127.0.0.1:7890, IPv6는 [::1]:7890)          |
+| 계정이 필요한 프록시는 지원하지 않습니다.        |  | 계정이 필요한 프록시는 지원하지 않습니다.        |
+|                                                  |  | |! 프록시 포트 번호가 없거나 올바르지 않습니다.  |
+|                                                  |  | |  1~65535 사이의 포트 번호를 함께 입력해 주세요.|
+|                                                  |  | |  (예: 127.0.0.1:7890)                          |
+|                                                  |  | |  proxy_port_invalid · ...                      |
++--------------------------------------------------+  +--------------------------------------------------+
 ```
 
 ### `저장 형식`에 따른 미리보기 변화 (`.cbz 파일만` 왼쪽 vs `폴더와 .cbz 둘 다` 오른쪽)
@@ -739,11 +868,11 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | |  폴더 권한이나 디스크 공간을 확인해 주세요.    |  |                                                  |
 | |  문제 경로: [Z:\Archive\HentaiPaw]             |  | [ ] 메타데이터 파일 저장                         |
 | |  download_root_not_writable · read-only        |  |     완료된 작품의 폴더나 .cbz 파일 안에 ...      |
-|                                                  |  | (동시 다운로드 · 목록 묶음)                      |
+|                                                  |  | (동시 다운로드 · 목록 · 프록시 묶음)             |
 | (저장 경로 이름 규칙 · 미리보기 · 저장 형식)     |  |                                                  |
 | [v] 메타데이터 파일 저장                         |  | |! 설정을 읽거나 저장하지 못했습니다. 앱 데이터  |
 |     완료된 작품의 폴더나 .cbz 파일 안에 ...      |  | |  폴더의 권한이나 디스크 공간을 확인해 주세요.  |
-| (동시 다운로드 · 목록 묶음)                      |  | |  문제 경로: [C:\Users\...\state.sqlite]        |
+| (동시 다운로드 · 목록 · 프록시 묶음)             |  | |  문제 경로: [C:\Users\...\state.sqlite]        |
 |                                                  |  | |  storage_error · database is locked            |
 +--------------------------------------------------+  +--------------------------------------------------+
 |                               [ 취소 ]  [ 저장 ] |  |                               [ 취소 ]  [ 저장 ] |
@@ -809,12 +938,12 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 
 ## 8. Backend contract usage
 
-`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `Settings`는 `{ downloadRoot: string; outputTemplate: string; outputMode: OutputMode; metadataSidecars: boolean; maxConcurrentJobs: number; maxConcurrentSlidesPerJob: number; maxConcurrentRequests: number; listingBatchPages: number }`이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
+`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, 프록시 설정(`ProxySettings`)은 `시스템 기본값`(`system`), `직접 연결`(`direct`), `HTTP`(`http`, `address: string`), `SOCKS5`(`socks5`, `address: string`) 네 변형 중 하나다. `Settings`는 저장(`downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`), 동시 다운로드(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), 목록(`listingBatchPages`), 프록시(`proxy`) 필드를 함께 담으며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
 
-- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, `maxConcurrentJobs: 2`(1~5), `maxConcurrentSlidesPerJob: 4`(1~10), `maxConcurrentRequests: 8`(8~12), `listingBatchPages: 10`(1~50; 이전 버전 데이터 마이그레이션 시 기본값 `10`)이다.
-- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 여덟 필드를 항상 함께 보낸다. 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, `listing_batch_pages_out_of_range`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다.
+- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, `maxConcurrentJobs: 2`(1~5), `maxConcurrentSlidesPerJob: 4`(1~10), `maxConcurrentRequests: 8`(8~12), `listingBatchPages: 10`(1~50; 이전 버전 데이터 마이그레이션 시 기본값 `10`), 프록시 기본값 `시스템 기본값`(`system`, 이전 버전 DB 마이그레이션 시 다른 설정·작업·완료 기록 유지)이다.
+- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 아홉 필드를 항상 함께 보낸다(`시스템 기본값`·`직접 연결`일 때는 프록시 주소를 보내지 않으며, `HTTP`·`SOCKS5`일 때만 `trim()`한 주소를 보낸다). 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, `listing_batch_pages_out_of_range`, `proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다. 거부 시 이전 설정이 그대로 유지되며, `proxy_credentials_unsupported`를 포함한 어떤 오류 문구·로그에도 계정 정보가 나오지 않는다.
 - `pickDownloadRoot(): Promise<string | null>` → `pick_download_root()`를 호출한다. 선택한 경로 또는 취소 시 `null`을 돌려주며, 아무것도 저장하지 않는다.
-- **경로 미리보기 명령:** `settings`의 `downloadRoot`, `outputTemplate`, `outputMode`를 받아 예시 **Article**의 저장 경로(`string`)를 돌려준다(`cbz`이면 `.cbz`로 끝나는 경로, `folder`와 `folderAndCbz`이면 폴더 경로). 엔진의 실제 저장과 같은 이름 계산·경로 길이 검사(`.cbz`와 임시 파일 이름 포함)를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다. 동시 다운로드 세 값이나 목록 페이지 수만 바꿀 때는 호출하지 않는다.
+- **경로 미리보기 명령:** `settings`의 `downloadRoot`, `outputTemplate`, `outputMode`를 받아 예시 **Article**의 저장 경로(`string`)를 돌려준다(`cbz`이면 `.cbz`로 끝나는 경로, `folder`와 `folderAndCbz`이면 폴더 경로). 엔진의 실제 저장과 같은 이름 계산·경로 길이 검사(`.cbz`와 임시 파일 이름 포함)를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다. 동시 다운로드 세 값, 목록 페이지 수, 프록시 설정만 바꿀 때는 호출하지 않는다.
 - **늦은 응답 보호:** 설정을 여는 세션을 구분해 `loading` 중에 닫고 다시 열었을 때 이전 `get_settings()` 응답이 새 세션 상태를 덮어쓰지 않게 한다. 미리보기도 요청 순번(`previewRequestId`)으로 늦게 온 이전 응답(성공·거부 모두)이 새 결과나 저장 거부 오류를 덮어쓰지 않게 한다.
 - **`pick_download_root()` 인자:** 백엔드 명령은 인자를 받지 않으므로 UI는 저장하지 않은 임시 경로를 폴더 선택 창에 넘기지 않는다.
 
@@ -841,31 +970,39 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] 미리보기가 `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`으로 거부되면(`저장 형식`을 `.cbz 파일만`이나 `폴더와 .cbz 둘 다`로 바꿔 `output_path_too_long`이 된 경우 포함) `#settings-output-template-error` 한 자리에 각 한국어 문구와 영문 기술 상세를 표시하고 `#settings-output-template-input`에 `aria-invalid="true"`를 붙이되, `role="alert"`는 붙이지 않는다. 이 상태에서 `저장`을 눌러 같은 코드로 거부되면 바로 그 한 자리에 `role="alert"`를 붙여 중복 없이 한 번만 알리고 `#settings-output-template-input`으로 초점을 옮긴다.
 - [ ] `메타데이터 파일 저장` 체크 상자는 접근 가능한 이름 `메타데이터 파일 저장`과 `aria-describedby` 설명(`완료된 작품의 폴더나 .cbz 파일 안에 제목과 작가 같은 작품 정보를 ComicInfo.xml과 info.json으로 함께 저장합니다. 이 파일을 지원하는 만화 리더나 미디어 서버에서 작품 정보를 볼 수 있습니다.`)을 노출한다.
 - [ ] `메타데이터 파일 저장`만 바꿨을 때(`Space` 또는 클릭): `저장`이 활성화되고, 다시 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 체크 상자를 바꿔도 `저장`은 비활성이다.
-- [ ] `메타데이터 파일 저장` 체크 상자에 초점이 있을 때 `Enter`를 눌러도 체크 상태가 바뀌거나 저장되지 않는다. 반대로 어느 항목이든 바꾼 뒤 `#settings-download-root-input`이나 `#settings-output-template-input`에서 `Enter`를 누르면(IME 비조합, `canSave` 참) 여덟 필드를 함께 저장한다.
-- [ ] `찾아보기...`를 누르면 `pickDownloadRoot`를 호출하고, 대기 중 `#settings-download-root-input`과 `#settings-output-template-input`을 `readOnly`로 두며 버튼·토큰 칩·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개·`#settings-listing-batch-pages-input`을 비활성화한다. `updateSettings`는 자동으로 호출하지 않는다.
-- [ ] `pickDownloadRoot`가 경로를 돌려주면 `#settings-download-root-input`을 갱신하면서 사용자가 바꿔 둔 `outputTemplate`·`outputMode`·`metadataSidecars`와 `동시 다운로드` 세 임시 값 및 `listingBatchPages`는 그대로 유지하고, 이전 오류를 지우며 현재 `outputMode`로 즉시 미리보기를 갱신하고 `#settings-download-root-input`으로 초점을 옮기고 `저장`을 활성화한다. `null`을 돌려주면 입력값·라디오·체크 상태·`<select>` 값·오류를 그대로 두고 `찾아보기...`로 초점을 되돌린다. 거부되면 `role="alert"` 안에 `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`를 표시하고 `#settings-download-root-input`으로 초점을 옮긴다.
-- [ ] `저장` 클릭 또는 `#settings-download-root-input`·`#settings-output-template-input`에서 `Enter`(IME 비조합)로 저장하면 `downloadRoot`와 `outputTemplate`을 `trim()`하고 여덟 필드를 함께 `updateSettings`로 보내며, 대기 중 두 입력란은 `readOnly`, 버튼·토큰·라디오·체크 상자·`<select>` 4개는 `disabled`, 폼은 `aria-busy="true"`, 닫기 입력은 무시한다. 성공 시 모달을 닫고 `설정`으로 초점을 되돌리며 단일 `role="status"`로 `설정이 저장되었습니다.`를 알린다. 다시 열면 저장된 여덟 필드의 값이 모두 반영되어 있다.
-- [ ] `download_root_*` 4종 거부 시 모달을 열고 여덟 필드의 임시 값을 모두 유지하며, `#settings-download-root-input`에 `aria-invalid="true"`와 초점을 두고 `role="alert"`에 한국어 문구, 바깥에 `문제 경로:`(있을 때)와 `{code} · {message}`(`lang="en"`)를 표시한다. 묶음 공통 범위 안내는 그대로 유지된다. `저장 경로 이름 규칙`을 편집하거나 `저장 형식`·`메타데이터 파일 저장`·`동시 다운로드`·`목록` 값을 바꿔도 이 경로 오류는 유지되고, `#settings-download-root-input`을 편집하면 지워진다.
-- [ ] 일반 저장 오류(`storage_error`, 알 수 없는 미래 코드, 프런트엔드 IPC 실패)로 거부 시 모달을 열고 여덟 필드의 임시 값을 모두 유지하며, 어떤 입력란·`<select>`에도 `aria-invalid`를 붙이지 않고 폼 하단 `.callout`(`role="alert"`)에 한국어 문구와 바깥의 `문제 경로:`·영문 상세를 표시한다. `저장` 버튼은 활성 상태를 유지하며 초점을 받아 바로 재시도할 수 있고, 같은 오류가 반복되면 `role="alert"` 요소가 새로 마운트되어 다시 읽히며, 어느 항목이든 편집하면 오류를 지운다.
+- [ ] `메타데이터 파일 저장` 체크 상자에 초점이 있을 때 `Enter`를 눌러도 체크 상태가 바뀌거나 저장되지 않는다. 반대로 어느 항목이든 바꾼 뒤 `#settings-download-root-input`, `#settings-output-template-input`, `#settings-proxy-address-input`에서 `Enter`를 누르면(IME 비조합, `canSave` 참) 아홉 필드를 함께 저장한다.
+- [ ] `찾아보기...`를 누르면 `pickDownloadRoot`를 호출하고, 대기 중 `#settings-download-root-input`, `#settings-output-template-input`, (표시 중일 때) `#settings-proxy-address-input`을 `readOnly`로 두며 버튼·토큰 칩·`저장 형식` 라디오 버튼 3개·`#settings-metadata-sidecars-input`·`동시 다운로드` `<select>` 3개·`#settings-listing-batch-pages-input`·`프록시` 라디오 버튼 4개를 비활성화한다. `updateSettings`는 자동으로 호출하지 않는다.
+- [ ] `pickDownloadRoot`가 경로를 돌려주면 `#settings-download-root-input`을 갱신하면서 사용자가 바꿔 둔 `outputTemplate`·`outputMode`·`metadataSidecars`와 `동시 다운로드` 세 임시 값, `listingBatchPages`, `프록시` 임시 값(`draftProxyMode`·`draftProxyAddress`)은 그대로 유지하고, 이전 오류를 지우며 현재 `outputMode`로 즉시 미리보기를 갱신하고 `#settings-download-root-input`으로 초점을 옮기고 `저장`을 활성화한다. `null`을 돌려주면 입력값·라디오·체크 상태·`<select>` 값·오류를 그대로 두고 `찾아보기...`로 초점을 되돌린다. 거부되면 `role="alert"` 안에 `폴더 선택 창을 열지 못했습니다. 경로를 직접 입력해 주세요.`를 표시하고 `#settings-download-root-input`으로 초점을 옮긴다.
+- [ ] `저장` 클릭 또는 `#settings-download-root-input`·`#settings-output-template-input`·`#settings-proxy-address-input`에서 `Enter`(IME 비조합)로 저장하면 `downloadRoot`·`outputTemplate`·(직접 지정 시) `프록시 주소`를 `trim()`하고 아홉 필드를 함께 `updateSettings`로 보내며, 대기 중 텍스트 입력란은 `readOnly`, 버튼·토큰·라디오·체크 상자·`<select>` 4개는 `disabled`, 폼은 `aria-busy="true"`, 닫기 입력은 무시한다. 성공 시 모달을 닫고 `설정`으로 초점을 되돌리며 단일 `role="status"`로 `설정이 저장되었습니다.`를 알린다. 다시 열면 저장된 아홉 필드의 값이 모두 반영되어 있다.
+- [ ] `download_root_*` 4종 거부 시 모달을 열고 아홉 필드의 임시 값을 모두 유지하며, `#settings-download-root-input`에 `aria-invalid="true"`와 초점을 두고 `role="alert"`에 한국어 문구, 바깥에 `문제 경로:`(있을 때)와 `{code} · {message}`(`lang="en"`)를 표시한다. 묶음 공통 범위 안내는 그대로 유지된다. `저장 경로 이름 규칙`을 편집하거나 `저장 형식`·`메타데이터 파일 저장`·`동시 다운로드`·`목록`·`프록시` 값을 바꿔도 이 경로 오류는 유지되고, `#settings-download-root-input`을 편집하면 지워진다.
+- [ ] 일반 저장 오류(`storage_error`, 알 수 없는 미래 코드, 프런트엔드 IPC 실패)로 거부 시 모달을 열고 아홉 필드의 임시 값을 모두 유지하며, 어떤 입력란·`<select>`에도 `aria-invalid`를 붙이지 않고 폼 하단 `.callout`(`role="alert"`)에 한국어 문구와 바깥의 `문제 경로:`·영문 상세를 표시한다. `저장` 버튼은 활성 상태를 유지하며 초점을 받아 바로 재시도할 수 있고, 같은 오류가 반복되면 `role="alert"` 요소가 새로 마운트되어 다시 읽히며, 어느 항목이든 편집하면 오류를 지운다.
 - [ ] `error.code === "storage_error"`로 실패한 **Download Job**은 대기열 행에 `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`를 표시한다.
 
 ### 동시 다운로드 설정 (Issue #15)
 - [ ] `getSettings`가 성공하면 `동시 다운로드` 묶음의 세 `<select>`(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)가 저장된 값으로 채워지고 각 허용 범위(`1~5`, `1~10`, `8~12`) 외의 선택지는 제공하지 않으며, 묶음 공통 안내와 각 항목 설명(`aria-describedby`)이 노출된다.
 - [ ] 세 `<select>` 중 하나만 바꿔도 `저장`이 활성화되고 경로 미리보기는 다시 호출되지 않으며, 원래 값으로 되돌리면(다른 항목 미변경 시) `저장`이 다시 비활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 동시 다운로드 값을 바꿔도 `저장`은 비활성이다.
-- [ ] `picking`·`saving` 중 세 `<select>`는 `disabled`되고, `pickDownloadRoot`가 경로를 돌려줘도 바꿔 둔 동시 다운로드 임시 값은 유지된다. 저장 시 여덟 필드를 함께 `updateSettings`로 보내며, 동시 다운로드 값만 바꾼 상태에서 닫기를 시도하면 미저장 확인 막대가 열린다.
+- [ ] `picking`·`saving` 중 세 `<select>`는 `disabled`되고, `pickDownloadRoot`가 경로를 돌려줘도 바꿔 둔 동시 다운로드 임시 값은 유지된다. 저장 시 아홉 필드를 함께 `updateSettings`로 보내며, 동시 다운로드 값만 바꾼 상태에서 닫기를 시도하면 미저장 확인 막대가 열린다.
 - [ ] 엔진이 `max_concurrent_jobs_out_of_range`·`max_concurrent_slides_per_job_out_of_range`·`max_concurrent_requests_out_of_range`로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `동시 다운로드` 묶음 아래 `#settings-concurrency-error`(`role="alert"`)에 한국어 문구와 바깥의 영문 기술 상세를 표시하며, 해당 `<select>`에만 `aria-invalid="true"`를 설정하고 그곳으로 초점을 옮긴다. 세 값 중 하나를 바꾸면 오류가 지워진다.
 - [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 세 `<select>`가 `#settings-metadata-sidecars-input` 다음으로 포함된다.
 
 ### 목록 설정 (Issue #17)
 - [ ] `getSettings`가 성공하면 `목록` 묶음의 `한 번에 불러올 페이지 수` `<select>`(`#settings-listing-batch-pages-input`)가 저장된 값으로 채워지고 `1~50` 외의 선택지는 제공하지 않으며, 항목 설명(`aria-describedby`)이 노출된다.
-- [ ] 이 `<select>`만 바꿔도 `저장`이 활성화되고 경로 미리보기는 다시 호출되지 않으며, 원래 값으로 되돌리면 `저장`이 다시 비활성화된다. `picking`·`saving` 중 비활성화되며, 저장 시 여덟 필드를 함께 보내고 미저장 상태에서 닫기를 시도하면 확인 막대가 열린다.
+- [ ] 이 `<select>`만 바꿔도 `저장`이 활성화되고 경로 미리보기는 다시 호출되지 않으며, 원래 값으로 되돌리면 `저장`이 다시 비활성화된다. `picking`·`saving` 중 비활성화되며, 저장 시 아홉 필드를 함께 보내고 미저장 상태에서 닫기를 시도하면 확인 막대가 열린다.
 - [ ] 엔진이 `listing_batch_pages_out_of_range`로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `목록` 묶음 아래 `#settings-listing-batch-pages-error`(`role="alert"`)에 한국어 문구와 바깥의 영문 기술 상세를 표시하며, `#settings-listing-batch-pages-input`에 `aria-invalid="true"`와 초점을 둔다. 값을 바꾸면 오류가 지워진다.
 - [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 `#settings-listing-batch-pages-input`이 `#settings-concurrency-requests-input` 다음으로 포함된다.
 
+### 프록시 설정 (Issue #19)
+- [ ] `getSettings`가 성공하면 `프록시` 묶음(`<section aria-labelledby="settings-group-proxy">`)에 묶음 상단 안내(`#settings-proxy-scope-help`)와 `연결 방식` 라디오 묶음(`<fieldset aria-describedby="settings-proxy-scope-help">`, `<legend>연결 방식</legend>`)의 네 선택지(`시스템 기본값`, `직접 연결`, `HTTP`, `SOCKS5`)와 각 `aria-describedby` 설명을 노출하고 저장된 방식을 선택한다. `시스템 기본값`·`직접 연결`에서는 `#settings-proxy-address-input`을 렌더링하지 않고, `HTTP`·`SOCKS5`에서는 저장된 주소를 채운 `#settings-proxy-address-input`(`dir="ltr"`, `placeholder="127.0.0.1:7890"`)과 형식 도움말(`#settings-proxy-address-help`)을 함께 표시한다.
+- [ ] `시스템 기본값`과 `직접 연결` 사이를 바꾸면 `저장`이 즉시 활성화되고 경로 미리보기는 호출되지 않으며, 원래 값으로 되돌리면 `저장`이 다시 비활성화된다. `HTTP`나 `SOCKS5`를 골랐을 때 주소 입력란이 비어 있으면(또는 공백만 있으면) `isDirty`는 참(닫기 시 미저장 확인 막대 표시)이지만 `저장`은 비활성(`Enter` 무시)이고, 공백이 아닌 주소를 입력하면 `저장`이 활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 프록시를 바꿔도 `저장`은 비활성이다.
+- [ ] 대화상자가 열려 있는 동안 `HTTP`에 주소를 입력했다가 `SOCKS5`, `시스템 기본값`, 또는 `직접 연결`로 바꿨다가 다시 `HTTP`·`SOCKS5`로 돌아와도 입력하던 주소가 그대로 유지된다. `시스템 기본값`·`직접 연결`이 선택된 상태에서는 숨겨 보관 중인 주소가 `isDirty`, `canSave`, `updateSettings` 페이로드에 영향을 주지 않는다(원래 `시스템 기본값`으로 돌아오면 `저장` 비활성 및 미저장 경고 없음). 모달을 닫고 다시 열면 `getSettings`가 돌려준 값으로 초기화된다.
+- [ ] `프록시` 라디오에서 화살표 키로 선택을 옮겨도 초점이 `#settings-proxy-address-input`으로 넘어가지 않으며, 라디오에 초점이 있을 때 `Enter`를 눌러도 저장되지 않는다. `#settings-proxy-address-input`에서 `Enter`(IME 비조합, `canSave` 참)를 누르면 아홉 필드를 함께 저장한다. `picking`·`saving` 중 라디오 4개는 `disabled`, 표시 중인 `#settings-proxy-address-input`은 `readOnly`를 유지한다.
+- [ ] 엔진이 `proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `#settings-proxy-address-error`(`role="alert"`)에 각 한국어 문구와 바깥의 영문 기술 상세를 표시하며(한국어 문구·알림에 입력한 주소나 계정 정보를 끼워 넣지 않음), `#settings-proxy-address-input`에 `aria-invalid="true"`와 초점을 옮긴다. 주소를 편집하거나 연결 방식을 바꾸면 이 오류가 지워지며, 다른 묶음 항목만 고칠 때는 유지된다.
+- [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 `프록시` 연결 방식 라디오 묶음 1개와(`HTTP`·`SOCKS5`일 때) `#settings-proxy-address-input`이 `#settings-listing-batch-pages-input` 다음으로 포함된다.
+
 ### 미저장 확인, 초점 가두기, 키보드, 공유 알림 영역
 - [ ] Attempting to close (`취소`, `×`, `Escape`, or backdrop click) when clean closes immediately and returns focus to `설정`.
-- [ ] `저장 경로 이름 규칙`, `저장 형식`, `메타데이터 파일 저장`, `동시 다운로드` 세 값, `목록` 한 값 중 하나만 바꾼 경우를 포함해 `isDirty`가 참일 때 닫기를 시도(`취소`, `×`, `Escape`, 배경 클릭)하면 바닥글을 `저장하지 않은 변경 사항이 있습니다.`로 바꾸고 `계속 편집`에 초점을 두며 모달을 유지한다. `계속 편집`·`Escape`는 임시 값을 유지한 채 `#settings-download-root-input`으로 초점을 돌리고, 어느 항목이든 편집·전환하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 초점을 뺏지 않고 확인 막대를 닫는다. `저장하지 않고 닫기`는 `updateSettings`를 부르지 않고 모든 임시 변경을 버린 뒤 닫고 `설정`으로 초점을 되돌린다. 확인 막대가 열린 상태에서 배경 클릭은 무시한다.
-- [ ] `Tab`과 `Shift+Tab`은 대화상자 안 Tab 가능 활성 컨트롤(`×` → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기` → `#settings-output-template-input` → 토큰 삽입 막대 1개 → `저장 형식` 라디오 묶음 1개 → `#settings-metadata-sidecars-input` → `#settings-concurrency-jobs-input` → `#settings-concurrency-slides-input` → `#settings-concurrency-requests-input` → `#settings-listing-batch-pages-input` → `취소` → `저장` / `계속 편집` → `저장하지 않고 닫기`) 안에서만 순환하며, `saving` 중에는 `readOnly` 입력란에만 머문다. 설정이 열린 동안 `Ctrl+L`은 `#article-url-input`으로 초점을 옮기지 않는다.
+- [ ] `저장 경로 이름 규칙`, `저장 형식`, `메타데이터 파일 저장`, `동시 다운로드` 세 값, `목록` 한 값, `프록시` 설정 중 하나만 바꾼 경우를 포함해 `isDirty`가 참일 때 닫기를 시도(`취소`, `×`, `Escape`, 배경 클릭)하면 바닥글을 `저장하지 않은 변경 사항이 있습니다.`로 바꾸고 `계속 편집`에 초점을 두며 모달을 유지한다. `계속 편집`·`Escape`는 임시 값을 유지한 채 `#settings-download-root-input`으로 초점을 돌리고, 어느 항목이든 편집·전환하거나 토큰 삽입·`기본값으로 되돌리기`를 실행하면 초점을 뺏지 않고 확인 막대를 닫는다. `저장하지 않고 닫기`는 `updateSettings`를 부르지 않고 모든 임시 변경을 버린 뒤 닫고 `설정`으로 초점을 되돌린다. 확인 막대가 열린 상태에서 배경 클릭은 무시한다.
+- [ ] `Tab`과 `Shift+Tab`은 대화상자 안 Tab 가능 활성 컨트롤(`×` → `#settings-download-root-input` → `찾아보기...` → `기본값으로 되돌리기` → `#settings-output-template-input` → 토큰 삽입 막대 1개 → `저장 형식` 라디오 묶음 1개 → `#settings-metadata-sidecars-input` → `#settings-concurrency-jobs-input` → `#settings-concurrency-slides-input` → `#settings-concurrency-requests-input` → `#settings-listing-batch-pages-input` → `프록시` 연결 방식 라디오 묶음 1개 → (표시 중일 때) `#settings-proxy-address-input` → `취소` → `저장` / `계속 편집` → `저장하지 않고 닫기`) 안에서만 순환하며, `saving` 중에는 `readOnly` 입력란에만 머문다. 설정이 열린 동안 `Ctrl+L`은 `#article-url-input`으로 초점을 옮기지 않는다.
 - [ ] Pressing `Enter` or `Escape` during Korean IME composition (`isComposing: true`) neither saves nor closes.
 - [ ] Background job progress ticks arriving while Settings is open are suppressed, and any terminal job completion/failure occurring while Settings is open is deferred until Settings closes (joined after `설정이 저장되었습니다.` on save) via the single `role="status"` node; routine job progress ticks are suppressed for `3` seconds after `설정이 저장되었습니다.`.
 - [ ] If an in-flight `submitText` call rejects while Settings is open (including with an IPC failure), the single `role="status"` live region announces `URL 추가 실패: {message}` (for example, `URL 추가 실패: 다운로더 서비스가 응답하지 않습니다.`) rather than the bare error sentence, and closing Settings does not re-announce it.
