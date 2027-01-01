@@ -13,7 +13,7 @@ use std::hash::BuildHasher;
 use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, Once, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -974,8 +974,10 @@ impl ReqwestSiteTransport {
     /// 자리를 유지한다. 보내기 직전마다 서버별 `429` 대기와(해당 요청이면)
     /// 보류를 다시 확인하고, 자리를 기다리거나 게이트를 기다린 뒤에는 그 시점의
     /// 세션과 세대를 쓴다. 응답 자동 재시도는 호출자(엔진)가 하고, 여기서는
-    /// 429를 받은 서버의 대기 시각만 기록한다. 응답 본문을 다 읽기 전 연결이
-    /// 끊긴 경우와 리다이렉트 처리 실패는 여기서 바로 끝난다.
+    /// 429를 받은 서버의 대기 시각만 기록한다. 응답 헤더를 받기 전에 다시 쓰는
+    /// 연결이 끊긴 경우에는 보내기 전 확인을 다시 거쳐 같은 요청을 다시 보낸다.
+    /// 응답 본문을 다 읽기 전 연결이 끊긴 경우와 리다이렉트 처리 실패는 여기서
+    /// 바로 끝난다.
     async fn fetch_with_session(
         &self,
         request: &SiteRequest,
@@ -1270,7 +1272,9 @@ impl ReqwestSiteTransport {
         self.rate_limit_gate.extend_deadline(origin, delay);
     }
 
-    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과만 예산 안에서 다시 시도한다.
+    /// 요청을 보내고, 연결 수립 중 끊김·시간 초과는 예산 안에서 다시 시도하며,
+    /// 응답 헤더를 받기 전에 다시 쓰는 연결이 끊긴 경우에도 같은 요청을 다시
+    /// 보낸다.
     ///
     /// 첫 시도는 즉시 시작한다. 재시도 가능한 연결 수립 실패 뒤 예산의 마감이
     /// 지났으면 포기하고, 아니면 `interval`만큼 쉰 뒤 다음 시도를 시작한다. 마지막
@@ -1281,6 +1285,10 @@ impl ReqwestSiteTransport {
     /// 호스트의 다른 요청은 살아 있는 예산에 합류하고, 호스트가 다르면 서로
     /// 기다리지 않는다. 예산을 다 쓰면 함께
     /// [`TransportError::ConnectionResetExhausted`]로 끝난다.
+    ///
+    /// 다시 쓰는 연결이 끊긴 경우는 응답 자동 재시도 횟수를 쓰지 않고 다음
+    /// 반복에서 보내기 전 확인과 그 시점의 세션을 다시 거친다. 새로 만든
+    /// 연결에서 같은 일이 생기면 다시 보내지 않는다.
     ///
     /// 첫 전송과 연결 재시도는 보내기 전에 `ensure_slot_and_gate`로 앱 전체
     /// 요청 자리를 얻고 서버별 `429` 대기와 보류를 확인한다. 연결을 맺는 중과
@@ -1311,7 +1319,7 @@ impl ReqwestSiteTransport {
             };
             let request = self.build_request(url, kind, session.as_ref())?;
             *generation = sent_generation;
-            match self
+            let attempt = self
                 .send_in_connection_context(
                     &origin,
                     &budget,
@@ -1319,8 +1327,8 @@ impl ReqwestSiteTransport {
                     request.send(),
                     send.tracking.first_request.clone(),
                 )
-                .await
-            {
+                .await;
+            match attempt.result {
                 Ok(response) => return Ok(response),
                 Err(SendFailure::HeaderTimeout) => {
                     return Err(TransportError::ResponseTimeout(format!(
@@ -1333,11 +1341,19 @@ impl ReqwestSiteTransport {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone()
-                        .expect("a retryable connect failure must come from the connector layer");
+                        .expect("재시도 가능한 연결 실패는 커넥터 층에서 와야 한다");
                     if Instant::now() >= current.deadline {
                         return Err(TransportError::ConnectionResetExhausted);
                     }
                     retry_delay = self.retry.interval;
+                }
+                Err(SendFailure::Request(error))
+                    if attempt.reused_connection && is_connection_closed_failure(&error) =>
+                {
+                    // 다시 쓰는 연결이 응답 헤더 전에 끊긴 경우 같은 요청을 다시
+                    // 보낸다. 응답 자동 재시도 횟수를 쓰지 않고, 다음 반복에서
+                    // 429 대기·보류·자리와 그 시점의 세션을 다시 확인한다.
+                    retry_delay = Duration::ZERO;
                 }
                 Err(SendFailure::Request(error)) => return Err(map_request_error(error)),
             }
@@ -1353,7 +1369,7 @@ impl ReqwestSiteTransport {
         retry_delay: Duration,
         send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
         first_request: Option<Arc<FirstRequestTicket>>,
-    ) -> Result<(reqwest::Response, TokioInstant), SendFailure> {
+    ) -> SendAttemptResult {
         let header = HeaderDeadline::new(self.read_timeout);
         let deadlines = header.subscribe();
         let context = ConnectionContext {
@@ -1369,8 +1385,24 @@ impl ReqwestSiteTransport {
             header: Arc::clone(&header),
             ticket: first_request,
         };
-        let result = wait_for_headers(deadlines, CONNECTION_CONTEXT.scope(context, send)).await;
-        result.map(|response| (response, header.sent_at()))
+        let result = wait_for_headers(
+            deadlines,
+            &header,
+            budget,
+            CONNECTION_CONTEXT.scope(context, send),
+        )
+        .await;
+        let reused_connection = header.used_reused_connection();
+        let keep_budget = matches!(
+            &result,
+            Err(SendFailure::Request(error)) if is_retryable_connect_failure(error)
+        );
+        header.finish_attempt(budget, keep_budget);
+        let sent_at = header.sent_at();
+        SendAttemptResult {
+            result: result.map(|response| (response, sent_at)),
+            reused_connection,
+        }
     }
 
     /// 서버별 `429` 대기와 보류가 풀렸는지 확인하고 앱 전체 자리를 얻는다. 자리를
@@ -1505,10 +1537,20 @@ enum SendFailure {
     Request(reqwest::Error),
 }
 
+/// 한 번의 `request.send()` 결과와 그 시도가 풀의 연결을 다시 쓴 것인지 여부.
+struct SendAttemptResult {
+    result: Result<(reqwest::Response, TokioInstant), SendFailure>,
+    reused_connection: bool,
+}
+
 /// `send()`가 응답 헤더를 받을 때까지 기다리되, 연결 문맥이 정한 마감을
-/// 넘기면 [`SendFailure::HeaderTimeout`]으로 끝낸다.
+/// 넘기면 [`SendFailure::HeaderTimeout`]으로 끝낸다. 갈아탄 연결로 전환된
+/// 것이 확인되면 그 시도의 응답 대기 시간이 연결 예산에 들지 않도록 예산 칸을
+/// 비운다.
 async fn wait_for_headers<F>(
     mut deadlines: watch::Receiver<Option<Instant>>,
+    header: &HeaderDeadline,
+    budget: &BudgetSlot,
     send: F,
 ) -> Result<reqwest::Response, SendFailure>
 where
@@ -1516,6 +1558,7 @@ where
 {
     tokio::pin!(send);
     loop {
+        header.release_detached_budget(budget);
         let deadline = *deadlines.borrow_and_update();
         match deadline {
             Some(deadline) => {
@@ -1663,14 +1706,29 @@ tokio::task_local! {
 /// 풀의 연결을 바로 쓰면 만들 때부터 `read_timeout`이 걸린다. 커넥터가
 /// 불리면 새 연결을 기다리는 동안 제한을 풀고 연결이 준비됐을 때 다시 건다.
 /// 커넥터가 불렸지만 풀 체크아웃이 이겨 요청이 풀 연결로 나가면 그 사실을
-/// 알아채 마감을 건다.
+/// 알아채 마감을 건다. 한 전송 시도 안의 호출 번호로 지금 유효한 커넥터
+/// 호출을 구분하므로, 새 호출이나 다음 시도에 밀려 버려진 호출은 이 시도의
+/// 응답 제한·연결 구분·전송 시각을 바꾸지 않는다.
 struct HeaderDeadline {
     read_timeout: Duration,
     deadline: watch::Sender<Option<Instant>>,
-    detached: AtomicBool,
+    phase: StdMutex<AttemptPhase>,
+    next_call_id: AtomicU64,
     /// 이 전송 시도가 서버로 나간 시각. 나간 때를 정확히 알 수 없으면
     /// 이 전송 시도를 시작한 때로 둔다.
     sent_at: StdMutex<TokioInstant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttemptPhase {
+    /// 이 시도에서 새 연결을 완성한 호출이 없거나 시도가 끝났다.
+    Idle,
+    /// 이 호출이 지금 유효한 새 연결 시도다.
+    Connecting(u64),
+    /// 유효한 호출이 새 연결을 완성했다.
+    Connected,
+    /// 유효한 호출이 풀 연결로 갈아타 버려졌다.
+    Detached,
 }
 
 impl HeaderDeadline {
@@ -1679,9 +1737,16 @@ impl HeaderDeadline {
         Arc::new(Self {
             read_timeout,
             deadline,
-            detached: AtomicBool::new(false),
+            phase: StdMutex::new(AttemptPhase::Idle),
+            next_call_id: AtomicU64::new(0),
             sent_at: StdMutex::new(TokioInstant::now()),
         })
+    }
+
+    fn phase(&self) -> StdMutexGuard<'_, AttemptPhase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn subscribe(&self) -> watch::Receiver<Option<Instant>> {
@@ -1702,28 +1767,88 @@ impl HeaderDeadline {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 커넥터가 새 연결을 만들기 시작했다. 연결이 준비될 때까지 응답 제한을 푼다.
-    fn connecting(&self) {
-        if !self.detached.load(Ordering::SeqCst) && self.deadline.borrow().is_some() {
-            self.deadline.send_replace(None);
-        }
+    /// 새 커넥터 호출을 지금 유효한 호출로 삼는다. 이전 호출은 호출 번호가
+    /// 달라져 스스로 끝나며, 새 연결을 기다리는 동안 응답 제한을 푼다.
+    fn begin_call(&self) -> u64 {
+        let call_id = self.next_call_id.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.phase() = AttemptPhase::Connecting(call_id);
+        self.deadline.send_replace(None);
+        call_id
     }
 
-    /// 새 연결이 준비됐다. 지금부터 응답 헤더에 `read_timeout` 전체를 준다.
-    fn connected(&self) {
-        if !self.detached.load(Ordering::SeqCst) {
-            self.deadline
-                .send_replace(Some(Instant::now() + self.read_timeout));
-            self.record_sent(TokioInstant::now());
+    /// 유효한 호출일 때만 호스트 예산에 합류하고 요청의 예산 칸에 적는다.
+    fn join_budget(
+        &self,
+        call_id: u64,
+        origin: &OriginConnections,
+        budget: &BudgetSlot,
+        duration: Duration,
+    ) -> Option<Arc<Budget>> {
+        if !matches!(*self.phase(), AttemptPhase::Connecting(id) if id == call_id) {
+            return None;
         }
+        Some(origin.join_budget(budget, duration))
+    }
+
+    /// 유효한 호출이 새 연결을 완성했다. 지금부터 응답 헤더에 `read_timeout`
+    /// 전체를 주고 전송 시각을 연결이 준비된 때로 적는다.
+    fn connected(&self, call_id: u64, origin: &OriginConnections, budget: &Arc<Budget>) -> bool {
+        {
+            let mut phase = self.phase();
+            if !matches!(*phase, AttemptPhase::Connecting(id) if id == call_id) {
+                return false;
+            }
+            *phase = AttemptPhase::Connected;
+        }
+        origin.finish_budget(budget);
+        self.deadline
+            .send_replace(Some(Instant::now() + self.read_timeout));
+        self.record_sent(TokioInstant::now());
+        true
     }
 
     /// 커넥터가 불렸지만 풀의 연결이 먼저 준비되어 요청이 그 연결로 나간다.
-    fn detached(&self) {
-        if !self.detached.swap(true, Ordering::SeqCst) {
-            self.deadline
-                .send_replace(Some(Instant::now() + self.read_timeout));
-            self.record_sent(TokioInstant::now());
+    /// 이 호출을 버려진 것으로 표시하고 지금부터 응답 헤더 제한을 건다.
+    /// 예산 칸은 이 시도의 `wait_for_headers`가 비우므로 다른 시도의 예산 칸을
+    /// 건드리지 않는다. 전송 시각은 이미 실제보다 이른 시각으로 두었으므로
+    /// 늦게 덮어쓰지 않는다.
+    fn detached(&self, call_id: u64) -> bool {
+        {
+            let mut phase = self.phase();
+            if !matches!(*phase, AttemptPhase::Connecting(id) if id == call_id) {
+                return false;
+            }
+            *phase = AttemptPhase::Detached;
+        }
+        self.deadline
+            .send_replace(Some(Instant::now() + self.read_timeout));
+        true
+    }
+
+    /// 이 전송 시도가 풀의 연결을 다시 썼는지 돌려준다. 새 연결을 맺은 커넥터
+    /// 호출이 없었거나 아직 완성되지 않았으면 풀 연결로 본다.
+    fn used_reused_connection(&self) -> bool {
+        !matches!(*self.phase(), AttemptPhase::Connected)
+    }
+
+    /// 이 시도가 풀 연결로 갈아탔으면 응답 대기 시간이 연결 예산에 들지 않게
+    /// 예산 칸을 비운다.
+    fn release_detached_budget(&self, budget: &BudgetSlot) {
+        if matches!(*self.phase(), AttemptPhase::Detached) {
+            *budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    /// 전송 시도가 끝났다. 진행 중인 커넥터 호출을 더 이상 유효하지 않게 하고,
+    /// 연결 예산 확인이 필요 없는 경우 예산 칸을 비운다.
+    fn finish_attempt(&self, budget: &BudgetSlot, keep_budget: bool) {
+        *self.phase() = AttemptPhase::Idle;
+        if !keep_budget {
+            *budget
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
     }
 }
@@ -1755,29 +1880,44 @@ impl<F: Future> Future for FirstRequestSendRelease<F> {
     }
 }
 
+type ConnectorFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
+
 /// 커넥터 호출 future. 폴링될 때마다 아직 `send()`를 부른 태스크 안인지
 /// 확인한다. 풀 체크아웃 경합에서 이기면 hyper-util이 커넥터 호출을 별도
-/// 태스크로 넘기므로 task-local이 사라진 것으로 그 경로를 알아챈다.
-struct ConnectorCall<F> {
-    inner: Pin<Box<F>>,
+/// 태스크로 넘기므로 task-local이 사라진 것으로 그 경로를 알아챈다. 그런
+/// 호출이나 새 호출·새 시도에 밀려 버려진 호출은 이 폴링에서 스스로 끝나며,
+/// 내부 future를 그 자리에서 버려 연결 차례와 예산 참조를 바로 놓는다.
+struct ConnectorCall<T, E> {
+    inner: Option<ConnectorFuture<T, E>>,
     header: Option<Arc<HeaderDeadline>>,
+    call_id: u64,
 }
 
-impl<F: Future> Future for ConnectorCall<F> {
-    type Output = F::Output;
+impl<T, E: From<io::Error>> Future for ConnectorCall<T, E> {
+    type Output = Result<T, E>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(header) = &self.header {
+        let this = self.as_mut().get_mut();
+        if let Some(header) = &this.header {
             let in_send_task = CONNECTION_CONTEXT
                 .try_with(|current| Arc::ptr_eq(&current.header, header))
                 .unwrap_or(false);
-            if in_send_task {
-                header.connecting();
-            } else {
-                header.detached();
+            if !in_send_task {
+                header.detached(this.call_id);
+                this.inner = None;
+                return Poll::Ready(Err(connection_cancelled().into()));
             }
         }
-        self.inner.as_mut().poll(cx)
+        let result = this
+            .inner
+            .as_mut()
+            .expect("커넥터 호출의 내부 future는 남아 있어야 한다")
+            .as_mut()
+            .poll(cx);
+        if result.is_ready() {
+            this.inner = None;
+        }
+        result
     }
 }
 
@@ -1823,6 +1963,10 @@ where
         // 백그라운드로 넘어가도 값이 따라가게 한다.
         let context = CONNECTION_CONTEXT.try_with(Clone::clone).ok();
         let header = context.as_ref().map(|context| Arc::clone(&context.header));
+        let call_id = context
+            .as_ref()
+            .map(|context| context.header.begin_call())
+            .unwrap_or(0);
         let mut inner = self.inner.clone();
         let work = async move {
             let Some(context) = context else {
@@ -1837,7 +1981,11 @@ where
                 header,
             } = context;
             // turn을 기다리는 동안 예산을 붙들려고 먼저 합류하고, 차례 뒤에는 그사이 성공으로 예산이 바뀌었을 수 있어 다시 합류한다.
-            let _joined_before_turn = origin.join_budget(&budget, budget_duration);
+            let Some(_joined_before_turn) =
+                header.join_budget(call_id, &origin, &budget, budget_duration)
+            else {
+                return Err(connection_cancelled().into());
+            };
             let _turn = origin.turn.lock().await;
             // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
             // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
@@ -1846,24 +1994,30 @@ where
             }
             // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
             // 예산에 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
-            let current = origin.join_budget(&budget, budget_duration);
+            let Some(current) = header.join_budget(call_id, &origin, &budget, budget_duration)
+            else {
+                return Err(connection_cancelled().into());
+            };
             if Instant::now() >= current.deadline {
                 return Err(connection_timed_out().into());
             }
 
             match tokio::time::timeout(attempt_timeout, inner.call(request)).await {
                 Ok(Ok(response)) => {
-                    origin.finish_budget(&current);
-                    header.connected();
-                    Ok(response)
+                    if header.connected(call_id, &origin, &current) {
+                        Ok(response)
+                    } else {
+                        Err(connection_cancelled().into())
+                    }
                 }
                 Ok(Err(error)) => Err(error),
                 Err(_elapsed) => Err(connection_timed_out().into()),
             }
         };
-        Box::pin(ConnectorCall {
-            inner: Box::pin(work),
+        Box::pin(ConnectorCall::<S::Response, S::Error> {
+            inner: Some(Box::pin(work)),
             header,
+            call_id,
         })
     }
 }
@@ -1871,6 +2025,14 @@ where
 /// 연결을 시작하지 않았거나 시도 제한을 넘긴 경우의 연결 시간 초과.
 fn connection_timed_out() -> io::Error {
     io::Error::new(ErrorKind::TimedOut, "the connection attempt timed out")
+}
+
+/// 이 요청이 풀 연결로 갈아타거나 새 호출·새 시도에 밀려 버려진 커넥터 호출.
+fn connection_cancelled() -> io::Error {
+    io::Error::new(
+        ErrorKind::ConnectionAborted,
+        "the connection attempt was abandoned",
+    )
 }
 
 #[async_trait]
@@ -1966,6 +2128,7 @@ impl SiteTransport for ReqwestSiteTransport {
         match self
             .send_in_connection_context(&origin, &budget, Duration::ZERO, builder.send(), None)
             .await
+            .result
         {
             Ok((response, _)) => {
                 if response.status() == StatusCode::TOO_MANY_REQUESTS {
@@ -2154,6 +2317,66 @@ fn is_retryable_connect_failure(error: &reqwest::Error) -> bool {
         error.is_timeout(),
         &io_error_facts(error),
     )
+}
+
+fn is_closed_io_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
+fn io_error_is_closed(error: &std::io::Error) -> bool {
+    let mut facts = Vec::new();
+    collect_io_facts(error, &mut facts);
+    facts
+        .iter()
+        .any(|(kind, code)| is_closed_io_kind(*kind) || matches!(*code, Some(10053) | Some(10054)))
+}
+
+/// 응답 헤더를 받기 전에 연결 자체가 끊긴 오류인지 타입으로 판별한다.
+///
+/// HTTP/2 스트림 재설정(`RST_STREAM`)은 연결이 살아 있는 채로 그 요청만
+/// 거부한 것이므로 여기에 들지 않는다. HTTP/1.1의 불완전한 메시지와 전송
+/// 계층의 연결 종료만 다시 보내기 대상으로 본다.
+fn is_connection_closed_failure(error: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    let mut source = error.source();
+    while let Some(current) = source {
+        if let Some(h2_error) = current.downcast_ref::<h2::Error>() {
+            if h2_error.is_reset() {
+                return false;
+            }
+            if h2_error.is_go_away() {
+                return h2_error.is_remote();
+            }
+            if let Some(io_error) = h2_error.get_io() {
+                return io_error_is_closed(io_error);
+            }
+            // `h2::Error::reason()`은 RST_STREAM·GOAWAY뿐 아니라 프로토콜 오류에도
+            // Some이라 연결 끊김의 근거가 되지 않는다. 위에서 다루지 않은 h2
+            // 오류는 연결이 살아 있는 동안의 오류일 수 있으므로 다시 보내지 않는다.
+            return false;
+        }
+        if let Some(hyper_error) = current.downcast_ref::<hyper::Error>() {
+            if hyper_error.is_incomplete_message() {
+                return true;
+            }
+            if hyper_error.is_parse() || hyper_error.is_user() {
+                return false;
+            }
+        } else if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
+            if io_error_is_closed(io_error) {
+                return true;
+            }
+        }
+        source = current.source();
+    }
+    false
 }
 
 fn map_request_error(error: reqwest::Error) -> TransportError {

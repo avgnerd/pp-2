@@ -28,6 +28,7 @@ mod persistence;
 mod progress_updates;
 mod proxy;
 mod rate_limit;
+mod reconnect;
 mod recovery;
 mod recycle_bin;
 mod redownload;
