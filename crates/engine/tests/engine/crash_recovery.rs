@@ -15,10 +15,11 @@ use url::Url;
 
 use crate::support::{
     article_url, assert_archive_contents, assert_folder_contents, large_webp, list_dir_sorted,
-    naming_archive_path, open_handle_blocking_rename, publish_article, publish_slides,
-    read_archive, request_count, slide_facts, staging_folder, stored_paths, submit_one_article,
-    try_staging_folder, viewer_path, wait_for_condition, wait_for_terminal, TestClearanceProvider,
-    TestResponse, TestSite, LARGE_SLIDE_BYTES, VALID_JPEG, VALID_PNG, VALID_WEBP,
+    naming_archive_path, open_handle_blocking_rename, open_test_engine, publish_article,
+    publish_slides, read_archive, request_count, slide_facts, staging_folder, stored_paths,
+    submit_one_article, try_staging_folder, viewer_path, wait_for_condition, wait_for_terminal,
+    TestClearanceProvider, TestResponse, TestSite, LARGE_SLIDE_BYTES, VALID_JPEG, VALID_PNG,
+    VALID_WEBP,
 };
 use hentaipaw_engine::{
     DownloaderEngine, EngineConfig, JobStatus, OutputMode, ReqwestSiteTransport, Settings,
@@ -85,7 +86,7 @@ async fn run_crash_child(case: &str) {
         println!("CHILD_STARTED");
         let _ = std::io::stdout().flush();
     }
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         config,
         &data_root,
         Arc::new(transport),
@@ -413,7 +414,7 @@ async fn open_parent_engine(
     );
     let config = EngineConfig::new(site.base_url().clone(), download_root)
         .expect("valid parent engine config");
-    DownloaderEngine::open(
+    open_test_engine(
         config,
         data_root.to_path_buf(),
         transport,

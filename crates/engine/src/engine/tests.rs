@@ -483,6 +483,12 @@ async fn test_inner_with_transport(
             Arc::clone(&file_ops),
             Arc::new(UnusedTransport),
         ),
+        proxy_control: Mutex::new(ProxyControl {
+            proxy: Default::default(),
+            system: Default::default(),
+            revision: 0,
+        }),
+        system_proxy_reader: Arc::new(crate::proxy::read_system_proxy_settings),
         state: Mutex::new(State {
             revision: 0,
             jobs: Vec::new(),

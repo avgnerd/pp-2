@@ -3783,6 +3783,7 @@ async fn a_resend_uses_the_session_installed_while_the_first_attempt_was_in_flig
         .install_session(VerifiedSession {
             session,
             origin: SiteOrigin::from_url(&server.url("/")).expect("유효한 출처"),
+            route_generation: transport.route_generation(),
         })
         .expect("세션을 설치한다");
     close_gate.send(()).expect("오래된 연결을 닫는다");
@@ -4199,4 +4200,148 @@ async fn late_poll_of_call_from_previous_attempt() {
     );
     drop(calls);
     drop(origin);
+}
+
+async fn start_connect_proxy() -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local CONNECT proxy");
+    let address = listener.local_addr().expect("CONNECT proxy address");
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(read) = client.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&request);
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                if parts.next() != Some("CONNECT") {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let Some(target) = parts.next() else {
+                    return;
+                };
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (format!("127.0.0.1:{}", address.port()), task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destination_tls_certificate_failure_through_an_http_proxy_is_not_proxy_blocked() {
+    let tls_server = start_tls_server(0).await;
+    let (proxy_address, proxy_task) = start_connect_proxy().await;
+    let url = tls_url(tls_server.port);
+    let origin = SiteOrigin::from_url(&url).expect("valid TLS origin");
+    let transport = ReqwestSiteTransport::with_policy(
+        origin,
+        Duration::from_secs(2),
+        RetryPolicy::new(
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+        ),
+    )
+    .expect("build transport");
+    let settings = ProxySettings {
+        mode: crate::proxy::ProxyMode::Http,
+        address: proxy_address,
+    };
+    let system = SystemProxySettings::default();
+    transport
+        .prepare_proxy_route(&settings, &system)
+        .expect("prepare proxy");
+    transport.apply_proxy_route(&settings, &system);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.fetch(SiteRequest::document(url)),
+    )
+    .await
+    .expect("TLS certificate failure through a proxy must finish");
+    assert!(
+        matches!(outcome.result, Err(TransportError::RequestFailed(_))),
+        "destination TLS certificate failure must stay a request failure, got {:?}",
+        outcome.result
+    );
+    assert!(
+        tls_server.accepts.load(Ordering::SeqCst) >= 1,
+        "the tunnel must have reached the TLS server"
+    );
+    proxy_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transient_tls_reset_after_connect_is_retried_through_an_http_proxy() {
+    let tls_server = start_tls_server(1).await;
+    let (proxy_address, proxy_task) = start_connect_proxy().await;
+    let url = tls_url(tls_server.port);
+    let origin = SiteOrigin::from_url(&url).expect("valid TLS origin");
+    let root =
+        reqwest::Certificate::from_der(&tls_server.root_der).expect("valid local root certificate");
+    let transport = ReqwestSiteTransport::with_policy_and_extra_roots(
+        origin,
+        Duration::from_secs(2),
+        RetryPolicy::new(
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+        ),
+        vec![root],
+    )
+    .expect("build transport with local test root");
+    let settings = ProxySettings {
+        mode: crate::proxy::ProxyMode::Http,
+        address: proxy_address,
+    };
+    let system = SystemProxySettings::default();
+    transport
+        .prepare_proxy_route(&settings, &system)
+        .expect("prepare proxy");
+    transport.apply_proxy_route(&settings, &system);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.fetch(SiteRequest::document(url)),
+    )
+    .await
+    .expect("retry through the proxy must finish");
+    let response = outcome
+        .result
+        .expect("a transient TLS reset after CONNECT must be retried within the connection budget");
+    assert_eq!(response.bytes, b"cleared");
+    assert!(
+        tls_server.accepts.load(Ordering::SeqCst) >= 2,
+        "the first tunneled TLS connection was reset and a second one succeeded"
+    );
+    proxy_task.abort();
 }

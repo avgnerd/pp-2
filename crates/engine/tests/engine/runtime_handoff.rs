@@ -2,11 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::support::{
-    wait_for_terminal, TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
+    open_test_engine, wait_for_terminal, TestArticle, TestClearanceProvider, TestResponse,
+    TestSite, VALID_WEBP,
 };
-use hentaipaw_engine::{
-    DownloaderEngine, EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin,
-};
+use hentaipaw_engine::{EngineConfig, JobStatus, ReqwestSiteTransport, SiteOrigin};
 
 /// 여는 런타임에는 끝날 시점에 시작된 worker가 없다. 엔진이 연 런타임의
 /// 핸들을 들고 있지 않고, 새 작업을 제출한 런타임에서 worker를 시작해야 한다는
@@ -45,7 +44,7 @@ fn an_engine_opened_on_one_runtime_starts_jobs_on_the_submitting_runtime() {
             .expect("build reqwest transport"),
         );
         let clearance = TestClearanceProvider::new();
-        DownloaderEngine::open(config, data_root.clone(), transport, clearance)
+        open_test_engine(config, data_root.clone(), transport, clearance)
             .await
             .expect("open engine on the opening runtime")
     });

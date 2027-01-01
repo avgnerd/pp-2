@@ -153,7 +153,14 @@ impl ProxyResolver {
     ) -> Result<Self, EngineError> {
         validate_proxy_settings(settings)?;
         let mode = match settings.mode {
-            ProxyMode::System => ResolverMode::System(SystemRules::parse(system)),
+            ProxyMode::System => {
+                let rules = SystemRules::parse(system);
+                if rules.has_proxy() {
+                    ResolverMode::System(rules)
+                } else {
+                    ResolverMode::Direct
+                }
+            }
             ProxyMode::Direct => ResolverMode::Direct,
             ProxyMode::Http => ResolverMode::Explicit(parse_user_proxy_endpoint(
                 &settings.address,
@@ -174,6 +181,48 @@ impl ProxyResolver {
             ResolverMode::Explicit(endpoint) => ProxyRoute::Proxy(endpoint.clone()),
             ResolverMode::System(rules) => rules.route_for(url),
         }
+    }
+
+    /// 이 해석기가 고를 수 있는 프록시 호스트. SOCKS4 로컬 풀이에서 프록시
+    /// 주소 자체의 이름은 기본 해석 결과를 그대로 써야 한다.
+    pub(crate) fn proxy_hosts(&self) -> Vec<String> {
+        let endpoints: Vec<&ProxyEndpoint> = match &self.mode {
+            ResolverMode::Direct => Vec::new(),
+            ResolverMode::Explicit(endpoint) => vec![endpoint],
+            ResolverMode::System(rules) => [
+                rules.single.as_ref(),
+                rules.http.as_ref(),
+                rules.https.as_ref(),
+                rules.socks.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        };
+        endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.host.trim_matches(['[', ']']).to_ascii_lowercase())
+            .collect()
+    }
+
+    /// 이 해석기가 SOCKS4 프록시를 고를 수 있는지.
+    pub(crate) fn uses_socks4(&self) -> bool {
+        let endpoints: Vec<&ProxyEndpoint> = match &self.mode {
+            ResolverMode::Direct => Vec::new(),
+            ResolverMode::Explicit(endpoint) => vec![endpoint],
+            ResolverMode::System(rules) => [
+                rules.single.as_ref(),
+                rules.http.as_ref(),
+                rules.https.as_ref(),
+                rules.socks.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        };
+        endpoints
+            .into_iter()
+            .any(|endpoint| endpoint.kind == ProxyKind::Socks4)
     }
 }
 
@@ -506,6 +555,10 @@ impl SystemRules {
             Some(endpoint) => ProxyRoute::Proxy(endpoint.clone()),
             None => ProxyRoute::Direct,
         }
+    }
+
+    fn has_proxy(&self) -> bool {
+        self.single.is_some() || self.http.is_some() || self.https.is_some() || self.socks.is_some()
     }
 
     fn bypass_matches(&self, url: &Url) -> bool {

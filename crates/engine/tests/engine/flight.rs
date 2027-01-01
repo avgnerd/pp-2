@@ -17,8 +17,8 @@ use hentaipaw_engine::{
 };
 
 use crate::support::{
-    list_dir_sorted, save_slide_limit, submit_one_article, wait_for_terminal, EngineHarness,
-    TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
+    list_dir_sorted, open_test_engine, save_slide_limit, submit_one_article, wait_for_terminal,
+    EngineHarness, TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_WEBP,
 };
 
 const FIXTURE_ARTICLE_ID: u64 = 9_000_001;
@@ -409,7 +409,7 @@ impl LocalFixtureEngine {
         });
         let config = EngineConfig::new(site.base_url().clone(), temp.path().join("downloads"))
             .expect("fixture engine config");
-        let engine = DownloaderEngine::open(
+        let engine = open_test_engine(
             config,
             temp.path().join("data"),
             transport,

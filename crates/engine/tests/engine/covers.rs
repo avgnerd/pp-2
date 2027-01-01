@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hentaipaw_engine::{
-    CoverFormat, DownloaderEngine, EngineConfig, ErrorCode, FetchOutcome, ReqwestSiteTransport,
-    SiteOrigin, SiteRequest, SiteTransport, TransportError, Url,
+    CoverFormat, EngineConfig, ErrorCode, FetchOutcome, ReqwestSiteTransport, SiteOrigin,
+    SiteRequest, SiteTransport, TransportError, Url,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -17,10 +17,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::support::{
-    article_url, fast_response_retry_policy, request_count, submit_one_article, viewer_path,
-    wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness, EngineHarness,
-    TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_AVIF, VALID_GIF, VALID_JPEG,
-    VALID_PNG, VALID_WEBP,
+    article_url, fast_response_retry_policy, open_test_engine, request_count, submit_one_article,
+    viewer_path, wait_for_condition, wait_for_job, wait_for_terminal, DurableHarness,
+    EngineHarness, TestArticle, TestClearanceProvider, TestResponse, TestSite, VALID_AVIF,
+    VALID_GIF, VALID_JPEG, VALID_PNG, VALID_WEBP,
 };
 use hentaipaw_engine::JobStatus;
 
@@ -789,7 +789,7 @@ async fn cover_size_limit_stops_a_streaming_body_without_content_length() {
         ReqwestSiteTransport::loopback_only(SiteOrigin::from_url(&server.base).expect("origin"))
             .expect("transport"),
     );
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         config,
         temp.path().join("data"),
         transport,
@@ -1006,7 +1006,7 @@ async fn cover_connection_failure_does_not_hold_or_change_a_downloading_job() {
     let temp = tempfile::tempdir().expect("temp");
     let config =
         EngineConfig::new(site.base_url().clone(), temp.path().join("downloads")).expect("config");
-    let engine = DownloaderEngine::open(
+    let engine = open_test_engine(
         config,
         temp.path().join("data"),
         transport.clone(),

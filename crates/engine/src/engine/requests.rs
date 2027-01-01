@@ -29,6 +29,8 @@ pub(super) struct ActiveHold {
     next_probe_at: Instant,
     /// Network 보류: 지금 연결 확인 요청이 진행 중인지.
     probing: bool,
+    /// 이 보류를 만든 경로 세대. 경로 전환 정리는 이전 세대의 보류만 지운다.
+    route_generation: u64,
 }
 
 impl Inner {
@@ -44,9 +46,17 @@ impl Inner {
 
     /// 새 보류를 계획한다. 이미 보류가 있으면 `None`을 돌려주며, 부른 쪽은
     /// 그 보류에 합류해 함께 기다린다. 호출자는 상태 잠금을 쥐고 있어야 한다.
-    fn start_hold_locked(&self, state: &mut State, kind: QueueHold) -> Option<ActiveHold> {
-        if state.hold.is_some() {
-            return None;
+    fn start_hold_locked(
+        &self,
+        state: &mut State,
+        kind: QueueHold,
+        route_generation: u64,
+    ) -> Option<ActiveHold> {
+        if let Some(existing) = state.hold {
+            if existing.route_generation >= route_generation {
+                return None;
+            }
+            // 이전 경로의 보류는 새 경로의 챌린지·연결 실패를 가로채지 않는다.
         }
         state.next_hold_serial += 1;
         let hold = ActiveHold {
@@ -54,6 +64,7 @@ impl Inner {
             kind,
             next_probe_at: Instant::now() + self.transport.connection_probe_interval(),
             probing: false,
+            route_generation,
         };
         state.hold = Some(hold);
         Some(hold)
@@ -80,11 +91,15 @@ impl Inner {
             if attempt.is_stopped() {
                 return Err(JobError::Stopped);
             }
-            if self.transport.session_generation() > generation {
+            let status = self.transport.generation_status();
+            if status.generation != generation {
                 return Ok(());
             }
-            let hold =
-                self.start_hold_locked(&mut state, QueueHold::ClearanceRequired { rejected });
+            let hold = self.start_hold_locked(
+                &mut state,
+                QueueHold::ClearanceRequired { rejected },
+                status.route_start_generation,
+            );
             if hold.is_some() {
                 self.publish_hold_locked(&mut state);
             }
@@ -93,7 +108,7 @@ impl Inner {
         let Some(hold) = created else {
             return Ok(());
         };
-        self.spawn_clearance_watcher(hold.serial, generation);
+        self.spawn_clearance_watcher(hold.serial, hold.route_generation, generation);
         Arc::clone(&self.clearance)
             .challenge_received(challenged_url, rejected)
             .await;
@@ -104,13 +119,25 @@ impl Inner {
     ///
     /// 상태 잠금 안에서 확인한 뒤 취소된 시도는 보류와 스냅샷을 남기지 않고
     /// [`JobError::Stopped`]로 끝난다.
-    fn report_connection_exhausted(&self, attempt: &Attempt) -> Result<(), JobError> {
+    fn report_connection_exhausted(
+        &self,
+        attempt: &Attempt,
+        generation: u64,
+    ) -> Result<(), JobError> {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         if attempt.is_stopped() {
             return Err(JobError::Stopped);
         }
+        let status = self.transport.generation_status();
+        if generation < status.route_start_generation {
+            return Ok(());
+        }
         if self
-            .start_hold_locked(&mut state, QueueHold::NetworkBlocked)
+            .start_hold_locked(
+                &mut state,
+                QueueHold::NetworkBlocked,
+                status.route_start_generation,
+            )
             .is_some()
         {
             self.publish_hold_locked(&mut state);
@@ -119,13 +146,25 @@ impl Inner {
     }
 
     /// 이 번호의 보류를 푼다. 보류가 이미 다른 것으로 바뀌었으면 아무것도 하지 않는다.
-    fn finish_hold(&self, serial: u64) {
+    fn finish_hold(&self, serial: u64, route_generation: u64, require_current_route: bool) -> bool {
         let mut state = self.state.lock().expect("engine state mutex poisoned");
-        if state.hold.as_ref().map(|hold| hold.serial) != Some(serial) {
-            return;
+        if state
+            .hold
+            .as_ref()
+            .map(|hold| (hold.serial, hold.route_generation))
+            != Some((serial, route_generation))
+        {
+            return false;
+        }
+        let current_route = self.transport.generation_status().route_start_generation;
+        if (require_current_route && current_route != route_generation)
+            || current_route < route_generation
+        {
+            return false;
         }
         state.hold = None;
         self.publish_hold_locked(&mut state);
+        true
     }
 
     /// 이 세대로 요청이 하나라도 성공했는지.
@@ -140,14 +179,19 @@ impl Inner {
     /// 지금 세대로 성공한 요청이 있음을 기록한다. 세대가 바뀐 뒤 도착한 늦은
     /// 성공은 새 세대의 성공으로 치지 않는다.
     fn record_session_success(&self, generation: u64) {
-        if generation != self.transport.session_generation() {
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if generation != self.transport.generation_status().generation {
             return;
         }
-        let mut state = self.state.lock().expect("engine state mutex poisoned");
         state.succeeded_generation = state.succeeded_generation.max(generation);
     }
 
-    fn spawn_clearance_watcher(self: &Arc<Self>, serial: u64, generation: u64) {
+    fn spawn_clearance_watcher(
+        self: &Arc<Self>,
+        serial: u64,
+        route_generation: u64,
+        generation: u64,
+    ) {
         let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
         if self.shutdown_requested.load(Ordering::SeqCst)
             || self.shutting_down.load(Ordering::SeqCst)
@@ -157,6 +201,7 @@ impl Inner {
         let handle = tokio::runtime::Handle::current().spawn(watch_clearance_hold(
             Arc::clone(self),
             serial,
+            route_generation,
             generation,
         ));
         tasks.retain(|task| !task.is_finished());
@@ -166,11 +211,16 @@ impl Inner {
 
 /// 새 세션이 적용될 때까지 기다렸다가 이 번호의 Clearance 보류를 푼다.
 /// 보류가 다른 것으로 바뀌었거나 사라졌으면 아무것도 하지 않는다.
-async fn watch_clearance_hold(inner: Arc<Inner>, serial: u64, generation: u64) {
+async fn watch_clearance_hold(
+    inner: Arc<Inner>,
+    serial: u64,
+    route_generation: u64,
+    generation: u64,
+) {
     let mut changes = inner.transport.session_changes();
     loop {
         if *changes.borrow_and_update() > generation {
-            inner.finish_hold(serial);
+            inner.finish_hold(serial, route_generation, false);
             return;
         }
         let still_current = inner
@@ -185,6 +235,24 @@ async fn watch_clearance_hold(inner: Arc<Inner>, serial: u64, generation: u64) {
         }
         if changes.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// 경로가 바뀌었을 때 이전 경로가 만든 보류와 표지 실패 기억만 버린다.
+/// 새 경로의 챌린지가 이미 새 보류를 만들었으면 그 보류는 그대로 둔다.
+impl Inner {
+    pub(super) fn on_network_switched(&self, route_generation: u64) {
+        self.covers.clear_failures();
+        let mut state = self.state.lock().expect("engine state mutex poisoned");
+        if state
+            .hold
+            .as_ref()
+            .is_some_and(|hold| hold.route_generation < route_generation)
+        {
+            state.hold = None;
+            state.succeeded_generation = 0;
+            self.publish_hold_locked(&mut state);
         }
     }
 }
@@ -241,7 +309,7 @@ async fn wait_for_hold_clear(
 ) -> Result<(), JobError> {
     enum Turn {
         Cleared,
-        Probe(u64),
+        Probe(u64, u64),
         Wait(Option<Instant>),
     }
 
@@ -265,7 +333,7 @@ async fn wait_for_hold_clear(
                             Instant::now() + inner.transport.connection_probe_interval();
                         state.hold = Some(hold);
                         inner.hold_tx.send_replace(Some(hold));
-                        Turn::Probe(hold.serial)
+                        Turn::Probe(hold.serial, hold.route_generation)
                     }
                     QueueHold::NetworkBlocked if hold.probing => Turn::Wait(None),
                     QueueHold::NetworkBlocked => Turn::Wait(Some(hold.next_probe_at)),
@@ -275,7 +343,7 @@ async fn wait_for_hold_clear(
         };
         match turn {
             Turn::Cleared => return Ok(()),
-            Turn::Probe(serial) => {
+            Turn::Probe(serial, route_generation) => {
                 let mut turn_guard = ProbeTurn {
                     inner,
                     serial,
@@ -303,8 +371,7 @@ async fn wait_for_hold_clear(
                         inner.transport.probe(request.clone()),
                     ) => connected,
                 };
-                if connected {
-                    inner.finish_hold(serial);
+                if connected && inner.finish_hold(serial, route_generation, true) {
                     return Ok(());
                 }
                 // 연결되지 않았다. 차례를 놓고 다음 확인 시각까지 기다린다.
@@ -421,14 +488,23 @@ pub(super) async fn fetch_with_clearance(
             }),
         )
         .await?;
+        let status = inner.transport.generation_status();
+        let network_changed = fetched.generation < status.route_start_generation;
+        if network_changed {
+            challenged_generation = None;
+        }
         if let Some(ticket) = &first_request {
             // 서버에 닿지 못한 채 끝난 요청은 보류 뒤 같은 요청을 다시 보낸다.
             // 연결 예산 소진 보류에 들어가면서 차례를 넘기면 뒤 요청이 먼저
             // 나갈 수 있으므로 차례를 계속 쥔다.
-            if !matches!(
-                &fetched.result,
-                Err(TransportError::HoldBlocked | TransportError::ConnectionResetExhausted)
-            ) {
+            if !network_changed
+                && !matches!(
+                    &fetched.result,
+                    Err(TransportError::HoldBlocked
+                        | TransportError::ConnectionResetExhausted
+                        | TransportError::NetworkChanged)
+                )
+            {
                 ticket.release();
             }
         }
@@ -438,7 +514,20 @@ pub(super) async fn fetch_with_clearance(
                 inner.record_session_success(generation);
                 return Ok(response);
             }
+            Err(TransportError::NetworkChanged) => {
+                // 경로 전환으로 끊긴 요청이다. 응답 재시도 횟수를 쓰지 않고 새
+                // 경로로 다시 보낸다.
+                continue;
+            }
             Err(TransportError::ChallengeRequired(challenged_url)) => {
+                if network_changed {
+                    continue;
+                }
+                let current_status = inner.transport.generation_status();
+                if generation < current_status.route_start_generation {
+                    challenged_generation = None;
+                    continue;
+                }
                 if !inner.site_origin.matches(&challenged_url) {
                     return Err(transport_engine_error(
                         TransportError::ChallengeRequired(challenged_url),
@@ -450,15 +539,17 @@ pub(super) async fn fetch_with_clearance(
                 inner
                     .transport
                     .register_rate_limit_waiter(&waiter, wait_request, &request.url);
-                let current = inner.transport.session_generation();
+                let current = current_status.generation;
                 if generation < current {
                     // 이전 세대로 보낸 요청이 늦게 받은 챌린지다. 지금 세션으로
                     // 다시 보낸다.
                     challenged_generation = Some(generation);
                     continue;
                 }
-                let rejected = challenged_generation.is_some_and(|challenged| challenged < current)
-                    || (current > 0 && !inner.session_succeeded(current));
+                let rejected = challenged_generation.is_some_and(|challenged| {
+                    challenged >= current_status.route_start_generation && challenged < current
+                }) || (current_status.has_session
+                    && !inner.session_succeeded(current));
                 challenged_generation = Some(generation);
                 inner
                     .report_challenge(attempt, challenged_url, rejected, generation)
@@ -466,11 +557,24 @@ pub(super) async fn fetch_with_clearance(
                 continue;
             }
             Err(TransportError::ConnectionResetExhausted) => {
+                if network_changed {
+                    continue;
+                }
                 // 연결 수립 예산을 다 썼다. 네트워크 보류를 건다.
                 inner
                     .transport
                     .register_rate_limit_waiter(&waiter, wait_request, &request.url);
-                inner.report_connection_exhausted(attempt)?;
+                inner.report_connection_exhausted(attempt, generation)?;
+                continue;
+            }
+            Err(TransportError::ProxyBlocked) => {
+                if network_changed {
+                    continue;
+                }
+                inner
+                    .transport
+                    .register_rate_limit_waiter(&waiter, wait_request, &request.url);
+                inner.report_connection_exhausted(attempt, generation)?;
                 continue;
             }
             Err(TransportError::HoldBlocked) => {
@@ -479,6 +583,9 @@ pub(super) async fn fetch_with_clearance(
                 continue;
             }
             Err(error @ TransportError::RateLimited { .. }) => {
+                if network_changed {
+                    continue;
+                }
                 if inner
                     .transport
                     .response_retry_delay(response_retries, &error)
@@ -493,6 +600,9 @@ pub(super) async fn fetch_with_clearance(
                 continue;
             }
             Err(error) => {
+                if network_changed {
+                    continue;
+                }
                 let Some(delay) = inner
                     .transport
                     .response_retry_delay(response_retries, &error)

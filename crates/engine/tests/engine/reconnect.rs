@@ -16,7 +16,8 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::support::{
-    submit_one_article, wait_for_terminal, TestArticle, TestClearanceProvider, VALID_WEBP,
+    open_test_engine, submit_one_article, wait_for_terminal, TestArticle, TestClearanceProvider,
+    VALID_WEBP,
 };
 
 const HOME_FIXTURE: &str = include_str!("../../../../fixtures/hentaipaw/listing-home.html");
@@ -170,7 +171,7 @@ impl ReconnectHarness {
         );
         let config = EngineConfig::new(site.base.clone(), temp.path().join("downloads"))
             .expect("유효한 재연결 엔진 설정");
-        let engine = DownloaderEngine::open(
+        let engine = open_test_engine(
             config,
             temp.path().join("data"),
             transport,

@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,8 @@ use futures_util::stream;
 use hentaipaw_engine::{
     ClearanceProvider, ClearanceSession, DownloadJob, DownloaderEngine, EngineConfig, EngineError,
     EngineSnapshot, EngineUpdate, QueueHold, ReqwestSiteTransport, RetryPolicy, Settings,
-    SiteOrigin, TrashBin, Url, VerifiedSession,
+    SiteOrigin, SiteTransport, SystemProxySettings, TrashBin, Url, VerifiedSession,
+    WindowsTrashBin,
 };
 use tempfile::TempDir;
 use time::OffsetDateTime;
@@ -766,15 +767,55 @@ impl EngineHarness {
     }
 
     async fn with_transport(site: TestSite, transport: Arc<ReqwestSiteTransport>) -> Self {
+        Self::with_transport_and_base(
+            site,
+            None,
+            transport,
+            Arc::new(SystemProxySettings::default),
+        )
+        .await
+    }
+
+    pub async fn with_site_base_and_proxy_reader(
+        site: TestSite,
+        base_url: Url,
+        retry: RetryPolicy,
+        system_proxy_reader: Arc<dyn Fn() -> SystemProxySettings + Send + Sync>,
+    ) -> Self {
+        let transport = Arc::new(
+            ReqwestSiteTransport::with_policy(
+                SiteOrigin::from_url(&base_url).expect("base URL is an http origin"),
+                Duration::from_secs(30),
+                retry,
+            )
+            .expect("build reqwest transport"),
+        );
+        Self::with_transport_and_base(site, Some(base_url), transport, system_proxy_reader).await
+    }
+
+    async fn with_transport_and_base(
+        site: TestSite,
+        base_url: Option<Url>,
+        transport: Arc<ReqwestSiteTransport>,
+        system_proxy_reader: Arc<dyn Fn() -> SystemProxySettings + Send + Sync>,
+    ) -> Self {
         let downloads = tempfile::tempdir().expect("create temporary download root");
         let clearance = TestClearanceProvider::new();
-        let config = EngineConfig::new(site.base_url().clone(), downloads.path().join("downloads"))
+        let base_url = base_url.unwrap_or_else(|| site.base_url().clone());
+        let config = EngineConfig::new(base_url, downloads.path().join("downloads"))
             .expect("valid engine config");
         let data_root = downloads.path().join("data");
-        let engine =
-            DownloaderEngine::open(config, data_root, transport.clone(), clearance.clone())
-                .await
-                .expect("open durable test engine");
+        let trash = Arc::new(WindowsTrashBin::new(data_root.clone()));
+        let engine = DownloaderEngine::open_with_trash_and_proxy_reader(
+            config,
+            data_root,
+            transport.clone(),
+            clearance.clone(),
+            trash,
+            system_proxy_reader,
+        )
+        .await
+        .expect("open durable test engine");
         Self {
             engine,
             site,
@@ -913,27 +954,19 @@ impl DurableHarness {
         );
         let config = EngineConfig::new(self.site.base_url().clone(), default_download_root)
             .expect("valid engine config");
-        match &self.trash {
-            Some(trash) => {
-                DownloaderEngine::open_with_trash(
-                    config,
-                    self.data_root.clone(),
-                    transport,
-                    self.clearance.clone(),
-                    Arc::clone(trash),
-                )
-                .await
-            }
-            None => {
-                DownloaderEngine::open(
-                    config,
-                    self.data_root.clone(),
-                    transport,
-                    self.clearance.clone(),
-                )
-                .await
-            }
-        }
+        let trash = self
+            .trash
+            .clone()
+            .unwrap_or_else(|| Arc::new(WindowsTrashBin::new(self.data_root.clone())));
+        DownloaderEngine::open_with_trash_and_proxy_reader(
+            config,
+            self.data_root.clone(),
+            transport,
+            self.clearance.clone(),
+            trash,
+            Arc::new(SystemProxySettings::default),
+        )
+        .await
     }
 
     /// Try opening an engine on the same data root without replacing any
@@ -965,6 +998,27 @@ impl DurableHarness {
 
 pub async fn wait_for_terminal(engine: &DownloaderEngine, job_id: &str) -> DownloadJob {
     collect_states_until_terminal(engine, job_id).await.0
+}
+
+/// 시험 엔진을 연다. 시스템 프록시 리더는 비어 있어 개발자 PC의 Windows
+/// 프록시 설정에 시험 결과가 좌우되지 않는다.
+pub async fn open_test_engine(
+    config: EngineConfig,
+    data_root: impl Into<PathBuf>,
+    transport: Arc<dyn SiteTransport>,
+    clearance: Arc<dyn ClearanceProvider>,
+) -> Result<DownloaderEngine, EngineError> {
+    let data_root = data_root.into();
+    let trash = Arc::new(WindowsTrashBin::new(data_root.clone()));
+    DownloaderEngine::open_with_trash_and_proxy_reader(
+        config,
+        data_root,
+        transport,
+        clearance,
+        trash,
+        Arc::new(SystemProxySettings::default),
+    )
+    .await
 }
 
 /// Submits text through the public intake and returns the one added Download
@@ -1830,4 +1884,522 @@ async fn serve_proxy_connection(
         return;
     }
     let _ = client.write_all(&response).await;
+}
+
+/// 시험용 HTTP 프록시의 동작. 프록시 주소는 실제로 열린 로컬 TCP 주소다.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestHttpProxyConfig {
+    /// `Some`이면 연결된 요청에 이 HTTP 상태를 응답하고 연결을 닫는다.
+    pub reject_status: Option<u16>,
+    /// 이 문자열이 요청 대상에 있으면 응답 헤더를 보내지 않고 연결을 붙잡는다.
+    pub stall_headers_contains: Option<String>,
+    /// 이 문자열이 요청 대상에 있으면 느린 본문을 보낸다.
+    pub slow_body_contains: Option<String>,
+}
+
+/// 실제 로컬 HTTP 프록시. 일반 요청과 `CONNECT` 터널을 스트리밍으로 중계하고,
+/// 시험이 요청을 붙잡거나 거절 상태를 돌려주도록 바꿀 수 있다.
+pub struct TestHttpProxy {
+    url: Url,
+    targets: Arc<Mutex<Vec<String>>>,
+    config: Arc<Mutex<TestHttpProxyConfig>>,
+    relayed_bytes: Arc<AtomicUsize>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestHttpProxy {
+    pub async fn start() -> Self {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let config = Arc::new(Mutex::new(TestHttpProxyConfig::default()));
+        let relayed_bytes = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local HTTP proxy");
+        let addr: SocketAddr = listener.local_addr().expect("HTTP proxy address");
+        let accept_targets = Arc::clone(&targets);
+        let accept_config = Arc::clone(&config);
+        let accept_relayed = Arc::clone(&relayed_bytes);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let targets = Arc::clone(&accept_targets);
+                let config = Arc::clone(&accept_config);
+                let relayed = Arc::clone(&accept_relayed);
+                tokio::spawn(async move {
+                    serve_test_http_proxy(stream, targets, config, relayed).await;
+                });
+            }
+        });
+        let url =
+            Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).expect("valid proxy URL");
+        Self {
+            url,
+            targets,
+            config,
+            relayed_bytes,
+            accept_task,
+        }
+    }
+
+    pub fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.url.port().expect("proxy port"))
+    }
+
+    pub fn set_reject(&self, status: Option<u16>) {
+        self.config.lock().expect("proxy config lock").reject_status = status;
+    }
+
+    pub fn set_stall_headers_contains(&self, needle: Option<&str>) {
+        self.config
+            .lock()
+            .expect("proxy config lock")
+            .stall_headers_contains = needle.map(str::to_string);
+    }
+
+    pub fn set_slow_body_contains(&self, needle: Option<&str>) {
+        self.config
+            .lock()
+            .expect("proxy config lock")
+            .slow_body_contains = needle.map(str::to_string);
+    }
+
+    pub fn request_targets(&self) -> Vec<String> {
+        self.targets.lock().expect("proxy targets lock").clone()
+    }
+
+    pub fn relayed_bytes(&self) -> usize {
+        self.relayed_bytes.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TestHttpProxy {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+/// 아무도 듣지 않는 로컬 주소. 연결 거부 프록시를 시험할 때 쓴다.
+pub async fn closed_local_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind temporary address");
+    let addr = listener.local_addr().expect("temporary address");
+    drop(listener);
+    format!("127.0.0.1:{}", addr.port())
+}
+
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut buffer).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buffer[..read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&request).into_owned());
+        }
+        if request.len() > 64 * 1024 {
+            return None;
+        }
+    }
+}
+
+async fn serve_test_http_proxy(
+    mut client: tokio::net::TcpStream,
+    targets: Arc<Mutex<Vec<String>>>,
+    config: Arc<Mutex<TestHttpProxyConfig>>,
+    relayed: Arc<AtomicUsize>,
+) {
+    let Some(head) = read_http_head(&mut client).await else {
+        return;
+    };
+    let mut request_line = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let target = request_line.next().unwrap_or_default().to_string();
+    targets
+        .lock()
+        .expect("proxy targets lock")
+        .push(target.clone());
+    let current = config.lock().expect("proxy config lock").clone();
+    if let Some(status) = current.reject_status {
+        let reason = match status {
+            407 => "Proxy Authentication Required",
+            403 => "Forbidden",
+            _ => "Proxy Error",
+        };
+        let response =
+            format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = client.write_all(response.as_bytes()).await;
+        return;
+    }
+    if method == "CONNECT" {
+        let Ok(mut upstream) = tokio::net::TcpStream::connect(&target).await else {
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        };
+        if client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        return;
+    }
+    if current
+        .stall_headers_contains
+        .as_ref()
+        .is_some_and(|needle| target.contains(needle))
+    {
+        let mut buffer = [0u8; 64];
+        while matches!(client.read(&mut buffer).await, Ok(read) if read > 0) {}
+        return;
+    }
+    if current
+        .slow_body_contains
+        .as_ref()
+        .is_some_and(|needle| target.contains(needle))
+    {
+        let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+        if client.write_all(header).await.is_err() {
+            return;
+        }
+        relayed.fetch_add(header.len(), Ordering::SeqCst);
+        let chunk = [0x5a_u8; 1024];
+        for _ in 0..1024 {
+            if client.write_all(&chunk).await.is_err() {
+                return;
+            }
+            relayed.fetch_add(chunk.len(), Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        return;
+    }
+    let Ok(url) = Url::parse(&target) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let Ok(mut upstream) = tokio::net::TcpStream::connect((host, port)).await else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let version = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(2))
+        .unwrap_or("HTTP/1.1");
+    let mut forwarded = format!("{method} {path} {version}\r\n");
+    for line in head.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+            continue;
+        }
+        forwarded.push_str(line);
+        forwarded.push_str("\r\n");
+    }
+    forwarded.push_str("Connection: close\r\n\r\n");
+    if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+        return;
+    }
+    let mut buffer = [0u8; 8192];
+    loop {
+        match upstream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                if client.write_all(&buffer[..read]).await.is_err() {
+                    return;
+                }
+                relayed.fetch_add(read, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocksVersion {
+    V4,
+    V5,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocksTarget {
+    pub version: SocksVersion,
+    pub domain: Option<String>,
+    pub ip: Option<String>,
+    pub port: u16,
+}
+
+/// 실제 로컬 SOCKS4/SOCKS5 프록시. SOCKS5에서 도메인으로 온 요청은 프록시가
+/// 직접 풀고, SOCKS4 요청은 클라이언트가 이미 푼 IP로 온다.
+pub struct TestSocksProxy {
+    url: Url,
+    targets: Arc<Mutex<Vec<SocksTarget>>>,
+    reject: Arc<AtomicBool>,
+    redirect: Arc<Mutex<Option<SocketAddr>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestSocksProxy {
+    pub async fn start(version: SocksVersion) -> Self {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let reject = Arc::new(AtomicBool::new(false));
+        let redirect = Arc::new(Mutex::new(None));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local SOCKS proxy");
+        let addr: SocketAddr = listener.local_addr().expect("SOCKS proxy address");
+        let accept_targets = Arc::clone(&targets);
+        let accept_reject = Arc::clone(&reject);
+        let accept_redirect = Arc::clone(&redirect);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let targets = Arc::clone(&accept_targets);
+                let reject = Arc::clone(&accept_reject);
+                let redirect = Arc::clone(&accept_redirect);
+                tokio::spawn(async move {
+                    serve_test_socks_proxy(stream, version, targets, reject, redirect).await;
+                });
+            }
+        });
+        let scheme = match version {
+            SocksVersion::V4 => "socks4",
+            SocksVersion::V5 => "socks5h",
+        };
+        let url =
+            Url::parse(&format!("{scheme}://127.0.0.1:{}/", addr.port())).expect("valid SOCKS URL");
+        Self {
+            url,
+            targets,
+            reject,
+            redirect,
+            accept_task,
+        }
+    }
+
+    pub fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.url.port().expect("SOCKS proxy port"))
+    }
+
+    pub fn set_reject(&self, reject: bool) {
+        self.reject.store(reject, Ordering::SeqCst);
+    }
+
+    pub fn redirect_to(&self, address: SocketAddr) {
+        *self.redirect.lock().expect("SOCKS redirect lock") = Some(address);
+    }
+
+    pub fn targets(&self) -> Vec<SocksTarget> {
+        self.targets.lock().expect("SOCKS targets lock").clone()
+    }
+}
+
+impl Drop for TestSocksProxy {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_test_socks_proxy(
+    mut client: tokio::net::TcpStream,
+    version: SocksVersion,
+    targets: Arc<Mutex<Vec<SocksTarget>>>,
+    reject: Arc<AtomicBool>,
+    redirect: Arc<Mutex<Option<SocketAddr>>>,
+) {
+    match version {
+        SocksVersion::V5 => {
+            let mut greeting = [0u8; 2];
+            if client.read_exact(&mut greeting).await.is_err() || greeting[0] != 5 {
+                return;
+            }
+            let mut methods = vec![0u8; greeting[1] as usize];
+            if client.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            if client.write_all(&[5, 0]).await.is_err() {
+                return;
+            }
+            let mut request = [0u8; 4];
+            if client.read_exact(&mut request).await.is_err() || request[0] != 5 {
+                return;
+            }
+            let (domain, ip, port) = match request[3] {
+                1 => {
+                    let mut octets = [0u8; 4];
+                    let mut port = [0u8; 2];
+                    if client.read_exact(&mut octets).await.is_err()
+                        || client.read_exact(&mut port).await.is_err()
+                    {
+                        return;
+                    }
+                    (
+                        None,
+                        Some(std::net::Ipv4Addr::from(octets).to_string()),
+                        u16::from_be_bytes(port),
+                    )
+                }
+                3 => {
+                    let mut length = [0u8; 1];
+                    if client.read_exact(&mut length).await.is_err() {
+                        return;
+                    }
+                    let mut name = vec![0u8; length[0] as usize];
+                    let mut port = [0u8; 2];
+                    if client.read_exact(&mut name).await.is_err()
+                        || client.read_exact(&mut port).await.is_err()
+                    {
+                        return;
+                    }
+                    (
+                        Some(String::from_utf8_lossy(&name).into_owned()),
+                        None,
+                        u16::from_be_bytes(port),
+                    )
+                }
+                4 => {
+                    let mut octets = [0u8; 16];
+                    let mut port = [0u8; 2];
+                    if client.read_exact(&mut octets).await.is_err()
+                        || client.read_exact(&mut port).await.is_err()
+                    {
+                        return;
+                    }
+                    (
+                        None,
+                        Some(std::net::Ipv6Addr::from(octets).to_string()),
+                        u16::from_be_bytes(port),
+                    )
+                }
+                _ => return,
+            };
+            targets
+                .lock()
+                .expect("SOCKS targets lock")
+                .push(SocksTarget {
+                    version,
+                    domain: domain.clone(),
+                    ip: ip.clone(),
+                    port,
+                });
+            if reject.load(Ordering::SeqCst) || request[1] != 1 {
+                let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return;
+            }
+            let redirected = *redirect.lock().expect("SOCKS redirect lock");
+            let resolved: Vec<SocketAddr> = if let Some(redirected) = redirected {
+                vec![redirected]
+            } else if let Some(ref domain) = domain {
+                match tokio::net::lookup_host((domain.as_str(), port)).await {
+                    Ok(addrs) => addrs.collect(),
+                    Err(_) => Vec::new(),
+                }
+            } else if let Some(ip) = ip {
+                ip.parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|ip| vec![SocketAddr::new(ip, port)])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut upstream = None;
+            for addr in resolved {
+                if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                    upstream = Some(stream);
+                    break;
+                }
+            }
+            let Some(mut upstream) = upstream else {
+                let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return;
+            };
+            if client
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }
+        SocksVersion::V4 => {
+            let mut header = [0u8; 8];
+            if client.read_exact(&mut header).await.is_err() || header[0] != 4 {
+                return;
+            }
+            let port = u16::from_be_bytes([header[2], header[3]]);
+            let ip = std::net::Ipv4Addr::new(header[4], header[5], header[6], header[7]);
+            let mut userid = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                if client.read_exact(&mut byte).await.is_err() {
+                    return;
+                }
+                if byte[0] == 0 {
+                    break;
+                }
+                userid.push(byte[0]);
+            }
+            targets
+                .lock()
+                .expect("SOCKS targets lock")
+                .push(SocksTarget {
+                    version,
+                    domain: None,
+                    ip: Some(ip.to_string()),
+                    port,
+                });
+            if reject.load(Ordering::SeqCst) || header[1] != 1 {
+                let _ = client.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await;
+                return;
+            }
+            let target = redirect
+                .lock()
+                .expect("SOCKS redirect lock")
+                .unwrap_or_else(|| SocketAddr::new(std::net::IpAddr::V4(ip), port));
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                let _ = client.write_all(&[0, 0x5b, 0, 0, 0, 0, 0, 0]).await;
+                return;
+            };
+            if client
+                .write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }
+    }
 }

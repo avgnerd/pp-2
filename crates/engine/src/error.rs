@@ -26,6 +26,13 @@ pub enum TransportError {
     /// Connection establishment was reset repeatedly.
     #[error("connection establishment was reset repeatedly")]
     ConnectionResetExhausted,
+    /// 내부용: 요청을 보내는 동안 네트워크 경로 세대가 바뀌었다. 엔진은 이
+    /// 요청을 새 경로로 다시 보낸다.
+    #[error("the network route changed before the request completed")]
+    NetworkChanged,
+    /// 프록시에 연결하지 못했거나 프록시가 연결을 거절했다.
+    #[error("the proxy blocked the request")]
+    ProxyBlocked,
     /// 내부용: 대기열 보류 때문에 새 요청을 보내지 않았다. 엔진이 보류를
     /// 기다린 뒤 같은 요청을 다시 보낸다.
     #[error("the new request was blocked by a queue hold")]
@@ -61,6 +68,8 @@ impl fmt::Debug for TransportError {
             Self::ChallengeRequired(_) => f.write_str("ChallengeRequired(<URL redacted>)"),
             Self::AccessDenied => f.write_str("AccessDenied"),
             Self::ConnectionResetExhausted => f.write_str("ConnectionResetExhausted"),
+            Self::NetworkChanged => f.write_str("NetworkChanged"),
+            Self::ProxyBlocked => f.write_str("ProxyBlocked"),
             Self::HoldBlocked => f.write_str("HoldBlocked"),
             Self::RateLimited { retry_after } => write!(f, "RateLimited({retry_after:?})"),
             Self::RateLimitUnsent { retry_after } => write!(f, "RateLimitUnsent({retry_after:?})"),
@@ -266,6 +275,14 @@ impl TransportError {
                 format!(
                     "The connection was reset repeatedly while fetching the {subject}. Check your network or proxy and try again."
                 ),
+            ),
+            TransportError::NetworkChanged => EngineError::new(
+                ErrorCode::NetworkError,
+                format!("The network route changed while fetching the {subject}."),
+            ),
+            TransportError::ProxyBlocked => EngineError::new(
+                ErrorCode::NetworkError,
+                format!("The proxy blocked the {subject}. Check the proxy settings and try again."),
             ),
             TransportError::HoldBlocked => EngineError::new(
                 ErrorCode::InternalError,

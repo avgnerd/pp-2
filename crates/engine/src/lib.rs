@@ -58,7 +58,8 @@ pub use storage::{
 };
 pub use transport::{
     is_loopback_host, FetchOutcome, RateLimitWaitSnapshot, RateLimitWaiter, ReqwestSiteTransport,
-    ResourceKind, RetryPolicy, SiteRequest, SiteResponse, SiteTransport, VerifiedSession,
+    ResourceKind, RetryPolicy, SiteRequest, SiteResponse, SiteTransport, TransportGeneration,
+    VerifiedSession,
 };
 pub use trash::{TrashBin, WindowsTrashBin};
 pub use trash_journal::{trash_journal_path, TRASH_JOURNAL_FILE_NAME};

@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::engine::ActiveDbOps;
-use crate::error::{EngineError, ErrorCode};
+use crate::error::{EngineError, ErrorCode, TransportError};
 use crate::transport::{SiteRequest, SiteTransport};
 
 /// 데이터 루트 아래 표지 폴더 이름.
@@ -306,6 +306,11 @@ impl CoverService {
             flight.cancel();
         }
     }
+
+    /// 경로가 바뀌면 이전 경로의 실패 기억을 버려 새 경로로 바로 다시 시도한다.
+    pub(crate) fn clear_failures(&self) {
+        self.lock_state().failures.clear();
+    }
 }
 
 async fn run_flight(
@@ -314,7 +319,16 @@ async fn run_flight(
     cover_url: Url,
     flight: Arc<Flight>,
 ) {
-    let outcome = service.fetch_and_store(article_id, &cover_url).await;
+    let (mut outcome, mut route_generation) = service.fetch_and_store(article_id, &cover_url).await;
+    loop {
+        let current_route = service.transport.generation_status().route_start_generation;
+        if outcome.is_err() && current_route != route_generation {
+            (outcome, route_generation) = service.fetch_and_store(article_id, &cover_url).await;
+            continue;
+        }
+        break;
+    }
+    let current_route = service.transport.generation_status().route_start_generation;
     {
         let mut state = service.lock_state();
         match &outcome {
@@ -322,9 +336,10 @@ async fn run_flight(
                 state.failures.remove(&article_id);
             }
             Err(error) if error.code == ErrorCode::RateLimited && error.status.is_none() => {}
-            Err(_) => {
+            Err(_) if current_route == route_generation => {
                 state.failures.insert(article_id, Instant::now());
             }
+            Err(_) => {}
         }
         if state
             .in_flight
@@ -338,22 +353,49 @@ async fn run_flight(
 }
 
 impl CoverService {
-    async fn fetch_and_store(self: &Arc<Self>, article_id: u64, cover_url: &Url) -> CoverResult {
+    async fn fetch_and_store(
+        self: &Arc<Self>,
+        article_id: u64,
+        cover_url: &Url,
+    ) -> (CoverResult, u64) {
         // 첫 읽기와 요청 등록 사이에 다른 요청이 저장을 마쳤을 수 있다.
-        if let Some(image) = self.read_saved(article_id).await? {
-            return Ok(image);
+        let route_generation = self.transport.generation_status().route_start_generation;
+        match self.read_saved(article_id).await {
+            Ok(Some(image)) => return (Ok(image), route_generation),
+            Err(error) => return (Err(error), route_generation),
+            Ok(None) => {}
         }
         let request = SiteRequest::slide(cover_url.clone());
-        let outcome = self.transport.fetch_cover(request, MAX_COVER_BYTES).await;
-        let response = match outcome.result {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(error.into_engine_error(&format!("cover for Article {article_id}")));
+        let (result, route_generation) = loop {
+            let route_generation = self.transport.generation_status().route_start_generation;
+            let outcome = self
+                .transport
+                .fetch_cover(request.clone(), MAX_COVER_BYTES)
+                .await;
+            let current_route = self.transport.generation_status().route_start_generation;
+            match outcome.result {
+                Err(TransportError::NetworkChanged) => continue,
+                Err(_) if outcome.generation < current_route => continue,
+                result => break (result, route_generation),
             }
         };
-        let image = cover_from_bytes(article_id, response.bytes)?;
-        self.write_saved(article_id, &image.bytes).await?;
-        Ok(image)
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                return (
+                    Err(error.into_engine_error(&format!("cover for Article {article_id}"))),
+                    route_generation,
+                );
+            }
+        };
+        let image = match cover_from_bytes(article_id, response.bytes) {
+            Ok(image) => image,
+            Err(error) => return (Err(error), route_generation),
+        };
+        if let Err(error) = self.write_saved(article_id, &image.bytes).await {
+            return (Err(error), route_generation);
+        }
+        (Ok(image), route_generation)
     }
 }
 
