@@ -121,7 +121,7 @@ impl fmt::Debug for SystemProxySettings {
 
 /// 설정과 Windows 프록시 값으로 URL별 경로를 정하는 해석기.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyResolver {
+pub(crate) struct ProxyResolver {
     mode: ResolverMode,
 }
 
@@ -138,7 +138,7 @@ impl ProxyResolver {
     /// 직접 지정한 프록시 주소가 저장 검사와 같은 규칙을 통과하지 못하면 거부
     /// 한다. 오류 문구에는 주소나 계정 정보를 넣지 않는다. Windows 값은 해석할
     /// 수 없는 항목만 건너뛰며 거부하지 않는다.
-    pub fn new(
+    pub(crate) fn new(
         settings: &ProxySettings,
         system: &SystemProxySettings,
     ) -> Result<Self, EngineError> {
@@ -169,7 +169,7 @@ impl ProxyResolver {
     }
 
     /// 주어진 URL에 적용할 경로를 돌려준다.
-    pub fn route_for(&self, url: &Url) -> ProxyRoute {
+    pub(crate) fn route_for(&self, url: &Url) -> ProxyRoute {
         match &self.mode {
             ResolverMode::Direct => ProxyRoute::Direct,
             ResolverMode::Explicit(endpoint) => ProxyRoute::Proxy(endpoint.clone()),
@@ -227,39 +227,105 @@ pub(crate) fn validate_proxy_settings(settings: &ProxySettings) -> Result<(), En
 
 /// 현재 사용자의 Windows Internet Settings에서 수동 프록시 값을 읽는다.
 ///
-/// 읽지 못하거나 값이 없으면 수동 프록시가 꺼진 기본값을 돌려준다. PAC과 자동
-/// 검색은 해석하지 않으므로 이 값만 비어 있으면 직접 연결이다.
-pub fn read_system_proxy_settings() -> SystemProxySettings {
+/// 값이 없거나 프록시가 꺼져 있으면 수동 프록시가 꺼진 기본값을 돌려준다.
+/// 레지스트리를 읽지 못하면 오류를 돌려준다. PAC과 자동 검색은 해석하지
+/// 않으므로 이 값만 비어 있으면 직접 연결이다.
+pub(crate) fn read_system_proxy_settings() -> Result<SystemProxySettings, String> {
     #[cfg(windows)]
     {
-        read_windows_proxy_settings()
+        read_windows_proxy_settings().map_err(|error| error.to_string())
     }
     #[cfg(not(windows))]
     {
-        SystemProxySettings::default()
+        Ok(SystemProxySettings::default())
+    }
+}
+
+/// 레지스트리 값 하나를 읽는 최소 경계. 시험은 가짜 구현으로 길이 변경과
+/// 읽기 실패를 결정적으로 만든다.
+#[cfg_attr(not(windows), allow(dead_code))]
+trait RegistryValueReader {
+    fn read_dword(&mut self, name: &str) -> Result<Option<u32>, RegistryReadFailure>;
+    fn read_string_once(&mut self, name: &str) -> Result<Option<String>, RegistryReadFailure>;
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistryReadFailure {
+    MoreData,
+    Other,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl fmt::Display for RegistryReadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MoreData => write!(f, "the registry value kept changing while it was read"),
+            Self::Other => write!(f, "the registry value could not be read"),
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_string_value<R: RegistryValueReader>(
+    reader: &mut R,
+    name: &str,
+) -> Result<Option<String>, RegistryReadFailure> {
+    for _ in 0..8 {
+        match reader.read_string_once(name) {
+            Ok(value) => return Ok(value),
+            Err(RegistryReadFailure::MoreData) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(RegistryReadFailure::MoreData)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_proxy_settings_with<R: RegistryValueReader>(
+    reader: &mut R,
+) -> Result<SystemProxySettings, RegistryReadFailure> {
+    let enabled = reader
+        .read_dword("ProxyEnable")?
+        .is_some_and(|value| value != 0);
+    if !enabled {
+        return Ok(SystemProxySettings::default());
+    }
+    let proxy_server = read_string_value(reader, "ProxyServer")?.unwrap_or_default();
+    let proxy_override = read_string_value(reader, "ProxyOverride")?.unwrap_or_default();
+    Ok(SystemProxySettings {
+        enabled: true,
+        proxy_server,
+        proxy_override,
+    })
+}
+
+#[cfg(windows)]
+struct WindowsRegistryReader {
+    key: windows_sys::Win32::System::Registry::HKEY,
+    subkey: Vec<u16>,
+}
+
+#[cfg(windows)]
+impl RegistryValueReader for WindowsRegistryReader {
+    fn read_dword(&mut self, name: &str) -> Result<Option<u32>, RegistryReadFailure> {
+        read_reg_dword(self.key, &self.subkey, name)
+    }
+
+    fn read_string_once(&mut self, name: &str) -> Result<Option<String>, RegistryReadFailure> {
+        read_reg_string(self.key, &self.subkey, name)
     }
 }
 
 #[cfg(windows)]
-fn read_windows_proxy_settings() -> SystemProxySettings {
+fn read_windows_proxy_settings() -> Result<SystemProxySettings, RegistryReadFailure> {
     use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 
-    let subkey = wide_string(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let enabled =
-        read_reg_dword(HKEY_CURRENT_USER, &subkey, "ProxyEnable").is_some_and(|value| value != 0);
-    SystemProxySettings {
-        enabled,
-        proxy_server: if enabled {
-            read_reg_string(HKEY_CURRENT_USER, &subkey, "ProxyServer").unwrap_or_default()
-        } else {
-            String::new()
-        },
-        proxy_override: if enabled {
-            read_reg_string(HKEY_CURRENT_USER, &subkey, "ProxyOverride").unwrap_or_default()
-        } else {
-            String::new()
-        },
-    }
+    let mut reader = WindowsRegistryReader {
+        key: HKEY_CURRENT_USER,
+        subkey: wide_string(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"),
+    };
+    read_proxy_settings_with(&mut reader)
 }
 
 #[cfg(windows)]
@@ -272,8 +338,9 @@ fn read_reg_dword(
     key: windows_sys::Win32::System::Registry::HKEY,
     subkey: &[u16],
     value_name: &str,
-) -> Option<u32> {
+) -> Result<Option<u32>, RegistryReadFailure> {
     use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD};
 
     let name = wide_string(value_name);
@@ -292,7 +359,17 @@ fn read_reg_dword(
             &mut size,
         )
     };
-    (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(value)
+    if status == 0 {
+        if size == std::mem::size_of::<u32>() as u32 {
+            Ok(Some(value))
+        } else {
+            Err(RegistryReadFailure::Other)
+        }
+    } else if status == ERROR_FILE_NOT_FOUND {
+        Ok(None)
+    } else {
+        Err(RegistryReadFailure::Other)
+    }
 }
 
 #[cfg(windows)]
@@ -300,8 +377,9 @@ fn read_reg_string(
     key: windows_sys::Win32::System::Registry::HKEY,
     subkey: &[u16],
     value_name: &str,
-) -> Option<String> {
+) -> Result<Option<String>, RegistryReadFailure> {
     use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA};
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
 
     let name = wide_string(value_name);
@@ -319,12 +397,19 @@ fn read_reg_string(
             &mut size,
         )
     };
-    if status != 0 || size == 0 {
-        return None;
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(RegistryReadFailure::Other);
+    }
+    if size == 0 {
+        return Ok(None);
     }
     let mut buffer = vec![0u8; size as usize];
     // SAFETY: `buffer`는 `size` 바이트 이상이고, 두 번째 호출은 같은 이름의
     // 문자열을 `buffer`에 UTF-16LE 바이트로 쓴다.
+    let mut actual = size;
     let status = unsafe {
         RegGetValueW(
             key,
@@ -333,13 +418,19 @@ fn read_reg_string(
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             buffer.as_mut_ptr().cast::<c_void>(),
-            &mut size,
+            &mut actual,
         )
     };
-    if status != 0 {
-        return None;
+    if status == ERROR_MORE_DATA {
+        return Err(RegistryReadFailure::MoreData);
     }
-    let bytes = &buffer[..(size as usize).min(buffer.len())];
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(RegistryReadFailure::Other);
+    }
+    let bytes = &buffer[..(actual as usize).min(buffer.len())];
     let words: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -347,7 +438,7 @@ fn read_reg_string(
         .map(|pair| u16::from_le_bytes(*pair))
         .take_while(|word| *word != 0)
         .collect();
-    Some(String::from_utf16_lossy(&words))
+    Ok(Some(String::from_utf16_lossy(&words)))
 }
 
 fn proxy_address_invalid() -> EngineError {
@@ -441,7 +532,13 @@ fn canonical_host(host: &str) -> Option<String> {
             return None;
         }
     }
-    Some(host.to_ascii_lowercase())
+    let lowered = host.to_ascii_lowercase();
+    let parsed = Url::parse(&format!("http://{lowered}:80")).ok()?;
+    match parsed.host()? {
+        Host::Domain(domain) => Some(domain.to_string()),
+        Host::Ipv4(address) => Some(address.to_string()),
+        Host::Ipv6(_) => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -773,6 +870,8 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, VecDeque};
+
     use super::*;
 
     fn settings(mode: ProxyMode, address: &str) -> ProxySettings {
@@ -802,6 +901,81 @@ mod tests {
             host: host.to_string(),
             port,
         })
+    }
+
+    struct ScriptedRegistry {
+        dwords: VecDeque<Result<Option<u32>, RegistryReadFailure>>,
+        strings: HashMap<&'static str, VecDeque<Result<Option<String>, RegistryReadFailure>>>,
+    }
+
+    impl ScriptedRegistry {
+        fn new() -> Self {
+            Self {
+                dwords: VecDeque::new(),
+                strings: HashMap::new(),
+            }
+        }
+    }
+
+    impl RegistryValueReader for ScriptedRegistry {
+        fn read_dword(&mut self, _name: &str) -> Result<Option<u32>, RegistryReadFailure> {
+            self.dwords.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn read_string_once(&mut self, name: &str) -> Result<Option<String>, RegistryReadFailure> {
+            self.strings
+                .get_mut(name)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(Ok(None))
+        }
+    }
+
+    #[test]
+    fn registry_string_length_change_is_retried_until_the_value_is_read() {
+        let mut registry = ScriptedRegistry::new();
+        registry.dwords.push_back(Ok(Some(1)));
+        registry.strings.insert(
+            "ProxyServer",
+            VecDeque::from([
+                Err(RegistryReadFailure::MoreData),
+                Ok(Some("proxy.example:8080".to_string())),
+            ]),
+        );
+        registry
+            .strings
+            .insert("ProxyOverride", VecDeque::from([Ok(Some(String::new()))]));
+        let settings = read_proxy_settings_with(&mut registry)
+            .expect("길이가 바뀐 문자열은 다시 읽어 성공해야 한다");
+        assert!(settings.enabled);
+        assert_eq!(settings.proxy_server, "proxy.example:8080");
+        assert!(
+            registry
+                .strings
+                .get("ProxyServer")
+                .is_some_and(VecDeque::is_empty),
+            "두 번째 읽기에서 값을 얻어야 한다"
+        );
+    }
+
+    #[test]
+    fn registry_read_failure_is_reported_instead_of_disabled() {
+        let mut registry = ScriptedRegistry::new();
+        registry.dwords.push_back(Err(RegistryReadFailure::Other));
+        assert!(
+            read_proxy_settings_with(&mut registry).is_err(),
+            "읽기 실패를 프록시 꺼짐으로 바꾸면 안 된다"
+        );
+    }
+
+    #[test]
+    fn missing_or_disabled_registry_values_keep_the_direct_default() {
+        for dword in [Ok(None), Ok(Some(0))] {
+            let mut registry = ScriptedRegistry::new();
+            registry.dwords.push_back(dword);
+            let settings =
+                read_proxy_settings_with(&mut registry).expect("없거나 꺼진 값은 기본값이다");
+            assert_eq!(settings, SystemProxySettings::default());
+        }
     }
 
     #[test]
@@ -1010,6 +1184,25 @@ mod tests {
             ),
             ProxyRoute::Direct
         );
+        let bad_numeric = system("http=999.999.999.999:8080;https=good.proxy:443", "");
+        assert_eq!(
+            route(
+                &settings(ProxyMode::System, ""),
+                &bad_numeric,
+                "http://example.com/article"
+            ),
+            ProxyRoute::Direct,
+            "전송 URL을 만들 수 없는 Windows 프록시 항목은 건너뛴다"
+        );
+        assert_eq!(
+            route(
+                &settings(ProxyMode::System, ""),
+                &bad_numeric,
+                "https://example.com/article"
+            ),
+            endpoint(ProxyKind::Http, "good.proxy", 443),
+            "잘못된 항목 하나가 같은 값의 다른 항목을 버리지 않는다"
+        );
         assert_eq!(
             route(
                 &settings(ProxyMode::System, ""),
@@ -1110,6 +1303,9 @@ mod tests {
             ("proxy.example:65536", ErrorCode::ProxyPortInvalid),
             ("proxy.example:notaport", ErrorCode::ProxyPortInvalid),
             ("[::1]", ErrorCode::ProxyPortInvalid),
+            ("999.999.999.999:8080", ErrorCode::ProxyAddressInvalid),
+            ("256.0.0.1:8080", ErrorCode::ProxyAddressInvalid),
+            ("1.2.3.4.5:8080", ErrorCode::ProxyAddressInvalid),
             (
                 "user:secret@proxy.example:8080",
                 ErrorCode::ProxyCredentialsUnsupported,
@@ -1174,10 +1370,34 @@ mod tests {
     }
 
     #[test]
-    fn reading_live_windows_proxy_settings_stays_safe() {
-        let live = read_system_proxy_settings();
-        let resolver =
-            ProxyResolver::new(&ProxySettings::default(), &live).expect("system values never fail");
-        let _ = resolver.route_for(&Url::parse("https://example.com/article").expect("valid URL"));
+    fn numeric_host_forms_canonicalize_to_the_same_proxy_address() {
+        let disabled = SystemProxySettings::default();
+        for address in [
+            "0x7f.1:8080",
+            "127.1:8080",
+            "2130706433:8080",
+            "127.0.0.1:8080",
+        ] {
+            assert_eq!(
+                route(
+                    &settings(ProxyMode::Http, address),
+                    &disabled,
+                    "https://example.com/article"
+                ),
+                endpoint(ProxyKind::Http, "127.0.0.1", 8080),
+                "직접 지정한 숫자 호스트 {address}는 전송과 브라우저 인자에서 같은 주소여야 한다"
+            );
+        }
+        for token in ["0x7f.1:8080", "127.1:8080", "2130706433:8080"] {
+            assert_eq!(
+                route(
+                    &settings(ProxyMode::System, ""),
+                    &system(token, ""),
+                    "https://example.com/article"
+                ),
+                endpoint(ProxyKind::Http, "127.0.0.1", 8080),
+                "Windows 숫자 호스트 {token}도 같은 주소로 정규화해야 한다"
+            );
+        }
     }
 }

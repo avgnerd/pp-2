@@ -776,7 +776,7 @@ impl EngineHarness {
             site,
             None,
             transport,
-            Arc::new(SystemProxySettings::default),
+            Arc::new(|| Ok(SystemProxySettings::default())),
         )
         .await
     }
@@ -785,7 +785,7 @@ impl EngineHarness {
         site: TestSite,
         base_url: Url,
         retry: RetryPolicy,
-        system_proxy_reader: Arc<dyn Fn() -> SystemProxySettings + Send + Sync>,
+        system_proxy_reader: Arc<dyn Fn() -> Result<SystemProxySettings, String> + Send + Sync>,
     ) -> Self {
         let transport = Arc::new(
             ReqwestSiteTransport::with_policy(
@@ -802,7 +802,7 @@ impl EngineHarness {
         site: TestSite,
         base_url: Option<Url>,
         transport: Arc<ReqwestSiteTransport>,
-        system_proxy_reader: Arc<dyn Fn() -> SystemProxySettings + Send + Sync>,
+        system_proxy_reader: Arc<dyn Fn() -> Result<SystemProxySettings, String> + Send + Sync>,
     ) -> Self {
         let downloads = tempfile::tempdir().expect("create temporary download root");
         let clearance = TestClearanceProvider::new();
@@ -969,7 +969,7 @@ impl DurableHarness {
             transport,
             self.clearance.clone(),
             trash,
-            Arc::new(SystemProxySettings::default),
+            Arc::new(|| Ok(SystemProxySettings::default())),
         )
         .await
     }
@@ -1021,7 +1021,7 @@ pub async fn open_test_engine(
         transport,
         clearance,
         trash,
-        Arc::new(SystemProxySettings::default),
+        Arc::new(|| Ok(SystemProxySettings::default())),
     )
     .await
 }

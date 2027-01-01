@@ -583,6 +583,172 @@ async fn saved_proxy_settings_apply_to_the_first_request_after_restart() {
     shutdown(&engine).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_proxy_addresses_are_rejected_without_changing_the_saved_route() {
+    let harness = EngineHarness::start_with_policy(Duration::from_secs(30), proxy_policy()).await;
+    harness.use_id_template().await;
+    let first = TestHttpProxy::start().await;
+    let site = &harness.site;
+    site.serve("/still-route", TestResponse::bytes(b"ok".to_vec()));
+    save_proxy(&harness.engine, http_proxy(&first.address())).await;
+    for (mode, address) in [
+        (ProxyMode::Http, "999.999.999.999:8080"),
+        (ProxyMode::Socks5, "999.999.999.999:1080"),
+    ] {
+        let mut settings = harness.engine.settings();
+        settings.proxy = ProxySettings {
+            mode,
+            address: address.to_string(),
+        };
+        let error = harness
+            .engine
+            .update_settings(settings)
+            .await
+            .expect_err("전송 URL이 될 수 없는 프록시 주소는 거부해야 한다");
+        assert_eq!(error.code, ErrorCode::ProxyAddressInvalid);
+        assert_eq!(
+            harness.engine.settings().proxy.address,
+            first.address(),
+            "거부한 주소는 저장되지 않고 이전 주소가 남아야 한다"
+        );
+        let base = site.base_url();
+        assert!(
+            proxy_uses_address(
+                harness.transport.proxy_route_with_generation(base).0,
+                &first.address()
+            ),
+            "거부한 뒤에도 이전 경로를 써야 한다"
+        );
+    }
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        harness.transport.fetch(SiteRequest::document(
+            Url::parse(&site.url("/still-route")).unwrap(),
+        )),
+    )
+    .await
+    .expect("기존 경로 요청이 끝나야 한다")
+    .result
+    .expect("기존 프록시 경로로 요청해야 한다");
+    assert_eq!(response.bytes, b"ok");
+    assert_proxy_saw(&first, "/still-route");
+    shutdown(&harness.engine).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_proxy_read_failure_keeps_the_last_route_and_retries_on_the_next_watch() {
+    let site = TestSite::start().await;
+    let base = site.base_url().clone();
+    let probe_url = Url::parse("http://example.test/").expect("non-loopback URL");
+    let first = TestHttpProxy::start().await;
+    let second = TestHttpProxy::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let current = Arc::new(Mutex::new(Ok(system_proxy(&first.address()))));
+    let reader = {
+        let calls = Arc::clone(&calls);
+        let current = Arc::clone(&current);
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            current.lock().expect("system proxy lock").clone()
+        })
+    };
+    let harness =
+        EngineHarness::with_site_base_and_proxy_reader(site, base.clone(), proxy_policy(), reader)
+            .await;
+    harness.use_id_template().await;
+    assert!(
+        proxy_uses_address(
+            harness.transport.proxy_route_with_generation(&probe_url).0,
+            &first.address()
+        ),
+        "시작 시 읽은 시스템 프록시를 써야 한다"
+    );
+    let before_failure = calls.load(Ordering::SeqCst);
+    *current.lock().expect("system proxy lock") = Err("registry read failed".to_string());
+    wait_until(
+        "watcher retries the failing system proxy read",
+        Duration::from_secs(3),
+        || calls.load(Ordering::SeqCst) > before_failure,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        proxy_uses_address(
+            harness.transport.proxy_route_with_generation(&probe_url).0,
+            &first.address()
+        ),
+        "읽기 실패는 마지막으로 읽은 경로를 유지해야 한다"
+    );
+    let mut settings = harness.engine.settings();
+    settings.max_concurrent_jobs = 3;
+    harness
+        .engine
+        .update_settings(settings)
+        .await
+        .expect("unrelated save with failing system read");
+    assert!(
+        proxy_uses_address(
+            harness.transport.proxy_route_with_generation(&probe_url).0,
+            &first.address()
+        ),
+        "저장 중 읽기 실패도 마지막으로 읽은 경로를 유지해야 한다"
+    );
+    *current.lock().expect("system proxy lock") = Ok(system_proxy(&second.address()));
+    wait_until(
+        "watcher applies the recovered system proxy",
+        Duration::from_secs(5),
+        || {
+            proxy_uses_address(
+                harness.transport.proxy_route_with_generation(&probe_url).0,
+                &second.address(),
+            )
+        },
+    )
+    .await;
+    shutdown(&harness.engine).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_system_proxy_read_failure_does_not_block_and_the_watcher_recovers() {
+    let site = TestSite::start().await;
+    let base = site.base_url().clone();
+    let probe_url = Url::parse("http://example.test/").expect("non-loopback URL");
+    let proxy = TestHttpProxy::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let current = Arc::new(Mutex::new(Err("registry read failed".to_string())));
+    let reader = {
+        let calls = Arc::clone(&calls);
+        let current = Arc::clone(&current);
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            current.lock().expect("system proxy lock").clone()
+        })
+    };
+    let harness =
+        EngineHarness::with_site_base_and_proxy_reader(site, base.clone(), proxy_policy(), reader)
+            .await;
+    assert!(
+        matches!(
+            harness.transport.proxy_route_with_generation(&probe_url).0,
+            ProxyRoute::Direct
+        ),
+        "처음부터 읽지 못했으면 직접 연결로 시작해야 한다"
+    );
+    *current.lock().expect("system proxy lock") = Ok(system_proxy(&proxy.address()));
+    wait_until(
+        "watcher applies the system proxy after a failed startup read",
+        Duration::from_secs(5),
+        || {
+            proxy_uses_address(
+                harness.transport.proxy_route_with_generation(&probe_url).0,
+                &proxy.address(),
+            )
+        },
+    )
+    .await;
+    shutdown(&harness.engine).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verification_started_on_the_old_route_cannot_pass_or_install_after_a_switch() {
     let harness = EngineHarness::start_with_policy(Duration::from_secs(30), proxy_policy()).await;
@@ -624,6 +790,36 @@ async fn verification_started_on_the_old_route_cannot_pass_or_install_after_a_sw
     shutdown(&harness.engine).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_session_from_the_old_route_is_rejected_after_a_switch() {
+    let harness = EngineHarness::start_with_policy(Duration::from_secs(30), proxy_policy()).await;
+    harness.use_id_template().await;
+    let first = TestHttpProxy::start().await;
+    let second = TestHttpProxy::start().await;
+    let site = &harness.site;
+    let article_id = 9_930_604u64;
+    publish_article(site, article_id, 1);
+    site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    save_proxy(&harness.engine, http_proxy(&first.address())).await;
+    let candidate = ClearanceSession::new([("cf_clearance", "old-route")], "TestAgent/1.0");
+    let verify_url = Url::parse(&site.url("/verify-ok")).expect("verify URL");
+    let verified = harness
+        .transport
+        .verify_session(candidate, &verify_url)
+        .await
+        .expect("verification passes on the old route before the switch");
+    save_proxy(&harness.engine, http_proxy(&second.address())).await;
+    let error = harness
+        .transport
+        .install_session(verified)
+        .expect_err("a session verified on the old route must not install after the switch");
+    assert!(
+        matches!(error, TransportError::NetworkChanged),
+        "old-route session installation must report a changed route: {error:?}"
+    );
+    shutdown(&harness.engine).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrelated_settings_do_not_clear_an_installed_session() {
     let harness = EngineHarness::start_with_policy(Duration::from_secs(30), proxy_policy()).await;
@@ -633,6 +829,8 @@ async fn unrelated_settings_do_not_clear_an_installed_session() {
     let article_id = 9_930_603u64;
     publish_article(site, article_id, 1);
     site.serve("/verify-ok", TestResponse::bytes(b"verified".to_vec()));
+    site.serve("/cookie-check", TestResponse::bytes(b"ok".to_vec()));
+    site.challenge_unless_cookie("cf_clearance", "session");
     save_proxy(&harness.engine, http_proxy(&proxy.address())).await;
     install_verified_session(&harness.transport, &site.url("/verify-ok"), "session").await;
     let before = harness.transport.session_generation();
@@ -647,6 +845,24 @@ async fn unrelated_settings_do_not_clear_an_installed_session() {
         harness.transport.session_generation(),
         before,
         "an unrelated save must not discard the installed session"
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        harness.transport.fetch(SiteRequest::document(
+            Url::parse(&site.url("/cookie-check")).expect("cookie check URL"),
+        )),
+    )
+    .await
+    .expect("request with the retained session finishes")
+    .result
+    .expect("the retained session must satisfy the server cookie check");
+    assert_eq!(response.bytes, b"ok");
+    assert!(
+        site.requests()
+            .iter()
+            .any(|request| request.path == "/cookie-check"
+                && request.has_cookie("cf_clearance", "session")),
+        "the server must actually receive the retained session cookie after an unrelated save"
     );
     shutdown(&harness.engine).await;
 }
@@ -684,7 +900,7 @@ async fn socks5_sends_domain_names_to_the_proxy() {
         site,
         base.clone(),
         proxy_policy(),
-        Arc::new(SystemProxySettings::default),
+        Arc::new(|| Ok(SystemProxySettings::default())),
     )
     .await;
     harness.use_id_template().await;
@@ -744,7 +960,7 @@ async fn system_socks4_resolves_the_hostname_locally_and_sends_an_address() {
     let live = Arc::new(Mutex::new(SystemProxySettings::default()));
     let reader = {
         let live = Arc::clone(&live);
-        Arc::new(move || live.lock().expect("system proxy lock").clone())
+        Arc::new(move || Ok(live.lock().expect("system proxy lock").clone()))
     };
     let harness4 = EngineHarness::with_site_base_and_proxy_reader(
         site4,
@@ -855,7 +1071,7 @@ async fn socks5_rejection_blocks_the_job_with_a_network_hold_until_the_proxy_rec
         site,
         base.clone(),
         proxy_policy(),
-        Arc::new(SystemProxySettings::default),
+        Arc::new(|| Ok(SystemProxySettings::default())),
     )
     .await;
     harness.use_id_template().await;
@@ -901,7 +1117,7 @@ async fn windows_proxy_changes_apply_within_ten_seconds_and_the_watcher_stops_wi
         let calls = Arc::clone(&calls);
         Arc::new(move || {
             calls.fetch_add(1, Ordering::SeqCst);
-            live.lock().expect("system proxy lock").clone()
+            Ok(live.lock().expect("system proxy lock").clone())
         })
     };
     let site = TestSite::start().await;
@@ -921,7 +1137,12 @@ async fn windows_proxy_changes_apply_within_ten_seconds_and_the_watcher_stops_wi
     wait_until(
         "Windows proxy change to first proxy",
         Duration::from_secs(10),
-        || proxy_uses_address(harness.transport.proxy_route(&probe_url), &first.address()),
+        || {
+            proxy_uses_address(
+                harness.transport.proxy_route_with_generation(&probe_url).0,
+                &first.address(),
+            )
+        },
     )
     .await;
 
@@ -929,7 +1150,12 @@ async fn windows_proxy_changes_apply_within_ten_seconds_and_the_watcher_stops_wi
     wait_until(
         "Windows proxy change to second proxy",
         Duration::from_secs(10),
-        || proxy_uses_address(harness.transport.proxy_route(&probe_url), &second.address()),
+        || {
+            proxy_uses_address(
+                harness.transport.proxy_route_with_generation(&probe_url).0,
+                &second.address(),
+            )
+        },
     )
     .await;
 
@@ -938,7 +1164,7 @@ async fn windows_proxy_changes_apply_within_ten_seconds_and_the_watcher_stops_wi
     let switched_while_direct = tokio::time::timeout(Duration::from_millis(1500), async {
         loop {
             if matches!(
-                harness.transport.proxy_route(&probe_url),
+                harness.transport.proxy_route_with_generation(&probe_url).0,
                 ProxyRoute::Proxy(_)
             ) {
                 return true;
@@ -951,12 +1177,34 @@ async fn windows_proxy_changes_apply_within_ten_seconds_and_the_watcher_stops_wi
         switched_while_direct.is_err(),
         "Windows changes must be ignored while the saved mode is direct"
     );
-    shutdown(&harness.engine).await;
-    let before_shutdown = calls.load(Ordering::SeqCst);
+    save_proxy(
+        &harness.engine,
+        ProxySettings {
+            mode: ProxyMode::System,
+            address: String::new(),
+        },
+    )
+    .await;
+    let reads_before_system_watch = calls.load(Ordering::SeqCst);
     *live.lock().expect("system proxy lock") = system_proxy(&second.address());
+    wait_until(
+        "watcher reads Windows settings in system mode",
+        Duration::from_secs(10),
+        || {
+            calls.load(Ordering::SeqCst) > reads_before_system_watch
+                && proxy_uses_address(
+                    harness.transport.proxy_route_with_generation(&probe_url).0,
+                    &second.address(),
+                )
+        },
+    )
+    .await;
+    shutdown(&harness.engine).await;
+    let reads_after_shutdown = calls.load(Ordering::SeqCst);
+    *live.lock().expect("system proxy lock") = system_proxy(&first.address());
     let watched_after_shutdown = tokio::time::timeout(Duration::from_millis(1500), async {
         loop {
-            if calls.load(Ordering::SeqCst) > before_shutdown {
+            if calls.load(Ordering::SeqCst) > reads_after_shutdown {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1002,8 +1250,16 @@ impl BlockingReadGate {
             self.cv.notify_all();
         }
         let mut released = self.released.lock().expect("read gate release lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !*released {
-            released = self.cv.wait(released).expect("read gate wait");
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(released, remaining)
+                .expect("read gate wait");
+            released = next;
         }
         self.finished.store(true, Ordering::SeqCst);
     }
@@ -1028,7 +1284,7 @@ async fn a_windows_read_that_raced_a_saved_route_does_not_override_the_saved_rou
         Arc::new(move || {
             let value = live.lock().expect("system proxy lock").clone();
             gate.maybe_block();
-            value
+            Ok(value)
         })
     };
     let site = TestSite::start().await;
@@ -1051,7 +1307,10 @@ async fn a_windows_read_that_raced_a_saved_route_does_not_override_the_saved_rou
     publish_article(&harness.site, article_id, 1);
     save_proxy(&harness.engine, http_proxy(&saved.address())).await;
     assert!(
-        proxy_uses_address(harness.transport.proxy_route(&base), &saved.address()),
+        proxy_uses_address(
+            harness.transport.proxy_route_with_generation(&base).0,
+            &saved.address(),
+        ),
         "saved route must be active while the old Windows read is still blocked"
     );
     gate.release();
@@ -1061,7 +1320,10 @@ async fn a_windows_read_that_raced_a_saved_route_does_not_override_the_saved_rou
     .await;
     tokio::task::yield_now().await;
     assert!(
-        proxy_uses_address(harness.transport.proxy_route(&base), &saved.address()),
+        proxy_uses_address(
+            harness.transport.proxy_route_with_generation(&base).0,
+            &saved.address(),
+        ),
         "stale Windows read must not override the saved HTTP route"
     );
     let submitted =
@@ -1257,8 +1519,16 @@ impl ApplyPause {
         let mut state = self.state.lock().expect("apply pause lock");
         state.0 = true;
         self.cv.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !state.1 {
-            state = self.cv.wait(state).expect("apply pause wait");
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .expect("apply pause wait");
+            state = next;
         }
     }
 
@@ -1385,12 +1655,8 @@ impl SiteTransport for HookedTransport {
         self.inner.prepare_proxy_route(settings, system)
     }
 
-    fn apply_proxy_route(
-        &self,
-        settings: &ProxySettings,
-        system: &SystemProxySettings,
-    ) -> Option<u64> {
-        let result = self.inner.apply_proxy_route(settings, system);
+    fn apply_proxy_route(&self) -> Option<u64> {
+        let result = self.inner.apply_proxy_route();
         if result.is_some() {
             if let Some(pause) = &self.apply_pause {
                 pause.pause_if_armed();
@@ -1466,7 +1732,7 @@ async fn start_hooked_harness_inner(
             hooked,
             clearance.clone(),
             Arc::new(WindowsTrashBin::new(data_root)),
-            Arc::new(SystemProxySettings::default),
+            Arc::new(|| Ok(SystemProxySettings::default())),
         ),
     )
     .await
@@ -1704,7 +1970,12 @@ async fn a_new_route_challenge_during_switch_cleanup_replaces_the_old_hold_witho
         "old route clearance hold",
     )
     .await;
-    assert_eq!(harness.clearance.calls(), 1);
+    wait_until(
+        "old route clearance notification",
+        Duration::from_secs(3),
+        || harness.clearance.rejecteds().len() == 1,
+    )
+    .await;
     pause.arm();
     let engine = harness.engine.clone();
     let second_address = second.address();
@@ -1716,7 +1987,7 @@ async fn a_new_route_challenge_during_switch_cleanup_replaces_the_old_hold_witho
     wait_until(
         "new route challenge while switch cleanup is paused",
         Duration::from_secs(3),
-        || pause.applied() && harness.clearance.calls() == 2,
+        || pause.applied() && harness.clearance.rejecteds().len() == 2,
     )
     .await;
     assert_eq!(

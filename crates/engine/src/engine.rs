@@ -300,15 +300,18 @@ struct Inner {
     clearance: Arc<dyn ClearanceProvider>,
     covers: Arc<CoverService>,
     state: Mutex<State>,
-    /// 경로 적용 결정을 직렬화한다. 잠금 획득 순서는
-    /// `proxy_control → DB 연결 → 엔진 state → 전송 state → RateLimitGate state`
-    /// 이며, 감시는 이 순서를 지키기 위해 `proxy_control`을 쥔 채 경로를
-    /// 적용하고 전송 잠금을 놓은 뒤에 엔진 `state`의 이전 보류를 정리한다.
+    /// 경로 적용 결정을 직렬화한다. 기본 잠금 획득 순서는
+    /// `proxy_control → DB 연결 → 엔진 state → 전송 입장 → 전송 state → RateLimitGate state`
+    /// 이다. 경로 적용은 `proxy_control`을 쥔 채 전송 입장의 배타 구간에서
+    /// 전송 상태를 바꾸고, 입장을 놓은 뒤에 엔진 `state`의 이전 보류를 정리한다.
+    /// 요청 future를 poll하는 동안에는 전송 입장의 공유 구간을 쥐고, 그 안에서
+    /// 응답 본문 진행률 콜백이 엔진 `state`를 잡을 수 있다(전송 입장 → 엔진
+    /// state). 엔진 `state`를 쥔 코드는 전송 입장을 기다리지 않으며,
     /// `report_challenge`·`record_session_success`는 엔진 `state` 안에서 전송
-    /// 상태를 읽으므로 그 순서를 뒤집지 않는다. DB를 쥔 코드는 `proxy_control`을
-    /// 다시 잡지 않고, 엔진 `state`를 쥔 코드는 DB나 `proxy_control`을 잡지 않는다.
+    /// 상태만 읽는다. DB를 쥔 코드는 `proxy_control`을 다시 잡지 않고, 엔진
+    /// `state`를 쥔 코드는 DB나 `proxy_control`을 잡지 않는다.
     proxy_control: Mutex<ProxyControl>,
-    system_proxy_reader: Arc<dyn Fn() -> SystemProxySettings + Send + Sync>,
+    system_proxy_reader: Arc<dyn Fn() -> Result<SystemProxySettings, String> + Send + Sync>,
     /// 상태 변경의 전체 스냅샷만 보내는 기존 구독 채널.
     snapshot_tx: watch::Sender<EngineSnapshot>,
     /// 전체 스냅샷과 진행률 갱신을 발행 순서대로 보내는 채널. 구독자는
@@ -538,7 +541,7 @@ impl DownloaderEngine {
         transport: Arc<dyn SiteTransport>,
         clearance: Arc<dyn ClearanceProvider>,
         trash: Arc<dyn TrashBin>,
-        system_proxy_reader: Arc<dyn Fn() -> SystemProxySettings + Send + Sync>,
+        system_proxy_reader: Arc<dyn Fn() -> Result<SystemProxySettings, String> + Send + Sync>,
     ) -> Result<Self, EngineError> {
         let data_root = data_root.into();
         let site_origin = SiteOrigin::from_url(config.site_base_url()).map_err(|error| {
@@ -582,12 +585,20 @@ impl DownloaderEngine {
         // 설정을 지금 경로에 적용해야 다시 시작한 뒤 첫 요청부터 같은 경로를 쓴다.
         let saved_proxy = settings.proxy.clone();
         let initial_system = if saved_proxy.mode == ProxyMode::System {
-            system_proxy_reader()
+            match system_proxy_reader() {
+                Ok(system) => system,
+                Err(error) => {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not read Windows proxy settings at startup; using a direct connection until the next read succeeds: {error}"
+                    );
+                    SystemProxySettings::default()
+                }
+            }
         } else {
             SystemProxySettings::default()
         };
         transport.prepare_proxy_route(&saved_proxy, &initial_system)?;
-        transport.apply_proxy_route(&saved_proxy, &initial_system);
+        transport.apply_proxy_route();
         let has_staging_cleanup = loaded_jobs
             .iter()
             .any(|job| matches!(job.status, JobStatus::Completed | JobStatus::Cancelled));
@@ -1049,7 +1060,15 @@ impl Inner {
             .lock()
             .expect("proxy control mutex poisoned");
         let system = if settings.proxy.mode == ProxyMode::System {
-            (self.system_proxy_reader)()
+            match (self.system_proxy_reader)() {
+                Ok(system) => system,
+                Err(error) => {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not read Windows proxy settings; keeping the last route: {error}"
+                    );
+                    control.system.clone()
+                }
+            }
         } else {
             control.system.clone()
         };
@@ -1071,7 +1090,7 @@ impl Inner {
         };
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
         drop(connection);
-        let switched = self.transport.apply_proxy_route(&settings.proxy, &system);
+        let switched = self.transport.apply_proxy_route();
         control.proxy = settings.proxy.clone();
         control.system = system;
         control.revision += 1;
@@ -1104,7 +1123,15 @@ impl Inner {
                 }
                 control.revision
             };
-            let system = (self.system_proxy_reader)();
+            let system = match (self.system_proxy_reader)() {
+                Ok(system) => system,
+                Err(error) => {
+                    eprintln!(
+                        "HentaiPaw Downloader: could not read Windows proxy settings; keeping the last route: {error}"
+                    );
+                    return;
+                }
+            };
             let mut control = self
                 .proxy_control
                 .lock()
@@ -1121,14 +1148,14 @@ impl Inner {
                 // 읽는 사이 저장이 들어왔다. 새 저장 설정으로 다시 판단한다.
                 continue;
             }
-            if control.proxy.mode != ProxyMode::System || control.system == system {
+            if control.system == system {
                 return;
             }
             if let Err(error) = self.transport.prepare_proxy_route(&control.proxy, &system) {
                 eprintln!("HentaiPaw Downloader: could not apply Windows proxy settings: {error}");
                 return;
             }
-            let switched = self.transport.apply_proxy_route(&control.proxy, &system);
+            let switched = self.transport.apply_proxy_route();
             control.system = system;
             control.revision += 1;
             if let Some(route_generation) = switched {

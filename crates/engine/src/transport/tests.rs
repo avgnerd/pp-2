@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -4282,7 +4282,7 @@ async fn destination_tls_certificate_failure_through_an_http_proxy_is_not_proxy_
     transport
         .prepare_proxy_route(&settings, &system)
         .expect("prepare proxy");
-    transport.apply_proxy_route(&settings, &system);
+    transport.apply_proxy_route();
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         transport.fetch(SiteRequest::document(url)),
@@ -4328,7 +4328,7 @@ async fn a_transient_tls_reset_after_connect_is_retried_through_an_http_proxy() 
     transport
         .prepare_proxy_route(&settings, &system)
         .expect("prepare proxy");
-    transport.apply_proxy_route(&settings, &system);
+    transport.apply_proxy_route();
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         transport.fetch(SiteRequest::document(url)),
@@ -4344,4 +4344,272 @@ async fn a_transient_tls_reset_after_connect_is_retried_through_an_http_proxy() 
         "the first tunneled TLS connection was reset and a second one succeeded"
     );
     proxy_task.abort();
+}
+
+struct BlockingPause {
+    state: StdMutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl BlockingPause {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn pause(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0 = true;
+        self.cv.notify_all();
+        while !state.1 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        true
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        true
+    }
+
+    fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .1 = true;
+        self.cv.notify_all();
+    }
+}
+
+struct BlockingPollFuture {
+    polls: Arc<AtomicUsize>,
+    pause: Arc<BlockingPause>,
+}
+
+impl Future for BlockingPollFuture {
+    type Output = Result<(), TransportError>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        this.polls.fetch_add(1, Ordering::SeqCst);
+        let _ = tokio::task::block_in_place(|| this.pause.pause(Duration::from_secs(5)));
+        Poll::Pending
+    }
+}
+
+fn route_switch_settings() -> ProxySettings {
+    ProxySettings {
+        mode: crate::proxy::ProxyMode::Http,
+        address: "127.0.0.1:9".to_string(),
+    }
+}
+
+fn route_switch_transport() -> Arc<ReqwestSiteTransport> {
+    let origin =
+        SiteOrigin::from_url(&Url::parse("http://example.test/").expect("valid origin URL"))
+            .expect("valid origin");
+    Arc::new(ReqwestSiteTransport::new(origin).expect("build route switch transport"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_request_future_does_not_delay_route_apply() {
+    let transport = route_switch_transport();
+    let settings = route_switch_settings();
+    let system = SystemProxySettings::default();
+    transport
+        .prepare_proxy_route(&settings, &system)
+        .expect("prepare route switch");
+    let old_generation = transport.route_generation();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let mut entered_tx = Some(entered_tx);
+    let request = {
+        let transport = Arc::clone(&transport);
+        tokio::spawn(async move {
+            transport
+                .run_on_route(
+                    old_generation,
+                    std::future::poll_fn(move |_| {
+                        if let Some(tx) = entered_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        Poll::<Result<(), TransportError>>::Pending
+                    }),
+                )
+                .await
+        })
+    };
+    entered_rx.await.expect("request future is polled once");
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let applying = Arc::clone(&transport);
+    let apply_thread = std::thread::spawn(move || {
+        let _ = result_tx.send(applying.apply_proxy_route());
+    });
+    let switched = result_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("route apply must not wait for a pending request");
+    assert!(switched.is_some());
+    request.abort();
+    let _ = request.await;
+    let _ = apply_thread.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_apply_waits_for_active_poll_and_old_generation_is_not_polled_again() {
+    let transport = route_switch_transport();
+    let settings = route_switch_settings();
+    let system = SystemProxySettings::default();
+    transport
+        .prepare_proxy_route(&settings, &system)
+        .expect("prepare route switch");
+    let old_generation = transport.route_generation();
+    let pause = Arc::new(BlockingPause::new());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let request = {
+        let transport = Arc::clone(&transport);
+        let pause = Arc::clone(&pause);
+        let polls = Arc::clone(&polls);
+        tokio::spawn(async move {
+            transport
+                .run_on_route(old_generation, BlockingPollFuture { polls, pause })
+                .await
+        })
+    };
+    assert!(
+        pause.wait_entered(Duration::from_secs(3)),
+        "the old-generation poll must start"
+    );
+    let apply_started = Arc::new(AtomicBool::new(false));
+    let applied = Arc::new(AtomicBool::new(false));
+    let apply_task = {
+        let transport = Arc::clone(&transport);
+        let apply_started = Arc::clone(&apply_started);
+        let applied = Arc::clone(&applied);
+        tokio::spawn(async move {
+            apply_started.store(true, Ordering::SeqCst);
+            let switched = transport.apply_proxy_route();
+            applied.store(true, Ordering::SeqCst);
+            switched
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !apply_started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "route apply task must start");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !applied.load(Ordering::SeqCst) && !apply_task.is_finished(),
+        "route apply must wait for the poll that is already running"
+    );
+    pause.release();
+    let switched = tokio::time::timeout(Duration::from_secs(3), apply_task)
+        .await
+        .expect("route apply finishes after the active poll returns")
+        .expect("route apply task joins");
+    assert!(switched.is_some());
+    assert!(applied.load(Ordering::SeqCst));
+    let result = tokio::time::timeout(Duration::from_secs(3), request)
+        .await
+        .expect("old-generation request finishes")
+        .expect("old-generation request task joins");
+    assert!(
+        matches!(result, Err(TransportError::NetworkChanged)),
+        "old-generation request must end with NetworkChanged: {result:?}"
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "the old-generation future must not be polled again after route apply"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_generation_request_is_rejected_without_polling_its_future() {
+    let transport = route_switch_transport();
+    let settings = route_switch_settings();
+    let system = SystemProxySettings::default();
+    transport
+        .prepare_proxy_route(&settings, &system)
+        .expect("prepare route switch");
+    let old_generation = transport.route_generation();
+    assert!(transport.apply_proxy_route().is_some());
+    let polled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&polled);
+    let result = transport
+        .run_on_route(old_generation, async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(TransportError::NetworkChanged)));
+    assert!(!polled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn stale_route_429_recording_is_ignored_after_route_switch() {
+    let transport = route_switch_transport();
+    let url = Url::parse("http://example.test/limited").expect("limited URL");
+    let old_generation = transport.route_generation();
+    let settings = route_switch_settings();
+    let system = SystemProxySettings::default();
+    transport
+        .prepare_proxy_route(&settings, &system)
+        .expect("prepare route switch");
+    let new_generation = transport
+        .apply_proxy_route()
+        .expect("route switch advances the generation");
+    assert_ne!(old_generation, new_generation);
+    transport.note_rate_limit_for_generation(
+        &url,
+        Some(Duration::from_secs(60)),
+        0,
+        0,
+        old_generation,
+    );
+    assert_eq!(
+        transport.rate_limit_gate.deadline_for(&origin_key(&url)),
+        None,
+        "an old-generation 429 recording must not make the new route wait"
+    );
+    transport.note_rate_limit_for_generation(
+        &url,
+        Some(Duration::from_secs(60)),
+        0,
+        0,
+        new_generation,
+    );
+    assert!(
+        transport
+            .rate_limit_gate
+            .deadline_for(&origin_key(&url))
+            .is_some(),
+        "the current generation must still be able to record a 429 wait"
+    );
 }

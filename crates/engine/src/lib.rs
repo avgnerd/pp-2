@@ -49,8 +49,7 @@ pub use model::{
 };
 pub use output::OutputOpener;
 pub use proxy::{
-    read_system_proxy_settings, ProxyEndpoint, ProxyKind, ProxyMode, ProxyResolver, ProxyRoute,
-    ProxySettings, SystemProxySettings,
+    ProxyEndpoint, ProxyKind, ProxyMode, ProxyRoute, ProxySettings, SystemProxySettings,
 };
 pub use session::{ClearanceSession, SiteOrigin};
 pub use storage::{

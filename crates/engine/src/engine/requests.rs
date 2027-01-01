@@ -243,7 +243,6 @@ async fn watch_clearance_hold(
 /// 새 경로의 챌린지가 이미 새 보류를 만들었으면 그 보류는 그대로 둔다.
 impl Inner {
     pub(super) fn on_network_switched(&self, route_generation: u64) {
-        self.covers.clear_failures();
         let mut state = self.state.lock().expect("engine state mutex poisoned");
         if state
             .hold
@@ -502,6 +501,7 @@ pub(super) async fn fetch_with_clearance(
                     &fetched.result,
                     Err(TransportError::HoldBlocked
                         | TransportError::ConnectionResetExhausted
+                        | TransportError::ProxyBlocked
                         | TransportError::NetworkChanged)
                 )
             {

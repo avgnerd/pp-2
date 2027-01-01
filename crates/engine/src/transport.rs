@@ -550,11 +550,7 @@ pub trait SiteTransport: Send + Sync {
 
     /// 준비한 프록시 경로를 적용한다. 실제 경로 규칙이 바뀌었으면 새 경로 세대를
     /// 돌려주고, 바뀌지 않았으면 `None`을 돌려준다.
-    fn apply_proxy_route(
-        &self,
-        _settings: &ProxySettings,
-        _system: &SystemProxySettings,
-    ) -> Option<u64> {
+    fn apply_proxy_route(&self) -> Option<u64> {
         None
     }
 
@@ -868,6 +864,11 @@ pub struct ReqwestSiteTransport {
     extra_roots: Vec<reqwest::Certificate>,
     /// 현재 경로 세대·세션·클라이언트를 함께 읽고 바꾸는 잠금.
     state: RwLock<TransportState>,
+    /// 요청 future의 poll과 경로 적용을 직렬화하는 입장 잠금. 경로 적용은
+    /// 배타 구간에서 상태를 바꾸고, 요청은 poll할 때마다 공유 구간 안에서
+    /// 경로 세대를 확인한 뒤 안쪽 future를 poll한다. await이나 응답 대기
+    /// 동안에는 쥐지 않는다.
+    route_gate: RwLock<()>,
     /// 세션 설치와 경로 전환 때마다 새 값을 보낸다.
     session_changes: watch::Sender<u64>,
     /// 경로가 바뀔 때마다 새 경로 세대를 보낸다.
@@ -1001,6 +1002,7 @@ impl ReqwestSiteTransport {
                 network: Arc::new(network),
                 session: None,
             }),
+            route_gate: RwLock::new(()),
             session_changes,
             proxy_changes,
             prepared_proxy: StdMutex::new(None),
@@ -1048,12 +1050,6 @@ impl ReqwestSiteTransport {
             .route_start_generation
     }
 
-    /// 현재 설정이 이 URL에 적용하는 프록시 경로. 셸은 사이트 주소로 불러
-    /// 인증 창과 프로필을 고른다.
-    pub fn proxy_route(&self, url: &Url) -> ProxyRoute {
-        self.proxy_route_with_generation(url).0
-    }
-
     /// 이 URL에 적용하는 현재 프록시 경로와 그 경로 세대를 한 번에 읽는다.
     /// 셸은 창 인자, 프로필 폴더, 세션 확인의 기대 세대를 같은 스냅샷에서 고른다.
     pub fn proxy_route_with_generation(&self, url: &Url) -> (ProxyRoute, u64) {
@@ -1098,14 +1094,19 @@ impl ReqwestSiteTransport {
         if *changes.borrow() != route_generation {
             return Err(TransportError::NetworkChanged);
         }
-        tokio::pin!(future);
-        tokio::select! {
-            biased;
-            _ = wait_for_route_change(&mut changes, route_generation) => {
-                Err(TransportError::NetworkChanged)
+        let mut route_change = Box::pin(wait_for_route_change(&mut changes, route_generation));
+        let mut future = Box::pin(future);
+        std::future::poll_fn(|cx| {
+            let _guard = self
+                .route_gate
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if route_change.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(TransportError::NetworkChanged));
             }
-            result = &mut future => result,
-        }
+            future.as_mut().poll(cx)
+        })
+        .await
     }
 
     /// 후보 세션으로 `verify_url`에 실제 다운로드용 연결로 요청해 확인한다.
@@ -2552,11 +2553,7 @@ impl SiteTransport for ReqwestSiteTransport {
         Ok(())
     }
 
-    fn apply_proxy_route(
-        &self,
-        _settings: &ProxySettings,
-        _system: &SystemProxySettings,
-    ) -> Option<u64> {
+    fn apply_proxy_route(&self) -> Option<u64> {
         let prepared = self
             .prepared_proxy
             .lock()
@@ -2565,6 +2562,10 @@ impl SiteTransport for ReqwestSiteTransport {
         let Some(PreparedProxy::Replace(network)) = prepared else {
             return None;
         };
+        let _route_guard = self
+            .route_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let new_generation = {
             let mut state = self
                 .state

@@ -2772,7 +2772,7 @@ mod tests {
             .expect("prepare proxy route");
         coordinator
             .transport
-            .apply_proxy_route(&settings, &system)
+            .apply_proxy_route()
             .expect("the proxy route changes")
     }
 
@@ -3047,7 +3047,7 @@ mod tests {
         transport
             .prepare_proxy_route(&settings, &system)
             .expect("prepare ignored route");
-        assert_eq!(transport.apply_proxy_route(&settings, &system), None);
+        assert_eq!(transport.apply_proxy_route(), None);
         let (route, generation) = transport.proxy_route_with_generation(&site);
         assert_eq!(route, ProxyRoute::Direct);
         assert_eq!(generation, 0);
