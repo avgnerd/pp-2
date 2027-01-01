@@ -1,6 +1,6 @@
 # Settings UX specification
 
-- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31)), Issue #17 (목록 한 번에 불러올 페이지 수 설정 — 확정(#17, 2026-12-31)), **Issue #19 (프록시 설정 — 제안(#19))**
+- **대상 티켓:** Issue #4 (재시작 간 대기열·설정·완료 기록 유지), Issue #9 (저장 경로 이름 규칙과 실시간 경로 미리보기), Issue #10 (**Metadata Sidecar**: `ComicInfo.xml`과 `info.json`), Issue #11 (**Output Mode**: 폴더만 · `.cbz` 파일만 · 둘 다), Issue #15 (동시 다운로드 한도 설정 — 확정(#15, 2026-12-31)), Issue #17 (목록 한 번에 불러올 페이지 수 설정 — 확정(#17, 2026-12-31)), **Issue #19 (프록시 설정 — 확정(#19, 2027-01-01))**
 - **상위 명세:** Issue #1
 - **Shared baseline:** [main-window.md](./main-window.md) — inherit its window chrome, typography, spacing, radius, motion, CJK rules, color tokens, and approved Korean glossary table without duplicating them here.
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
@@ -48,13 +48,13 @@ Settings opens as a centered modal dialog above the main window, leaving the sin
     - `저장` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. 묶음 제목(`<h3 id="settings-group-concurrency">`) 바로 아래에 즉시 적용·감소 시 비중단·요청 제한 안내(`#settings-concurrency-scope-help`)를 두고, 세 네이티브 `<select>` 항목(`동시에 받는 다운로드 작업 수`, `작업마다 동시에 받는 이미지 수`, `앱 전체 동시 요청 수`)을 `gap: 16px` 세로 스택으로 쌓는다. 엔진이 동시 다운로드 범위 오류로 거부했을 때의 오류 자리(`#settings-concurrency-error`)를 세 번째 항목 아래에 둔다.
   - **묶음 3 — `목록` (`<section aria-labelledby="settings-group-listing">`, 확정(#17, 2026-12-31)):**
     - `동시 다운로드` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. `저장`·`동시 다운로드`와 적용 시점이 다르므로(**Listing**에서 새로 시작하는 불러오기부터 적용) 별도 묶음으로 나눈다. 묶음 제목(`<h3 id="settings-group-listing">`) 아래에 네이티브 `<select>` 항목 1개(`한 번에 불러올 페이지 수`, `1~50`, 기본 `10`)와 엔진 범위 오류 자리(`#settings-listing-batch-pages-error`)를 둔다.
-  - **묶음 4 — `프록시` (`<section aria-labelledby="settings-group-proxy">`, 제안(#19)):**
+  - **묶음 4 — `프록시` (`<section aria-labelledby="settings-group-proxy">`, 확정(#19, 2027-01-01)):**
     - `목록` 묶음 바로 아래에 구분선을 두고 `<form id="settings-form">` 안에 배치한다. 묶음 제목(`<h3 id="settings-group-proxy">`) 바로 아래에 저장 시 즉시 적용·진행 중 요청 재전송·인증 창 닫힘·재인증 가능성 안내(`#settings-proxy-scope-help`)를 두고, `연결 방식` 네이티브 라디오 버튼 4개(`시스템 기본값`, `직접 연결`, `HTTP`, `SOCKS5`)를 세로로 쌓는다. `HTTP`나 `SOCKS5`를 골랐을 때만 바로 아래에 `프록시 주소` 입력란(`호스트:포트` 한 칸), 형식 도움말(`#settings-proxy-address-help`), 엔진 거부 오류 자리(`#settings-proxy-address-error`)를 표시한다.
   - **일반 저장 오류 자리 (`#settings-save-error`):** `storage_error`·알 수 없는 코드·IPC 실패 시 `<form id="settings-form">` 맨 아래(마지막 저장 대상 묶음 바로 아래, `margin-top: 16px`)에 표시한다.
 - **`<form id="settings-form">` 바깥의 즉시 관리 묶음:** `저장` 버튼과 무관하게 즉시 실행하는 관리 묶음은 `<form id="settings-form">` 바깥 아래쪽에 구분선(`margin-top: 20px; padding-top: 20px`)을 두고 형제 `<section>`으로 붙인다. `완료 기록`(#12)은 [redownload.md 4절](./redownload.md#4-완료-기록-초기화-설정-모달-완료-기록-묶음)(확정(#12, 2026-12-28))에 명세되어 있으며 `<form id="settings-form">` 바로 아래 `<section aria-labelledby="settings-group-history">`로 붙는다.
 - **`560 × 440` 최소 창과 `860 × 620` 기본 창에서의 배치:**
   - `560 × 440` 최소 창에서 대화상자는 너비 `520px`(세로 스크롤바가 나타날 때 본문 가용 폭 약 `469px`), 최대 높이 `408px`로 열리며, 머리글(`53px`)과 기본 바닥글(`61px`)을 뺀 본문 가용 높이는 `292px`다.
-  - `저장` 묶음 네 항목(#4 + #9 + #11 + #10)의 기본 총 콘텐츠 높이는 약 `615–645px`(상하 패딩 `32px` 포함 `647–677px`), `동시 다운로드` 묶음(#15, 구분선·제목·공통 안내·세 행)은 약 `275–285px`, `목록` 묶음(#17, 구분선·제목·한 행)은 약 `105–115px`, `프록시` 묶음(#19, 구분선·제목·공통 안내·라디오 4개)은 `시스템 기본값`·`직접 연결`에서 약 `325–345px`, `HTTP`·`SOCKS5`(주소 입력란·도움말 포함)에서 약 `445–465px`다. 기본 창(`860 × 620`, 본문 가용 높이 `474px`)과 최소 창(`560 × 440`, 본문 가용 높이 `292px`) 모두에서 본문(`overflow-y: auto`)만 세로 스크롤되고 머리글(`설정`, `×`)과 바닥글(`취소`/`저장`)은 고정된다.
+  - `저장` 묶음 네 항목(#4 + #9 + #11 + #10)의 기본 총 콘텐츠 높이는 약 `615–645px`(상하 패딩 `32px` 포함 `647–677px`), `동시 다운로드` 묶음(#15, 구분선·제목·공통 안내·세 행)은 약 `275–285px`, `목록` 묶음(#17, 구분선·제목·한 행)은 약 `105–115px`, `프록시` 묶음(#19, 구분선·제목·공통 안내·라디오 4개)은 `시스템 기본값`·`직접 연결`에서 약 `285–305px`, `HTTP`·`SOCKS5`(주소 입력란·도움말 포함)에서 약 `405–425px`다. 기본 창(`860 × 620`, 본문 가용 높이 `474px`)과 최소 창(`560 × 440`, 본문 가용 높이 `292px`) 모두에서 본문(`overflow-y: auto`)만 세로 스크롤되고 머리글(`설정`, `×`)과 바닥글(`취소`/`저장`)은 고정된다.
   - `저장 형식`을 `예시 작품 저장 경로` 바로 아래(`16px` 간격)에 두었으므로, 미리보기 상자(`약 60–86px`)와 `저장 형식` 라디오 묶음(`약 155–185px`)의 합계 높이는 `약 231–287px`다. 최소 창(`560 × 440`, 본문 가용 높이 `292px`)에서도 두 영역이 한 화면에 함께 들어와, 라디오를 바꿀 때 위쪽 미리보기 변화를 곧바로 볼 수 있다.
   - `동시 다운로드` 묶음(`약 275–285px`)과 `목록` 묶음(`약 105–115px`) 모두 각 행이 왼쪽 텍스트 열(`flex: 1; min-width: 0`, 가용 폭 약 `373px`)과 오른쪽 `<select>`(`min-width: 84px; flex-shrink: 0`) 사이 `12px` 간격으로 놓여, `560 × 440`에서도 레이블과 선택 상자가 겹치거나 가로 스크롤이 생기지 않는다.
   - `프록시` 묶음에서 `HTTP`·`SOCKS5`를 고르면 주소 입력란(`width: 100%; min-width: 0; dir="ltr"`)이 본문 가용 폭(`약 469px`)을 온전히 써서 IPv6 주소(`[::1]:7890` 등)나 긴 호스트 이름도 가로 스크롤 없이 입력할 수 있으며, `560 × 440`에서도 아래 두 라디오(`HTTP`·`SOCKS5`)와 주소 입력란·도움말·오류 상자가 한 화면(`292px`) 안에 함께 들어온다.
@@ -238,7 +238,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
 | --- | --- | --- | --- | --- | --- |
 | 한 묶음의 쪽 수 (`listingBatchPages`) | `settings-listing-batch-pages-input` | `10` | `1`~`50` | `한 번에 불러올 페이지 수` | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` |
 
-### `프록시` 묶음 구조와 항목 (제안(#19))
+### `프록시` 묶음 구조와 항목 (확정(#19, 2027-01-01))
 
 `<form id="settings-form" noValidate>` 안에서 `목록` 묶음 바로 아래에 구분선(`border-top: 1px solid var(--border-subtle); margin-top: 20px; padding-top: 20px`)을 두고 네 번째 `<section aria-labelledby="settings-group-proxy">`로 배치한다. 바닥글 `저장` 버튼으로 `저장`·`동시 다운로드`·`목록` 묶음과 함께 저장되며, 미저장 변경 확인(`confirmingDiscard`)도 함께 받는다.
 
@@ -252,14 +252,14 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
      - 문구: `프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은 닫히고, 보안 인증이 다시 필요할 수 있습니다.`
 - **항목 1: `연결 방식` 라디오 묶음 (`<fieldset aria-describedby="settings-proxy-scope-help">`):**
   - 기본 테두리·여백을 제거(`border: 0; margin: 0; padding: 0; min-width: 0`)하고, `<legend class="mb-1.5 text-meta font-medium text-secondary">연결 방식</legend>` 아래에 `display: flex; flex-direction: column; gap: 8px`로 네 선택지를 쌓는다.
-  - 각 선택지는 `저장 형식`과 동일한 가로 플렉스(`16 × 16px` 네이티브 `<input type="radio" name="proxy-mode">`, `margin-top: 2px`, `accent-color: var(--accent)`, `disabled={busy}`) + 오른쪽 텍스트 열(`flex: 1; min-width: 0`, `<label>` + `<label>` 바깥의 짧은 설명 `<p id="settings-proxy-mode-{mode}-help">`)로 구성한다.
+  - 각 선택지는 `저장 형식`과 동일한 가로 플렉스(`16 × 16px` 네이티브 `<input type="radio" name="proxy-mode">`, `margin-top: 2px`, `accent-color: var(--accent)`, `disabled={busy}`) + 오른쪽 텍스트 열(`flex: 1; min-width: 0`, `<label>` + `system`·`direct`에만 `<label>` 바깥의 짧은 설명 `<p id="settings-proxy-mode-{system|direct}-help">`)로 구성한다. `HTTP`와 `SOCKS5`는 이름 자체가 분명하므로 짧은 설명을 두지 않고 `aria-describedby`도 붙이지 않는다.
 
 | 값 (`proxy.mode`) | DOM `id` | 선택지 이름 | 짧은 설명 (`aria-describedby`) |
 | --- | --- | --- | --- |
 | `system` *(기본)* | `settings-proxy-mode-system-input` | `시스템 기본값` | `Windows에 수동으로 설정한 프록시와 예외 목록을 따릅니다. 자동 프록시 설정은 지원하지 않습니다.` |
 | `direct` | `settings-proxy-mode-direct-input` | `직접 연결` | `시스템 프록시 설정을 무시하고 사이트에 직접 연결합니다.` |
-| `http` | `settings-proxy-mode-http-input` | `HTTP` | `지정한 HTTP 프록시를 통해 연결합니다.` |
-| `socks5` | `settings-proxy-mode-socks5-input` | `SOCKS5` | `지정한 SOCKS5 프록시를 통해 연결합니다.` |
+| `http` | `settings-proxy-mode-http-input` | `HTTP` | 없음 (`aria-describedby` 생략) |
+| `socks5` | `settings-proxy-mode-socks5-input` | `SOCKS5` | 없음 (`aria-describedby` 생략) |
 
 - **항목 2: `프록시 주소` 입력란 (`HTTP` 또는 `SOCKS5` 선택 시에만 표시, `margin-top: 16px`):**
   - **레이블:** `<label htmlFor="settings-proxy-address-input">프록시 주소</label>` (`text-meta`, weight `500`, `--text-secondary`, `margin-bottom: 6px`, `display: block; width: fit-content`).
@@ -273,7 +273,7 @@ Every state inside the Settings modal is mutually exclusive (except `confirmingD
   - 대화상자가 열려 있는 동안 임시 주소(`draftProxyAddress`)는 `HTTP`와 `SOCKS5`가 함께 쓰는 단일 문자열로 유지하며, `시스템 기본값`이나 `직접 연결`로 바꿨다가 돌아와도 지우지 않는다.
     - `HTTP`에 주소를 입력하다가 `SOCKS5`로 바꿔도 주소를 다시 칠 필요 없이 포트만 고치거나 그대로 쓸 수 있다.
     - 원래 `HTTP`·`SOCKS5`로 저장되어 있던 상태에서 실수로 `시스템 기본값`·`직접 연결`을 눌렀다가 원래 선택지로 돌아오면 저장된 주소가 그대로 남아 `isDirty`가 자동으로 `false`로 돌아간다.
-  - 반대로 `시스템 기본값`이나 `직접 연결`이 선택되어 있는 동안에는 숨겨 보관 중인 `draftProxyAddress`를 `isDirty`, `canSave`, `update_settings` 페이로드 모두에서 무시한다(저장할 때 주소를 보내지 않는다).
+  - 반대로 `시스템 기본값`이나 `직접 연결`이 선택되어 있는 동안에는 숨겨 보관 중인 `draftProxyAddress`를 `isDirty`와 `canSave`에서 무시하고, `update_settings` 페이로드에서는 `proxy.address`를 빈 문자열(`""`)로 보낸다.
   - 대화상자를 닫고(저장·취소·버리기) 다시 열면 모달의 임시 상태는 초기화되어 `get_settings()`가 돌려준 저장 값으로 다시 채워진다(`system`·`direct`로 저장되어 있으면 빈 문자열 `""`).
 - **계약 범위 밖 항목 금지:** 계정(아이디·비밀번호) 입력란, 자동 구성 스크립트(PAC)·자동 검색(WPAD) 설정, HTTPS 프록시·SOCKS4 선택지, 사이트별 프록시, 저장 전 연결 시험 버튼은 넣지 않는다.
 
@@ -326,7 +326,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
 
 ### 저장(`update_settings`)과 실패 처리
 
-1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`·`#settings-proxy-address-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `저장` 묶음 네 값(`downloadRoot.trim()`, `outputTemplate.trim()`, `outputMode`, `metadataSidecars`), `동시 다운로드` 세 값(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), `목록` 한 값(`listingBatchPages`), `프록시` 값(`system`·`direct`는 주소 없이, `http`·`socks5`는 `draftProxyAddress.trim()` 포함)을 모두 함께 `update_settings({ settings })`로 호출한다.
+1. `저장` 버튼을 누르거나 `#settings-download-root-input`·`#settings-output-template-input`·`#settings-proxy-address-input`에서 `Enter`를 누르면(`canSave`가 참이고 IME 조합 중이 아닐 때) 진행 중인 미리보기 디바운스·요청을 무효화(`previewRequestId` 증가)하고 초점을 `#settings-download-root-input`으로 옮긴 뒤(`저장`이 비활성화될 때 초점이 떨어지지 않게 함), `saving` 상태로 들어가 `저장` 묶음 네 값(`downloadRoot.trim()`, `outputTemplate.trim()`, `outputMode`, `metadataSidecars`), `동시 다운로드` 세 값(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), `목록` 한 값(`listingBatchPages`), `프록시` 값(`proxy: { mode, address }` — `system`·`direct`는 `address`를 빈 문자열(`""`)로, `http`·`socks5`는 `draftProxyAddress.trim()`으로 보냄)을 모두 함께 `update_settings({ settings })`로 호출한다.
 2. **성공 시:**
    - 설정 모달을 즉시 닫는다.
    - 메인 창의 `inert`를 해제하고 헤더의 `설정` 버튼으로 초점을 되돌린다.
@@ -346,7 +346,7 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
      - **목록 페이지 수 범위 오류** (`listing_batch_pages_out_of_range`, 확정(#17, 2026-12-31)):
        - `목록` 묶음 항목 아래 `#settings-listing-batch-pages-error` 자리에 `.callout`을 표시한다.
        - `#settings-listing-batch-pages-input`에 `aria-invalid="true"`와 `aria-describedby="settings-listing-batch-pages-error settings-listing-batch-pages-help"`를 설정하고, 초점을 `#settings-listing-batch-pages-input`으로 옮긴다.
-     - **프록시 주소 오류** (`proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`, 제안(#19)):
+     - **프록시 주소 오류** (`proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`, 확정(#19, 2027-01-01)):
        - `프록시 주소` 도움말 바로 아래 `#settings-proxy-address-error` 자리에 `.callout`을 표시한다.
        - `#settings-proxy-address-input`에 `aria-invalid="true"`와 `aria-describedby="settings-proxy-address-error settings-proxy-address-help"`를 설정하고, 초점을 `#settings-proxy-address-input`으로 옮긴다.
        - **계정 정보 비노출:** 한국어 오류 문구와 화면 낭독기 알림에 사용자가 입력한 `draftProxyAddress` 문자열을 그대로 끼워 넣지 않는다(엔진도 `proxy_credentials_unsupported`의 영문 상세에 계정 정보를 싣지 않는다).
@@ -365,9 +365,9 @@ Windows paths can exceed 150 characters (deep Korean/CJK folder trees or UNC pat
        - `output_path_too_long` → `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.`
        - `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` → `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.`
        - `listing_batch_pages_out_of_range` *(확정(#17, 2026-12-31))* → `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.`
-       - `proxy_address_invalid` *(제안(#19))* → `프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)`
-       - `proxy_port_invalid` *(제안(#19))* → `프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)`
-       - `proxy_credentials_unsupported` *(제안(#19))* → `아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.`
+       - `proxy_address_invalid` *(확정(#19, 2027-01-01))* → `프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)`
+       - `proxy_port_invalid` *(확정(#19, 2027-01-01))* → `프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)`
+       - `proxy_credentials_unsupported` *(확정(#19, 2027-01-01))* → `아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.`
        - `storage_error` → `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.`
        - 알 수 없는 미래 `ErrorCode` → `알 수 없는 오류로 설정을 저장하지 못했습니다.` (미리보기에서는 `알 수 없는 오류로 예시 경로를 만들지 못했습니다.`)
        - 프런트엔드 IPC 실패(`EngineError` 아님) → `다운로더 서비스가 응답하지 않습니다.`
@@ -413,8 +413,8 @@ Never stack a second modal dialog on top of Settings. When a close attempt (`취
     - `#settings-concurrency-jobs-input`(묶음 첫 항목): `aria-describedby`는 기본 `"settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정해 사용자가 `동시 다운로드` 묶음에 들어올 때 즉시 적용·감소 시 비중단·요청 제한 안내가 한 번 읽히게 한다. `#settings-concurrency-error`가 이 항목을 가리킬 때는 `"settings-concurrency-error settings-concurrency-jobs-help settings-concurrency-scope-help"`로 설정한다.
     - `#settings-concurrency-slides-input`, `#settings-concurrency-requests-input`: `aria-describedby`는 기본 각 항목 설명(`"settings-concurrency-slides-help"`, `"settings-concurrency-requests-help"`)만 연결해 묶음 공통 안내가 중복 낭독되지 않게 한다. `#settings-concurrency-error`가 해당 항목을 가리킬 때만 맨 앞에 `settings-concurrency-error`를 덧붙인다.
   - **`목록` `<select>` (`#settings-listing-batch-pages-input`, 확정(#17, 2026-12-31)):** `<label htmlFor="settings-listing-batch-pages-input">한 번에 불러올 페이지 수</label>`로 이름을 연결하고, `aria-describedby`는 기본 `"settings-listing-batch-pages-help"`, `#settings-listing-batch-pages-error`가 보일 때는 `"settings-listing-batch-pages-error settings-listing-batch-pages-help"`로 설정한다.
-  - **`프록시` 라디오 묶음과 주소 입력란 (제안(#19)):**
-    - `<fieldset aria-describedby="settings-proxy-scope-help">`와 `<legend>연결 방식</legend>` 안에 같은 `name="proxy-mode"`를 공유하는 네이티브 `<input type="radio">` 4개를 둔다. `aria-describedby="settings-proxy-scope-help"`를 `<fieldset>`에 두어 묶음에 처음 들어올 때 저장 시 즉시 적용·인증 창 닫힘·재인증 안내가 한 번 읽히고, 라디오 사이를 화살표로 옮겨 다닐 때는 반복 낭독되지 않게 한다. 각 라디오에는 `aria-describedby="settings-proxy-mode-{system|direct|http|socks5}-help"`로 선택지별 짧은 설명을 연결한다. 묶음 전체가 Tab 순서에서 정류장 1개(현재 선택된 라디오)만 차지한다.
+  - **`프록시` 라디오 묶음과 주소 입력란 (확정(#19, 2027-01-01)):**
+    - `<fieldset aria-describedby="settings-proxy-scope-help">`와 `<legend>연결 방식</legend>` 안에 같은 `name="proxy-mode"`를 공유하는 네이티브 `<input type="radio">` 4개를 둔다. `aria-describedby="settings-proxy-scope-help"`를 `<fieldset>`에 두어 묶음에 처음 들어올 때 저장 시 즉시 적용·인증 창 닫힘·재인증 안내가 한 번 읽히고, 라디오 사이를 화살표로 옮겨 다닐 때는 반복 낭독되지 않게 한다. `system`·`direct` 라디오에만 각 선택지 설명 `aria-describedby="settings-proxy-mode-{system|direct}-help"`를 연결하고, `HTTP`·`SOCKS5` 라디오에는 `aria-describedby`를 붙이지 않는다. 묶음 전체가 Tab 순서에서 정류장 1개(현재 선택된 라디오)만 차지한다.
     - `#settings-proxy-address-input`(`HTTP`·`SOCKS5` 선택 시에만 존재): `<label htmlFor="settings-proxy-address-input">프록시 주소</label>`로 이름을 연결하고, `aria-describedby`는 기본 `"settings-proxy-address-help"`, `#settings-proxy-address-error`가 보일 때는 `"settings-proxy-address-error settings-proxy-address-help"`로 설정한다.
 - **초점 전환:**
   1. 모달 열기 (`loading`) → 대화상자 요소(`tabIndex={-1}`).
@@ -571,20 +571,18 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `settings.group.listing` *(확정(#17, 2026-12-31))* | `목록` | `목록` 묶음 `<h3>` 제목 |
 | `settings.listing.batchPages.label` *(확정(#17, 2026-12-31))* | `한 번에 불러올 페이지 수` | 목록 한 번에 불러올 페이지 수 `<select>` `<label>` |
 | `settings.listing.batchPages.help` *(확정(#17, 2026-12-31))* | `목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)` | 목록 한 번에 불러올 페이지 수 짧은 설명(`aria-describedby`) |
-| `settings.group.proxy` *(제안(#19))* | `프록시` | `프록시` 묶음 `<h3>` 제목 |
-| `settings.proxy.scopeHelp` *(제안(#19))* | `프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은 닫히고, 보안 인증이 다시 필요할 수 있습니다.` | `프록시` 묶음 상단 안내(즉시 적용·진행 중 요청 재전송·인증 창 닫힘·재인증 가능성) |
-| `settings.proxy.mode.label` *(제안(#19))* | `연결 방식` | 프록시 연결 방식 라디오 묶음 `<legend>` |
-| `settings.proxy.mode.system.label` *(제안(#19))* | `시스템 기본값` | `system` 라디오 선택지 `<label>` |
-| `settings.proxy.mode.system.help` *(제안(#19))* | `Windows에 수동으로 설정한 프록시와 예외 목록을 따릅니다. 자동 프록시 설정은 지원하지 않습니다.` | `system` 선택지 짧은 설명(`aria-describedby`) |
-| `settings.proxy.mode.direct.label` *(제안(#19))* | `직접 연결` | `direct` 라디오 선택지 `<label>` |
-| `settings.proxy.mode.direct.help` *(제안(#19))* | `시스템 프록시 설정을 무시하고 사이트에 직접 연결합니다.` | `direct` 선택지 짧은 설명(`aria-describedby`) |
-| `settings.proxy.mode.http.label` *(제안(#19))* | `HTTP` | `http` 라디오 선택지 `<label>` |
-| `settings.proxy.mode.http.help` *(제안(#19))* | `지정한 HTTP 프록시를 통해 연결합니다.` | `http` 선택지 짧은 설명(`aria-describedby`) |
-| `settings.proxy.mode.socks5.label` *(제안(#19))* | `SOCKS5` | `socks5` 라디오 선택지 `<label>` |
-| `settings.proxy.mode.socks5.help` *(제안(#19))* | `지정한 SOCKS5 프록시를 통해 연결합니다.` | `socks5` 선택지 짧은 설명(`aria-describedby`) |
-| `settings.proxy.address.label` *(제안(#19))* | `프록시 주소` | `HTTP`·`SOCKS5` 선택 시 표시하는 주소 입력란 `<label>` |
-| `settings.proxy.address.placeholder` *(제안(#19))* | `127.0.0.1:7890` | 프록시 주소 입력란 `placeholder` |
-| `settings.proxy.address.help` *(제안(#19))* | `호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890) 계정이 필요한 프록시는 지원하지 않습니다.` | 프록시 주소 입력란 아래 도움말(`aria-describedby`) |
+| `settings.group.proxy` *(확정(#19, 2027-01-01))* | `프록시` | `프록시` 묶음 `<h3>` 제목 |
+| `settings.proxy.scopeHelp` *(확정(#19, 2027-01-01))* | `프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은 닫히고, 보안 인증이 다시 필요할 수 있습니다.` | `프록시` 묶음 상단 안내(즉시 적용·진행 중 요청 재전송·인증 창 닫힘·재인증 가능성) |
+| `settings.proxy.mode.label` *(확정(#19, 2027-01-01))* | `연결 방식` | 프록시 연결 방식 라디오 묶음 `<legend>` |
+| `settings.proxy.mode.system.label` *(확정(#19, 2027-01-01))* | `시스템 기본값` | `system` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.system.help` *(확정(#19, 2027-01-01))* | `Windows에 수동으로 설정한 프록시와 예외 목록을 따릅니다. 자동 프록시 설정은 지원하지 않습니다.` | `system` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.proxy.mode.direct.label` *(확정(#19, 2027-01-01))* | `직접 연결` | `direct` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.direct.help` *(확정(#19, 2027-01-01))* | `시스템 프록시 설정을 무시하고 사이트에 직접 연결합니다.` | `direct` 선택지 짧은 설명(`aria-describedby`) |
+| `settings.proxy.mode.http.label` *(확정(#19, 2027-01-01))* | `HTTP` | `http` 라디오 선택지 `<label>` |
+| `settings.proxy.mode.socks5.label` *(확정(#19, 2027-01-01))* | `SOCKS5` | `socks5` 라디오 선택지 `<label>` |
+| `settings.proxy.address.label` *(확정(#19, 2027-01-01))* | `프록시 주소` | `HTTP`·`SOCKS5` 선택 시 표시하는 주소 입력란 `<label>` |
+| `settings.proxy.address.placeholder` *(확정(#19, 2027-01-01))* | `127.0.0.1:7890` | 프록시 주소 입력란 `placeholder` |
+| `settings.proxy.address.help` *(확정(#19, 2027-01-01))* | `호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890) 계정이 필요한 프록시는 지원하지 않습니다.` | 프록시 주소 입력란 아래 도움말(`aria-describedby`) |
 | `settings.cancel` | `취소` | Secondary footer button to cancel/close |
 | `settings.save` | `저장` | Primary footer button to save (idle) |
 | `settings.saving` | `저장 중...` | Primary footer button while `update_settings()` is pending |
@@ -607,9 +605,9 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 | `output_path_too_long` | `저장 폴더와 이름 규칙을 합친 경로가 너무 깁니다. 더 짧은 저장 폴더를 고르거나 이름 규칙을 줄여 주세요.` | `저장 폴더`와 이름 규칙을 합친 경로가 최대 길이를 넘어 미리보기·저장이 거부될 때 |
 | `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range` *(확정(#15, 2026-12-31), `error.settings.concurrencyOutOfRange`)* | `동시 다운로드 설정 값이 허용 범위를 벗어났습니다. 각 항목의 허용 범위 안에서 값을 다시 선택해 주세요.` | 동시 다운로드 세 값 중 하나가 허용 범위를 벗어나 엔진이 `update_settings`를 거부할 때(셋 다 같은 문구 사용) |
 | `listing_batch_pages_out_of_range` *(확정(#17, 2026-12-31), `error.settings.listingBatchPagesOutOfRange`)* | `한 번에 불러올 페이지 수는 1~50 사이여야 합니다. 허용 범위 안에서 값을 다시 선택해 주세요.` | 한 번에 불러올 페이지 수가 허용 범위(`1~50`)를 벗어나 엔진이 `update_settings`를 거부할 때 |
-| `proxy_address_invalid` *(제안(#19))* | `프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)` | 프록시 주소 형식이 틀리거나 비어 있어 `update_settings`가 거부될 때 |
-| `proxy_port_invalid` *(제안(#19))* | `프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)` | 프록시 포트가 없거나 `1~65535` 범위를 벗어나 `update_settings`가 거부될 때 |
-| `proxy_credentials_unsupported` *(제안(#19))* | `아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.` | 프록시 주소에 계정 정보가 있어 `update_settings`가 거부될 때(계정 정보는 오류 문구·로그에 노출하지 않음) |
+| `proxy_address_invalid` *(확정(#19, 2027-01-01))* | `프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)` | 프록시 주소 형식이 틀리거나 비어 있어 `update_settings`가 거부될 때 |
+| `proxy_port_invalid` *(확정(#19, 2027-01-01))* | `프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)` | 프록시 포트가 없거나 `1~65535` 범위를 벗어나 `update_settings`가 거부될 때 |
+| `proxy_credentials_unsupported` *(확정(#19, 2027-01-01))* | `아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.` | 프록시 주소에 계정 정보가 있어 `update_settings`가 거부될 때(계정 정보는 오류 문구·로그에 노출하지 않음) |
 | `storage_error` *(Download Job wording, also in `main-window.md`)* | `앱 데이터를 읽거나 저장하지 못했습니다. 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure on a **Download Job** |
 | `error.settings.storage` *(Settings override for `storage_error`)* | `설정을 읽거나 저장하지 못했습니다. 앱 데이터 폴더의 권한이나 디스크 공간을 확인해 주세요.` | SQLite / app data failure during `get_settings` or `update_settings` |
 | `error.settings.loadUnknown` | `알 수 없는 오류로 설정을 불러오지 못했습니다.` | Fallback for unrecognized `ErrorCode` on `get_settings()` |
@@ -709,9 +707,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |         |     시스템 프록시 설정을 무시하고 사이트에 직접        |         |
 |         |     연결합니다.                                        |         |
 |         | ( ) HTTP                                               |         |
-|         |     지정한 HTTP 프록시를 통해 연결합니다.              |         |
 |         | ( ) SOCKS5                                             |         |
-|         |     지정한 SOCKS5 프록시를 통해 연결합니다.            |         |
 |         | ------------------------------------------------------ |         |
 |         | 완료 기록 (폼 바깥 즉시 관리 묶음 — redownload.md)     |         |
 |         +--------------------------------------------------------+         |
@@ -784,9 +780,7 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 |     시스템 프록시 설정을 무시하고 사이트에 직접  |  |     시스템 프록시 설정을 무시하고 사이트에 직접  |
 |     연결합니다.                                  |  |     연결합니다.                                  |
 | (●) HTTP                                         |  | ( ) HTTP                                         |
-|     지정한 HTTP 프록시를 통해 연결합니다.        |  |     지정한 HTTP 프록시를 통해 연결합니다.        |
 | ( ) SOCKS5                                       |  | (●) SOCKS5                                       |
-|     지정한 SOCKS5 프록시를 통해 연결합니다.      |  |     지정한 SOCKS5 프록시를 통해 연결합니다.      |
 |                                                  |  |                                                  |
 | 프록시 주소                                      |  | 프록시 주소                                      |
 | +----------------------------------------------+ |  | +==============================================+ |
@@ -938,10 +932,10 @@ Add these stable keys to `src/text.ts` alongside the existing keys from [main-wi
 
 ## 8. Backend contract usage
 
-`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, 프록시 설정(`ProxySettings`)은 `시스템 기본값`(`system`), `직접 연결`(`direct`), `HTTP`(`http`, `address: string`), `SOCKS5`(`socks5`, `address: string`) 네 변형 중 하나다. `Settings`는 저장(`downloadRoot`, `outputTemplate`, `outputMode`, `metadataSidecars`), 동시 다운로드(`maxConcurrentJobs`, `maxConcurrentSlidesPerJob`, `maxConcurrentRequests`), 목록(`listingBatchPages`), 프록시(`proxy`) 필드를 함께 담으며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
+`OutputMode`는 `'folder' | 'cbz' | 'folderAndCbz'`이고, `ProxyMode`는 `'system' | 'direct' | 'http' | 'socks5'`, `ProxySettings`는 `{ mode: ProxyMode; address: string }`이다. `Settings`는 `{ downloadRoot: string; outputTemplate: string; outputMode: OutputMode; metadataSidecars: boolean; maxConcurrentJobs: number; maxConcurrentSlidesPerJob: number; maxConcurrentRequests: number; listingBatchPages: number; proxy: ProxySettings }`이며 `BackendAdapter`의 설정·미리보기 명령을 사용한다.
 
-- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, `maxConcurrentJobs: 2`(1~5), `maxConcurrentSlidesPerJob: 4`(1~10), `maxConcurrentRequests: 8`(8~12), `listingBatchPages: 10`(1~50; 이전 버전 데이터 마이그레이션 시 기본값 `10`), 프록시 기본값 `시스템 기본값`(`system`, 이전 버전 DB 마이그레이션 시 다른 설정·작업·완료 기록 유지)이다.
-- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 아홉 필드를 항상 함께 보낸다(`시스템 기본값`·`직접 연결`일 때는 프록시 주소를 보내지 않으며, `HTTP`·`SOCKS5`일 때만 `trim()`한 주소를 보낸다). 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, `listing_batch_pages_out_of_range`, `proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다. 거부 시 이전 설정이 그대로 유지되며, `proxy_credentials_unsupported`를 포함한 어떤 오류 문구·로그에도 계정 정보가 나오지 않는다.
+- `getSettings(): Promise<Settings>` → `get_settings()`를 호출한다. 기본값은 `outputTemplate: "[{artist}] {title} ({id})"`, `outputMode: "folder"`, `metadataSidecars: true`, `maxConcurrentJobs: 2`(1~5), `maxConcurrentSlidesPerJob: 4`(1~10), `maxConcurrentRequests: 8`(8~12), `listingBatchPages: 10`(1~50; 이전 버전 데이터 마이그레이션 시 기본값 `10`), `proxy: { mode: "system", address: "" }`(이전 버전 DB 마이그레이션 시 다른 설정·작업·완료 기록 유지)이다.
+- `updateSettings(settings: Settings): Promise<Settings>` → `update_settings({ settings })`를 호출한다. 아홉 필드를 항상 함께 보낸다(`proxy`는 항상 `{ mode, address }` 두 필드로 보내며, `system`·`direct`일 때는 `address`를 빈 문자열(`""`)로, `http`·`socks5`일 때는 `trim()`한 주소로 보낸다). 거부 시 `EngineError`(`download_root_not_absolute`, `download_root_not_a_folder`, `download_root_unavailable`, `download_root_not_writable`, `output_template_unknown_token`, `output_template_invalid_path`, `output_path_too_long`, `max_concurrent_jobs_out_of_range`, `max_concurrent_slides_per_job_out_of_range`, `max_concurrent_requests_out_of_range`, `listing_batch_pages_out_of_range`, `proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`, `storage_error`, 알 수 없는 미래 코드) 또는 IPC 오류를 반환한다. 거부 시 이전 설정이 그대로 유지되며, `proxy_credentials_unsupported`를 포함한 어떤 오류 문구·로그에도 계정 정보가 나오지 않는다.
 - `pickDownloadRoot(): Promise<string | null>` → `pick_download_root()`를 호출한다. 선택한 경로 또는 취소 시 `null`을 돌려주며, 아무것도 저장하지 않는다.
 - **경로 미리보기 명령:** `settings`의 `downloadRoot`, `outputTemplate`, `outputMode`를 받아 예시 **Article**의 저장 경로(`string`)를 돌려준다(`cbz`이면 `.cbz`로 끝나는 경로, `folder`와 `folderAndCbz`이면 폴더 경로). 엔진의 실제 저장과 같은 이름 계산·경로 길이 검사(`.cbz`와 임시 파일 이름 포함)를 쓰며 디스크를 읽거나 쓰지 않고, 거부할 때는 저장과 같은 `EngineError` 코드를 돌려준다. 동시 다운로드 세 값, 목록 페이지 수, 프록시 설정만 바꿀 때는 호출하지 않는다.
 - **늦은 응답 보호:** 설정을 여는 세션을 구분해 `loading` 중에 닫고 다시 열었을 때 이전 `get_settings()` 응답이 새 세션 상태를 덮어쓰지 않게 한다. 미리보기도 요청 순번(`previewRequestId`)으로 늦게 온 이전 응답(성공·거부 모두)이 새 결과나 저장 거부 오류를 덮어쓰지 않게 한다.
@@ -992,9 +986,9 @@ Turn each item into an automated test driving `<App />` against an in-memory sta
 - [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 `#settings-listing-batch-pages-input`이 `#settings-concurrency-requests-input` 다음으로 포함된다.
 
 ### 프록시 설정 (Issue #19)
-- [ ] `getSettings`가 성공하면 `프록시` 묶음(`<section aria-labelledby="settings-group-proxy">`)에 묶음 상단 안내(`#settings-proxy-scope-help`)와 `연결 방식` 라디오 묶음(`<fieldset aria-describedby="settings-proxy-scope-help">`, `<legend>연결 방식</legend>`)의 네 선택지(`시스템 기본값`, `직접 연결`, `HTTP`, `SOCKS5`)와 각 `aria-describedby` 설명을 노출하고 저장된 방식을 선택한다. `시스템 기본값`·`직접 연결`에서는 `#settings-proxy-address-input`을 렌더링하지 않고, `HTTP`·`SOCKS5`에서는 저장된 주소를 채운 `#settings-proxy-address-input`(`dir="ltr"`, `placeholder="127.0.0.1:7890"`)과 형식 도움말(`#settings-proxy-address-help`)을 함께 표시한다.
+- [ ] `getSettings`가 성공하면 `프록시` 묶음(`<section aria-labelledby="settings-group-proxy">`)에 묶음 상단 안내(`#settings-proxy-scope-help`)와 `연결 방식` 라디오 묶음(`<fieldset aria-describedby="settings-proxy-scope-help">`, `<legend>연결 방식</legend>`)의 네 선택지(`시스템 기본값`, `직접 연결`, `HTTP`, `SOCKS5`)를 노출하고 저장된 방식을 선택한다. `시스템 기본값`·`직접 연결` 라디오에는 각 `aria-describedby` 설명을 연결하고, `HTTP`·`SOCKS5` 라디오에는 별도 설명과 `aria-describedby`를 붙이지 않는다. `시스템 기본값`·`직접 연결`에서는 `#settings-proxy-address-input`을 렌더링하지 않고, `HTTP`·`SOCKS5`에서는 저장된 주소를 채운 `#settings-proxy-address-input`(`dir="ltr"`, `placeholder="127.0.0.1:7890"`)과 형식 도움말(`#settings-proxy-address-help`)을 함께 표시한다.
 - [ ] `시스템 기본값`과 `직접 연결` 사이를 바꾸면 `저장`이 즉시 활성화되고 경로 미리보기는 호출되지 않으며, 원래 값으로 되돌리면 `저장`이 다시 비활성화된다. `HTTP`나 `SOCKS5`를 골랐을 때 주소 입력란이 비어 있으면(또는 공백만 있으면) `isDirty`는 참(닫기 시 미저장 확인 막대 표시)이지만 `저장`은 비활성(`Enter` 무시)이고, 공백이 아닌 주소를 입력하면 `저장`이 활성화된다. `저장 폴더`나 `저장 경로 이름 규칙`이 공백이면 프록시를 바꿔도 `저장`은 비활성이다.
-- [ ] 대화상자가 열려 있는 동안 `HTTP`에 주소를 입력했다가 `SOCKS5`, `시스템 기본값`, 또는 `직접 연결`로 바꿨다가 다시 `HTTP`·`SOCKS5`로 돌아와도 입력하던 주소가 그대로 유지된다. `시스템 기본값`·`직접 연결`이 선택된 상태에서는 숨겨 보관 중인 주소가 `isDirty`, `canSave`, `updateSettings` 페이로드에 영향을 주지 않는다(원래 `시스템 기본값`으로 돌아오면 `저장` 비활성 및 미저장 경고 없음). 모달을 닫고 다시 열면 `getSettings`가 돌려준 값으로 초기화된다.
+- [ ] 대화상자가 열려 있는 동안 `HTTP`에 주소를 입력했다가 `SOCKS5`, `시스템 기본값`, 또는 `직접 연결`로 바꿨다가 다시 `HTTP`·`SOCKS5`로 돌아와도 입력하던 주소가 그대로 유지된다. `시스템 기본값`·`직접 연결`이 선택된 상태에서는 숨겨 보관 중인 주소가 `isDirty`·`canSave`에 영향을 주지 않고 `updateSettings` 페이로드에서는 `proxy.address`를 빈 문자열(`""`)로 보낸다(원래 `시스템 기본값`으로 돌아오면 `저장` 비활성 및 미저장 경고 없음). 모달을 닫고 다시 열면 `getSettings`가 돌려준 값으로 초기화된다.
 - [ ] `프록시` 라디오에서 화살표 키로 선택을 옮겨도 초점이 `#settings-proxy-address-input`으로 넘어가지 않으며, 라디오에 초점이 있을 때 `Enter`를 눌러도 저장되지 않는다. `#settings-proxy-address-input`에서 `Enter`(IME 비조합, `canSave` 참)를 누르면 아홉 필드를 함께 저장한다. `picking`·`saving` 중 라디오 4개는 `disabled`, 표시 중인 `#settings-proxy-address-input`은 `readOnly`를 유지한다.
 - [ ] 엔진이 `proxy_address_invalid`, `proxy_port_invalid`, `proxy_credentials_unsupported`로 `updateSettings`를 거부하면 모달과 임시 값을 유지하고 `#settings-proxy-address-error`(`role="alert"`)에 각 한국어 문구와 바깥의 영문 기술 상세를 표시하며(한국어 문구·알림에 입력한 주소나 계정 정보를 끼워 넣지 않음), `#settings-proxy-address-input`에 `aria-invalid="true"`와 초점을 옮긴다. 주소를 편집하거나 연결 방식을 바꾸면 이 오류가 지워지며, 다른 묶음 항목만 고칠 때는 유지된다.
 - [ ] `Tab` / `Shift+Tab` 초점 가두기 순서에 `프록시` 연결 방식 라디오 묶음 1개와(`HTTP`·`SOCKS5`일 때) `#settings-proxy-address-input`이 `#settings-listing-batch-pages-input` 다음으로 포함된다.
