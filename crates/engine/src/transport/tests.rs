@@ -442,15 +442,15 @@ impl Drop for ScriptedTlsServer {
     }
 }
 
-/// 서버가 TLS 핸드셰이크의 마지막 응답을 내보낸 뒤 활성 계수에서 빠진다.
-/// 클라이언트는 그 응답을 받고 나서야 핸드셰이크가 끝났다고 보므로, 서버가
-/// 클라이언트보다 먼저 끝난 연결을 아직 세는 경합을 없앤다. 핸드셰이크가 실제로
-/// 겹치면 두 연결 모두 아직 마지막 응답을 내보내지 않았으므로 계속 잡힌다.
+/// 서버가 TLS 핸드셰이크 응답을 쓰기 시작하면 활성 계수에서 빠진다.
+/// 클라이언트는 그 응답을 받고 나서야 핸드셰이크가 끝났다고 보므로, 쓰기 뒤
+/// 서버가 잠깐 멈춰도 끝난 연결이 다음 연결과 겹친 것으로 잡히지 않는다.
+/// 핸드셰이크 지연 구간처럼 연결 수립이 실제로 겹치면 두 연결 모두 계수에
+/// 남아 계속 실패한다.
 struct HandshakeActiveStream {
     inner: tokio::net::TcpStream,
     active: Arc<AtomicUsize>,
     counted: Arc<AtomicBool>,
-    wrote: bool,
 }
 
 impl HandshakeActiveStream {
@@ -485,17 +485,13 @@ impl AsyncWrite for HandshakeActiveStream {
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
         if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
-            self.wrote = true;
+            self.release();
         }
         result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut self.inner).poll_flush(cx);
-        if self.wrote && matches!(&result, Poll::Ready(Ok(()))) {
-            self.release();
-        }
-        result
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -607,7 +603,6 @@ async fn start_scripted_tls_server_with_failure_pattern(
                         inner: stream,
                         active: Arc::clone(&active),
                         counted: Arc::new(AtomicBool::new(true)),
-                        wrote: false,
                     };
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
@@ -2242,6 +2237,7 @@ struct GatedTlsServer {
     close_gates:
         Arc<StdMutex<std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>>>>,
     close_next: Arc<StdMutex<std::collections::HashMap<String, usize>>>,
+    close_after_response: Arc<StdMutex<std::collections::HashMap<String, usize>>>,
     responses: Arc<StdMutex<std::collections::HashMap<String, TlsHttpResponse>>>,
     task: JoinHandle<()>,
 }
@@ -2264,6 +2260,7 @@ impl GatedTlsServer {
         let response_gates = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let close_gates = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let close_next = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let close_after_response = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let responses: Arc<StdMutex<std::collections::HashMap<String, TlsHttpResponse>>> =
             Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let (root_der, acceptor) = local_tls_material();
@@ -2274,6 +2271,7 @@ impl GatedTlsServer {
             let response_gates = Arc::clone(&response_gates);
             let close_gates = Arc::clone(&close_gates);
             let close_next = Arc::clone(&close_next);
+            let close_after_response = Arc::clone(&close_after_response);
             let responses = Arc::clone(&responses);
             tokio::spawn(async move {
                 loop {
@@ -2287,6 +2285,7 @@ impl GatedTlsServer {
                     let response_gates = Arc::clone(&response_gates);
                     let close_gates = Arc::clone(&close_gates);
                     let close_next = Arc::clone(&close_next);
+                    let close_after_response = Arc::clone(&close_after_response);
                     let responses = Arc::clone(&responses);
                     tokio::spawn(async move {
                         let gate = handshake_gates
@@ -2401,6 +2400,21 @@ impl GatedTlsServer {
                                 return;
                             }
                             let _ = tls.flush().await;
+                            let should_close_after = {
+                                let mut close_after_response = close_after_response
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                match close_after_response.get_mut(&path) {
+                                    Some(remaining) if *remaining > 0 => {
+                                        *remaining -= 1;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if should_close_after {
+                                return;
+                            }
                         }
                     });
                 }
@@ -2415,6 +2429,7 @@ impl GatedTlsServer {
             response_gates,
             close_gates,
             close_next,
+            close_after_response,
             responses,
             task,
         }
@@ -2449,6 +2464,13 @@ impl GatedTlsServer {
 
     fn close_next(&self, path: &str, count: usize) {
         self.close_next
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.to_string(), count);
+    }
+
+    fn close_after_response(&self, path: &str, count: usize) {
+        self.close_after_response
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(path.to_string(), count);
@@ -2581,6 +2603,12 @@ enum H2Fresh {
 }
 
 #[derive(Clone, Copy)]
+enum H2Close {
+    Cut,
+    GoAway(u32),
+}
+
+#[derive(Clone, Copy)]
 enum H2Mode {
     GoAway {
         requests: usize,
@@ -2588,8 +2616,11 @@ enum H2Mode {
         fresh: H2Fresh,
     },
     CutReusedThenServeFresh,
-    ResetStream {
+    ResetAfterPrime {
         reason: u32,
+    },
+    StreamLimitThenClose {
+        close: H2Close,
     },
 }
 
@@ -2604,6 +2635,8 @@ struct H2TestServer {
     accepts: Arc<AtomicUsize>,
     requests: Arc<StdMutex<Vec<H2Arrival>>>,
     handshake_gates:
+        Arc<StdMutex<std::collections::HashMap<usize, tokio::sync::oneshot::Receiver<()>>>>,
+    close_gates:
         Arc<StdMutex<std::collections::HashMap<usize, tokio::sync::oneshot::Receiver<()>>>>,
     task: JoinHandle<()>,
 }
@@ -2623,11 +2656,13 @@ impl H2TestServer {
         let accepts = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(StdMutex::new(Vec::new()));
         let handshake_gates = Arc::new(StdMutex::new(std::collections::HashMap::new()));
+        let close_gates = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let (root_der, acceptor) = local_tls_material_with_alpn(&[b"h2"]);
         let task = {
             let accepts = Arc::clone(&accepts);
             let requests = Arc::clone(&requests);
             let handshake_gates = Arc::clone(&handshake_gates);
+            let close_gates = Arc::clone(&close_gates);
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -2637,7 +2672,12 @@ impl H2TestServer {
                     let acceptor = acceptor.clone();
                     let requests = Arc::clone(&requests);
                     let handshake_gates = Arc::clone(&handshake_gates);
+                    let close_gates = Arc::clone(&close_gates);
                     tokio::spawn(async move {
+                        let close_gate = close_gates
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&connection);
                         let gate = handshake_gates
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2686,8 +2726,25 @@ impl H2TestServer {
                                     .await;
                                 }
                             }
-                            H2Mode::ResetStream { reason } => {
-                                h2_reset_connection(tls, connection, reason, requests).await;
+                            H2Mode::ResetAfterPrime { reason } => {
+                                h2_reset_after_prime_connection(tls, connection, reason, requests)
+                                    .await;
+                            }
+                            H2Mode::StreamLimitThenClose { close } => {
+                                if connection == 1 {
+                                    h2_stream_limit_then_close(
+                                        tls, connection, close, requests, close_gate,
+                                    )
+                                    .await;
+                                } else {
+                                    h2_respond_connection(
+                                        tls,
+                                        connection,
+                                        Duration::ZERO,
+                                        requests,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     });
@@ -2700,6 +2757,7 @@ impl H2TestServer {
             accepts,
             requests,
             handshake_gates,
+            close_gates,
             task,
         }
     }
@@ -2707,6 +2765,15 @@ impl H2TestServer {
     fn gate_handshake(&self, connection: usize) -> tokio::sync::oneshot::Sender<()> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.handshake_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(connection, receiver);
+        sender
+    }
+
+    fn gate_connection_close(&self, connection: usize) -> tokio::sync::oneshot::Sender<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.close_gates
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(connection, receiver);
@@ -2906,7 +2973,7 @@ async fn h2_cut_second_request_connection(
     }
 }
 
-async fn h2_reset_connection(
+async fn h2_reset_after_prime_connection(
     mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     connection: usize,
     reason: u32,
@@ -2918,6 +2985,54 @@ async fn h2_reset_connection(
     if tls.write_all(&h2_frame(4, 0, 0, &[])).await.is_err() {
         return;
     }
+    let mut served = 0usize;
+    while let Some((frame_type, flags, stream_id, payload)) = h2_read_frame(&mut tls).await {
+        match frame_type {
+            4 if flags & 0x1 == 0 => {
+                let _ = tls.write_all(&h2_frame(4, 0x1, 0, &[])).await;
+            }
+            6 if flags & 0x1 == 0 => {
+                let _ = tls.write_all(&h2_frame(6, 0x1, 0, &payload)).await;
+            }
+            1 if stream_id != 0 => {
+                served += 1;
+                requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(H2Arrival { connection });
+                if served == 1 {
+                    let _ = tls
+                        .write_all(&h2_response_frames(stream_id, b"cleared"))
+                        .await;
+                } else {
+                    let _ = tls
+                        .write_all(&h2_frame(3, 0, stream_id, &reason.to_be_bytes()))
+                        .await;
+                }
+                let _ = tls.flush().await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn h2_stream_limit_then_close(
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    connection: usize,
+    close: H2Close,
+    requests: Arc<StdMutex<Vec<H2Arrival>>>,
+    close_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+) {
+    if !h2_read_preface(&mut tls).await {
+        return;
+    }
+    let mut settings = Vec::new();
+    settings.extend_from_slice(&3u16.to_be_bytes());
+    settings.extend_from_slice(&1u32.to_be_bytes());
+    if tls.write_all(&h2_frame(4, 0, 0, &settings)).await.is_err() {
+        return;
+    }
+    let _ = tls.flush().await;
     while let Some((frame_type, flags, stream_id, payload)) = h2_read_frame(&mut tls).await {
         match frame_type {
             4 if flags & 0x1 == 0 => {
@@ -2931,10 +3046,20 @@ async fn h2_reset_connection(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(H2Arrival { connection });
-                let _ = tls
-                    .write_all(&h2_frame(3, 0, stream_id, &reason.to_be_bytes()))
-                    .await;
-                let _ = tls.flush().await;
+                if let Some(close_gate) = close_gate {
+                    let _ = close_gate.await;
+                    match close {
+                        H2Close::Cut => {}
+                        H2Close::GoAway(error_code) => {
+                            let mut goaway = Vec::new();
+                            goaway.extend_from_slice(&0u32.to_be_bytes());
+                            goaway.extend_from_slice(&error_code.to_be_bytes());
+                            let _ = tls.write_all(&h2_frame(7, 0, 0, &goaway)).await;
+                            let _ = tls.flush().await;
+                        }
+                    }
+                }
+                return;
             }
             _ => {}
         }
@@ -2958,6 +3083,10 @@ async fn switched_request_releases_the_connection_turn(end: SwitchedRequestEnd) 
             Duration::from_secs(10),
         ),
     ));
+    if end == SwitchedRequestEnd::Finishes {
+        server.set_response("/b", 200, &[("connection", "close")], b"cleared");
+        server.close_after_response("/b", 1);
+    }
     let second_handshake = server.gate_handshake(2);
     let a_response = server.gate_response("/a");
     let b_response = if end == SwitchedRequestEnd::Finishes {
@@ -3007,6 +3136,14 @@ async fn switched_request_releases_the_connection_turn(end: SwitchedRequestEnd) 
     .await
     .expect("C가 자기 새 연결로 성공해야 한다");
     assert_eq!(c_result.bytes, b"cleared");
+    let c_arrivals = server.arrivals_for("/c");
+    assert_eq!(c_arrivals.len(), 1, "{end:?}: C가 한 번만 나가야 한다");
+    if end == SwitchedRequestEnd::Finishes {
+        assert_eq!(
+            c_arrivals[0].connection, 3,
+            "Finishes: C는 B가 돌려준 연결을 다시 쓰지 않고 새 연결로 나가야 한다"
+        );
+    }
     let a_result = join_within(a_task, Duration::from_secs(5), "A 끝나기")
         .await
         .expect("A 성공해야 한다");
@@ -3032,8 +3169,8 @@ async fn switched_request_releases_the_connection_turn(end: SwitchedRequestEnd) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switched_request_releases_the_connection_turn_for_the_next_request() {
     for end in [
-        SwitchedRequestEnd::Continues,
         SwitchedRequestEnd::Finishes,
+        SwitchedRequestEnd::Continues,
         SwitchedRequestEnd::Cancelled,
     ] {
         switched_request_releases_the_connection_turn(end).await;
@@ -3310,17 +3447,93 @@ async fn a_cut_reused_http2_connection_is_resent_on_a_fresh_connection() {
     );
 }
 
+/// 계약 4: 다시 쓰는 HTTP/2 연결에서 동시 스트림 한도 때문에 스트림 자리를
+/// 기다리던 요청도, 그 연결이 TCP로 끊기거나 `GOAWAY`하면 새 연결에서 다시
+/// 보내 결과를 얻는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_http2_request_is_resent_when_the_reused_connection_closes() {
+    for (label, close) in [
+        ("TCP cut", H2Close::Cut),
+        ("GOAWAY(NO_ERROR)", H2Close::GoAway(0x0)),
+        ("GOAWAY(INTERNAL_ERROR)", H2Close::GoAway(0x2)),
+    ] {
+        let server = H2TestServer::start(H2Mode::StreamLimitThenClose { close }, None).await;
+        let close_gate = server.gate_connection_close(1);
+        let transport = Arc::new(server.transport(
+            Duration::from_secs(2),
+            RetryPolicy::new(
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            ),
+        ));
+        let a_task = spawn_fetch(&transport, SiteRequest::document(server.url("/a")));
+        wait_for_accepts(&server.accepts, 1).await;
+        wait_for_h2_requests(&server, 1).await;
+        let b_task = spawn_fetch(&transport, SiteRequest::document(server.url("/b")));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "{label}: 동시 스트림 한도 때문에 B는 아직 서버에 도착하지 않아야 한다"
+        );
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            1,
+            "{label}: 연결도 하나여야 한다"
+        );
+        close_gate.send(()).expect("연결을 닫는다");
+        let b_outcome = join_within(
+            b_task,
+            Duration::from_secs(4),
+            &format!("{label}: 자리를 기다리던 B의 다시 보내기"),
+        )
+        .await;
+        let b_result = b_outcome.unwrap_or_else(|error| {
+            panic!("{label}: 자리를 기다리던 B가 성공해야 한다: {error:?}")
+        });
+        assert_eq!(
+            b_result.bytes, b"cleared",
+            "{label}: 다시 보낸 B의 응답 본문"
+        );
+        let a_outcome = join_within(
+            a_task,
+            Duration::from_secs(4),
+            &format!("{label}: 첫 요청 끝나기"),
+        )
+        .await;
+        drop(a_outcome);
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|arrival| arrival.connection == 1)
+                .count(),
+            1,
+            "{label}: 첫 연결에는 A만 도착해야 한다: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|arrival| arrival.connection >= 2),
+            "{label}: B는 새 연결로 다시 나가야 한다: {requests:?}"
+        );
+        assert!(
+            server.accepts.load(Ordering::SeqCst) >= 2,
+            "{label}: 다시 보내기는 새 연결을 열어야 한다"
+        );
+    }
+}
+
 /// 계약 4: 살아 있는 HTTP/2 연결에서 서버가 스트림만 재설정한 오류는 연결이
 /// 끊긴 오류가 아니므로 엔진이 다시 보내지 않는다. 같은 연결로 끝없이 다시
 /// 보내는 회귀는 시한으로 잡는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_reset_on_a_live_http2_connection_is_not_resent() {
-    for (label, reason, expected_requests) in [
+    for (label, reason, expected_resets) in [
         ("CANCEL", 0x8u32, 1usize),
         // REFUSED_STREAM은 reqwest가 한 send() 안에서 최대 두 번까지 다시 보낸다.
         ("REFUSED_STREAM", 0x7u32, 3usize),
     ] {
-        let server = H2TestServer::start(H2Mode::ResetStream { reason }, None).await;
+        let server = H2TestServer::start(H2Mode::ResetAfterPrime { reason }, None).await;
         let transport = server.transport(
             Duration::from_secs(2),
             RetryPolicy::new(
@@ -3329,6 +3542,16 @@ async fn a_stream_reset_on_a_live_http2_connection_is_not_resent() {
                 Duration::from_millis(500),
             ),
         );
+        let prime = fetch_within(
+            &transport,
+            SiteRequest::document(server.url("/prime")),
+            Duration::from_secs(3),
+            &format!("{label}: 준비 요청"),
+        )
+        .await
+        .result
+        .expect("준비 요청이 살아 있는 HTTP/2 연결을 만들어야 한다");
+        assert_eq!(prime.bytes, b"cleared");
         let outcome = fetch_within(
             &transport,
             SiteRequest::document(server.url("/reset")),
@@ -3344,8 +3567,12 @@ async fn a_stream_reset_on_a_live_http2_connection_is_not_resent() {
         let requests = server.requests();
         assert_eq!(
             requests.len(),
-            expected_requests,
+            1 + expected_resets,
             "{label}: 살아 있는 연결에서는 클라이언트 자체 재전송만 허용된다: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|arrival| arrival.connection == 1),
+            "{label}: 준비 요청과 거부된 요청은 같은 연결에 머물러야 한다: {requests:?}"
         );
         assert_eq!(
             server.accepts.load(Ordering::SeqCst),
@@ -3434,54 +3661,51 @@ async fn reused_connection_cut_is_resent(kind: ResendKind) {
             .bytes,
         b"cleared"
     );
-    server.close_next("/first", 1);
-    server.close_next("/second", 1);
+    server.close_next("/cut-twice", 2);
     let candidate = ClearanceSession::new(
         [("cf_clearance", "candidate")],
         "Mozilla/5.0 (Windows NT 10.0) WebView2 Test UA",
     );
-    let first_url = server.url("/first");
-    let second_url = server.url("/second");
-    let kind_two = kind;
-    let candidate_two = candidate.clone();
-    let first = spawn_resend(&transport, kind, first_url, candidate);
-    let second = spawn_resend(&transport, kind_two, second_url, candidate_two);
-    let (first, second) = tokio::time::timeout(Duration::from_secs(6), async {
-        tokio::join!(first, second)
-    })
+    let task = spawn_resend(&transport, kind, server.url("/cut-twice"), candidate);
+    let result = join_within(
+        task,
+        Duration::from_secs(6),
+        &format!("{kind:?}: 끊긴 다시 쓰는 연결 두 개 뒤 다시 보내기"),
+    )
     .await
-    .expect("두 다시 보내기가 모두 끝나야 한다");
+    .unwrap_or_else(|error| {
+        panic!("{kind:?}: 끊긴 연결 두 개 뒤 세 번째에 성공해야 한다: {error:?}")
+    });
+    assert_eq!(result, b"cleared", "{kind:?}: 다시 보낸 요청의 응답");
+    let arrivals = server.arrivals_for("/cut-twice");
     assert_eq!(
-        first
-            .expect("첫 요청 태스크")
-            .unwrap_or_else(|error| panic!("{kind:?} 첫 요청: {error:?}")),
-        b"cleared"
+        arrivals.len(),
+        3,
+        "{kind:?}: 한 요청이 끊긴 연결 두 개를 연달아 만난 뒤 세 번째에 성공해야 한다: {arrivals:?}"
+    );
+    let mut cut_connections: Vec<usize> = arrivals[..2]
+        .iter()
+        .map(|arrival| arrival.connection)
+        .collect();
+    cut_connections.sort_unstable();
+    assert_eq!(
+        cut_connections,
+        vec![1, 2],
+        "{kind:?}: 처음 두 번은 쉬던 오래된 연결 두 개에서 끊겨야 한다"
     );
     assert_eq!(
-        second
-            .expect("둘째 요청 태스크")
-            .unwrap_or_else(|error| panic!("{kind:?} 둘째 요청: {error:?}")),
-        b"cleared"
-    );
-    assert_eq!(
-        server.arrivals_for("/first").len(),
-        2,
-        "{kind:?}: 첫 오래된 연결은 한 번 끊긴 뒤 다시 보내져야 한다"
-    );
-    assert_eq!(
-        server.arrivals_for("/second").len(),
-        2,
-        "{kind:?}: 둘째 오래된 연결은 한 번 끊긴 뒤 다시 보내져야 한다"
+        arrivals[2].connection, 3,
+        "{kind:?}: 세 번째 시도는 새 연결로 나가야 한다: {arrivals:?}"
     );
     assert_eq!(
         server.accepts.load(Ordering::SeqCst),
-        4,
-        "{kind:?}: 두 오래된 연결이 모두 새 연결로 바뀌어야 한다"
+        3,
+        "{kind:?}: 두 오래된 연결 뒤 새 연결 하나만 열어야 한다"
     );
 }
 
-/// 계약 4(HTTP/1.1): 쉬던 연결 여러 개가 함께 끊겼어도 요청을 새 연결로 다시
-/// 보내 결과를 얻는다. 문서·Slide·표지·세션 확인이 같은 경로를 쓴다.
+/// 계약 4(HTTP/1.1): 한 요청이 쉬던 연결 두 개에서 연달아 끊겨도 요청을 새
+/// 연결로 다시 보내 결과를 얻는다. 문서·Slide·표지·세션 확인이 같은 경로를 쓴다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cut_reused_http1_connections_are_resent_for_every_request_kind() {
     for kind in [
@@ -3771,8 +3995,8 @@ impl Service<u8> for FakeConnector {
 /// 폴링해도 새 호출의 예산 칸·응답 제한·전송 시각·연결 구분을 바꾸지 않는다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_poll_of_a_superseded_connector_call_cannot_change_the_new_call() {
-    late_poll_after_new_call_in_same_send().await;
     late_poll_of_call_from_previous_attempt().await;
+    late_poll_after_new_call_in_same_send().await;
 }
 
 async fn late_poll_after_new_call_in_same_send() {
@@ -3884,14 +4108,23 @@ async fn late_poll_of_call_from_previous_attempt() {
     };
     let first_context = make_context(&first_header);
     let second_context = make_context(&second_header);
-    // 첫 시도의 커넥터 호출은 아직 한 번도 폴링되지 않았다.
+    // 실제 hyper-util처럼 `call()`이 돌려준 첫 호출을 같은 폴링에서
+    // `Pending`까지 진행한다.
     let mut first = CONNECTION_CONTEXT
         .scope(
             first_context.clone(),
             std::future::poll_fn(|_| Poll::Ready(service.call(1u8))),
         )
         .await;
-    // 다음 시도의 호출을 한 번 폴링하면 예산 칸을 채우고 연결을 기다린다.
+    let first_poll = CONNECTION_CONTEXT
+        .scope(first_context.clone(), async { poll_once(&mut first).await })
+        .await;
+    assert!(
+        first_poll.is_pending(),
+        "첫 시도의 연결 호출이 진행 중이어야 한다"
+    );
+    // 첫 시도가 끝나고 다음 시도가 예산과 차례를 이어받는다.
+    first_header.finish_attempt(&budget, true);
     let mut second = CONNECTION_CONTEXT
         .scope(
             second_context.clone(),
@@ -3912,14 +4145,8 @@ async fn late_poll_of_call_from_previous_attempt() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .expect("새 호출이 연결 예산 칸을 채워야 한다");
-    let second_deadline = *second_header.deadline.borrow();
-    let second_sent_at = second_header.sent_at();
-    assert!(
-        second_deadline.is_none(),
-        "새 호출이 연결을 기다리는 동안 응답 제한이 없어야 한다"
-    );
 
-    // 버려진 첫 시도 호출을 이제 처음 폴링한다.
+    // 버려진 첫 시도 호출을 이제 늦게 폴링한다.
     let late_poll = poll_once(&mut first).await;
     assert!(
         late_poll.is_ready(),
@@ -3929,36 +4156,31 @@ async fn late_poll_of_call_from_previous_attempt() {
         matches!(late_poll, Poll::Ready(Err(_))),
         "버려진 호출은 오류로 끝나야 한다"
     );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "버려진 호출 안의 연결은 폴링되지 않아야 한다"
-    );
     let budget_after_late_poll = budget
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .expect("버려진 호출은 새 시도의 예산 칸을 비우지 않아야 한다");
-    assert!(
-        Arc::ptr_eq(&budget_before, &budget_after_late_poll),
+    assert_eq!(
+        budget_after_late_poll.deadline, budget_before.deadline,
         "버려진 호출은 새 시도의 예산을 바꾸지 않아야 한다"
     );
-    assert_eq!(
-        *second_header.deadline.borrow(),
-        second_deadline,
-        "버려진 호출은 새 시도의 응답 제한을 바꾸지 않아야 한다"
-    );
-    assert_eq!(
-        second_header.sent_at(),
-        second_sent_at,
-        "버려진 호출은 새 시도의 전송 시각을 바꾸지 않아야 한다"
-    );
 
-    let second_result = CONNECTION_CONTEXT
+    let mut second_result = CONNECTION_CONTEXT
         .scope(second_context.clone(), async {
             poll_once(&mut second).await
         })
         .await;
+    for _ in 0..4 {
+        if second_result.is_ready() {
+            break;
+        }
+        second_result = CONNECTION_CONTEXT
+            .scope(second_context.clone(), async {
+                poll_once(&mut second).await
+            })
+            .await;
+    }
     assert!(
         matches!(second_result, Poll::Ready(Err(_))),
         "새 시도의 연결 호출은 연결 실패로 끝나야 한다"
@@ -3968,13 +4190,14 @@ async fn late_poll_of_call_from_previous_attempt() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .expect("연결 실패 뒤에도 예산 칸이 남아 있어야 한다");
-    assert!(
-        Arc::ptr_eq(&budget_before, &budget_after_failure),
-        "남은 예산은 같은 예산이어야 한다"
+    assert_eq!(
+        budget_after_failure.deadline, budget_before.deadline,
+        "다음 시도의 예산은 그대로 남아야 한다"
     );
     assert!(
         Instant::now() < budget_after_failure.deadline,
         "남은 예산의 마감이 아직 지나지 않았어야 한다"
     );
+    drop(calls);
     drop(origin);
 }

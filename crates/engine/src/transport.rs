@@ -2311,10 +2311,15 @@ fn io_error_is_closed(error: &std::io::Error) -> bool {
 /// 응답 헤더를 받기 전에 연결 자체가 끊긴 오류인지 타입으로 판별한다.
 ///
 /// HTTP/2 스트림 재설정(`RST_STREAM`)은 연결이 살아 있는 채로 그 요청만
-/// 거부한 것이므로 여기에 들지 않는다. HTTP/1.1의 불완전한 메시지와 전송
-/// 계층의 연결 종료만 다시 보내기 대상으로 본다.
+/// 거부한 것이므로 여기에 들지 않는다. 시간 초과도 다시 보내지 않는다.
+/// HTTP/1.1의 불완전한 메시지와 전송 계층의 연결 종료, 그리고 hyper가 닫힌
+/// HTTP/2 연결에서 대기하던 요청을 취소하며 만든 오류만 다시 보내기 대상으로
+/// 본다.
 fn is_connection_closed_failure(error: &reqwest::Error) -> bool {
     use std::error::Error as _;
+    if error.is_timeout() {
+        return false;
+    }
     let mut source = error.source();
     while let Some(current) = source {
         if let Some(h2_error) = current.downcast_ref::<h2::Error>() {
@@ -2327,10 +2332,12 @@ fn is_connection_closed_failure(error: &reqwest::Error) -> bool {
             if let Some(io_error) = h2_error.get_io() {
                 return io_error_is_closed(io_error);
             }
-            // `h2::Error::reason()`은 RST_STREAM·GOAWAY뿐 아니라 프로토콜 오류에도
-            // Some이라 연결 끊김의 근거가 되지 않는다. 위에서 다루지 않은 h2
-            // 오류는 연결이 살아 있는 동안의 오류일 수 있으므로 다시 보내지 않는다.
-            return false;
+            // 위에서 걸러진 Reset·GoAway·Io·User가 아닌데 이유가 있으면 hyper
+            // HTTP/2 클라이언트가 동시 스트림 한도 때문에 대기하던 요청을 오류
+            // 코드가 있는 GOAWAY에서 `Reason`만으로 끝낸 오류다(hyper 1.13.1
+            // `proto::h2::client::ClientTask::poll_dispatch`). 살아 있는 연결의
+            // 스트림 재설정은 위 `is_reset`에서 이미 제외된다.
+            return h2_error.reason().is_some();
         }
         if let Some(hyper_error) = current.downcast_ref::<hyper::Error>() {
             if hyper_error.is_incomplete_message() {
@@ -2338,6 +2345,14 @@ fn is_connection_closed_failure(error: &reqwest::Error) -> bool {
             }
             if hyper_error.is_parse() || hyper_error.is_user() {
                 return false;
+            }
+            // HTTP/2 클라이언트는 동시 스트림 한도 때문에 대기하던 요청을
+            // 연결이 닫히거나 `GOAWAY(NO_ERROR)`를 받으면 취소 오류로 끝낸다.
+            // 연결 디스패치가 사라졌을 때의 취소도 같은 종류다. 사용자가 요청
+            // future를 버리면 여기까지 오지 않고 바로 취소되므로 다시 보내지
+            // 않는다.
+            if hyper_error.is_canceled() {
+                return true;
             }
         } else if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
             if io_error_is_closed(io_error) {
