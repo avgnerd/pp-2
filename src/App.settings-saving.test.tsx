@@ -17,11 +17,12 @@ const scopeCaption =
   '변경한 저장 설정은 새로 추가하는 다운로드 작업부터 적용됩니다. 이미 추가된 작업은 기존 설정을 유지합니다.'
 const saved = 'C:\\Downloads\\HentaiPaw'
 const outputTemplate = '[{artist}] {title} ({id})'
-const numbers = {
+const others = {
   maxConcurrentJobs: 2,
   maxConcurrentSlidesPerJob: 4,
   maxConcurrentRequests: 8,
   listingBatchPages: 10,
+  proxy: { mode: 'system', address: '' },
 }
 
 /** Opens Settings and replaces the path in the field. */
@@ -89,7 +90,7 @@ describe('저장 형식이나 메타데이터 파일 저장만 바꾸기', () =>
 
     await user.type(rootInput(), '{Enter}')
     expect(settingsDialog()).toBeNull()
-    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folderAndCbz', metadataSidecars: false, ...numbers })
+    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folderAndCbz', metadataSidecars: false, ...others })
     await user.click(settingsButton())
     expect(sidecarsCheckbox()).not.toBeChecked()
     expect(modeRadio('폴더와 .cbz 둘 다')).toBeChecked()
@@ -120,7 +121,7 @@ describe('saving', () => {
     await settle(release)
     expect(settingsDialog()).toBeNull()
     expect(settingsButton()).toHaveFocus()
-    expect(backend.settings).toEqual({ downloadRoot: 'D:\\Comics', outputTemplate, outputMode: 'folder', metadataSidecars: true, ...numbers })
+    expect(backend.settings).toEqual({ downloadRoot: 'D:\\Comics', outputTemplate, outputMode: 'folder', metadataSidecars: true, ...others })
     await waitFor(() => expect(heard).toEqual(['설정이 저장되었습니다.']))
 
     await user.click(settingsButton())
@@ -165,7 +166,7 @@ describe('saving', () => {
     expect(rootInput()).toBeInvalid()
     expect(rootInput()).toHaveAccessibleDescription(`${message} ${scopeCaption}`)
     expect(screen.getByText(scopeCaption)).toBeVisible()
-    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folder', metadataSidecars: true, ...numbers })
+    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folder', metadataSidecars: true, ...others })
 
     // 경로는 그대로이므로 경로 오류도 남는다.
     expect(sidecarsCheckbox()).not.toBeChecked()
@@ -264,7 +265,7 @@ describe('choosing a folder', () => {
     expect(rootInput()).toBeValid()
     expect(sidecarsCheckbox()).not.toBeChecked()
     expect(button('저장')).toBeEnabled()
-    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folder', metadataSidecars: true, ...numbers })
+    expect(backend.settings).toEqual({ downloadRoot: saved, outputTemplate, outputMode: 'folder', metadataSidecars: true, ...others })
   })
 
   it('changes nothing when the user cancels', async () => {

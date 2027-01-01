@@ -16,6 +16,7 @@ import type {
   Language,
   ListingKind,
   OutputMode,
+  ProxyMode,
   QueueHold,
 } from '../backend'
 import '../styles.css'
@@ -652,6 +653,22 @@ const scenarios: Record<string, () => MemoryBackend> = {
     })
     return backend
   },
+  'settings-proxy': () => inSettings(showProxy),
+  /** 주소를 아직 적지 않은 프록시. */
+  'settings-proxy-address': () => inSettings(() => chooseProxy('http')),
+  /** 엔진이 거부한 프록시 주소. */
+  'settings-proxy-refused'() {
+    const backend = inSettings(() => {
+      chooseProxy('socks5')
+      type(document.querySelector<HTMLInputElement>('#settings-proxy-address-input')!, '127.0.0.1')
+      press('저장')
+    })
+    backend.failNext('updateSettings', {
+      code: 'proxy_port_invalid',
+      message: 'the proxy port is missing or out of range',
+    })
+    return backend
+  },
   /** 입력하는 중의 오류. 예시 경로 자리에 나온다. */
   'settings-template-error': () =>
     inSettings(() => typeTemplate('[{artist}] {unknown} ({id})')),
@@ -1001,6 +1018,16 @@ function showConcurrency() {
 
 function showListingGroup() {
   document.querySelector('[aria-labelledby="settings-group-listing"]')?.scrollIntoView()
+}
+
+function showProxy() {
+  document.querySelector('[aria-labelledby="settings-group-proxy"]')?.scrollIntoView()
+}
+
+function chooseProxy(mode: ProxyMode) {
+  const radio = document.querySelector<HTMLElement>(`#settings-proxy-mode-${mode}-input`)
+  flushSync(() => radio?.click())
+  document.querySelector('#settings-proxy-address-help')?.scrollIntoView(false)
 }
 
 /** 버튼을 차례로 누르고, 완료 기록 묶음이 보이게 내린다. */

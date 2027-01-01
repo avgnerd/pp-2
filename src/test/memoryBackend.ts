@@ -102,6 +102,7 @@ export class MemoryBackend implements BackendAdapter {
     maxConcurrentSlidesPerJob: 4,
     maxConcurrentRequests: 8,
     listingBatchPages: 10,
+    proxy: { mode: 'system', address: '' },
   }
   /** What the user chooses in the folder picker, or `null` to cancel it. */
   folderToPick: string | null = null

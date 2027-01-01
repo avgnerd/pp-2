@@ -134,6 +134,22 @@ export const text = {
   'settings.listing.batchPages.label': '한 번에 불러올 페이지 수',
   'settings.listing.batchPages.help':
     '목록 선택 창에서 한 번에 불러오는 최대 페이지 수입니다. 저장한 뒤 새로 시작하는 불러오기부터 적용됩니다. (1~50)',
+  'settings.group.proxy': '프록시',
+  'settings.proxy.scopeHelp':
+    '프록시 설정을 바꿔 저장하면 바로 적용되며, 진행 중인 요청은 새 설정으로 다시 보냅니다. 열려 있던 인증 창은 닫히고, 보안 인증이 다시 필요할 수 있습니다.',
+  'settings.proxy.mode.label': '연결 방식',
+  'settings.proxy.mode.system.label': '시스템 기본값',
+  'settings.proxy.mode.system.help':
+    'Windows에 수동으로 설정한 프록시와 예외 목록을 따릅니다. 자동 프록시 설정은 지원하지 않습니다.',
+  'settings.proxy.mode.direct.label': '직접 연결',
+  'settings.proxy.mode.direct.help':
+    '시스템 프록시 설정을 무시하고 사이트에 직접 연결합니다.',
+  'settings.proxy.mode.http.label': 'HTTP',
+  'settings.proxy.mode.socks5.label': 'SOCKS5',
+  'settings.proxy.address.label': '프록시 주소',
+  'settings.proxy.address.placeholder': '127.0.0.1:7890',
+  'settings.proxy.address.help':
+    '호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890) 계정이 필요한 프록시는 지원하지 않습니다.',
   'settings.cancel': '취소',
   'settings.save': '저장',
   'settings.saving': '저장 중...',
@@ -826,6 +842,12 @@ const errorTexts: Required<ErrorTexts> = {
   max_concurrent_slides_per_job_out_of_range: text['error.settings.concurrencyOutOfRange'],
   max_concurrent_requests_out_of_range: text['error.settings.concurrencyOutOfRange'],
   listing_batch_pages_out_of_range: text['error.settings.listingBatchPagesOutOfRange'],
+  proxy_address_invalid:
+    '프록시 주소 형식이 올바르지 않습니다. 호스트:포트 형식으로 입력해 주세요. (예: 127.0.0.1:7890, IPv6는 [::1]:7890)',
+  proxy_port_invalid:
+    '프록시 포트 번호가 없거나 올바르지 않습니다. 1~65535 사이의 포트 번호를 함께 입력해 주세요. (예: 127.0.0.1:7890)',
+  proxy_credentials_unsupported:
+    '아이디나 비밀번호가 포함된 프록시 주소는 지원하지 않습니다. 계정 정보를 빼고 호스트:포트만 입력해 주세요.',
   replacement_failed:
     "기존 파일을 새 파일로 바꾸지 못했습니다. 기존 파일은 원래 위치에 그대로 있습니다. 다른 프로그램이 파일을 사용 중이면 닫은 뒤 '재시도'를 눌러 주세요.",
   replacement_backup_remaining:
@@ -887,6 +909,13 @@ export const concurrencyErrors: ReadonlyMap<string, ConcurrencyLimit> = new Map<
   ['max_concurrent_requests_out_of_range', 'maxConcurrentRequests'],
 ])
 
+/** 프록시 주소가 잘못되었다는 오류 코드. */
+export const proxyAddressErrors: ReadonlySet<string> = new Set<ErrorCode>([
+  'proxy_address_invalid',
+  'proxy_port_invalid',
+  'proxy_credentials_unsupported',
+])
+
 /**
  * Like `errorText`, for a failed settings command. Codes worded for a Download
  * Job get the fallback.
@@ -897,6 +926,7 @@ export function settingsErrorText(error: EngineError, fallback: string): string 
     downloadRootErrors.has(error.code) ||
     outputTemplateErrors.has(error.code) ||
     concurrencyErrors.has(error.code) ||
+    proxyAddressErrors.has(error.code) ||
     error.code === 'listing_batch_pages_out_of_range'
   return aboutField ? errorText(error, fallback) : fallback
 }

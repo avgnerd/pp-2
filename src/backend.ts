@@ -42,6 +42,9 @@ export type ErrorCode =
   | 'max_concurrent_slides_per_job_out_of_range'
   | 'max_concurrent_requests_out_of_range'
   | 'listing_batch_pages_out_of_range'
+  | 'proxy_address_invalid'
+  | 'proxy_port_invalid'
+  | 'proxy_credentials_unsupported'
   /** 교체하지 못해 이전 결과물을 원래 자리로 되돌렸다. */
   | 'replacement_failed'
   /** 이전 결과물을 되돌리지도 못했다. `path`가 그 백업의 위치다. */
@@ -213,6 +216,15 @@ export interface Listing {
 /** 새 Download Job이 만드는 결과물. */
 export type OutputMode = 'folder' | 'cbz' | 'folderAndCbz'
 
+/** 사이트에 연결하는 방식. `system`은 Windows에 수동으로 설정한 프록시를 따른다. */
+export type ProxyMode = 'system' | 'direct' | 'http' | 'socks5'
+
+export interface ProxySettings {
+  mode: ProxyMode
+  /** `호스트:포트`. `system`과 `direct`에서는 빈 문자열이다. */
+  address: string
+}
+
 export interface Settings {
   /** The folder that new Download Jobs are saved under. */
   downloadRoot: string
@@ -229,6 +241,7 @@ export interface Settings {
   maxConcurrentRequests: number
   /** **Listing**에서 한 번에 불러오는 최대 쪽 수. 1~50. */
   listingBatchPages: number
+  proxy: ProxySettings
 }
 
 /** 이미 추가한 작업에도 바로 적용되는 설정. */
