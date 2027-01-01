@@ -1341,7 +1341,7 @@ impl ReqwestSiteTransport {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone()
-                        .expect("재시도 가능한 연결 실패는 커넥터 층에서 와야 한다");
+                        .expect("a retryable connect failure must come from the connector layer");
                     if Instant::now() >= current.deadline {
                         return Err(TransportError::ConnectionResetExhausted);
                     }
@@ -1708,7 +1708,8 @@ tokio::task_local! {
 /// 커넥터가 불렸지만 풀 체크아웃이 이겨 요청이 풀 연결로 나가면 그 사실을
 /// 알아채 마감을 건다. 한 전송 시도 안의 호출 번호로 지금 유효한 커넥터
 /// 호출을 구분하므로, 새 호출이나 다음 시도에 밀려 버려진 호출은 이 시도의
-/// 응답 제한·연결 구분·전송 시각을 바꾸지 않는다.
+/// 응답 제한·연결 구분·전송 시각을 바꾸지 않는다. `phase`와 응답 제한은 같은
+/// 잠금 안에서 함께 바꾸므로 둘이 어긋난 채 남지 않는다.
 struct HeaderDeadline {
     read_timeout: Duration,
     deadline: watch::Sender<Option<Instant>>,
@@ -1770,56 +1771,37 @@ impl HeaderDeadline {
     /// 새 커넥터 호출을 지금 유효한 호출로 삼는다. 이전 호출은 호출 번호가
     /// 달라져 스스로 끝나며, 새 연결을 기다리는 동안 응답 제한을 푼다.
     fn begin_call(&self) -> u64 {
+        let mut phase = self.phase();
         let call_id = self.next_call_id.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.phase() = AttemptPhase::Connecting(call_id);
+        *phase = AttemptPhase::Connecting(call_id);
         self.deadline.send_replace(None);
         call_id
     }
 
-    /// 유효한 호출일 때만 호스트 예산에 합류하고 요청의 예산 칸에 적는다.
-    fn join_budget(
-        &self,
-        call_id: u64,
-        origin: &OriginConnections,
-        budget: &BudgetSlot,
-        duration: Duration,
-    ) -> Option<Arc<Budget>> {
-        if !matches!(*self.phase(), AttemptPhase::Connecting(id) if id == call_id) {
-            return None;
-        }
-        Some(origin.join_budget(budget, duration))
-    }
-
-    /// 유효한 호출이 새 연결을 완성했다. 지금부터 응답 헤더에 `read_timeout`
-    /// 전체를 주고 전송 시각을 연결이 준비된 때로 적는다.
-    fn connected(&self, call_id: u64, origin: &OriginConnections, budget: &Arc<Budget>) -> bool {
-        {
-            let mut phase = self.phase();
-            if !matches!(*phase, AttemptPhase::Connecting(id) if id == call_id) {
-                return false;
-            }
-            *phase = AttemptPhase::Connected;
-        }
-        origin.finish_budget(budget);
+    /// 새 연결을 완성한 커넥터 호출이 지금 유효한 호출이다. 지금부터 응답
+    /// 헤더에 `read_timeout` 전체를 주고 전송 시각을 연결이 준비된 때로 적는다.
+    fn connected(&self, origin: &OriginConnections, budget: &Arc<Budget>) {
+        let mut phase = self.phase();
+        *phase = AttemptPhase::Connected;
         self.deadline
             .send_replace(Some(Instant::now() + self.read_timeout));
         self.record_sent(TokioInstant::now());
-        true
+        drop(phase);
+        origin.finish_budget(budget);
     }
 
     /// 커넥터가 불렸지만 풀의 연결이 먼저 준비되어 요청이 그 연결로 나간다.
-    /// 이 호출을 버려진 것으로 표시하고 지금부터 응답 헤더 제한을 건다.
+    /// 지금 유효한 호출이면 버려진 것으로 표시하고 같은 잠금 안에서 지금부터
+    /// 응답 헤더 제한을 건다. 새 호출에 밀린 호출은 아무것도 바꾸지 않는다.
     /// 예산 칸은 이 시도의 `wait_for_headers`가 비우므로 다른 시도의 예산 칸을
     /// 건드리지 않는다. 전송 시각은 이미 실제보다 이른 시각으로 두었으므로
     /// 늦게 덮어쓰지 않는다.
     fn detached(&self, call_id: u64) -> bool {
-        {
-            let mut phase = self.phase();
-            if !matches!(*phase, AttemptPhase::Connecting(id) if id == call_id) {
-                return false;
-            }
-            *phase = AttemptPhase::Detached;
+        let mut phase = self.phase();
+        if !matches!(*phase, AttemptPhase::Connecting(id) if id == call_id) {
+            return false;
         }
+        *phase = AttemptPhase::Detached;
         self.deadline
             .send_replace(Some(Instant::now() + self.read_timeout));
         true
@@ -1885,8 +1867,9 @@ type ConnectorFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 /// 커넥터 호출 future. 폴링될 때마다 아직 `send()`를 부른 태스크 안인지
 /// 확인한다. 풀 체크아웃 경합에서 이기면 hyper-util이 커넥터 호출을 별도
 /// 태스크로 넘기므로 task-local이 사라진 것으로 그 경로를 알아챈다. 그런
-/// 호출이나 새 호출·새 시도에 밀려 버려진 호출은 이 폴링에서 스스로 끝나며,
-/// 내부 future를 그 자리에서 버려 연결 차례와 예산 참조를 바로 놓는다.
+/// 호출은 이 폴링에서 내부 future를 폴링하지 않고 끝나며, 내부 future를 그
+/// 자리에서 버려 연결 차례와 예산 참조를 바로 놓는다. 따라서 내부 future가
+/// 실행되는 동안에는 그 호출이 항상 지금 유효한 호출이다.
 struct ConnectorCall<T, E> {
     inner: Option<ConnectorFuture<T, E>>,
     header: Option<Arc<HeaderDeadline>>,
@@ -1914,9 +1897,6 @@ impl<T, E: From<io::Error>> Future for ConnectorCall<T, E> {
             .expect("커넥터 호출의 내부 future는 남아 있어야 한다")
             .as_mut()
             .poll(cx);
-        if result.is_ready() {
-            this.inner = None;
-        }
         result
     }
 }
@@ -1981,11 +1961,7 @@ where
                 header,
             } = context;
             // turn을 기다리는 동안 예산을 붙들려고 먼저 합류하고, 차례 뒤에는 그사이 성공으로 예산이 바뀌었을 수 있어 다시 합류한다.
-            let Some(_joined_before_turn) =
-                header.join_budget(call_id, &origin, &budget, budget_duration)
-            else {
-                return Err(connection_cancelled().into());
-            };
+            let _joined_before_turn = origin.join_budget(&budget, budget_duration);
             let _turn = origin.turn.lock().await;
             // 재시도 간격은 turn을 쥔 채 기다린다. 같은 호스트의 다른 요청이
             // 끼어들지 않으므로 예산을 함께 쓰는 요청들이 시도를 겹치게 늘리지 않는다.
@@ -1994,21 +1970,15 @@ where
             }
             // 차례를 기다리는 사이 다른 요청이 연결을 맺어 예산이 끝났으면 지금
             // 예산에 합류한다. 마감이 지났으면 연결하지 않고 끝낸다.
-            let Some(current) = header.join_budget(call_id, &origin, &budget, budget_duration)
-            else {
-                return Err(connection_cancelled().into());
-            };
+            let current = origin.join_budget(&budget, budget_duration);
             if Instant::now() >= current.deadline {
                 return Err(connection_timed_out().into());
             }
 
             match tokio::time::timeout(attempt_timeout, inner.call(request)).await {
                 Ok(Ok(response)) => {
-                    if header.connected(call_id, &origin, &current) {
-                        Ok(response)
-                    } else {
-                        Err(connection_cancelled().into())
-                    }
+                    header.connected(&origin, &current);
+                    Ok(response)
                 }
                 Ok(Err(error)) => Err(error),
                 Err(_elapsed) => Err(connection_timed_out().into()),
