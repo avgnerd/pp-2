@@ -22,6 +22,29 @@ const CLEANUP_RETRY_BUDGET: Duration = Duration::from_secs(3);
 const CLEANUP_RETRY_INITIAL: Duration = Duration::from_millis(10);
 const CLEANUP_RETRY_MAX: Duration = Duration::from_millis(100);
 
+/// 지우기 명령 하나가 staging 부모 삭제 경합을 다시 시도하는 전체 한도.
+struct RemovalRetry {
+    schedule: Option<staging::RetrySchedule>,
+}
+
+impl RemovalRetry {
+    fn new() -> Self {
+        Self { schedule: None }
+    }
+
+    /// 잠금을 쥐지 않은 비동기 대기로 다음 시도까지 쉰다. 한도가 끝났으면 `false`다.
+    async fn wait(&mut self) -> bool {
+        let schedule = self
+            .schedule
+            .get_or_insert_with(staging::RetrySchedule::new);
+        let Some(sleep) = schedule.next_sleep() else {
+            return false;
+        };
+        tokio::time::sleep(sleep).await;
+        true
+    }
+}
+
 /// 첫 정리 시도에서 빈 폴더를 지우지 못했을 때 뒤에서 이어서 할 일.
 ///
 /// 재시도는 파일을 다시 지우지 않고 빈 폴더만 지운다.
@@ -73,6 +96,10 @@ async fn wait_for_post_processing(mut receiver: watch::Receiver<()>) {
     while receiver.changed().await.is_ok() {}
 }
 
+fn shutdown_requested(inner: &Inner) -> bool {
+    inner.shutdown_requested.load(Ordering::SeqCst) || inner.shutting_down.load(Ordering::SeqCst)
+}
+
 impl DownloaderEngine {
     /// 끝난 Download Job 하나를 목록에서 없앤다.
     ///
@@ -84,19 +111,16 @@ impl DownloaderEngine {
     /// 삭제를 뒤에서 다시 시도한다. 상태가 맞지 않거나 없는 작업은 아무것도
     /// 바꾸지 않고 최신 스냅샷을 돌려준다.
     pub async fn remove_job(&self, job_id: &str) -> Result<EngineSnapshot, EngineError> {
-        if self.inner.shutdown_requested.load(Ordering::SeqCst)
-            || self.inner.shutting_down.load(Ordering::SeqCst)
-        {
+        if shutdown_requested(&self.inner) {
             return Err(shutting_down_error());
         }
         let inner = Arc::clone(&self.inner);
         let job_id_owned = job_id.to_string();
+        let mut retry = RemovalRetry::new();
         loop {
             let _cleanup_turn = inner.cleanup_turn.lock().await;
             let lifecycle = Arc::clone(&inner.lifecycle).read_owned().await;
-            if inner.shutdown_requested.load(Ordering::SeqCst)
-                || inner.shutting_down.load(Ordering::SeqCst)
-            {
+            if shutdown_requested(&inner) {
                 return Err(shutting_down_error());
             }
             let _deletion_gate = inner.deletion_gate.lock().await;
@@ -140,7 +164,7 @@ impl DownloaderEngine {
                 continue;
             }
             let job_id_for_op = job_id_owned.clone();
-            let (snapshot, retries) = inner
+            let outcome = inner
                 .run_db_op(move |inner| {
                     let _lifecycle = lifecycle;
                     let connection = inner.db.lock();
@@ -152,10 +176,27 @@ impl DownloaderEngine {
                     )
                 })
                 .await?;
-            for retry in retries {
-                self.inner.spawn_cleanup_retry(retry);
+            match outcome {
+                RemoveJobAttempt::Done { snapshot, retries } => {
+                    for retry in retries {
+                        self.inner.spawn_cleanup_retry(retry);
+                    }
+                    return Ok(snapshot);
+                }
+                RemoveJobAttempt::Race(error) => {
+                    drop(_deletion_gate);
+                    drop(_cleanup_turn);
+                    if shutdown_requested(&inner) {
+                        return Err(shutting_down_error());
+                    }
+                    if !retry.wait().await {
+                        return Err(error);
+                    }
+                    if shutdown_requested(&inner) {
+                        return Err(shutting_down_error());
+                    }
+                }
             }
-            return Ok(snapshot);
         }
     }
 
@@ -167,32 +208,35 @@ impl DownloaderEngine {
     /// 부모 폴더만 남은 재시도는 이번 호출에서 부모마다 하나만 만든다. 목록이
     /// 바뀌었으면 오류를 돌려주기 전에 새 스냅샷을 발행한다.
     pub async fn clear_completed_jobs(&self) -> Result<EngineSnapshot, EngineError> {
-        if self.inner.shutdown_requested.load(Ordering::SeqCst)
-            || self.inner.shutting_down.load(Ordering::SeqCst)
-        {
+        if shutdown_requested(&self.inner) {
             return Err(shutting_down_error());
         }
         let inner = Arc::clone(&self.inner);
         let _cleanup_turn = inner.cleanup_turn.lock().await;
+        let mut retry = RemovalRetry::new();
+        let mut hard_error: Option<EngineError> = None;
+        let mut only_jobs: Option<HashSet<String>> = None;
         loop {
             let lifecycle = Arc::clone(&inner.lifecycle).read_owned().await;
-            if inner.shutdown_requested.load(Ordering::SeqCst)
-                || inner.shutting_down.load(Ordering::SeqCst)
-            {
+            if shutdown_requested(&inner) {
                 return Err(shutting_down_error());
             }
             let _deletion_gate = inner.deletion_gate.lock().await;
+            let filter = only_jobs.clone();
             let attempt = inner
                 .run_db_op(move |inner| {
                     let _lifecycle = lifecycle;
                     let connection = inner.db.lock();
-                    inner.clear_completed_jobs_attempt(&connection)
+                    inner.clear_completed_jobs_attempt(&connection, filter.as_ref())
                 })
                 .await?;
             match attempt {
                 ClearCompletedAttempt::Done { result, retries } => {
                     for retry in retries {
                         self.inner.spawn_cleanup_retry(retry);
+                    }
+                    if let Some(error) = hard_error {
+                        return Err(error);
                     }
                     return result;
                 }
@@ -201,6 +245,30 @@ impl DownloaderEngine {
                     for receiver in waiting {
                         wait_for_post_processing(receiver).await;
                     }
+                }
+                ClearCompletedAttempt::Retry {
+                    race_error,
+                    attempt_error,
+                    retries,
+                    raced,
+                } => {
+                    for retry in retries {
+                        self.inner.spawn_cleanup_retry(retry);
+                    }
+                    if hard_error.is_none() {
+                        hard_error = attempt_error;
+                    }
+                    drop(_deletion_gate);
+                    if shutdown_requested(&inner) {
+                        return Err(shutting_down_error());
+                    }
+                    if !retry.wait().await {
+                        return Err(hard_error.unwrap_or(race_error));
+                    }
+                    if shutdown_requested(&inner) {
+                        return Err(shutting_down_error());
+                    }
+                    only_jobs = Some(raced.into_iter().collect());
                 }
             }
         }
@@ -349,22 +417,18 @@ impl Inner {
         db_path: &Path,
         job_id: &str,
         memory_status: Option<JobStatus>,
-    ) -> Result<(EngineSnapshot, Vec<CleanupRetry>), EngineError> {
+    ) -> Result<RemoveJobAttempt, EngineError> {
         let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
-            return Ok((self.snapshot(), Vec::new()));
+            return Ok(RemoveJobAttempt::Done {
+                snapshot: self.snapshot(),
+                retries: Vec::new(),
+            });
         };
         let effective_status = memory_status
             .filter(|status| status.is_terminal())
             .unwrap_or(loaded.job.status);
-        let mut retries = Vec::new();
         match effective_status {
-            JobStatus::Completed => {
-                if let Some(retry) =
-                    Self::remove_completed_job_with_connection(conn, db_path, &loaded)?
-                {
-                    retries.push(retry);
-                }
-            }
+            JobStatus::Completed => self.remove_staged_job_with_connection(conn, db_path, &loaded),
             JobStatus::Failed | JobStatus::Cancelled => {
                 match rollback_replacement_for_job(conn, db_path, Some(self), job_id)? {
                     RollbackOutcome::Failed(error) => {
@@ -380,34 +444,33 @@ impl Inner {
                     }
                     RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
                 }
-                if let Some(retry) =
-                    cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?
-                {
-                    retries.push(retry);
-                }
-                storage::delete_job_row(conn, db_path, job_id)?;
+                self.remove_staged_job_with_connection(conn, db_path, &loaded)
             }
-            _ => return Ok((self.snapshot(), Vec::new())),
+            _ => Ok(RemoveJobAttempt::Done {
+                snapshot: self.snapshot(),
+                retries: Vec::new(),
+            }),
         }
-        Ok((self.forget_jobs_and_publish(&[job_id.to_string()]), retries))
     }
 
-    /// 호출자가 DB 연결 잠금을 쥔 채 완료 작업 하나를 목록에서 없앤다.
-    /// 완료 작업의 백업은 `pending_cleanup`이 따로 맡으므로 staging만 정리한 뒤
-    /// 행을 삭제한다.
-    fn remove_completed_job_with_connection(
+    fn remove_staged_job_with_connection(
+        &self,
         conn: &Connection,
         db_path: &Path,
         loaded: &LoadedJob,
-    ) -> Result<Option<CleanupRetry>, EngineError> {
-        let retry = cleanup_staging_for_job(
+    ) -> Result<RemoveJobAttempt, EngineError> {
+        match cleanup_and_delete_job(
             conn,
             db_path,
             &loaded.job.id,
             &loaded.settings.download_root,
-        )?;
-        storage::delete_job_row(conn, db_path, &loaded.job.id)?;
-        Ok(retry)
+        )? {
+            RemoveStagingRow::Done(retry) => Ok(RemoveJobAttempt::Done {
+                snapshot: self.forget_jobs_and_publish(std::slice::from_ref(&loaded.job.id)),
+                retries: retry.into_iter().collect(),
+            }),
+            RemoveStagingRow::Race(error) => Ok(RemoveJobAttempt::Race(error)),
+        }
     }
 
     /// 호출자가 DB 연결 잠금을 쥔 채 완료된 작업을 모두 정리할 수 있는지 본다.
@@ -415,10 +478,14 @@ impl Inner {
     fn clear_completed_jobs_attempt(
         &self,
         connection: &Connection,
+        only_jobs: Option<&HashSet<String>>,
     ) -> Result<ClearCompletedAttempt, EngineError> {
         let completed = storage::load_jobs(connection, self.db.path())?
             .into_iter()
-            .filter(|loaded| loaded.job.status == JobStatus::Completed)
+            .filter(|loaded| {
+                loaded.job.status == JobStatus::Completed
+                    && only_jobs.is_none_or(|ids| ids.contains(&loaded.job.id))
+            })
             .collect::<Vec<_>>();
         if completed.is_empty() {
             return Ok(ClearCompletedAttempt::Done {
@@ -441,7 +508,20 @@ impl Inner {
         if !waiting.is_empty() {
             return Ok(ClearCompletedAttempt::Wait(waiting));
         }
-        let (result, retries) = self.clear_completed_jobs_with_connection(connection, completed);
+        let ClearCompletedOutcome {
+            result,
+            retries,
+            race_error,
+            raced,
+        } = self.clear_completed_jobs_with_connection(connection, completed);
+        if let Some(race_error) = race_error {
+            return Ok(ClearCompletedAttempt::Retry {
+                race_error,
+                attempt_error: result.err(),
+                retries,
+                raced,
+            });
+        }
         Ok(ClearCompletedAttempt::Done { result, retries })
     }
 
@@ -450,16 +530,22 @@ impl Inner {
         &self,
         connection: &Connection,
         completed: Vec<LoadedJob>,
-    ) -> (Result<EngineSnapshot, EngineError>, Vec<CleanupRetry>) {
+    ) -> ClearCompletedOutcome {
         let mut removed = Vec::new();
         let mut first_error = None;
+        let mut race_error = None;
+        let mut raced = Vec::new();
         let mut retries = Vec::new();
         let mut parent_retries = HashSet::new();
         for loaded in completed {
-            let result =
-                Self::remove_completed_job_with_connection(connection, self.db.path(), &loaded);
+            let result = cleanup_and_delete_job(
+                connection,
+                self.db.path(),
+                &loaded.job.id,
+                &loaded.settings.download_root,
+            );
             match result {
-                Ok(retry) => {
+                Ok(RemoveStagingRow::Done(retry)) => {
                     removed.push(loaded.job.id);
                     if let Some(retry) = retry {
                         match retry {
@@ -470,6 +556,12 @@ impl Inner {
                             }
                             other => retries.push(other),
                         }
+                    }
+                }
+                Ok(RemoveStagingRow::Race(error)) => {
+                    raced.push(loaded.job.id);
+                    if race_error.is_none() {
+                        race_error = Some(error);
                     }
                 }
                 Err(error) => {
@@ -485,7 +577,12 @@ impl Inner {
             (None, Some(snapshot)) => Ok(snapshot),
             (None, None) => Ok(self.snapshot()),
         };
-        (result, retries)
+        ClearCompletedOutcome {
+            result,
+            retries,
+            race_error,
+            raced,
+        }
     }
 
     /// 목록에서 사라진 작업을 메모리 상태에서 지우고 스냅샷을 한 번 발행한다.
@@ -856,6 +953,35 @@ enum ClearCompletedAttempt {
         retries: Vec<CleanupRetry>,
     },
     Wait(Vec<watch::Receiver<()>>),
+    Retry {
+        race_error: EngineError,
+        attempt_error: Option<EngineError>,
+        retries: Vec<CleanupRetry>,
+        raced: Vec<String>,
+    },
+}
+
+/// `remove_job` 한 번의 시도 결과.
+enum RemoveJobAttempt {
+    Done {
+        snapshot: EngineSnapshot,
+        retries: Vec<CleanupRetry>,
+    },
+    Race(EngineError),
+}
+
+/// staging 정리 뒤 작업 행 삭제까지의 결과.
+enum RemoveStagingRow {
+    Done(Option<CleanupRetry>),
+    Race(EngineError),
+}
+
+/// 완료된 작업 모두 지우기 한 번의 처리 결과.
+struct ClearCompletedOutcome {
+    result: Result<EngineSnapshot, EngineError>,
+    retries: Vec<CleanupRetry>,
+    race_error: Option<EngineError>,
+    raced: Vec<String>,
 }
 
 /// 삭제 예약을 들고 있다가 성공·오류·취소 어느 경로로 끝나도 푼다.
@@ -1073,10 +1199,18 @@ pub(super) fn cleanup_staging_folder(
     staging: &staging::OwnedStagingFolder,
     slide_filenames: &[String],
 ) -> Result<staging::FolderCleanup, EngineError> {
-    match staging.remove_owned_files(slide_filenames)? {
+    cleanup_staging_folder_attempt(staging, slide_filenames)
+        .map_err(staging::InspectionError::into_error)
+}
+
+fn cleanup_staging_folder_attempt(
+    staging: &staging::OwnedStagingFolder,
+    slide_filenames: &[String],
+) -> Result<staging::FolderCleanup, staging::InspectionError> {
+    match staging.remove_owned_files_attempt(slide_filenames)? {
         staging::CleanupOutcome::Done => Ok(staging::FolderCleanup {
             target_removed: true,
-            parent: staging.remove_parent_if_empty()?,
+            parent: staging.remove_parent_if_empty_attempt()?,
         }),
         staging::CleanupOutcome::Retry => Ok(staging::FolderCleanup {
             target_removed: false,
@@ -1120,12 +1254,31 @@ fn cleanup_staging_for_job(
     db_path: &Path,
     job_id: &str,
     download_root: &Path,
-) -> Result<Option<CleanupRetry>, EngineError> {
-    let Some(plan) = storage::staging_cleanup_plan(conn, db_path, job_id, download_root)? else {
+) -> Result<Option<CleanupRetry>, staging::InspectionError> {
+    let Some(plan) = storage::staging_cleanup_plan(conn, db_path, job_id, download_root)
+        .map_err(staging::InspectionError::new)?
+    else {
         return Ok(None);
     };
-    let cleanup = remove_staging_files(&plan)?;
+    let cleanup = cleanup_staging_folder_attempt(&plan.staging, &plan.slide_filenames)?;
     Ok(cleanup_retry_for_staging(&plan.staging, cleanup))
+}
+
+/// 호출자가 DB 연결 잠금을 쥔 채 staging을 정리하고 성공하면 작업 행을 삭제한다.
+fn cleanup_and_delete_job(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    download_root: &Path,
+) -> Result<RemoveStagingRow, EngineError> {
+    match cleanup_staging_for_job(conn, db_path, job_id, download_root) {
+        Ok(retry) => {
+            storage::delete_job_row(conn, db_path, job_id)?;
+            Ok(RemoveStagingRow::Done(retry))
+        }
+        Err(failure) if failure.is_race() => Ok(RemoveStagingRow::Race(failure.into_error())),
+        Err(failure) => Err(failure.into_error()),
+    }
 }
 
 /// 취소·처음부터 다시 받기로 버리기로 한 staging 파일만 정리한다.

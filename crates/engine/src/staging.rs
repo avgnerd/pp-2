@@ -168,13 +168,13 @@ pub(crate) fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineErro
 }
 
 /// 한 번의 확인에서 난 오류와, staging 부모 삭제 경합이라 다시 기다릴 수 있는지.
-struct InspectionError {
+pub(crate) struct InspectionError {
     error: EngineError,
     race: bool,
 }
 
 impl InspectionError {
-    fn new(error: EngineError) -> Self {
+    pub(crate) fn new(error: EngineError) -> Self {
         Self { error, race: false }
     }
 
@@ -183,6 +183,14 @@ impl InspectionError {
             error,
             race: is_staging_parent_race(cause),
         }
+    }
+
+    pub(crate) fn is_race(&self) -> bool {
+        self.race
+    }
+
+    pub(crate) fn into_error(self) -> EngineError {
+        self.error
     }
 }
 
@@ -204,28 +212,50 @@ fn ensure_not_link_step(path: &Path, label: &str) -> Result<(), InspectionError>
     }
 }
 
-/// staging 부모 폴더 삭제 경합에서 나는 확인 오류를 한도 안에서 다시 시도한다.
-struct StagingRaceRetry {
+/// 경합 오류를 다시 시도할 다음 대기 시간과 전체 한도.
+pub(crate) struct RetrySchedule {
     deadline: Instant,
     delay: Duration,
 }
 
-impl StagingRaceRetry {
-    fn new() -> Self {
+impl RetrySchedule {
+    pub(crate) fn new() -> Self {
         Self {
             deadline: Instant::now() + SHARING_RETRY_BUDGET,
             delay: SHARING_RETRY_INITIAL,
         }
     }
 
-    /// 다음 시도 전에 쉰다. 한도가 이미 끝났으면 `false`다.
-    fn wait(&mut self) -> bool {
+    /// 다음 시도 전에 쉴 시간. 한도가 이미 끝났으면 `None`이다.
+    pub(crate) fn next_sleep(&mut self) -> Option<Duration> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return false;
+            return None;
         }
-        std::thread::sleep(self.delay.min(remaining));
+        let sleep = self.delay.min(remaining);
         self.delay = (self.delay * 2).min(SHARING_RETRY_MAX);
+        Some(sleep)
+    }
+}
+
+/// staging 부모 폴더 삭제 경합에서 나는 확인 오류를 한도 안에서 다시 시도한다.
+struct StagingRaceRetry {
+    schedule: RetrySchedule,
+}
+
+impl StagingRaceRetry {
+    fn new() -> Self {
+        Self {
+            schedule: RetrySchedule::new(),
+        }
+    }
+
+    /// 다음 시도 전에 쉰다. 한도가 이미 끝났으면 `false`다.
+    fn wait(&mut self) -> bool {
+        let Some(sleep) = self.schedule.next_sleep() else {
+            return false;
+        };
+        std::thread::sleep(sleep);
         true
     }
 }
@@ -452,16 +482,10 @@ pub(crate) fn ensure_download_root_exists(download_root: &Path) -> Result<(), En
 }
 
 impl OwnedStagingFolder {
-    /// 기록된 staging 폴더가 디스크에 있는지 확인한다.
+    /// 이어받기 전에 기록된 staging 폴더가 디스크에 있는지 확인한다.
     ///
     /// `NotFound`만 "없음"으로 본다. 권한 오류 같은 다른 실패는 기록을 지우지
     /// 않도록 오류로 전파한다. 연결 폴더는 폴더로 보지 않고 거부한다.
-    pub(crate) fn exists(&self) -> Result<bool, EngineError> {
-        self.exists_step().map_err(|failure| failure.error)
-    }
-
-    /// 이어받기 전에 기록된 staging 폴더가 디스크에 있는지 확인한다.
-    ///
     /// 다른 작업이 빈 staging 부모 폴더를 지우는 경합에서 나는 오류는
     /// [`SHARING_RETRY_BUDGET`] 한도 안에서 다시 시도한다. 삭제가 끝나
     /// `NotFound`가 확인되면 "없음"이고, 한도가 끝나도 접근할 수 없으면 오류다.
@@ -566,18 +590,29 @@ impl OwnedStagingFolder {
         &self,
         slide_filenames: &[String],
     ) -> Result<CleanupOutcome, EngineError> {
-        self.ensure_not_link()?;
-        if !self.exists()? {
+        self.remove_owned_files_attempt(slide_filenames)
+            .map_err(InspectionError::into_error)
+    }
+
+    /// [`Self::remove_owned_files`] 한 번을 수행하고 경합 여부를 함께 돌려준다.
+    pub(crate) fn remove_owned_files_attempt(
+        &self,
+        slide_filenames: &[String],
+    ) -> Result<CleanupOutcome, InspectionError> {
+        self.check_staging_folder_links()?;
+        if !self.exists_step()? {
             return Ok(CleanupOutcome::Done);
         }
         for filename in slide_filenames {
-            remove_cleanup_file(&self.path.join(filename))?;
-            remove_cleanup_file(&self.path.join(format!("{filename}.part")))?;
+            remove_cleanup_file(&self.path.join(filename)).map_err(InspectionError::new)?;
+            remove_cleanup_file(&self.path.join(format!("{filename}.part")))
+                .map_err(InspectionError::new)?;
         }
-        remove_cleanup_file(&self.path.join(sidecar::COMIC_INFO_XML))?;
-        remove_cleanup_file(&self.path.join(sidecar::INFO_JSON))?;
-        remove_cleanup_file(&self.archive_part_path())?;
-        remove_empty_dir(&self.path)
+        remove_cleanup_file(&self.path.join(sidecar::COMIC_INFO_XML))
+            .map_err(InspectionError::new)?;
+        remove_cleanup_file(&self.path.join(sidecar::INFO_JSON)).map_err(InspectionError::new)?;
+        remove_cleanup_file(&self.archive_part_path()).map_err(InspectionError::new)?;
+        remove_empty_dir(&self.path).map_err(InspectionError::new)
     }
 
     /// 재시도에서 기록된 파일은 건드리지 않고 빈 staging 폴더만 지운다.
@@ -1390,7 +1425,13 @@ impl OwnedStagingFolder {
     /// 부모 폴더를 지우기 직전에 연결 폴더가 아닌지 확인한다. 연결 폴더이면
     /// 링크 자체를 지우지 않고 `path`를 담은 `io_error`를 돌려준다.
     pub(crate) fn remove_parent_if_empty(&self) -> Result<CleanupOutcome, EngineError> {
-        remove_staging_parent_dir_if_empty(&self.parent)
+        remove_staging_parent_dir_if_empty_attempt(&self.parent)
+            .map_err(InspectionError::into_error)
+    }
+
+    /// [`Self::remove_parent_if_empty`] 한 번을 수행하고 경합 여부를 함께 돌려준다.
+    pub(crate) fn remove_parent_if_empty_attempt(&self) -> Result<CleanupOutcome, InspectionError> {
+        remove_staging_parent_dir_if_empty_attempt(&self.parent)
     }
 }
 
@@ -1407,8 +1448,14 @@ pub(crate) fn remove_staging_parent_if_empty(
 pub(crate) fn remove_staging_parent_dir_if_empty(
     parent: &Path,
 ) -> Result<CleanupOutcome, EngineError> {
-    ensure_not_link(parent, "staging parent folder")?;
-    remove_empty_dir(parent)
+    remove_staging_parent_dir_if_empty_attempt(parent).map_err(InspectionError::into_error)
+}
+
+fn remove_staging_parent_dir_if_empty_attempt(
+    parent: &Path,
+) -> Result<CleanupOutcome, InspectionError> {
+    ensure_not_link_step(parent, "staging parent folder")?;
+    remove_empty_dir(parent).map_err(InspectionError::new)
 }
 
 /// 최종 결과물의 부모 폴더를 만들고, 실패하면 `path`를 담은 `io_error`를 돌려준다.
