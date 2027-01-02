@@ -1576,6 +1576,65 @@ pub fn open_handle_denying_read(path: &Path) -> File {
     }
 }
 
+/// 핸들을 닫을 때까지 Windows가 이 폴더를 삭제 대기 상태로 둔다.
+///
+/// 폴더를 `DELETE` 권한과 모든 공유 모드, `FILE_FLAG_BACKUP_SEMANTICS`로 열고
+/// `FileDispositionInfo`로 삭제 표시한다. 핸들을 닫으면 삭제가 끝난다.
+#[cfg(windows)]
+pub fn open_delete_pending_folder(path: &Path) -> File {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileDispositionInfo, SetFileInformationByHandle, DELETE,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: 경로 버퍼는 NUL로 끝나는 UTF-16이고 호출 동안 살아 있다.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(
+        handle != INVALID_HANDLE_VALUE,
+        "open {} for delete: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: 핸들은 이 폴더를 열고 있고, 구조체는 호출 동안 살아 있다.
+    let result = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const _,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if result == 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: 열린 핸들을 오류 경로에서 닫는다.
+        drop(unsafe { File::from_raw_handle(handle as _) });
+        panic!("mark {} for deletion: {error}", path.display());
+    }
+    // SAFETY: CreateFileW가 돌려준 유효한 핸들의 소유권을 File로 넘긴다.
+    unsafe { File::from_raw_handle(handle as _) }
+}
+
 /// 관리자 권한 없이 디렉터리 junction을 만든다.
 ///
 /// `mklink /J`는 Windows에서 관리자 권한 없이 동작한다. 만든 경로가 Rust의

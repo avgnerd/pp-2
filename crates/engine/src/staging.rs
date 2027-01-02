@@ -164,15 +164,85 @@ fn sidecar_io_error(path: &Path, action: &str, error: &io::Error) -> EngineError
 /// 속성만 보고 거부하면 OneDrive 같은 일반 폴더까지 막는다. 없는 경로는
 /// 연결 폴더가 아니므로 통과한다.
 pub(crate) fn ensure_not_link(path: &Path, label: &str) -> Result<(), EngineError> {
+    ensure_not_link_step(path, label).map_err(|failure| failure.error)
+}
+
+/// 한 번의 확인에서 난 오류와, staging 부모 삭제 경합이라 다시 기다릴 수 있는지.
+struct InspectionError {
+    error: EngineError,
+    race: bool,
+}
+
+impl InspectionError {
+    fn new(error: EngineError) -> Self {
+        Self { error, race: false }
+    }
+
+    fn io(error: EngineError, cause: &io::Error) -> Self {
+        Self {
+            error,
+            race: is_staging_parent_race(cause),
+        }
+    }
+}
+
+fn ensure_not_link_step(path: &Path, label: &str) -> Result<(), InspectionError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(link_error(path, label)),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(InspectionError::new(link_error(path, label)))
+        }
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_error(format!(
-            "Could not inspect the {label} {}: {error}",
-            path.display()
-        ))
-        .with_path(path.to_string_lossy())),
+        Err(error) => {
+            let failure = io_error(format!(
+                "Could not inspect the {label} {}: {error}",
+                path.display()
+            ))
+            .with_path(path.to_string_lossy());
+            Err(InspectionError::io(failure, &error))
+        }
+    }
+}
+
+/// staging 부모 폴더 삭제 경합에서 나는 확인 오류를 한도 안에서 다시 시도한다.
+struct StagingRaceRetry {
+    deadline: Instant,
+    delay: Duration,
+}
+
+impl StagingRaceRetry {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + SHARING_RETRY_BUDGET,
+            delay: SHARING_RETRY_INITIAL,
+        }
+    }
+
+    /// 다음 시도 전에 쉰다. 한도가 이미 끝났으면 `false`다.
+    fn wait(&mut self) -> bool {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(self.delay.min(remaining));
+        self.delay = (self.delay * 2).min(SHARING_RETRY_MAX);
+        true
+    }
+}
+
+/// 확인 한 번을 수행하고, 경합 오류면 한도 안에서 기다렸다가 판정 전체를 다시 한다.
+///
+/// 판정 전체를 다시 하므로 기다리는 동안 부모가 바뀌었어도 부모 확인부터 다시 거친다.
+fn retry_inspection<T>(
+    retry: &mut StagingRaceRetry,
+    mut inspect: impl FnMut() -> Result<T, InspectionError>,
+) -> Result<T, EngineError> {
+    loop {
+        match inspect() {
+            Ok(value) => return Ok(value),
+            Err(failure) if failure.race && retry.wait() => {}
+            Err(failure) => return Err(failure.error),
+        }
     }
 }
 
@@ -274,27 +344,47 @@ impl OwnedStagingFolder {
     ///
     /// 만들기 전과 뒤에 연결 폴더가 아님을 확인한다. 다른 작업이 끝나며 빈
     /// `.hentaipaw-staging`을 지우는 순간 부모와 자식을 차례로 만들면
-    /// `NotFound`나 삭제 대기 중의 접근 거부가 날 수 있다. 그 경합에서
-    /// 나오는 오류만 짧은 간격으로 [`SHARING_RETRY_BUDGET`]까지 다시 시도한다.
+    /// `NotFound`나 삭제 대기 중의 접근 거부가 날 수 있고, 부모를 만들려던
+    /// 호출이 "이미 있음"을 받은 직후 부모가 사라질 수도 있다. 그 경합에서
+    /// 나오는 오류만 확인과 만들기 전체에 걸쳐 [`SHARING_RETRY_BUDGET`] 한도 안에서
+    /// 다시 시도한다. 매 시도 전에 연결 폴더가 아닌지 다시 확인한다.
     pub(crate) fn create(&self) -> Result<(), EngineError> {
-        self.ensure_not_link()?;
-        let deadline = Instant::now() + SHARING_RETRY_BUDGET;
-        let mut delay = SHARING_RETRY_INITIAL;
+        let mut retry = StagingRaceRetry::new();
         loop {
+            retry_inspection(&mut retry, || self.check_staging_folder_links())?;
             match fs::create_dir_all(&self.path) {
                 Ok(()) => break,
-                Err(error) if is_staging_parent_race(&error) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                Err(error) if self.is_create_race(&error) => {
+                    if !retry.wait() {
                         return Err(self.create_error(&error));
                     }
-                    std::thread::sleep(delay.min(remaining));
-                    delay = (delay * 2).min(SHARING_RETRY_MAX);
                 }
                 Err(error) => return Err(self.create_error(&error)),
             }
         }
-        self.ensure_not_link()
+        retry_inspection(&mut retry, || self.check_staging_folder_links())
+    }
+
+    fn check_staging_folder_links(&self) -> Result<(), InspectionError> {
+        ensure_not_link_step(&self.parent, "staging parent folder")?;
+        ensure_not_link_step(&self.path, "staging folder")
+    }
+
+    /// `create_dir_all` 오류가 부모 폴더 삭제 경합에서 난 것인지.
+    fn is_create_race(&self, error: &io::Error) -> bool {
+        if is_staging_parent_race(error) {
+            return true;
+        }
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS as i32)
+        {
+            // 부모 자리에 같은 이름의 일반 파일이 실제로 있으면 경합이 아니다.
+            return match fs::symlink_metadata(&self.parent) {
+                Ok(metadata) => metadata.file_type().is_symlink() || !metadata.is_file(),
+                Err(_) => true,
+            };
+        }
+        false
     }
 
     fn create_error(&self, error: &io::Error) -> EngineError {
@@ -367,23 +457,42 @@ impl OwnedStagingFolder {
     /// `NotFound`만 "없음"으로 본다. 권한 오류 같은 다른 실패는 기록을 지우지
     /// 않도록 오류로 전파한다. 연결 폴더는 폴더로 보지 않고 거부한다.
     pub(crate) fn exists(&self) -> Result<bool, EngineError> {
-        self.ensure_not_link()?;
+        self.exists_step().map_err(|failure| failure.error)
+    }
+
+    /// 이어받기 전에 기록된 staging 폴더가 디스크에 있는지 확인한다.
+    ///
+    /// 다른 작업이 빈 staging 부모 폴더를 지우는 경합에서 나는 오류는
+    /// [`SHARING_RETRY_BUDGET`] 한도 안에서 다시 시도한다. 삭제가 끝나
+    /// `NotFound`가 확인되면 "없음"이고, 한도가 끝나도 접근할 수 없으면 오류다.
+    pub(crate) fn exists_for_resume(&self) -> Result<bool, EngineError> {
+        let mut retry = StagingRaceRetry::new();
+        retry_inspection(&mut retry, || self.exists_step())
+    }
+
+    fn exists_step(&self) -> Result<bool, InspectionError> {
+        self.check_staging_folder_links()?;
         match fs::symlink_metadata(&self.path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                Err(link_error(&self.path, "staging folder"))
-            }
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(InspectionError::new(
+                link_error(&self.path, "staging folder"),
+            )),
             Ok(metadata) if metadata.is_dir() => Ok(true),
-            Ok(_) => Err(io_error(format!(
-                "The recorded staging path {} is not a folder.",
-                self.path.display()
-            ))
-            .with_path(self.path.to_string_lossy())),
+            Ok(_) => Err(InspectionError::new(
+                io_error(format!(
+                    "The recorded staging path {} is not a folder.",
+                    self.path.display()
+                ))
+                .with_path(self.path.to_string_lossy()),
+            )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(io_error(format!(
-                "Could not inspect the staging folder {}: {error}",
-                self.path.display()
-            ))
-            .with_path(self.path.to_string_lossy())),
+            Err(error) => {
+                let failure = io_error(format!(
+                    "Could not inspect the staging folder {}: {error}",
+                    self.path.display()
+                ))
+                .with_path(self.path.to_string_lossy());
+                Err(InspectionError::io(failure, &error))
+            }
         }
     }
 
@@ -1506,6 +1615,202 @@ mod tests {
 
     use super::*;
 
+    #[cfg(windows)]
+    fn open_delete_pending_folder(path: &Path) -> File {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FileDispositionInfo, SetFileInformationByHandle, DELETE,
+            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: 경로 버퍼는 NUL로 끝나는 UTF-16이고 호출 동안 살아 있다.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(
+            handle != INVALID_HANDLE_VALUE,
+            "open {} for delete: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: 핸들은 이 폴더를 열고 있고, 구조체는 호출 동안 살아 있다.
+        let result = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                &info as *const FILE_DISPOSITION_INFO as *const _,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if result == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: 열린 핸들을 오류 경로에서 닫는다.
+            drop(unsafe { File::from_raw_handle(handle as _) });
+            panic!("mark {} for deletion: {error}", path.display());
+        }
+        // SAFETY: CreateFileW가 돌려준 유효한 핸들의 소유권을 File로 넘긴다.
+        unsafe { File::from_raw_handle(handle as _) }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_folder_creation_waits_for_a_pending_parent_deletion() {
+        let root = tempfile::tempdir().expect("create temporary download root");
+        let parent = staging_parent(root.path());
+        fs::create_dir_all(&parent).expect("create staging parent");
+        let staged = allocate_staging_folder(root.path(), "job-race");
+        let folder = staged.path().to_path_buf();
+        let pending = open_delete_pending_folder(&parent);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("알림");
+            let _ = done_tx.send(staged.create());
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("생성 시도가 시작돼야 한다");
+        // 재시도가 실제로 시작된 것은 밖에서 볼 수 없어, 삭제 대기 중에는 성공할 수
+        // 없는 짧은 시간 동안 먼저 끝난 결과가 있는지 본다.
+        let early = done_rx.recv_timeout(Duration::from_millis(200)).ok();
+        drop(pending);
+        let result = match early {
+            Some(result) => result,
+            None => done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("삭제가 끝나면 생성 시도가 끝나야 한다"),
+        };
+        worker.join().expect("생성 스레드");
+        result.expect("삭제 대기 중인 부모 폴더에서도 삭제가 끝나면 staging 폴더를 만들어야 한다");
+        assert!(folder.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_folder_creation_rechecks_a_parent_replaced_by_a_junction_while_waiting() {
+        const MAX_ATTEMPTS: usize = 20;
+        for _ in 0..MAX_ATTEMPTS {
+            let root = tempfile::tempdir().expect("create temporary download root");
+            let parent = staging_parent(root.path());
+            fs::create_dir_all(&parent).expect("create staging parent");
+            let target = root.path().join("junction-target");
+            fs::create_dir_all(&target).expect("create junction target");
+            fs::write(target.join("keep.txt"), b"keep me").expect("write sentinel");
+            let prepared = root.path().join("prepared-junction");
+            create_junction(&prepared, &target);
+            let staged = allocate_staging_folder(root.path(), "job-race");
+            let folder = staged.path().to_path_buf();
+            let pending = open_delete_pending_folder(&parent);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).expect("알림");
+                let _ = done_tx.send(staged.create());
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("생성 시도가 시작돼야 한다");
+            // 재시도가 시작된 것은 밖에서 볼 수 없어, 첫 대기 동안 부모를 연결
+            // 폴더로 바꿀 시간을 준다.
+            let early = done_rx.recv_timeout(Duration::from_millis(45)).ok();
+            drop(pending);
+            if fs::rename(&prepared, &parent).is_err() {
+                // 재시도가 먼저 부모를 만든 회차는 목표 동작에 닿지 못했다.
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                worker.join().expect("생성 스레드");
+                continue;
+            }
+            let result = match early {
+                Some(result) => result,
+                None => done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("연결 폴더로 바뀐 부모에서는 생성 시도가 끝나야 한다"),
+            };
+            worker.join().expect("생성 스레드");
+            let error =
+                result.expect_err("기다리는 동안 연결 폴더로 바뀐 부모 아래에 만들면 안 된다");
+            let junction_is_link = fs::symlink_metadata(&parent)
+                .expect("inspect junction")
+                .file_type()
+                .is_symlink();
+            let target_files = fs::read_dir(&target)
+                .expect("read junction target")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>();
+            let folder_exists = folder.exists();
+            fs::remove_dir(&parent).expect("remove junction before cleanup");
+            assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+            assert_eq!(
+                error.path.as_deref(),
+                Some(parent.to_string_lossy().as_ref()),
+                "{error:?}"
+            );
+            assert!(
+                error.message.contains("symbolic link or junction"),
+                "{}",
+                error.message
+            );
+            assert!(junction_is_link, "연결 폴더 자체는 지우지 않는다");
+            assert_eq!(target_files, vec![std::ffi::OsString::from("keep.txt")]);
+            assert_eq!(
+                fs::read(target.join("keep.txt")).expect("read sentinel"),
+                b"keep me"
+            );
+            assert!(
+                !folder_exists,
+                "연결 폴더 대상 안에 staging 폴더를 만들면 안 된다"
+            );
+            return;
+        }
+        panic!("{MAX_ATTEMPTS}회 모두 재시도가 먼저 부모를 만들어 연결 폴더를 놓지 못했다");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_folder_creation_fails_within_the_retry_limit_for_a_persistent_pending_parent_deletion(
+    ) {
+        let root = tempfile::tempdir().expect("create temporary download root");
+        let parent = staging_parent(root.path());
+        fs::create_dir_all(&parent).expect("create staging parent");
+        let staged = allocate_staging_folder(root.path(), "job-race");
+        let expected_path = staged.path().to_string_lossy().into_owned();
+        let pending = open_delete_pending_folder(&parent);
+        let started = Instant::now();
+        let error = staged
+            .create()
+            .expect_err("삭제 대기가 계속되면 한도 뒤 오류로 끝나야 한다");
+        let elapsed = started.elapsed();
+        drop(pending);
+        assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+        assert_eq!(error.path.as_deref(), Some(expected_path.as_str()));
+        assert!(
+            error.message.contains("Could not inspect")
+                || error.message.contains("Could not create"),
+            "{}",
+            error.message
+        );
+        assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
+        assert!(!Path::new(&expected_path).exists());
+    }
+
     /// 재시도는 시도마다 확인 함수를 먼저 부르고, 확인이 거부하면 이름을 바꾸지 않는다.
     #[cfg(windows)]
     #[test]
@@ -1988,5 +2293,57 @@ mod tests {
                 .expect("an already missing folder is already clean"),
             CleanupOutcome::Done
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_folder_creation_survives_parent_create_and_delete_race() {
+        let root = tempfile::tempdir().expect("create temporary download root");
+        let parent = staging_parent(root.path());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let remover = {
+            let parent = parent.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = fs::remove_dir(&parent);
+                }
+            })
+        };
+        let creator = {
+            let parent = parent.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = fs::create_dir_all(&parent);
+                }
+            })
+        };
+        let timer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        let mut attempts = 0usize;
+        while !stop.load(Ordering::Relaxed) && attempts < 50_000 {
+            let staged = allocate_staging_folder(root.path(), &format!("job-{attempts}"));
+            if let Err(error) = staged.create() {
+                panic!(
+                    "부모 폴더를 만들고 지우는 경합에서도 staging 폴더를 만들어야 한다: {error}"
+                );
+            }
+            let _ = fs::remove_dir(staged.path());
+            attempts += 1;
+        }
+        timer.join().expect("timer");
+        remover.join().expect("remover");
+        creator.join().expect("creator");
+        let after = allocate_staging_folder(root.path(), "job-after");
+        after
+            .create()
+            .expect("경합이 끝난 뒤에도 staging 폴더를 만들어야 한다");
+        assert!(after.path().is_dir());
     }
 }
