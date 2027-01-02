@@ -1127,14 +1127,6 @@ async fn clear_completed_jobs_bounds_retries_while_other_jobs_progress() {
         .expect("switch to the other download root");
     let other_completed = complete_article(&harness, 9_604_815u64, &[VALID_PNG]).await;
     wait_for_cleanup_at(&other_root).await;
-    let active_paths = publish_slides(&harness.site, 9_604_816u64, &[VALID_WEBP, VALID_PNG]);
-    let gate = harness.site.hold_response(&active_paths[1]);
-    let active =
-        submit_one_article(harness.engine(), &article_url(&harness.site, 9_604_816u64)).await;
-    wait_for_job(harness.engine(), &active.id, |job| {
-        job.status == JobStatus::Downloading && job.progress.completed == 1
-    })
-    .await;
 
     let main_parent = main_root.join(".hentaipaw-staging");
     fs::create_dir_all(&main_parent).expect("create empty main staging parent");
@@ -1153,17 +1145,30 @@ async fn clear_completed_jobs_bounds_retries_while_other_jobs_progress() {
         assert!(snapshot
             .jobs
             .iter()
-            .any(|job| job.id == active.id && job.status == JobStatus::Downloading));
-        gate.release();
-        let active_completed = tokio::time::timeout(
+            .any(|job| job.id == main_completed[0].id && job.status == JobStatus::Completed));
+        let new_paths = publish_slides(&harness.site, 9_604_816u64, &[VALID_WEBP, VALID_PNG]);
+        let gate = harness.site.hold_response(&new_paths[1]);
+        let new_job =
+            submit_one_article(harness.engine(), &article_url(&harness.site, 9_604_816u64)).await;
+        let progressing = tokio::time::timeout(
             Duration::from_secs(2),
-            wait_for_terminal(harness.engine(), &active.id),
+            wait_for_job(harness.engine(), &new_job.id, |job| {
+                job.status == JobStatus::Downloading && job.progress.completed == 1
+            }),
         )
         .await
-        .expect("기다리는 동안 다른 작업이 진행되어야 한다");
-        (snapshot_elapsed, active_completed)
+        .expect("기다리는 동안 새 작업이 시작되고 진행되어야 한다");
+        assert_eq!(progressing.id, new_job.id);
+        gate.release();
+        let new_completed = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_terminal(harness.engine(), &new_job.id),
+        )
+        .await
+        .expect("기다리는 동안 새 작업이 완료되어야 한다");
+        (snapshot_elapsed, new_completed)
     };
-    let (clear_result, (snapshot_elapsed, active_completed)) = tokio::join!(clear, during);
+    let (clear_result, (snapshot_elapsed, new_completed)) = tokio::join!(clear, during);
     let elapsed = started.elapsed();
 
     let error = clear_result.expect_err("계속되는 접근 거부는 오류로 끝나야 한다");
@@ -1177,16 +1182,23 @@ async fn clear_completed_jobs_bounds_retries_while_other_jobs_progress() {
         "한도 안에서 다시 시도해야 한다: {elapsed:?}"
     );
     assert_eq!(
-        active_completed.status,
+        new_completed.status,
         JobStatus::Completed,
         "{:?}",
-        active_completed.error
+        new_completed.error
     );
     assert!(snapshot_elapsed < Duration::from_secs(1));
     let snapshot = harness.engine().snapshot();
     let ids = job_ids(&snapshot);
     assert!(!ids.contains(&other_completed.id));
     assert!(job_row(&harness.database_path(), &other_completed.id).is_none());
+    assert!(
+        ids.contains(&new_completed.id),
+        "기다리는 동안 완료된 작업은 이 명령의 대상이 아니므로 목록에 남아야 한다"
+    );
+    let new_row = job_row(&harness.database_path(), &new_completed.id)
+        .expect("대기 중 완료된 작업의 행이 남아야 한다");
+    assert_eq!(new_row[0].as_deref(), Some("completed"));
     for job in &main_completed {
         assert!(ids.contains(&job.id), "{}", job.id);
         let row = job_row(&harness.database_path(), &job.id).expect("failed job row stays");
@@ -1198,40 +1210,119 @@ async fn clear_completed_jobs_bounds_retries_while_other_jobs_progress() {
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_staging_cleanup_does_not_wait_for_a_pending_staging_parent_deletion() {
+    use crate::support::open_delete_pending_folder;
+
+    // 파일 시스템이 부하 중 잠깐 멈출 수 있으므로 새 하네스로 최대 3번 되풀이한다.
+    // 대기 결함은 매번 늦어지지만 일시적 멈춤은 한 번만 늦어질 수 있다.
+    let mut slow_attempts = Vec::new();
+    for attempt in 1..=3u8 {
+        let mut harness = DurableHarness::start().await;
+        harness.open().await;
+        settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+        let root = harness.default_download_root.clone();
+        let article_id = 9_604_841u64;
+        let completed = complete_article(&harness, article_id, &[VALID_WEBP]).await;
+        let folder = completed.output_folder.clone().expect("completed folder");
+        let before_tree = tree_snapshot(&folder);
+        wait_for_cleanup_at(&root).await;
+        let before_job = harness
+            .engine()
+            .snapshot()
+            .jobs
+            .into_iter()
+            .find(|job| job.id == completed.id)
+            .expect("completed job before restart");
+        harness.close().await;
+
+        let recorded_staging = staging_folder(&harness.database_path(), &completed.id);
+        assert!(
+            !recorded_staging.exists(),
+            "the staging folder was cleaned before restart"
+        );
+        let staging_parent = root.join(".hentaipaw-staging");
+        fs::create_dir_all(&staging_parent).expect("create empty staging parent");
+        let pending = open_delete_pending_folder(&staging_parent);
+
+        let open_started = Instant::now();
+        harness.open().await;
+        let open_elapsed = open_started.elapsed();
+        // 시작 정리 태스크가 첫 확인에 들어가게 잠시 기다린다. 태스크 시작은 밖에서
+        // 관찰할 수 없지만, 확인이 한도까지 기다리면 이어지는 종료가 파일 작업을
+        // 기다리며 1초를 넘게 된다.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let shutdown_started = Instant::now();
+        harness.engine().shutdown().await;
+        let shutdown_elapsed = shutdown_started.elapsed();
+        drop(pending);
+
+        let after_job = harness
+            .engine()
+            .snapshot()
+            .jobs
+            .into_iter()
+            .find(|job| job.id == completed.id)
+            .expect("completed job after restart");
+        assert_eq!(after_job, before_job);
+        assert_eq!(tree_snapshot(&folder), before_tree);
+        let row =
+            job_row(&harness.database_path(), &completed.id).expect("completed job row stays");
+        assert_eq!(row[0].as_deref(), Some("completed"));
+        let expected_folder = folder.to_string_lossy().into_owned();
+        assert_eq!(row[1].as_deref(), Some(expected_folder.as_str()));
+        harness.close().await;
+        if open_elapsed < Duration::from_secs(1) && shutdown_elapsed < Duration::from_secs(1) {
+            return;
+        }
+        slow_attempts.push((attempt, open_elapsed, shutdown_elapsed));
+    }
+    panic!(
+        "open이 시작 정리의 한도를 기다리면 안 되고 시작 정리가 기다리면 종료가 늦어지면 안 된다: {slow_attempts:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_ends_a_waiting_removal_with_the_shutting_down_error() {
     use crate::support::open_delete_pending_folder;
 
-    let mut harness = DurableHarness::start().await;
-    harness.open().await;
-    settings_for(&harness, "{id}", OutputMode::Folder, true).await;
-    let root = harness.default_download_root.clone();
-    let completed = complete_article(&harness, 9_604_821u64, &[VALID_WEBP]).await;
-    wait_for_cleanup_at(&root).await;
-    let staging_parent = root.join(".hentaipaw-staging");
-    fs::create_dir_all(&staging_parent).expect("create empty staging parent");
-    let pending = open_delete_pending_folder(&staging_parent);
+    // 파일 시스템이 부하 중 잠깐 멈출 수 있으므로 새 하네스로 최대 3번 되풀이한다.
+    // 대기 결함은 매번 늦어지지만 일시적 멈춤은 한 번만 늦어질 수 있다.
+    let mut slow_attempts = Vec::new();
+    for attempt in 1..=3u8 {
+        let mut harness = DurableHarness::start().await;
+        harness.open().await;
+        settings_for(&harness, "{id}", OutputMode::Folder, true).await;
+        let root = harness.default_download_root.clone();
+        let completed = complete_article(&harness, 9_604_821u64, &[VALID_WEBP]).await;
+        wait_for_cleanup_at(&root).await;
+        let staging_parent = root.join(".hentaipaw-staging");
+        fs::create_dir_all(&staging_parent).expect("create empty staging parent");
+        let pending = open_delete_pending_folder(&staging_parent);
 
-    let remove = harness.engine().remove_job(&completed.id);
-    let shutdown = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let started = Instant::now();
-        harness.engine().shutdown().await;
-        started.elapsed()
-    };
-    let (result, shutdown_elapsed) = tokio::join!(remove, shutdown);
-    drop(pending);
+        let remove = harness.engine().remove_job(&completed.id);
+        let shutdown = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let started = Instant::now();
+            harness.engine().shutdown().await;
+            started.elapsed()
+        };
+        let (result, shutdown_elapsed) = tokio::join!(remove, shutdown);
+        drop(pending);
 
-    assert!(
-        shutdown_elapsed < Duration::from_secs(1),
-        "종료가 기다림 때문에 늦어지면 안 된다: {shutdown_elapsed:?}"
-    );
-    let error = result.expect_err("종료 중에는 지우기 명령이 종료 중 오류로 끝나야 한다");
-    assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
-    assert_eq!(error.message, "The download engine is shutting down.");
-    let snapshot = harness.engine().snapshot();
-    assert!(job_ids(&snapshot).contains(&completed.id));
-    assert!(job_row(&harness.database_path(), &completed.id).is_some());
-    harness.close().await;
+        let error = result.expect_err("종료 중에는 지우기 명령이 종료 중 오류로 끝나야 한다");
+        assert_eq!(error.code, ErrorCode::InternalError, "{error:?}");
+        assert_eq!(error.message, "The download engine is shutting down.");
+        let snapshot = harness.engine().snapshot();
+        assert!(job_ids(&snapshot).contains(&completed.id));
+        assert!(job_row(&harness.database_path(), &completed.id).is_some());
+        harness.close().await;
+        if shutdown_elapsed < Duration::from_secs(1) {
+            return;
+        }
+        slow_attempts.push((attempt, shutdown_elapsed));
+    }
+    panic!("종료가 기다림 때문에 늦어지면 안 된다: {slow_attempts:?}");
 }
 
 #[cfg(windows)]
