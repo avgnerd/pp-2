@@ -13,6 +13,7 @@ use tauri::{
 
 use crate::commands::AppState;
 use crate::lifecycle::{begin_shutdown, close_action, has_active_jobs, AppLifecycle, CloseAction};
+use crate::notifications::Notifications;
 use crate::tray::tray_icon_is_registered;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -38,6 +39,7 @@ pub fn build_main_window(
     app: &App,
     webview_data_dir: &Path,
     lifecycle: Arc<AppLifecycle>,
+    notifications: Arc<Notifications>,
 ) -> tauri::Result<()> {
     let window =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
@@ -55,10 +57,20 @@ pub fn build_main_window(
             // `WindowBuilder::drag_and_drop` setting is not this flag.)
             .disable_drag_drop_handler()
             .build()?;
+    #[cfg(windows)]
+    match window.hwnd() {
+        Ok(hwnd) => notifications.set_main_window(hwnd.0 as isize),
+        Err(error) => {
+            eprintln!("HentaiPaw Downloader: could not read the main window handle: {error}")
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = &notifications;
 
     let app_handle = window.app_handle().clone();
     let event_window = window.clone();
     let event_lifecycle = Arc::clone(&lifecycle);
+    let event_notifications = Arc::clone(&notifications);
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             let snapshot = event_window
@@ -76,8 +88,13 @@ pub fn build_main_window(
                 }
                 CloseAction::Hide => {
                     api.prevent_close();
-                    if let Err(error) = event_window.hide() {
-                        eprintln!("HentaiPaw Downloader: could not hide the main window: {error}");
+                    match event_window.hide() {
+                        Ok(()) => event_notifications.on_main_window_hidden(),
+                        Err(error) => {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not hide the main window: {error}"
+                            );
+                        }
                     }
                 }
                 CloseAction::Minimize => {

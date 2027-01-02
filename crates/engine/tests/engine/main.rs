@@ -8,6 +8,7 @@ mod all_jobs_control;
 mod article_metadata;
 mod cleanup;
 mod clearance;
+mod completion_count;
 mod concurrent_slides;
 mod config;
 mod covers;

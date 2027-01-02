@@ -617,6 +617,7 @@ async fn test_inner_with_transport(
         system_proxy_reader: Arc::new(crate::proxy::read_system_proxy_settings),
         state: Mutex::new(State {
             revision: 0,
+            completed_count: 0,
             jobs: Vec::new(),
             job_settings: HashMap::new(),
             settings,

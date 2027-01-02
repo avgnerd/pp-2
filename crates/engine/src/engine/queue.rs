@@ -924,11 +924,13 @@ impl Inner {
         // 다른 writer를 기다리는 동안 보고된 진행률을 보존하도록 현재 항목에
         // 작업 id별로 적용한다. 종료와 클레임에 대한 스냅샷은 이 한 번뿐이다.
         let mut state = self.state.lock().expect("engine state mutex poisoned");
+        let mut completed_applied = false;
         if let Some(current) = state.jobs.iter_mut().find(|job| job.id == final_ending.id) {
             current.status = final_ending.status;
             current.error = final_ending.error.clone();
             if final_ending.status == JobStatus::Completed {
                 current.progress = final_ending.progress;
+                completed_applied = true;
             } else {
                 current.progress.completed = current
                     .progress
@@ -943,6 +945,9 @@ impl Inner {
             }
             current.output_folder = final_ending.output_folder.clone();
             current.output_archive = final_ending.output_archive.clone();
+        }
+        if completed_applied {
+            state.completed_count += 1;
         }
         for job_id in superseded_jobs {
             state.jobs.retain(|job| job.id != job_id);

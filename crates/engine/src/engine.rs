@@ -432,6 +432,8 @@ impl Drop for ActiveDbOpGuard {
 
 struct State {
     revision: u64,
+    /// 이 엔진을 연 뒤 실제로 `Completed`가 적용된 완료 횟수.
+    completed_count: u64,
     jobs: Vec<DownloadJob>,
     /// 작업을 추가할 때 캡처한 저장 설정 네 항목. `DownloadJob`의 UI 계약에는
     /// 넣지 않고 여기서만 추적한다. 앱 전체의 현재 동시 처리 한도는 여기에
@@ -648,6 +650,7 @@ impl DownloaderEngine {
             system_proxy_reader,
             state: Mutex::new(State {
                 revision: 0,
+                completed_count: 0,
                 jobs: loaded_jobs,
                 job_settings,
                 settings,
@@ -930,6 +933,14 @@ impl DownloaderEngine {
             return Err(shutting_down_error());
         }
         self.inner.completed_history().await
+    }
+
+    pub fn completed_count(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .completed_count
     }
 
     /// **Completed History** 전체를 지운다. 작업 목록과 파일은 바꾸지 않는다.

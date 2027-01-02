@@ -14,6 +14,7 @@ use tauri::{App, AppHandle, Manager};
 
 use crate::commands::AppState;
 use crate::lifecycle::{menu_availability, AppLifecycle, MenuSync};
+use crate::notifications::Notifications;
 use crate::window::{request_exit, show_main_window, MAIN_WINDOW_TITLE};
 
 const TRAY_ID: &str = "main-tray";
@@ -48,12 +49,16 @@ fn tray_command(id: &str) -> Option<TrayCommand> {
 
 /// 트레이 아이콘과 메뉴를 만든다. 만들지 못하면 로그만 남기고 앱은 그대로
 /// 쓸 수 있게 둔다. 아이콘이 없으면 `[X]`는 창을 숨기지 않고 최소화한다.
-pub(crate) fn build_tray(app: &App, lifecycle: Arc<AppLifecycle>) {
+pub(crate) fn build_tray(
+    app: &App,
+    lifecycle: Arc<AppLifecycle>,
+    notifications: Arc<Notifications>,
+) {
     let Some(icon) = app.default_window_icon().cloned() else {
         eprintln!("HentaiPaw Downloader: could not create the tray icon: no window icon");
         return;
     };
-    match create_tray(app, lifecycle, icon) {
+    match create_tray(app, lifecycle, icon, notifications) {
         Ok(()) => {}
         Err(error) => {
             eprintln!("HentaiPaw Downloader: could not create the tray icon: {error}");
@@ -89,6 +94,7 @@ fn create_tray(
     app: &App,
     lifecycle: Arc<AppLifecycle>,
     icon: tauri::image::Image<'_>,
+    notifications: Arc<Notifications>,
 ) -> tauri::Result<()> {
     let engine = app.state::<AppState>().engine.clone();
     // 초기 활성 상태를 읽기 전에 구독을 만들어 그 사이의 상태 변경을 놓치지 않는다.
@@ -109,7 +115,7 @@ fn create_tray(
 
     let menu_lifecycle = Arc::clone(&lifecycle);
     let tray_lifecycle = Arc::clone(&lifecycle);
-    TrayIconBuilder::with_id(TRAY_ID)
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip(MAIN_WINDOW_TITLE)
         .menu(&menu)
@@ -131,6 +137,15 @@ fn create_tray(
             }
         })
         .build(app)?;
+    #[cfg(windows)]
+    match tray.with_inner_tray_icon(|inner| inner.window_handle() as isize) {
+        Ok(hwnd) => notifications.set_tray_window(hwnd),
+        Err(error) => {
+            eprintln!("HentaiPaw Downloader: could not read the tray icon window handle: {error}")
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = &notifications;
 
     let mut sync = MenuSync::default();
     let _ = sync.update(initial);

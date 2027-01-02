@@ -16,6 +16,7 @@ mod config;
 mod events;
 mod instance_lock;
 mod lifecycle;
+mod notifications;
 mod output;
 mod tray;
 mod window;
@@ -36,6 +37,7 @@ use config::{AppConfig, ConfigInputs};
 use events::{emit_to_main_window, JobsBridge};
 use instance_lock::{InstanceLock, InstanceLockError};
 use lifecycle::AppLifecycle;
+use notifications::Notifications;
 use tray::build_tray;
 use window::{build_main_window, show_main_window};
 
@@ -232,6 +234,7 @@ fn start() -> Result<(), StartupError> {
         _instance_lock: instance_lock,
     };
     let lifecycle = Arc::new(AppLifecycle::new());
+    let notifications = Arc::new(Notifications::new(config.data_root.clone()));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -246,6 +249,7 @@ fn start() -> Result<(), StartupError> {
             // 때가 아니라 여기서 동기적으로 만든다.
             let mut updates = app.state::<AppState>().engine.subscribe_updates();
             let engine = app.state::<AppState>().engine.clone();
+            notifications::spawn_completion_watcher(engine.clone(), Arc::clone(&notifications));
             let mut bridge = JobsBridge::new();
             bridge.send_snapshot(
                 || engine.snapshot(),
@@ -294,8 +298,13 @@ fn start() -> Result<(), StartupError> {
                     break;
                 }
             });
-            build_tray(app, Arc::clone(&lifecycle));
-            if let Err(error) = build_main_window(app, &webview_data_dir, Arc::clone(&lifecycle)) {
+            build_tray(app, Arc::clone(&lifecycle), Arc::clone(&notifications));
+            if let Err(error) = build_main_window(
+                app,
+                &webview_data_dir,
+                Arc::clone(&lifecycle),
+                Arc::clone(&notifications),
+            ) {
                 return Err(
                     Box::new(StartupError::Window(error.to_string())) as Box<dyn std::error::Error>
                 );
