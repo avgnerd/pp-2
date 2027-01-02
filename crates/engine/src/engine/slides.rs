@@ -487,7 +487,7 @@ pub(super) async fn prepare_resumed_download(
     let staging_present = {
         let staging_for_check = old_staging.clone();
         inner
-            .run_file_op(move || staging_for_check.exists())
+            .run_file_op(move || staging_for_check.exists_for_resume())
             .await?
     };
     if !staging_present {

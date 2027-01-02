@@ -1169,6 +1169,99 @@ async fn an_inaccessible_download_root_fails_with_io_error_and_keeps_verificatio
     std::fs::rename(&detached, &old_root).expect("reattach the download root for cleanup");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn resume_waits_for_a_pending_staging_parent_deletion() {
+    use crate::support::open_delete_pending_folder;
+
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let article_id = 9_610_120u64;
+    let (_, _) = stop_with_verified_slides(&mut harness, article_id, 2, 1).await;
+    let staging_parent = harness.default_download_root.join(".hentaipaw-staging");
+    let old_staging = staging_folder(&harness.database_path(), "job-1");
+    std::fs::remove_dir_all(&old_staging)
+        .expect("remove staging so the recorded staging is missing");
+    assert!(staging_parent.is_dir());
+    let pending = open_delete_pending_folder(&staging_parent);
+
+    harness.open().await;
+    // 이어받기 worker가 exists를 부르는 동안 삭제 대기를 유지한다.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(pending);
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_for_terminal(harness.engine(), "job-1"),
+    )
+    .await
+    .expect("이어받기는 제한 시간 안에 끝나야 한다");
+    assert_eq!(
+        completed.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed.error
+    );
+    assert_eq!(
+        completed.progress,
+        JobProgress {
+            completed: 2,
+            total: Some(2),
+            bytes_per_second: None,
+        }
+    );
+    let final_folder = final_folder(&harness, article_id);
+    assert_eq!(
+        list_dir_sorted(&final_folder),
+        vec!["001.webp", "002.webp", "ComicInfo.xml", "info.json"]
+    );
+    harness.close().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn resume_fails_with_io_error_when_the_staging_parent_stays_pending_deletion() {
+    use crate::support::open_delete_pending_folder;
+
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let article_id = 9_610_121u64;
+    let (_, _) = stop_with_verified_slides(&mut harness, article_id, 2, 1).await;
+    let staging_parent = harness.default_download_root.join(".hentaipaw-staging");
+    let old_staging = staging_folder(&harness.database_path(), "job-1");
+    std::fs::remove_dir_all(&old_staging)
+        .expect("remove staging so the recorded staging is missing");
+    let facts_before = slide_facts(&harness.database_path(), "job-1");
+    let paths_before = stored_paths(&harness.database_path(), "job-1");
+    let pending = open_delete_pending_folder(&staging_parent);
+
+    harness.open().await;
+    let started = std::time::Instant::now();
+    let failed = tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_terminal(harness.engine(), "job-1"),
+    )
+    .await
+    .expect("삭제 대기가 계속돼도 제한 시간 안에 오류로 끝나야 한다");
+    let elapsed = started.elapsed();
+    drop(pending);
+
+    assert_eq!(failed.status, JobStatus::Failed);
+    let error = failed.error.expect("explicit io_error");
+    assert_eq!(error.code, ErrorCode::IoError, "{error:?}");
+    assert_eq!(
+        error.path.as_deref(),
+        Some(old_staging.to_string_lossy().as_ref())
+    );
+    assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
+    assert_eq!(slide_facts(&harness.database_path(), "job-1"), facts_before);
+    assert_eq!(
+        stored_paths(&harness.database_path(), "job-1"),
+        paths_before
+    );
+    harness.close().await;
+}
+
 #[tokio::test]
 async fn recovery_refuses_a_staging_folder_that_is_a_junction() {
     let mut harness = DurableHarness::start().await;
