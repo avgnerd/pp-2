@@ -1027,7 +1027,10 @@ async fn cancelling_held_slides_removes_staging_and_does_not_restart_requests() 
             .status,
         JobStatus::Cancelled
     );
-    assert!(!staging.exists(), "cancel removes the job's staging folder");
+    wait_for_condition("cancel removes the job's staging folder", || {
+        !staging.exists()
+    })
+    .await;
 
     slide_two_gate.release();
     slide_three_gate.release();

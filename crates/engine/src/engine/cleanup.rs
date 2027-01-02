@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
@@ -15,6 +16,26 @@ use crate::naming;
 use crate::replacement;
 use crate::staging;
 use crate::storage::{self, Database, LoadedJob};
+
+/// 잠깐 남은 항목이 사라진 뒤 폴더 정리를 다시 시도하는 전체 한도.
+const CLEANUP_RETRY_BUDGET: Duration = Duration::from_secs(3);
+const CLEANUP_RETRY_INITIAL: Duration = Duration::from_millis(10);
+const CLEANUP_RETRY_MAX: Duration = Duration::from_millis(100);
+
+/// 첫 정리 시도에서 폴더를 지우지 못했을 때 뒤에서 이어서 할 일.
+#[derive(Clone)]
+pub(super) enum CleanupRetry {
+    Staging {
+        staging: staging::OwnedStagingFolder,
+        slide_filenames: Vec<String>,
+    },
+    PendingCleanup {
+        row: storage::PendingCleanup,
+    },
+    Parent {
+        download_root: PathBuf,
+    },
+}
 
 /// 완료 worker의 파일 뒤처리 동안 살아 있는 표시. drop되면 기다리던 쪽이
 /// 깨어난다.
@@ -117,7 +138,7 @@ impl DownloaderEngine {
                 continue;
             }
             let job_id_for_op = job_id_owned.clone();
-            return inner
+            let (snapshot, retries) = inner
                 .run_db_op(move |inner| {
                     let _lifecycle = lifecycle;
                     let connection = inner.db.lock();
@@ -128,7 +149,11 @@ impl DownloaderEngine {
                         memory_status,
                     )
                 })
-                .await;
+                .await?;
+            for retry in retries {
+                self.inner.spawn_cleanup_retry(retry);
+            }
+            return Ok(snapshot);
         }
     }
 
@@ -161,7 +186,12 @@ impl DownloaderEngine {
                 })
                 .await?;
             match attempt {
-                ClearCompletedAttempt::Done(result) => return result,
+                ClearCompletedAttempt::Done { result, retries } => {
+                    for retry in retries {
+                        self.inner.spawn_cleanup_retry(retry);
+                    }
+                    return result;
+                }
                 ClearCompletedAttempt::Wait(waiting) => {
                     drop(_deletion_gate);
                     for receiver in waiting {
@@ -315,16 +345,21 @@ impl Inner {
         db_path: &Path,
         job_id: &str,
         memory_status: Option<JobStatus>,
-    ) -> Result<EngineSnapshot, EngineError> {
+    ) -> Result<(EngineSnapshot, Vec<CleanupRetry>), EngineError> {
         let Some(loaded) = storage::load_job_for_recovery(conn, db_path, job_id)? else {
-            return Ok(self.snapshot());
+            return Ok((self.snapshot(), Vec::new()));
         };
         let effective_status = memory_status
             .filter(|status| status.is_terminal())
             .unwrap_or(loaded.job.status);
+        let mut retries = Vec::new();
         match effective_status {
             JobStatus::Completed => {
-                Self::remove_completed_job_with_connection(conn, db_path, &loaded)?;
+                if let Some(retry) =
+                    Self::remove_completed_job_with_connection(conn, db_path, &loaded)?
+                {
+                    retries.push(retry);
+                }
             }
             JobStatus::Failed | JobStatus::Cancelled => {
                 match rollback_replacement_for_job(conn, db_path, Some(self), job_id)? {
@@ -341,12 +376,16 @@ impl Inner {
                     }
                     RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
                 }
-                cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?;
+                if let Some(retry) =
+                    cleanup_staging_for_job(conn, db_path, job_id, &loaded.settings.download_root)?
+                {
+                    retries.push(retry);
+                }
                 storage::delete_job_row(conn, db_path, job_id)?;
             }
-            _ => return Ok(self.snapshot()),
+            _ => return Ok((self.snapshot(), Vec::new())),
         }
-        Ok(self.forget_jobs_and_publish(&[job_id.to_string()]))
+        Ok((self.forget_jobs_and_publish(&[job_id.to_string()]), retries))
     }
 
     /// 호출자가 DB 연결 잠금을 쥔 채 완료 작업 하나를 목록에서 없앤다.
@@ -356,14 +395,15 @@ impl Inner {
         conn: &Connection,
         db_path: &Path,
         loaded: &LoadedJob,
-    ) -> Result<(), EngineError> {
-        cleanup_staging_for_job(
+    ) -> Result<Option<CleanupRetry>, EngineError> {
+        let retry = cleanup_staging_for_job(
             conn,
             db_path,
             &loaded.job.id,
             &loaded.settings.download_root,
         )?;
-        storage::delete_job_row(conn, db_path, &loaded.job.id)
+        storage::delete_job_row(conn, db_path, &loaded.job.id)?;
+        Ok(retry)
     }
 
     /// 호출자가 DB 연결 잠금을 쥔 채 완료된 작업을 모두 정리할 수 있는지 본다.
@@ -377,7 +417,10 @@ impl Inner {
             .filter(|loaded| loaded.job.status == JobStatus::Completed)
             .collect::<Vec<_>>();
         if completed.is_empty() {
-            return Ok(ClearCompletedAttempt::Done(Ok(self.snapshot())));
+            return Ok(ClearCompletedAttempt::Done {
+                result: Ok(self.snapshot()),
+                retries: Vec::new(),
+            });
         }
         let waiting = {
             let state = self.state.lock().expect("engine state mutex poisoned");
@@ -394,9 +437,8 @@ impl Inner {
         if !waiting.is_empty() {
             return Ok(ClearCompletedAttempt::Wait(waiting));
         }
-        Ok(ClearCompletedAttempt::Done(
-            self.clear_completed_jobs_with_connection(connection, completed),
-        ))
+        let (result, retries) = self.clear_completed_jobs_with_connection(connection, completed);
+        Ok(ClearCompletedAttempt::Done { result, retries })
     }
 
     /// 호출자가 DB 연결 잠금을 쥔 채 완료된 작업을 모두 정리한다.
@@ -404,14 +446,20 @@ impl Inner {
         &self,
         connection: &Connection,
         completed: Vec<LoadedJob>,
-    ) -> Result<EngineSnapshot, EngineError> {
+    ) -> (Result<EngineSnapshot, EngineError>, Vec<CleanupRetry>) {
         let mut removed = Vec::new();
         let mut first_error = None;
+        let mut retries = Vec::new();
         for loaded in completed {
             let result =
                 Self::remove_completed_job_with_connection(connection, self.db.path(), &loaded);
             match result {
-                Ok(()) => removed.push(loaded.job.id),
+                Ok(retry) => {
+                    removed.push(loaded.job.id);
+                    if let Some(retry) = retry {
+                        retries.push(retry);
+                    }
+                }
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -420,11 +468,12 @@ impl Inner {
             }
         }
         let snapshot = (!removed.is_empty()).then(|| self.forget_jobs_and_publish(&removed));
-        match (first_error, snapshot) {
+        let result = match (first_error, snapshot) {
             (Some(error), _) => Err(error),
             (None, Some(snapshot)) => Ok(snapshot),
             (None, None) => Ok(self.snapshot()),
-        }
+        };
+        (result, retries)
     }
 
     /// 목록에서 사라진 작업을 메모리 상태에서 지우고 스냅샷을 한 번 발행한다.
@@ -489,10 +538,100 @@ impl Inner {
         tasks.push(handle);
         true
     }
+
+    /// 첫 시도에서 폴더를 지우지 못한 정리를 잠금 없이 뒤에서 이어서 한다.
+    pub(super) fn spawn_cleanup_retry(self: &Arc<Self>, retry: CleanupRetry) {
+        let mut tasks = self.tasks.lock().expect("engine tasks mutex poisoned");
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let handle =
+            tokio::runtime::Handle::current().spawn(run_cleanup_retry(Arc::clone(self), retry));
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
 }
 
-/// `pending_cleanup`에 기록된 경로 하나를 실제로 지운다.
-fn cleanup_pending_row(row: &storage::PendingCleanup) -> Result<(), EngineError> {
+/// 첫 시도가 폴더를 지우지 못했을 때만, 잠금과 `post_processing` 표시를 쥐지
+/// 않은 채 정해진 한도까지 다시 시도한다.
+async fn run_cleanup_retry(inner: Arc<Inner>, mut retry: CleanupRetry) {
+    let deadline = Instant::now() + CLEANUP_RETRY_BUDGET;
+    let mut delay = CLEANUP_RETRY_INITIAL;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(delay.min(remaining)).await;
+        if inner.shutdown_requested.load(Ordering::SeqCst)
+            || inner.shutting_down.load(Ordering::SeqCst)
+        {
+            break;
+        }
+        match retry.clone() {
+            CleanupRetry::Staging {
+                staging,
+                slide_filenames,
+            } => {
+                let result = inner
+                    .run_file_op(move || cleanup_staging_folder(&staging, &slide_filenames))
+                    .await;
+                match result {
+                    Ok(staging::CleanupOutcome::Done) => break,
+                    Ok(staging::CleanupOutcome::Retry) | Err(_) => {}
+                }
+            }
+            CleanupRetry::Parent { download_root } => {
+                let result = inner
+                    .run_file_op(move || staging::remove_staging_parent_if_empty(&download_root))
+                    .await;
+                match result {
+                    Ok(staging::CleanupOutcome::Done) => break,
+                    Ok(staging::CleanupOutcome::Retry) | Err(_) => {}
+                }
+            }
+            CleanupRetry::PendingCleanup { row } => {
+                let row_for_cleanup = row.clone();
+                let result = inner
+                    .run_file_op(move || cleanup_pending_row_attempt(&row_for_cleanup))
+                    .await;
+                match result {
+                    Ok(attempt) if attempt.target_removed => {
+                        let path = row.path.clone();
+                        let removed = inner
+                            .run_db_op(move |inner| {
+                                let conn = inner.db.lock();
+                                storage::remove_pending_cleanup_path(&conn, inner.db.path(), &path)
+                            })
+                            .await;
+                        if let Err(error) = removed {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not remove cleaned path {} from pending cleanup: {error}",
+                                row.path.display()
+                            );
+                        }
+                        if attempt.parent == staging::CleanupOutcome::Done {
+                            break;
+                        }
+                        retry = CleanupRetry::Parent {
+                            download_root: row.download_root,
+                        };
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+        delay = (delay * 2).min(CLEANUP_RETRY_MAX);
+    }
+}
+
+/// `pending_cleanup`에 기록된 경로 하나를 실제로 지우고, 대상 경로 자체를
+/// 지웠는지와 빈 부모 폴더 정리 결과를 돌려준다.
+fn cleanup_pending_row_attempt(
+    row: &storage::PendingCleanup,
+) -> Result<staging::FolderCleanup, EngineError> {
     staging::ensure_download_root_accessible(&row.download_root)?;
     match row.kind {
         storage::PendingCleanupKind::BackupFolder => {
@@ -522,10 +661,16 @@ pub(super) fn cleanup_pending_at_startup(
         storage::read_pending_cleanup(&conn, db_path)?
     };
     for row in pending {
-        match cleanup_pending_row(&row) {
-            Ok(()) => {
+        match cleanup_pending_row_attempt(&row) {
+            Ok(attempt) if attempt.target_removed => {
                 let conn = database.lock();
                 storage::remove_pending_cleanup_path(&conn, db_path, &row.path)?;
+            }
+            Ok(_) => {
+                eprintln!(
+                    "HentaiPaw Downloader: could not clean pending path {} (will retry next start): files not created by the app may remain",
+                    row.path.display()
+                );
             }
             Err(error) => {
                 eprintln!(
@@ -540,7 +685,7 @@ pub(super) fn cleanup_pending_at_startup(
 }
 
 /// 완료 worker가 DB 연결 잠금 밖에서 `pending_cleanup`을 지운다.
-pub(super) async fn cleanup_pending_leftovers(inner: &Arc<Inner>) {
+pub(super) async fn cleanup_pending_leftovers(inner: &Arc<Inner>) -> Vec<CleanupRetry> {
     let pending = match inner
         .run_db_op(|inner| {
             let conn = inner.db.lock();
@@ -551,14 +696,18 @@ pub(super) async fn cleanup_pending_leftovers(inner: &Arc<Inner>) {
         Ok(pending) => pending,
         Err(error) => {
             eprintln!("HentaiPaw Downloader: could not read pending cleanup paths: {error}");
-            return;
+            return Vec::new();
         }
     };
+    let mut retries = Vec::new();
     for row in pending {
         let path = row.path.clone();
-        let result = inner.run_file_op(move || cleanup_pending_row(&row)).await;
+        let row_for_cleanup = row.clone();
+        let result = inner
+            .run_file_op(move || cleanup_pending_row_attempt(&row_for_cleanup))
+            .await;
         match result {
-            Ok(()) => {
+            Ok(attempt) if attempt.target_removed => {
                 let path_for_db = path.clone();
                 let removed = inner
                     .run_db_op(move |inner| {
@@ -572,6 +721,14 @@ pub(super) async fn cleanup_pending_leftovers(inner: &Arc<Inner>) {
                         path.display()
                     );
                 }
+                if attempt.parent == staging::CleanupOutcome::Retry {
+                    retries.push(CleanupRetry::Parent {
+                        download_root: row.download_root.clone(),
+                    });
+                }
+            }
+            Ok(_) => {
+                retries.push(CleanupRetry::PendingCleanup { row: row.clone() });
             }
             Err(error) => {
                 eprintln!(
@@ -582,6 +739,7 @@ pub(super) async fn cleanup_pending_leftovers(inner: &Arc<Inner>) {
             }
         }
     }
+    retries
 }
 
 /// 결과물 경로 중 어느 쪽을 옮길지 정하는 파일 삭제 계획.
@@ -617,7 +775,10 @@ struct DeleteReady {
 /// `clear_completed_jobs` 한 번의 시도. 정리할 완료 작업의 worker 뒤처리가
 /// 아직 끝나지 않았으면 기다릴 신호를 돌려주고, 호출자가 기다린 뒤 다시 시도한다.
 enum ClearCompletedAttempt {
-    Done(Result<EngineSnapshot, EngineError>),
+    Done {
+        result: Result<EngineSnapshot, EngineError>,
+        retries: Vec<CleanupRetry>,
+    },
     Wait(Vec<watch::Receiver<()>>),
 }
 
@@ -831,11 +992,22 @@ fn plan_job_file_deletion(
     })
 }
 
+/// 소유가 확인된 staging 폴더와 그 빈 부모를 정리한다.
+pub(super) fn cleanup_staging_folder(
+    staging: &staging::OwnedStagingFolder,
+    slide_filenames: &[String],
+) -> Result<staging::CleanupOutcome, EngineError> {
+    if staging.remove_owned_files(slide_filenames)? == staging::CleanupOutcome::Retry {
+        return Ok(staging::CleanupOutcome::Retry);
+    }
+    staging.remove_parent_if_empty()
+}
+
 /// 소유가 확인된 staging 계획 하나를 파일로 정리한다.
-fn remove_staging_files(plan: &storage::StagingCleanupPlan) -> Result<(), EngineError> {
-    plan.staging
-        .remove_owned_files(&plan.slide_filenames)
-        .and_then(|()| plan.staging.remove_parent_if_empty())
+fn remove_staging_files(
+    plan: &storage::StagingCleanupPlan,
+) -> Result<staging::CleanupOutcome, EngineError> {
+    cleanup_staging_folder(&plan.staging, &plan.slide_filenames)
 }
 
 /// 호출자가 DB 연결 잠금을 쥔 채 작업 하나의 staging 파일을 정리한다.
@@ -844,11 +1016,17 @@ fn cleanup_staging_for_job(
     db_path: &Path,
     job_id: &str,
     download_root: &Path,
-) -> Result<(), EngineError> {
+) -> Result<Option<CleanupRetry>, EngineError> {
     let Some(plan) = storage::staging_cleanup_plan(conn, db_path, job_id, download_root)? else {
-        return Ok(());
+        return Ok(None);
     };
-    remove_staging_files(&plan)
+    match remove_staging_files(&plan)? {
+        staging::CleanupOutcome::Done => Ok(None),
+        staging::CleanupOutcome::Retry => Ok(Some(CleanupRetry::Staging {
+            staging: plan.staging,
+            slide_filenames: plan.slide_filenames,
+        })),
+    }
 }
 
 /// 취소·처음부터 다시 받기로 버리기로 한 staging 파일만 정리한다.
@@ -856,11 +1034,22 @@ fn cleanup_staging_for_job(
 /// 정리는 이미 커밋된 제어 명령의 뒤처리이므로 실패해도 기록만 남기고 명령은
 /// 성공으로 끝난다.
 pub(super) async fn cleanup_staging(inner: &Arc<Inner>, cleanup: storage::StagingCleanupPlan) {
+    let retry_staging = cleanup.staging.clone();
+    let retry_filenames = cleanup.slide_filenames.clone();
     let result = inner
         .run_file_op(move || remove_staging_files(&cleanup))
         .await;
-    if let Err(error) = result {
-        eprintln!("HentaiPaw Downloader: could not remove temporary staging files: {error}");
+    match result {
+        Ok(staging::CleanupOutcome::Done) => {}
+        Ok(staging::CleanupOutcome::Retry) => {
+            inner.spawn_cleanup_retry(CleanupRetry::Staging {
+                staging: retry_staging,
+                slide_filenames: retry_filenames,
+            });
+        }
+        Err(error) => {
+            eprintln!("HentaiPaw Downloader: could not remove temporary staging files: {error}");
+        }
     }
 }
 
@@ -895,14 +1084,17 @@ async fn cleanup_terminal_staging(inner: Arc<Inner>) {
                 }
                 for plan in plans {
                     let stage = plan.staging.path().to_path_buf();
-                    if let Err(error) = plan.staging.remove_owned_files(&plan.slide_filenames) {
-                        eprintln!(
-                            "HentaiPaw Downloader: could not remove staging left by a finished Download Job at {}: {error}",
-                            stage.display()
-                        );
+                    match plan.staging.remove_owned_files(&plan.slide_filenames) {
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not remove staging left by a finished Download Job at {}: {error}",
+                                stage.display()
+                            );
+                        }
                     }
                 }
-                staging::remove_staging_parent_if_empty(&root)
+                staging::remove_staging_parent_if_empty(&root).map(|_| ())
             })
             .await;
         if let Err(error) = result {

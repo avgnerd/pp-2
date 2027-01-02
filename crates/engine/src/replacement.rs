@@ -860,7 +860,7 @@ pub(crate) fn cleanup_recorded_backup(
     job_id: &str,
     path: &Path,
     folder: bool,
-) -> Result<(), EngineError> {
+) -> Result<staging::FolderCleanup, EngineError> {
     let expected = if folder {
         naming::backup_folder_path(download_root, job_id)
     } else {
@@ -877,8 +877,11 @@ pub(crate) fn cleanup_recorded_backup(
     }
     let parent = staging::staging_parent(download_root);
     staging::ensure_not_link(&parent, "staging parent folder")?;
-    if folder {
-        staging::remove_app_created_folder(path, false, "replacement folder backup")?;
+    let target_removed = if folder {
+        match staging::remove_app_created_folder(path, false, "replacement folder backup")? {
+            staging::CleanupOutcome::Done => true,
+            staging::CleanupOutcome::Retry => false,
+        }
     } else {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -921,6 +924,16 @@ pub(crate) fn cleanup_recorded_backup(
                 ));
             }
         }
+        true
+    };
+    if !target_removed {
+        return Ok(staging::FolderCleanup {
+            target_removed: false,
+            parent: staging::CleanupOutcome::Retry,
+        });
     }
-    staging::remove_staging_parent_if_empty(download_root)
+    Ok(staging::FolderCleanup {
+        target_removed: true,
+        parent: staging::remove_staging_parent_if_empty(download_root)?,
+    })
 }

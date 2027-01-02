@@ -7,7 +7,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use url::Url;
 
-use super::cleanup::cleanup_pending_leftovers;
+use super::cleanup::{cleanup_pending_leftovers, cleanup_staging_folder, CleanupRetry};
 use super::requests::fetch_with_clearance;
 use super::rollback::{
     ended_replacement_error, roll_back_competing_replacements, roll_back_replacement,
@@ -29,7 +29,8 @@ use crate::replacement::{self, ReplacementBackups};
 use crate::request_slots::{FirstRequestGuard, FirstRequestOrder};
 use crate::sidecar;
 use crate::staging::{
-    self, ArchiveMove, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
+    self, ArchiveMove, CleanupOutcome, FolderMove, OwnedFinalFolder, OwnedStagingFolder,
+    SlideMismatch, SlideRecord,
 };
 use crate::storage;
 use crate::transport::{origin_key, RateLimitWaiter, SiteRequest};
@@ -79,7 +80,7 @@ pub(super) async fn run_job(
         Ok(completed) => {
             // 종료 기록이 보이기 전에 표시를 세워, 방금 끝난 작업을 정리하려는
             // 명령이 worker의 백업·staging 정리와 겹치지 않게 한다.
-            let _post_processing = inner.begin_post_processing(&job_id);
+            let post_processing = inner.begin_post_processing(&job_id);
             inner
                 .finish_job(
                     Arc::clone(&attempt),
@@ -93,22 +94,30 @@ pub(super) async fn run_job(
                 return;
             };
             if final_job.status == JobStatus::Completed {
-                cleanup_pending_leftovers(&inner).await;
+                let mut retries = cleanup_pending_leftovers(&inner).await;
                 let staging = completed.staging_folder;
                 let slide_filenames = completed.slide_filenames;
-                let _ = inner
-                    .run_file_op(move || {
-                        if let Err(error) = staging
-                            .remove_owned_files(&slide_filenames)
-                            .and_then(|()| staging.remove_parent_if_empty())
-                        {
-                            eprintln!(
-                                "HentaiPaw Downloader: could not remove staging after completion: {error}"
-                            );
-                        }
-                        Ok(())
-                    })
+                let retry_staging = staging.clone();
+                let retry_filenames = slide_filenames.clone();
+                let result = inner
+                    .run_file_op(move || cleanup_staging_folder(&staging, &slide_filenames))
                     .await;
+                match result {
+                    Ok(CleanupOutcome::Done) => {}
+                    Ok(CleanupOutcome::Retry) => {
+                        retries.push(CleanupRetry::Staging {
+                            staging: retry_staging,
+                            slide_filenames: retry_filenames,
+                        });
+                    }
+                    Err(error) => eprintln!(
+                        "HentaiPaw Downloader: could not remove staging after completion: {error}"
+                    ),
+                }
+                drop(post_processing);
+                for retry in retries {
+                    inner.spawn_cleanup_retry(retry);
+                }
             }
         }
         Err(JobError::Stopped) => {
