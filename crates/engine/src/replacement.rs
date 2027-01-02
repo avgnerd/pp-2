@@ -855,30 +855,22 @@ pub(crate) fn backup_remaining_failure(
 ///
 /// 기록된 백업 경로가 이 작업의 download root와 job id로 정해진 이름인지 다시
 /// 확인하고, 폴더는 앱이 만드는 이름의 파일만 지워 빈 폴더만 없앤다.
+/// 첫 정리 뒤의 재시도는 [`remove_empty_recorded_backup_folder`]로 빈 폴더만
+/// 지운다.
 pub(crate) fn cleanup_recorded_backup(
     download_root: &Path,
     job_id: &str,
     path: &Path,
     folder: bool,
-) -> Result<(), EngineError> {
-    let expected = if folder {
-        naming::backup_folder_path(download_root, job_id)
-    } else {
-        naming::backup_archive_path(download_root, job_id)
-    };
-    if naming::path_key(path) != naming::path_key(&expected) {
-        return Err(io_error_at(
-            format!(
-                "The recorded replacement backup {} is not an owned backup name for Download Job {job_id}.",
-                path.display()
-            ),
-            path,
-        ));
-    }
+) -> Result<staging::FolderCleanup, EngineError> {
+    ensure_recorded_backup_owned(download_root, job_id, path, folder)?;
     let parent = staging::staging_parent(download_root);
     staging::ensure_not_link(&parent, "staging parent folder")?;
-    if folder {
-        staging::remove_app_created_folder(path, false, "replacement folder backup")?;
+    let target_removed = if folder {
+        match staging::remove_app_created_folder(path, false, "replacement folder backup")? {
+            staging::CleanupOutcome::Done => true,
+            staging::CleanupOutcome::Retry => false,
+        }
     } else {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -921,6 +913,51 @@ pub(crate) fn cleanup_recorded_backup(
                 ));
             }
         }
+        true
+    };
+    if !target_removed {
+        return Ok(staging::FolderCleanup {
+            target_removed: false,
+            parent: staging::CleanupOutcome::Retry,
+        });
     }
-    staging::remove_staging_parent_if_empty(download_root)
+    Ok(staging::FolderCleanup {
+        target_removed: true,
+        parent: staging::remove_staging_parent_if_empty(download_root)?,
+    })
+}
+
+/// 재시도에서 기록된 교체 백업 폴더 안의 파일은 건드리지 않고 빈 폴더만 지운다.
+pub(crate) fn remove_empty_recorded_backup_folder(
+    download_root: &Path,
+    job_id: &str,
+    path: &Path,
+) -> Result<staging::CleanupOutcome, EngineError> {
+    ensure_recorded_backup_owned(download_root, job_id, path, true)?;
+    let parent = staging::staging_parent(download_root);
+    staging::ensure_not_link(&parent, "staging parent folder")?;
+    staging::remove_folder_if_empty(path, "replacement folder backup")
+}
+
+fn ensure_recorded_backup_owned(
+    download_root: &Path,
+    job_id: &str,
+    path: &Path,
+    folder: bool,
+) -> Result<(), EngineError> {
+    let expected = if folder {
+        naming::backup_folder_path(download_root, job_id)
+    } else {
+        naming::backup_archive_path(download_root, job_id)
+    };
+    if naming::path_key(path) != naming::path_key(&expected) {
+        return Err(io_error_at(
+            format!(
+                "The recorded replacement backup {} is not an owned backup name for Download Job {job_id}.",
+                path.display()
+            ),
+            path,
+        ));
+    }
+    Ok(())
 }
