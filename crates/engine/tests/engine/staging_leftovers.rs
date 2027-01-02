@@ -981,6 +981,76 @@ async fn separate_parent_retry_budget_removes_staging_and_backup_parents() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_completed_jobs_keeps_retries_for_distinct_parents_that_share_a_path_key() {
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let base = harness
+        .default_download_root
+        .parent()
+        .expect("temp root")
+        .to_path_buf();
+    let roots = [base.join("Straße"), base.join("Strasse")];
+    let mut parents = Vec::new();
+    let mut foreign_files = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
+        let mut settings = harness.engine().settings();
+        settings.download_root = root.clone();
+        settings.output_template = "{id}".to_string();
+        settings.output_mode = OutputMode::Cbz;
+        settings.metadata_sidecars = true;
+        harness
+            .engine()
+            .update_settings(settings)
+            .await
+            .expect("save Settings for the test download root");
+        let parent = root.join(".hentaipaw-staging");
+        let foreign = write_transient(&parent);
+        let completed =
+            complete_article(&harness, 9_980_821u64 + index as u64, &[VALID_WEBP]).await;
+        let staging = staging_folder(&harness.database_path(), &completed.id);
+        wait_for_condition(
+            "completion cleanup removes staging while the parent transient file stays",
+            || !staging.exists() && parent.is_dir() && foreign.is_file(),
+        )
+        .await;
+        parents.push(parent);
+        foreign_files.push(foreign);
+    }
+
+    // 완료 직후의 재시도가 부모를 대신 지우지 않도록 엔진을 다시 연 뒤 비운다.
+    harness.reopen().await;
+    let snapshot = harness
+        .engine()
+        .clear_completed_jobs()
+        .await
+        .expect("completed jobs are cleared from the list");
+    assert!(
+        snapshot.jobs.is_empty(),
+        "completed jobs must leave the list"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for foreign in &foreign_files {
+        assert_transient_intact(foreign);
+    }
+    for foreign in &foreign_files {
+        fs::remove_file(foreign).expect("remove transient file from parent");
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            parents.iter().all(|parent| !parent.exists())
+        })
+        .await,
+        "both separate parent folders must disappear after their transient files are removed (exists: {:?})",
+        parents
+            .iter()
+            .map(|parent| parent.exists())
+            .collect::<Vec<_>>()
+    );
+    harness.close().await;
+}
+
 #[derive(Clone, Copy)]
 enum JunctionCase {
     StagingFolder,

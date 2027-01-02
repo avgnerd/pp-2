@@ -464,7 +464,7 @@ impl Inner {
                     if let Some(retry) = retry {
                         match retry {
                             CleanupRetry::Parent { parent } => {
-                                if parent_retries.insert(naming::path_key(&parent)) {
+                                if parent_retries.insert(parent.clone()) {
                                     retries.push(CleanupRetry::Parent { parent });
                                 }
                             }
