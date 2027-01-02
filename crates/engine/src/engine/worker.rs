@@ -7,7 +7,9 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use url::Url;
 
-use super::cleanup::{cleanup_pending_leftovers, cleanup_staging_folder, CleanupRetry};
+use super::cleanup::{
+    cleanup_pending_leftovers, cleanup_retry_for_staging, cleanup_staging_folder,
+};
 use super::requests::fetch_with_clearance;
 use super::rollback::{
     ended_replacement_error, roll_back_competing_replacements, roll_back_replacement,
@@ -29,8 +31,7 @@ use crate::replacement::{self, ReplacementBackups};
 use crate::request_slots::{FirstRequestGuard, FirstRequestOrder};
 use crate::sidecar;
 use crate::staging::{
-    self, ArchiveMove, CleanupOutcome, FolderMove, OwnedFinalFolder, OwnedStagingFolder,
-    SlideMismatch, SlideRecord,
+    self, ArchiveMove, FolderMove, OwnedFinalFolder, OwnedStagingFolder, SlideMismatch, SlideRecord,
 };
 use crate::storage;
 use crate::transport::{origin_key, RateLimitWaiter, SiteRequest};
@@ -98,17 +99,14 @@ pub(super) async fn run_job(
                 let staging = completed.staging_folder;
                 let slide_filenames = completed.slide_filenames;
                 let retry_staging = staging.clone();
-                let retry_filenames = slide_filenames.clone();
                 let result = inner
                     .run_file_op(move || cleanup_staging_folder(&staging, &slide_filenames))
                     .await;
                 match result {
-                    Ok(CleanupOutcome::Done) => {}
-                    Ok(CleanupOutcome::Retry) => {
-                        retries.push(CleanupRetry::Staging {
-                            staging: retry_staging,
-                            slide_filenames: retry_filenames,
-                        });
+                    Ok(cleanup) => {
+                        if let Some(retry) = cleanup_retry_for_staging(&retry_staging, cleanup) {
+                            retries.push(retry);
+                        }
                     }
                     Err(error) => eprintln!(
                         "HentaiPaw Downloader: could not remove staging after completion: {error}"

@@ -18,12 +18,48 @@ use crate::support::{
 
 const TRANSIENT_NAME: &str = "001.WEBP.tmp";
 const TRANSIENT_BYTES: &[u8] = b"not created by the app";
+const RETRY_CREATED_FILES: [(&str, &[u8]); 2] = [
+    (
+        "001.tmp",
+        b"created by another program during cleanup retry (tmp)",
+    ),
+    (
+        "001.webp",
+        b"created by another program during cleanup retry (webp)",
+    ),
+];
 
 fn write_transient(directory: &Path) -> PathBuf {
     fs::create_dir_all(directory).expect("create transient parent");
     let path = directory.join(TRANSIENT_NAME);
     fs::write(&path, TRANSIENT_BYTES).expect("write transient file");
     path
+}
+
+fn write_retry_created_files(directory: &Path) {
+    fs::create_dir_all(directory).expect("create retry-created parent");
+    for (name, bytes) in RETRY_CREATED_FILES {
+        fs::write(directory.join(name), bytes).expect("write retry-created file");
+    }
+}
+
+fn assert_retry_created_files_intact(case: &str, directory: &Path, failures: &mut Vec<String>) {
+    for (name, bytes) in RETRY_CREATED_FILES {
+        let path = directory.join(name);
+        match fs::read(&path) {
+            Ok(actual) if actual == bytes => {}
+            Ok(_) => failures.push(format!(
+                "{}: cleanup retry changed the content of {}",
+                case,
+                path.display()
+            )),
+            Err(error) => failures.push(format!(
+                "{}: cleanup retry removed or made unreadable {}: {error}",
+                case,
+                path.display()
+            )),
+        }
+    }
 }
 
 fn pending_cleanup_count(database_path: &Path) -> i64 {
@@ -576,6 +612,75 @@ async fn completed_cbz_with_persistent_staging_foreign(
     (completed, staging, foreign)
 }
 
+#[derive(Clone, Copy)]
+enum RetryDeleteCase {
+    StagingFolder,
+    ReplacementBackupFolder,
+}
+
+impl RetryDeleteCase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::StagingFolder => "staging_folder",
+            Self::ReplacementBackupFolder => "replacement_backup_folder",
+        }
+    }
+}
+
+async fn run_retry_delete_case(case: RetryDeleteCase) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let database = harness.database_path();
+    let folder = match case {
+        RetryDeleteCase::StagingFolder => {
+            let (_completed, staging, foreign) =
+                completed_cbz_with_persistent_staging_foreign(&harness, 9_980_801u64).await;
+            assert_transient_intact(&foreign);
+            staging
+        }
+        RetryDeleteCase::ReplacementBackupFolder => {
+            let (_completed, backup, foreign, _parent) = completed_replacement_with_foreign(
+                &harness,
+                9_980_802u64,
+                BackupForeignPlace::InsideBackupFolder,
+            )
+            .await;
+            wait_for_condition(
+                "first pending cleanup attempt leaves the foreign file",
+                || {
+                    !backup.join("001.webp").exists()
+                        && foreign.is_file()
+                        && pending_cleanup_count(&database) == 1
+                },
+            )
+            .await;
+            assert_transient_intact(&foreign);
+            backup
+        }
+    };
+    // 첫 정리 뒤 재시도가 도는 동안 다른 프로그램이 앱 이름 모양의 파일을
+    // 만든다. 재시도가 여러 번 돈 뒤에도 그대로 남아 있어야 한다.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    write_retry_created_files(&folder);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_retry_created_files_intact(case.label(), &folder, &mut failures);
+    harness.close().await;
+    failures
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_retry_does_not_delete_files_created_after_first_cleanup() {
+    let mut failures = Vec::new();
+    for case in [
+        RetryDeleteCase::StagingFolder,
+        RetryDeleteCase::ReplacementBackupFolder,
+    ] {
+        failures.extend(run_retry_delete_case(case).await);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn persistent_leftover_does_not_block_other_jobs_list_removal_or_open() {
     let mut harness = DurableHarness::start().await;
@@ -593,12 +698,17 @@ async fn persistent_leftover_does_not_block_other_jobs_list_removal_or_open() {
         .into_iter()
         .find(|job| job.id == completed_a.id)
         .expect("completed job A");
+    let retry_started = tokio::time::Instant::now();
 
     let article_b = 9_980_402u64;
     publish_slides(&harness.site, article_b, &[VALID_PNG]);
-    let submitted_b =
-        submit_one_article(harness.engine(), &article_url(&harness.site, article_b)).await;
-    let completed_b = wait_for_terminal(harness.engine(), &submitted_b.id).await;
+    let completed_b = tokio::time::timeout(Duration::from_millis(2_500), async {
+        let submitted_b =
+            submit_one_article(harness.engine(), &article_url(&harness.site, article_b)).await;
+        wait_for_terminal(harness.engine(), &submitted_b.id).await
+    })
+    .await
+    .expect("job B must be submitted and completed while job A's cleanup retry is still running");
     assert_eq!(
         completed_b.status,
         JobStatus::Completed,
@@ -625,6 +735,10 @@ async fn persistent_leftover_does_not_block_other_jobs_list_removal_or_open() {
     .await
     .expect("list removal must not wait for the persistent foreign file")
     .expect("job B is removed from the list");
+    assert!(
+        retry_started.elapsed() < Duration::from_secs(3),
+        "list removal must be checked while job A's cleanup retry is still running"
+    );
     assert!(staging_a.is_dir());
     assert_transient_intact(&foreign_a);
     assert_archive_contents(&archive_b, &[VALID_PNG]);
@@ -696,8 +810,6 @@ async fn new_download_completes_while_parent_cleanup_retries() {
         || !staging_a.exists() && parent.is_dir() && foreign.is_file(),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    fs::remove_file(&foreign).expect("remove transient file so parent retry can race creation");
 
     let article_b = 9_980_602u64;
     let paths_b = publish_slides(&harness.site, article_b, &[VALID_WEBP, VALID_PNG]);
@@ -713,8 +825,17 @@ async fn new_download_completes_while_parent_cleanup_retries() {
     )
     .await;
     let staging_b = staging_folder(&harness.database_path(), &submitted_b.id);
+    assert!(
+        foreign.is_file(),
+        "parent transient file must stay until job B's staging folder exists"
+    );
+    fs::remove_file(&foreign)
+        .expect("remove transient file after job B creates its staging folder");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(staging_b.is_dir());
+    assert!(
+        staging_b.is_dir(),
+        "parent cleanup retry must leave the staging folder used by job B"
+    );
     gate_b.release();
     let completed_b = wait_for_terminal(harness.engine(), &submitted_b.id).await;
     assert_eq!(
@@ -731,7 +852,133 @@ async fn new_download_completes_while_parent_cleanup_retries() {
         &root.join(format!("{article_a}.cbz")),
         &[VALID_WEBP, VALID_PNG],
     );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            !parent.exists() && !staging_b.exists()
+        })
+        .await,
+        "staging parent and job B's staging folder must disappear after job B finishes"
+    );
     harness.close().await;
+}
+
+#[derive(Clone, Copy)]
+enum ParentBudgetCase {
+    StagingFolder,
+    ReplacementBackupFolder,
+}
+
+impl ParentBudgetCase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::StagingFolder => "staging_folder",
+            Self::ReplacementBackupFolder => "replacement_backup_folder",
+        }
+    }
+}
+
+async fn run_parent_budget_case(case: ParentBudgetCase) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut harness = DurableHarness::start().await;
+    harness.open().await;
+    let database = harness.database_path();
+    let root = harness.default_download_root.clone();
+    let parent = root.join(".hentaipaw-staging");
+    let (folder, foreign_in_folder, foreign_in_parent) = match case {
+        ParentBudgetCase::StagingFolder => {
+            let article_id = 9_980_811u64;
+            let (submitted, staging, gate) =
+                held_second_slide_job(&harness, article_id, OutputMode::Cbz).await;
+            let foreign_in_folder = write_transient(&staging);
+            let foreign_in_parent = write_transient(&parent);
+            gate.release();
+            let completed = wait_for_terminal(harness.engine(), &submitted.id).await;
+            assert_eq!(
+                completed.status,
+                JobStatus::Completed,
+                "{:?}",
+                completed.error
+            );
+            wait_for_condition(
+                "first cleanup attempt leaves the staging and parent transient files",
+                || {
+                    !staging.join("001.webp").exists()
+                        && !staging.join("002.webp").exists()
+                        && foreign_in_folder.is_file()
+                        && foreign_in_parent.is_file()
+                },
+            )
+            .await;
+            (staging, foreign_in_folder, foreign_in_parent)
+        }
+        ParentBudgetCase::ReplacementBackupFolder => {
+            let article_id = 9_980_812u64;
+            let (_completed, backup, foreign_in_folder, _parent) =
+                completed_replacement_with_foreign(
+                    &harness,
+                    article_id,
+                    BackupForeignPlace::InsideBackupFolder,
+                )
+                .await;
+            wait_for_condition(
+                "first pending cleanup attempt leaves the backup transient file",
+                || {
+                    !backup.join("001.webp").exists()
+                        && foreign_in_folder.is_file()
+                        && pending_cleanup_count(&database) == 1
+                },
+            )
+            .await;
+            let foreign_in_parent = write_transient(&parent);
+            (backup, foreign_in_folder, foreign_in_parent)
+        }
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let retry_started = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    fs::remove_file(&foreign_in_folder).expect("remove transient file in folder");
+    if !wait_until(Duration::from_millis(1_200), || !folder.exists()).await {
+        failures.push(format!(
+            "{}: folder {} must disappear after its transient file is removed within the retry budget",
+            case.label(),
+            folder.display()
+        ));
+    }
+    let remaining = Duration::from_millis(3_500).saturating_sub(retry_started.elapsed());
+    tokio::time::sleep(remaining).await;
+    assert!(
+        foreign_in_parent.is_file(),
+        "{}: parent transient file must still exist before its own removal",
+        case.label()
+    );
+    fs::remove_file(&foreign_in_parent).expect("remove transient file in parent");
+    if !wait_until(Duration::from_secs(2), || {
+        !folder.exists() && !parent.exists()
+    })
+    .await
+    {
+        failures.push(format!(
+            "{}: parent {} must disappear after its transient file is removed past the first retry budget (folder exists: {}, parent exists: {})",
+            case.label(),
+            parent.display(),
+            folder.exists(),
+            parent.exists()
+        ));
+    }
+    harness.close().await;
+    failures
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_parent_retry_budget_removes_staging_and_backup_parents() {
+    let mut failures = Vec::new();
+    for case in [
+        ParentBudgetCase::StagingFolder,
+        ParentBudgetCase::ReplacementBackupFolder,
+    ] {
+        failures.extend(run_parent_budget_case(case).await);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[derive(Clone, Copy)]
