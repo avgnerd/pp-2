@@ -233,7 +233,7 @@ fn start() -> Result<(), StartupError> {
         engine,
         _instance_lock: instance_lock,
     };
-    let lifecycle = Arc::new(AppLifecycle::new());
+    let lifecycle = Arc::new(AppLifecycle::default());
     let notifications = Arc::new(Notifications::new(config.data_root.clone()));
 
     tauri::Builder::default()

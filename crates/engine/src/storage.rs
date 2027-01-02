@@ -711,7 +711,7 @@ pub(crate) struct LoadedJob {
     pub(crate) settings: JobSettings,
     pub(crate) backups: ReplacementBackups,
     pub(crate) final_folder: Option<PathBuf>,
-    /// 이 작업이 모두 일시정지로 멈췄는지. `paused`가 아니면 항상 거짓이다.
+    /// 이 작업이 모두 일시정지로 멈췄는지. 상태가 `paused`일 때만 의미가 있다.
     pub(crate) paused_by_all: bool,
 }
 
@@ -844,11 +844,6 @@ pub(crate) fn load_and_recover_jobs(
         newest_by_article.insert(loaded_job.job.article_id, index);
     }
     for (index, loaded_job) in loaded.iter_mut().enumerate() {
-        if loaded_job.job.status != JobStatus::Paused && loaded_job.paused_by_all {
-            set_paused_by_all_typed(&transaction, db_path, &loaded_job.job.id, false)
-                .map_err(StorageWriteError::into_engine_error)?;
-            loaded_job.paused_by_all = false;
-        }
         if loaded_job.job.status.is_terminal() {
             // 계약상 실패한 Download Job의 출력 경로는 모두 null이다. 이전
             // 스키마가 남긴 실패 행도 첫 복구에서 이 규칙에 맞춘다.
@@ -895,11 +890,6 @@ pub(crate) fn load_and_recover_jobs(
                 loaded_job.job.status = JobStatus::Failed;
                 loaded_job.job.error = Some(error);
             }
-        }
-        if loaded_job.job.status != JobStatus::Paused && loaded_job.paused_by_all {
-            set_paused_by_all_typed(&transaction, db_path, &loaded_job.job.id, false)
-                .map_err(StorageWriteError::into_engine_error)?;
-            loaded_job.paused_by_all = false;
         }
         update_job_row(&transaction, db_path, &loaded_job.job)?;
     }

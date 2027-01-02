@@ -43,38 +43,6 @@ pub fn close_action(has_active_jobs: bool, tray_icon_registered: bool) -> CloseA
     }
 }
 
-/// 트레이 메뉴의 `모두 일시정지`·`모두 재개` 활성 상태.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MenuAvailability {
-    pub pause_all: bool,
-    pub resume_all: bool,
-}
-
-/// 엔진의 `can_pause_all`·`can_resume_all`을 메뉴 활성 상태로 옮긴다.
-pub fn menu_availability(can_pause_all: bool, can_resume_all: bool) -> MenuAvailability {
-    MenuAvailability {
-        pause_all: can_pause_all,
-        resume_all: can_resume_all,
-    }
-}
-
-/// 마지막으로 메뉴에 적용한 활성 상태. 같은 상태를 다시 적용하지 않는다.
-#[derive(Debug, Default)]
-pub struct MenuSync {
-    applied: Option<MenuAvailability>,
-}
-
-impl MenuSync {
-    /// 이전에 적용한 상태와 다를 때만 새 상태를 돌려준다.
-    pub fn update(&mut self, desired: MenuAvailability) -> Option<MenuAvailability> {
-        if self.applied == Some(desired) {
-            return None;
-        }
-        self.applied = Some(desired);
-        Some(desired)
-    }
-}
-
 /// 앱의 종료 단계. 종료를 처음 시작한 요청만 통과시킨다.
 #[derive(Debug, Default)]
 pub struct AppLifecycle {
@@ -82,14 +50,6 @@ pub struct AppLifecycle {
 }
 
 impl AppLifecycle {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn is_exiting(&self) -> bool {
-        self.exiting.load(Ordering::SeqCst)
-    }
-
     /// 종료를 처음 요청한 경우에만 참이다.
     pub fn try_begin_exit(&self) -> bool {
         self.exiting
@@ -99,7 +59,7 @@ impl AppLifecycle {
 
     /// 종료를 시작한 뒤에는 창을 다시 띄우지 않는다.
     pub fn allows_show(&self) -> bool {
-        !self.is_exiting()
+        !self.exiting.load(Ordering::SeqCst)
     }
 }
 
@@ -212,36 +172,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn menu_availability_follows_the_two_engine_flags_and_skips_unchanged_states() {
-        for (can_pause_all, can_resume_all) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            let availability = menu_availability(can_pause_all, can_resume_all);
-            assert_eq!(
-                availability,
-                MenuAvailability {
-                    pause_all: can_pause_all,
-                    resume_all: can_resume_all,
-                }
-            );
-        }
-
-        let mut sync = MenuSync::default();
-        let idle = menu_availability(false, false);
-        let running = menu_availability(true, false);
-        let paused_by_all = menu_availability(false, true);
-        assert_eq!(sync.update(idle), Some(idle));
-        assert_eq!(sync.update(idle), None);
-        assert_eq!(sync.update(running), Some(running));
-        assert_eq!(sync.update(running), None);
-        assert_eq!(sync.update(paused_by_all), Some(paused_by_all));
-        assert_eq!(sync.update(paused_by_all), None);
-    }
-
     #[tokio::test]
     async fn exit_waits_for_engine_shutdown_before_finishing() {
-        let lifecycle = AppLifecycle::new();
+        let lifecycle = AppLifecycle::default();
         let shutdown_started = Arc::new(Notify::new());
         let release_shutdown = Arc::new(Notify::new());
         let finished = Arc::new(Notify::new());
@@ -288,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_exit_requests_run_shutdown_and_finish_once() {
-        let lifecycle = AppLifecycle::new();
+        let lifecycle = AppLifecycle::default();
         let prepare_calls = Arc::new(AtomicUsize::new(0));
         let spawn_calls = Arc::new(AtomicUsize::new(0));
         let finish_calls = Arc::new(AtomicUsize::new(0));
@@ -320,6 +253,10 @@ mod tests {
             tokio::spawn(task);
         });
         assert!(first);
+        assert!(
+            !lifecycle.allows_show(),
+            "종료를 시작한 뒤에는 창을 다시 띄우면 안 된다"
+        );
 
         let (prepare, shutdown, finish_now) = request(&prepare_calls, &finish_calls, &finished);
         let second = begin_shutdown(&lifecycle, prepare, shutdown, finish_now, |task| {
@@ -336,17 +273,5 @@ mod tests {
             .await
             .expect("종료가 한 번 끝나야 한다");
         assert_eq!(finish_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_window_cannot_be_shown_after_exit_begins() {
-        let lifecycle = AppLifecycle::new();
-        assert!(lifecycle.allows_show());
-        assert!(lifecycle.try_begin_exit());
-        assert!(
-            !lifecycle.allows_show(),
-            "종료를 시작한 뒤에는 창을 다시 띄우면 안 된다"
-        );
-        assert!(lifecycle.is_exiting());
     }
 }

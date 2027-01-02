@@ -77,25 +77,9 @@ fn claim_candidates(state: &State) -> Vec<ClaimCandidate> {
         .collect()
 }
 
-/// 빈 활성 슬롯을 받을 대기 작업을 골라 `resolving` 상태의 복사본으로 돌려준다.
-///
-/// `ending`은 아직 상태에 반영되지 않은 종료 작업의 후보 값이다.
-pub(super) fn plan_claims(
-    state: &State,
-    ending: Option<(usize, ClaimCandidate)>,
-    max_active_jobs: u32,
-) -> Vec<DownloadJob> {
-    match ending {
-        Some((index, candidate)) => {
-            plan_claims_with_overrides(state, &[(index, candidate)], max_active_jobs)
-        }
-        None => plan_claims_with_overrides(state, &[], max_active_jobs),
-    }
-}
-
 /// 여러 작업의 상태를 바꾼 뒤의 후보 목록으로 빈 활성 슬롯을 배정한다.
 /// `overrides`는 아직 상태에 반영하지 않은 전이 결과다.
-fn plan_claims_with_overrides(
+pub(super) fn plan_claims(
     state: &State,
     overrides: &[(usize, ClaimCandidate)],
     max_active_jobs: u32,
@@ -690,7 +674,7 @@ impl Inner {
         }
         let claimed = {
             let state = self.state.lock().expect("engine state mutex poisoned");
-            plan_claims(&state, None, state.settings.max_concurrent_jobs)
+            plan_claims(&state, &[], state.settings.max_concurrent_jobs)
         };
         self.persist_and_apply_claims(&mut connection, &claimed)
     }
@@ -825,20 +809,20 @@ impl Inner {
                 _ => None,
             };
             let claimed = if allow_claims {
-                plan_claims(
-                    &state,
-                    requested.as_ref().map(|requested| {
-                        (
+                let overrides = requested
+                    .as_ref()
+                    .map(|requested| {
+                        vec![(
                             index,
                             ClaimCandidate {
                                 status: requested.status,
                                 article_id: requested.article_id,
                                 running: false,
                             },
-                        )
-                    }),
-                    state.settings.max_concurrent_jobs,
-                )
+                        )]
+                    })
+                    .unwrap_or_default();
+                plan_claims(&state, &overrides, state.settings.max_concurrent_jobs)
             } else {
                 Vec::new()
             };
@@ -954,10 +938,27 @@ impl Inner {
             state.job_settings.remove(&job_id);
             state.paused_by_all.remove(&job_id);
         }
-        state.paused_by_all.remove(&final_ending.id);
         let started = Self::apply_claims_locked(&mut state, &claimed);
         self.publish_locked(&mut state);
         started
+    }
+
+    /// 작업에 남은 교체 백업이 있으면 되돌린다. 되돌리지 못하면 오류를 돌려준다.
+    fn rollback_unfinished_replacement_backup(
+        &self,
+        connection: &Connection,
+        job_id: &str,
+    ) -> Result<(), EngineError> {
+        if let Some(loaded) = storage::load_job_for_recovery(connection, self.db.path(), job_id)? {
+            if !loaded.backups.is_empty() {
+                match rollback_replacement_for_job(connection, self.db.path(), Some(self), job_id)?
+                {
+                    RollbackOutcome::Failed(error) => return Err(error),
+                    RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 제어 명령 하나의 전이를 계획하고, 한 Immediate 트랜잭션으로 저장한 뒤
@@ -1008,15 +1009,7 @@ impl Inner {
         // 공개 중인 작업은 위에서 시도가 끝나기를 기다리기로 정했으므로 여기서는
         // 진행 중이 아닌 작업에 남은 백업을 먼저 되돌린다. 되돌리지 못하면
         // 상태를 바꾸지 않고 오류를 돌려준다.
-        if let Some(loaded) = storage::load_job_for_recovery(&connection, self.db.path(), job_id)? {
-            if !loaded.backups.is_empty() {
-                match rollback_replacement_for_job(&connection, self.db.path(), Some(self), job_id)?
-                {
-                    RollbackOutcome::Failed(error) => return Err(error),
-                    RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
-                }
-            }
-        }
+        self.rollback_unfinished_replacement_backup(&connection, job_id)?;
 
         let (target, claimed_jobs, old_running, start_over_article) = {
             let state = self.state.lock().expect("engine state mutex poisoned");
@@ -1037,14 +1030,14 @@ impl Inner {
             let old_running = state.running.get(job_id).cloned();
             let mut claimed_jobs = plan_claims(
                 &state,
-                Some((
+                &[(
                     target_index,
                     ClaimCandidate {
                         status: target.status,
                         article_id: target.article_id,
                         running: state.running.contains_key(job_id),
                     },
-                )),
+                )],
                 state.settings.max_concurrent_jobs,
             );
             if let Some(position) = claimed_jobs.iter().position(|job| job.id == job_id) {
@@ -1150,21 +1143,7 @@ impl Inner {
         }
 
         for target in &targets {
-            if let Some(loaded) =
-                storage::load_job_for_recovery(&connection, self.db.path(), &target.id)?
-            {
-                if !loaded.backups.is_empty() {
-                    match rollback_replacement_for_job(
-                        &connection,
-                        self.db.path(),
-                        Some(self),
-                        &target.id,
-                    )? {
-                        RollbackOutcome::Failed(error) => return Err(error),
-                        RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
-                    }
-                }
-            }
+            self.rollback_unfinished_replacement_backup(&connection, &target.id)?;
         }
 
         storage::persist_pause_all(&mut connection, self.db.path(), &targets)?;
@@ -1222,7 +1201,7 @@ impl Inner {
                 return Ok(None);
             }
             let mut claimed_jobs =
-                plan_claims_with_overrides(&state, &overrides, state.settings.max_concurrent_jobs);
+                plan_claims(&state, &overrides, state.settings.max_concurrent_jobs);
             for target in &mut targets {
                 if let Some(position) = claimed_jobs.iter().position(|job| job.id == target.id) {
                     target.status = JobStatus::Resolving;
@@ -1234,21 +1213,7 @@ impl Inner {
         };
 
         for target in &targets {
-            if let Some(loaded) =
-                storage::load_job_for_recovery(&connection, self.db.path(), &target.id)?
-            {
-                if !loaded.backups.is_empty() {
-                    match rollback_replacement_for_job(
-                        &connection,
-                        self.db.path(),
-                        Some(self),
-                        &target.id,
-                    )? {
-                        RollbackOutcome::Failed(error) => return Err(error),
-                        RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
-                    }
-                }
-            }
+            self.rollback_unfinished_replacement_backup(&connection, &target.id)?;
         }
 
         storage::persist_resume_all(&mut connection, self.db.path(), &targets, &claimed_jobs)?;

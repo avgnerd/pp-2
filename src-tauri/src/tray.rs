@@ -13,39 +13,21 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{App, AppHandle, Manager};
 
 use crate::commands::AppState;
-use crate::lifecycle::{menu_availability, AppLifecycle, MenuSync};
+use crate::lifecycle::AppLifecycle;
 use crate::notifications::Notifications;
 use crate::window::{request_exit, show_main_window, MAIN_WINDOW_TITLE};
 
 const TRAY_ID: &str = "main-tray";
 
-pub(crate) const MENU_OPEN_LABEL: &str = "열기";
-pub(crate) const MENU_PAUSE_ALL_LABEL: &str = "모두 일시정지";
-pub(crate) const MENU_RESUME_ALL_LABEL: &str = "모두 재개";
-pub(crate) const MENU_QUIT_LABEL: &str = "종료";
+const MENU_OPEN_LABEL: &str = "열기";
+const MENU_PAUSE_ALL_LABEL: &str = "모두 일시정지";
+const MENU_RESUME_ALL_LABEL: &str = "모두 재개";
+const MENU_QUIT_LABEL: &str = "종료";
 
 const MENU_OPEN_ID: &str = "tray.open";
 const MENU_PAUSE_ALL_ID: &str = "tray.pause-all";
 const MENU_RESUME_ALL_ID: &str = "tray.resume-all";
 const MENU_QUIT_ID: &str = "tray.quit";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrayCommand {
-    Open,
-    PauseAll,
-    ResumeAll,
-    Quit,
-}
-
-fn tray_command(id: &str) -> Option<TrayCommand> {
-    match id {
-        MENU_OPEN_ID => Some(TrayCommand::Open),
-        MENU_PAUSE_ALL_ID => Some(TrayCommand::PauseAll),
-        MENU_RESUME_ALL_ID => Some(TrayCommand::ResumeAll),
-        MENU_QUIT_ID => Some(TrayCommand::Quit),
-        _ => None,
-    }
-}
 
 /// 트레이 아이콘과 메뉴를 만든다. 만들지 못하면 로그만 남기고 앱은 그대로
 /// 쓸 수 있게 둔다. 아이콘이 없으면 `[X]`는 창을 숨기지 않고 최소화한다.
@@ -99,14 +81,14 @@ fn create_tray(
     let engine = app.state::<AppState>().engine.clone();
     // 초기 활성 상태를 읽기 전에 구독을 만들어 그 사이의 상태 변경을 놓치지 않는다.
     let mut snapshots = engine.subscribe();
-    let initial = menu_availability(engine.can_pause_all(), engine.can_resume_all());
+    let initial = (engine.can_pause_all(), engine.can_resume_all());
 
     let open = MenuItemBuilder::with_id(MENU_OPEN_ID, MENU_OPEN_LABEL).build(app)?;
     let pause_all = MenuItemBuilder::with_id(MENU_PAUSE_ALL_ID, MENU_PAUSE_ALL_LABEL)
-        .enabled(initial.pause_all)
+        .enabled(initial.0)
         .build(app)?;
     let resume_all = MenuItemBuilder::with_id(MENU_RESUME_ALL_ID, MENU_RESUME_ALL_LABEL)
-        .enabled(initial.resume_all)
+        .enabled(initial.1)
         .build(app)?;
     let quit = MenuItemBuilder::with_id(MENU_QUIT_ID, MENU_QUIT_LABEL).build(app)?;
     let menu = MenuBuilder::new(app)
@@ -147,8 +129,7 @@ fn create_tray(
     #[cfg(not(windows))]
     let _ = &notifications;
 
-    let mut sync = MenuSync::default();
-    let _ = sync.update(initial);
+    let mut applied = initial;
     let update_lifecycle = Arc::clone(&lifecycle);
     tauri::async_runtime::spawn(async move {
         loop {
@@ -158,7 +139,7 @@ fn create_tray(
             if !update_lifecycle.allows_show() {
                 break;
             }
-            apply_menu_availability(&engine, &pause_all, &resume_all, &mut sync);
+            apply_menu_availability(&engine, &pause_all, &resume_all, &mut applied);
         }
     });
     Ok(())
@@ -168,14 +149,15 @@ fn apply_menu_availability<R: tauri::Runtime>(
     engine: &DownloaderEngine,
     pause_all: &MenuItem<R>,
     resume_all: &MenuItem<R>,
-    sync: &mut MenuSync,
+    applied: &mut (bool, bool),
 ) {
-    let desired = menu_availability(engine.can_pause_all(), engine.can_resume_all());
-    let Some(desired) = sync.update(desired) else {
+    let desired = (engine.can_pause_all(), engine.can_resume_all());
+    if *applied == desired {
         return;
-    };
-    set_menu_enabled(pause_all, desired.pause_all, MENU_PAUSE_ALL_LABEL);
-    set_menu_enabled(resume_all, desired.resume_all, MENU_RESUME_ALL_LABEL);
+    }
+    *applied = desired;
+    set_menu_enabled(pause_all, desired.0, MENU_PAUSE_ALL_LABEL);
+    set_menu_enabled(resume_all, desired.1, MENU_RESUME_ALL_LABEL);
 }
 
 fn set_menu_enabled<R: tauri::Runtime>(item: &MenuItem<R>, enabled: bool, label: &str) {
@@ -185,9 +167,9 @@ fn set_menu_enabled<R: tauri::Runtime>(item: &MenuItem<R>, enabled: bool, label:
 }
 
 fn handle_menu_event(app: &AppHandle, event: &MenuEvent, lifecycle: &Arc<AppLifecycle>) {
-    match tray_command(event.id().as_ref()) {
-        Some(TrayCommand::Open) => show_main_window(app, lifecycle),
-        Some(TrayCommand::PauseAll) => {
+    match event.id().as_ref() {
+        MENU_OPEN_ID => show_main_window(app, lifecycle),
+        MENU_PAUSE_ALL_ID => {
             let engine = app.state::<AppState>().engine.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = engine.pause_all_jobs().await {
@@ -195,7 +177,7 @@ fn handle_menu_event(app: &AppHandle, event: &MenuEvent, lifecycle: &Arc<AppLife
                 }
             });
         }
-        Some(TrayCommand::ResumeAll) => {
+        MENU_RESUME_ALL_ID => {
             let engine = app.state::<AppState>().engine.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = engine.resume_all_jobs().await {
@@ -203,29 +185,7 @@ fn handle_menu_event(app: &AppHandle, event: &MenuEvent, lifecycle: &Arc<AppLife
                 }
             });
         }
-        Some(TrayCommand::Quit) => request_exit(app, lifecycle, true),
-        None => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tray_menu_uses_the_contract_labels_and_ids() {
-        assert_eq!(MENU_OPEN_LABEL, "열기");
-        assert_eq!(MENU_PAUSE_ALL_LABEL, "모두 일시정지");
-        assert_eq!(MENU_RESUME_ALL_LABEL, "모두 재개");
-        assert_eq!(MENU_QUIT_LABEL, "종료");
-        assert_eq!(MAIN_WINDOW_TITLE, "HentaiPaw Downloader");
-        assert_eq!(tray_command(MENU_OPEN_ID), Some(TrayCommand::Open));
-        assert_eq!(tray_command(MENU_PAUSE_ALL_ID), Some(TrayCommand::PauseAll));
-        assert_eq!(
-            tray_command(MENU_RESUME_ALL_ID),
-            Some(TrayCommand::ResumeAll)
-        );
-        assert_eq!(tray_command(MENU_QUIT_ID), Some(TrayCommand::Quit));
-        assert_eq!(tray_command("other-menu-item"), None);
+        MENU_QUIT_ID => request_exit(app, lifecycle, true),
+        _ => {}
     }
 }

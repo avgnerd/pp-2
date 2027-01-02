@@ -201,12 +201,7 @@ impl Notifications {
 }
 
 fn create_marker(marker: &Path) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    match OpenOptions::new().write(true).create_new(true).open(marker) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
-    }
+    std::fs::write(marker, b"")
 }
 
 #[cfg(windows)]

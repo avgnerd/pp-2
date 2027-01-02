@@ -935,6 +935,7 @@ impl DownloaderEngine {
         self.inner.completed_history().await
     }
 
+    /// 이 엔진을 연 뒤 실제로 `Completed`가 적용된 완료 횟수를 돌려준다.
     pub fn completed_count(&self) -> u64 {
         self.inner
             .state
@@ -1148,7 +1149,7 @@ impl Inner {
                 Vec::new()
             } else {
                 let max_active_jobs = state.settings.max_concurrent_jobs;
-                self::queue::plan_claims(&state, None, max_active_jobs)
+                self::queue::plan_claims(&state, &[], max_active_jobs)
             }
         };
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
