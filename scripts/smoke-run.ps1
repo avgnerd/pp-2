@@ -235,8 +235,8 @@ try {
   }
   Write-Host '[ok] inherited WEBVIEW2_USER_DATA_FOLDER was ignored; the WebView2 profile stayed under the data root'
 
-  # 3. A second instance on the same data root must exit with code 2 and leave
-  #    the first instance (and its window) untouched.
+  # 3. 같은 데이터 폴더로 시작한 두 번째 프로세스는 종료 코드 2로 끝나고,
+  #    그 뒤에도 첫 프로세스와 메인 창이 계속 살아 있어야 한다.
   $second = New-AppProcess -Exe $ExePath -LocalAppData $localA -DownloadRoot $downloadsA -SiteBase $siteBase
   $tracked.Add($second)
   $secondWatch = [System.Diagnostics.Stopwatch]::StartNew()

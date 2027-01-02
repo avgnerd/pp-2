@@ -115,8 +115,9 @@ the built executable with isolated child-process environment and verifies:
 - an inherited `WEBVIEW2_USER_DATA_FOLDER` pointing at a conflicting directory
   is neutralized at process start, so the conflicting profile is never created
   and the profile stays under the data root;
-- a second instance on the same data root exits with code `2`
-  (`EXIT_ALREADY_RUNNING`) in under 20 s and leaves the first window untouched;
+- 같은 데이터 폴더로 시작한 두 번째 프로세스는 20초 안에 종료 코드 `2`
+  (`EXIT_ALREADY_RUNNING`)로 끝나며, 그 뒤에도 첫 프로세스와 메인 창이 계속
+  살아 있음;
 - an instance on a different data root starts alongside the first and both
   windows stay alive until the second is closed;
 - a remote `HENTAIPAW_SITE_BASE_URL`, a loopback URL that is not an origin
