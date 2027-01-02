@@ -30,7 +30,7 @@ pub const MINIMUM_SQLITE_VERSION: &str = "3.51.3";
 const MINIMUM_SQLITE_VERSION_NUMBER: i32 = 3_051_003;
 
 /// Latest schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DRIVE_REMOTE: u32 = 4;
@@ -440,6 +440,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (8, MIGRATION_8),
     (9, MIGRATION_9),
     (10, MIGRATION_10),
+    (11, MIGRATION_11),
 ];
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), EngineError> {
@@ -660,6 +661,14 @@ ALTER TABLE settings ADD COLUMN proxy_mode TEXT NOT NULL DEFAULT 'system'
 ALTER TABLE settings ADD COLUMN proxy_address TEXT NOT NULL DEFAULT '';
 "#;
 
+/// `paused` 상태가 사용자의 개별 일시정지인지 모두 일시정지인지 구분한다.
+///
+/// 기존 `paused` 작업은 모두 개별 일시정지로 이어진다.
+const MIGRATION_11: &str = r#"
+ALTER TABLE jobs ADD COLUMN paused_by_all INTEGER NOT NULL DEFAULT 0
+    CHECK (paused_by_all IN (0, 1));
+"#;
+
 /// 완료 트랜잭션이 끝난 뒤 정리해야 할 경로의 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingCleanupKind {
@@ -702,6 +711,8 @@ pub(crate) struct LoadedJob {
     pub(crate) settings: JobSettings,
     pub(crate) backups: ReplacementBackups,
     pub(crate) final_folder: Option<PathBuf>,
+    /// 이 작업이 모두 일시정지로 멈췄는지. 상태가 `paused`일 때만 의미가 있다.
+    pub(crate) paused_by_all: bool,
 }
 
 struct RawJobRow {
@@ -723,6 +734,7 @@ struct RawJobRow {
     replacement_backup_folder: Option<String>,
     replacement_backup_archive: Option<String>,
     final_folder: Option<String>,
+    paused_by_all: bool,
 }
 
 fn status_as_str(status: JobStatus) -> &'static str {
@@ -910,7 +922,7 @@ fn superseded_recovery_error(db_path: &Path, job_id: &str) -> EngineError {
 const JOB_COLUMNS: &str = "id, article_id, source_url, status, progress_completed, progress_total,
     metadata_json, output_folder, error_json, download_root, metadata_sidecars,
     output_template, output_archive, output_mode, is_replacement,
-    replacement_backup_folder, replacement_backup_archive, final_folder";
+    replacement_backup_folder, replacement_backup_archive, final_folder, paused_by_all";
 
 fn query_jobs(
     conn: &Connection,
@@ -943,6 +955,7 @@ fn query_jobs(
                 replacement_backup_folder: row.get(15)?,
                 replacement_backup_archive: row.get(16)?,
                 final_folder: row.get(17)?,
+                paused_by_all: row.get(18)?,
             })
         })
         .map_err(|error| path_error(db_path, "read Download Jobs from", error))?;
@@ -1048,6 +1061,7 @@ fn decode_loaded_job(db_path: &Path, raw: RawJobRow) -> Result<LoadedJob, Engine
             archive: raw.replacement_backup_archive.map(PathBuf::from),
         },
         final_folder: raw.final_folder.map(PathBuf::from),
+        paused_by_all: raw.paused_by_all,
     })
 }
 
@@ -2194,6 +2208,9 @@ pub(crate) fn persist_job_transition(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| path_error(db_path, "begin a Download Job transition in", error))?;
     update_job_row(&transaction, db_path, changed)?;
+    // 개별 제어 명령은 일시정지의 주인을 개별(또는 없음)으로 정한다.
+    set_paused_by_all_typed(&transaction, db_path, &changed.id, false)
+        .map_err(StorageWriteError::into_engine_error)?;
     if discard_stored_progress {
         transaction
             .execute("DELETE FROM job_slides WHERE job_id = ?1", [&changed.id])
@@ -2216,8 +2233,60 @@ pub(crate) fn persist_job_transition(
     Ok(())
 }
 
-/// Persist every mutable field of a Download Job. `download_root` is immutable
-/// after creation and is intentionally not updated here.
+/// 모두 일시정지로 멈춘 작업들을 한 Immediate 트랜잭션으로 저장한다.
+///
+/// 하나라도 쓰지 못하면 트랜잭션이 전체를 되돌리며, 호출자는 메모리 상태를
+/// 바꾸지 않는다.
+pub(crate) fn persist_pause_all(
+    conn: &mut Connection,
+    db_path: &Path,
+    paused: &[DownloadJob],
+) -> Result<(), EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin pausing all Download Jobs in", error))?;
+    for job in paused {
+        update_job_row(&transaction, db_path, job)?;
+        set_paused_by_all_typed(&transaction, db_path, &job.id, true)
+            .map_err(StorageWriteError::into_engine_error)?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit pausing all Download Jobs to", error))?;
+    Ok(())
+}
+
+/// 모두 일시정지로 멈춘 작업들의 재개와 그로 인한 클레임을 한 Immediate
+/// 트랜잭션으로 저장한다. `resumed`에 든 작업은 모두 일시정지 표시를 지운다.
+pub(crate) fn persist_resume_all(
+    conn: &mut Connection,
+    db_path: &Path,
+    resumed: &[DownloadJob],
+    claimed: &[DownloadJob],
+) -> Result<(), EngineError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| path_error(db_path, "begin resuming all Download Jobs in", error))?;
+    for job in resumed {
+        update_job_row(&transaction, db_path, job)?;
+        set_paused_by_all_typed(&transaction, db_path, &job.id, false)
+            .map_err(StorageWriteError::into_engine_error)?;
+    }
+    for job in claimed {
+        if !resumed.iter().any(|resumed| resumed.id == job.id) {
+            update_job_row(&transaction, db_path, job)?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| path_error(db_path, "commit resuming all Download Jobs to", error))?;
+    Ok(())
+}
+
+/// **Download Job**의 바뀔 수 있는 필드를 모두 저장한다. `download_root`는
+/// 작업을 만든 뒤 바뀌지 않으므로 여기서 갱신하지 않는다. `paused_by_all`도
+/// 여기서는 바꾸지 않는다. 진행률·종료 기록 갱신이 일시정지 주인을 덮어쓰지
+/// 않도록, 그 값은 상태 전이를 저장하는 함수가 같은 트랜잭션에서 따로 정한다.
 pub(crate) fn update_job_row(
     conn: &Connection,
     db_path: &Path,
@@ -2288,6 +2357,31 @@ fn update_job_row_typed(
         return Err(storage_error(format!(
             "Download Job {} was not found in the database at {}.",
             job.id,
+            db_path.display()
+        ))
+        .with_path(db_path.to_string_lossy())
+        .into());
+    }
+    Ok(())
+}
+
+/// 작업 하나의 일시정지 주인을 바꾼다. 일시정지 상태 전이와 같은 트랜잭션에서
+/// 호출해야 한다.
+fn set_paused_by_all_typed(
+    conn: &Connection,
+    db_path: &Path,
+    job_id: &str,
+    paused_by_all: bool,
+) -> Result<(), StorageWriteError> {
+    let changed = conn
+        .execute(
+            "UPDATE jobs SET paused_by_all = ?1 WHERE id = ?2",
+            rusqlite::params![paused_by_all, job_id],
+        )
+        .map_err(|error| StorageWriteError::sqlite(db_path, "save the pause origin of", error))?;
+    if changed != 1 {
+        return Err(storage_error(format!(
+            "Download Job {job_id} was not found in the database at {}.",
             db_path.display()
         ))
         .with_path(db_path.to_string_lossy())

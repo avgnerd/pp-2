@@ -26,6 +26,11 @@ impl JobStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
+
+    /// 진행 중인 **Download Job**인지. 계약의 `queued`, `resolving`, `downloading`.
+    pub fn is_in_progress(self) -> bool {
+        matches!(self, Self::Queued | Self::Resolving | Self::Downloading)
+    }
 }
 
 /// How many **Slides** of the resolved **Slide Sequence** have been saved, and

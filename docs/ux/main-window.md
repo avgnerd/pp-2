@@ -1,6 +1,6 @@
 # Main window UX specification
 
-- **대상 티켓:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**, **Issue #11 (저장 형식과 완료 작업의 저장 위치 표시)**, **Issue #46 (서버 요청 제한 대기 표시)**
+- **대상 티켓:** Issue #3 (Walking Skeleton), **Issue #7 (작업별 일시정지·재개·취소·재시도·처음부터 다시 받기)**, **Issue #8 (보안 인증·네트워크 차단 때 대기열 보류)**, **Issue #11 (저장 형식과 완료 작업의 저장 위치 표시)**, **Issue #46 (서버 요청 제한 대기 표시)**, **Issue #20 (트레이와 종료 보호)**
 - **Parent spec:** Issue #1
 - **Platform:** Windows 10 and Windows 11 desktop (Tauri v2, React, TypeScript, Tailwind CSS)
 - **화면 문구 규칙:** 한국어(`<html lang="ko">`)를 쓴다. 상태와 결과 설명은 `합니다체`(`-습니다`, `-입니다`)로 쓰고, 사용자가 할 일을 안내할 때는 `~해 주세요`를 쓴다. `~할 수 있습니다`는 실제 가능 여부나 선택 사항을 말할 때만 쓴다. 그 밖의 `해요체`(`-해요`, `-하세요`)와 `-하십시오`는 쓰지 않는다. 버튼·제목·상태는 짧은 명사형으로 쓰고, 치환 값 뒤에는 받침에 따라 달라지는 조사(`은/는`, `이/가`, `을/를`, `과/와`, `으로/로`)를 붙이지 않는다. 오류 문구는 원인을 확신할 수 없으면 단정하지 않으며, 엔진 오류 문구와 오류 코드는 영어 그대로 둔다. 제목 표시줄과 헤더의 앱 이름 `HentaiPaw Downloader`는 번역하지 않는다.
@@ -58,7 +58,7 @@ Lock the document root (`html, body, #root`) to `height: 100vh` with `overflow: 
 1. **Header bar (fixed height `44px`, non-scrolling).**
    - Background: `--bg-card`. Bottom border: `1px solid var(--border-subtle)`. Reserve the same `scrollbar-gutter: stable` space as the Main queue region so right edges stay aligned.
    - Left side: `<h1>` with text `HentaiPaw Downloader` (`text-title`).
-   - Right side: Right-aligned flex container (`margin-left: auto`) holding the `보안 인증` badge button ([clearance.md](./clearance.md), Issue #5) and the `설정` button ([settings.md](./settings.md), Issue #4), with space between them reserved for the Part 2 clipboard toggle (#20).
+   - Right side: Right-aligned flex container (`margin-left: auto`) holding the `보안 인증` badge button ([clearance.md](./clearance.md), Issue #5) and the `설정` button ([settings.md](./settings.md), Issue #4), with space between them reserved for the Part 2 clipboard toggle (#66).
 2. **Input bar (auto height, non-scrolling).**
    - Background: `--bg-window`. Padding: `12px 16px`. Bottom border: `1px solid var(--border-subtle)`. Reserve `scrollbar-gutter: stable` to align with the Main queue region.
    - Contains the **Article** URL `<form>` with visible label `작품·목록 URL`, an auto-growing multi-line `<textarea>` (`flex: 1`, `min-width: 0`, `36px` to `116px` / 1–5 lines; see [url-intake.md](./url-intake.md)), a primary `다운로드` button (`height: 36px`, `min-width: 108px`, `white-space: nowrap`), and one inline helper, summary, or error slot directly beneath the input.
@@ -713,9 +713,26 @@ When invoking a Tauri command fails to reach the backend and throws before retur
 | `boot.error.title` / `boot.error.body` | `다운로더에 연결할 수 없습니다` / `시작할 때 백그라운드 서비스가 응답하지 않았습니다.` | Initial `list_jobs` IPC failure at startup |
 | `error.ipc.unavailable` | `다운로더 서비스가 응답하지 않습니다.` | `submit_text`, `get_settings`, `update_settings`, `get_clearance_status`, `open_clearance_window`, 또는 작업 제어 명령(`pause_job`·`resume_job`·`cancel_job`·`retry_job`·`start_over_job`)의 IPC 실패 |
 
+#### 트레이와 Windows 알림 문구 (Issue #20, 2027-01-02 확정)
+
+| 항목 | 문구 | 나오는 때 |
+| --- | --- | --- |
+| 아이콘 설명 | `HentaiPaw Downloader` | 시스템 트레이 아이콘에 마우스를 올렸을 때의 설명 문구 |
+| 트레이 메뉴 | `열기` | 트레이 아이콘 오른쪽 클릭 메뉴. 숨어 있거나 최소화된 메인 창을 앞에 띄움 |
+| 트레이 메뉴 | `모두 일시정지` | 트레이 아이콘 오른쪽 클릭 메뉴. 진행 중인 **Download Job**(`queued`, `resolving`, `downloading`)이 있을 때만 누를 수 있음 |
+| 트레이 메뉴 | `모두 재개` | 트레이 아이콘 오른쪽 클릭 메뉴. `모두 일시정지`로 멈춘 작업이 있을 때만 누를 수 있음(사용자가 하나씩 일시정지한 작업만 있으면 비활성) |
+| 트레이 메뉴 | `종료` | 트레이 아이콘 오른쪽 클릭 메뉴. 창이 숨어 있거나 인증 창이 열려 있어도 이미 시작한 파일·DB 쓰기를 마무리한 뒤 앱을 끝냄 |
+| 완료 알림 | 제목: `다운로드 완료`<br>본문: `작품 {count}개를 다운로드했습니다.` | 메인 창이 활성 창이 아닐 때 다운로드가 완료되면 띄움. 작품 제목은 넣지 않고 개수만 적음 |
+| 처음 숨길 때 안내 | 제목: `다운로드를 계속합니다`<br>본문: `창을 닫아도 트레이에서 계속 받습니다. 앱을 끝내려면 트레이 메뉴에서 종료를 눌러 주세요.` | 진행 중인 작업이 있어 메인 창을 트레이로 처음 숨길 때 띄움. 데이터 폴더마다 한 번만 띄우며 재시작 뒤에도 되풀이하지 않고, 완료 알림과 따로 셈 |
+
+- **`[X]` 닫기:** 진행 중인 **Download Job**(`queued`, `resolving`, `downloading`; `.cbz` 만들기와 결과물 옮기기 포함, 일시정지·완료·실패·취소 제외)이 있을 때 메인 창의 `[X]`를 누르면 창만 숨고 다운로드는 계속된다(숨어 있는 동안 작업이 모두 끝나도 트레이에 남는다). 진행 중인 작업이 없으면 이미 시작한 파일·DB 쓰기를 마무리한 뒤 앱을 끝낸다.
+- **트레이 아이콘이 없을 때:** 트레이 아이콘을 만들지 못했거나 알림 영역에 등록되지 않았으면 되돌릴 방법 없이 창을 숨기지 않고, 진행 중인 작업이 있을 때 `[X]`를 누르면 최소화한다.
+- **트레이 클릭:** 왼쪽 클릭은 숨어 있거나 최소화된 메인 창을 앞에 띄우고(숨어 있던 동안 바뀐 상태도 바로 반영됨), 오른쪽 클릭은 메뉴를 연다.
+- **완료 알림 생략과 30초 묶기:** 메인 창이 활성 창일 때 완료된 작품은 알림을 띄우지 않고 세지도 않는다. 첫 완료는 곧 알리고 그 뒤로는 30초에 한 번까지만 알리며, 그사이 완료된 작품은 다음 알림 하나에 개수로 묶는다. 묶어 둔 알림을 띄울 때 메인 창이 활성 창이면 그 묶음은 띄우지 않고 버린다. 실패·보안 인증 필요·연결 실패는 알림으로 알리지 않는다.
+
 #### 셸 시작 실패 대화상자 문구 (`src-tauri/src/lib.rs`)
 
-Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Windows 오류 대화상자를 표시한다. 창 제목은 `HentaiPaw Downloader`를 그대로 쓴다. 단, 같은 데이터 폴더로 앱이 이미 실행 중이거나 시작 설정이 거부된 경우에는 대화상자를 띄우지 않고 바로 종료한다.
+Tauri가 메인 창을 띄우기 전에 시작에 실패하면 네이티브 Windows 오류 대화상자를 표시한다. 창 제목은 `HentaiPaw Downloader`를 그대로 쓴다. 단, 같은 데이터 폴더로 앱이 이미 실행 중이면 대화상자를 띄우지 않고 먼저 실행 중이던 앱의 창을 앞에 띄운 뒤 바로 종료하며, 시작 설정이 거부된 경우에도 대화상자 없이 바로 종료한다.
 
 | 상황 | 한국어 문구 | 용도 |
 | --- | --- | --- |
@@ -1120,7 +1137,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 ```text
 +----------------------------------------------------------------------------+
 | HentaiPaw Downloader        [ 보안 인증: 준비됨 ] [ 클립보드: 꺼짐 ] [설정]|
-|                             ^-- Header right slot (#5, #20, #4)            |
+|                             ^-- Header right slot (#5, #66, #4)            |
 +----------------------------------------------------------------------------+
 | 작품 URL (multi-line text and browser drop target in #13)                  |
 | [ 작품 또는 목록 URL 입력...                              ] [  다운로드  ] |
@@ -1144,7 +1161,7 @@ Do not build any of the items below in Issue #3. Keep the Part 1 container hiera
 
 | Later feature | Issues | Where it attaches | Structural guardrail for Part 1 |
 | --- | --- | --- | --- |
-| **Header status badges** | #20 *(Header `보안 인증` badge designed in [clearance.md](./clearance.md), #5; Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
+| **Header status badges** | #66 *(Header `보안 인증` badge designed in [clearance.md](./clearance.md), #5; Header `설정` button designed in [settings.md](./settings.md), #4)* | Right-aligned flex group inside the fixed `44px` Header bar: `보안 인증` (**Clearance Session**) badge and Clipboard Watch ON/OFF toggle (`클립보드 감지`) insert to the left of the `설정` button. | Keep the right side of the Header bar as an open flex slot; do not center the `<h1>` title. |
 | **Multi-line intake & drop target** | #13 *(Designed in [url-intake.md](./url-intake.md))* | Auto-growing `<textarea>` (`1–5` lines) inside the Input bar plus full-window HTML5 drag-and-drop overlay (`dragDropEnabled: false`). | Keep the Input bar above the banner/queue stack so future #8 banners insert cleanly beneath the summary slot. |
 | **Queue-level banners** | #8 *(본 문서 3-2절에 명세)* | Dedicated non-scrolling banner slot directly between the Input bar and the Main queue region (shows `보안 인증 필요`, `보안 인증 다시 필요`, `서버에 연결할 수 없음` holds when active jobs exist). | Keep Input bar and Main queue region as separate flex siblings so the single hold banner inserts cleanly between them without overlapping rows. |
 | **Status tabs and search** | #14 *([queue.md](./queue.md)에 명세 — 확정(#14, 2026-12-29))*, #12 *(`완료 항목 비우기`는 [redownload.md](./redownload.md)에 명세 — 확정(#12, 2026-12-28))* | Replaces the `32px` queue header strip directly above the **Download Job** card container: status filter tabs (`전체`, `진행/대기`, `완료`, `실패`, 각 전체 건수 포함) on the left, local search input and `완료 항목 비우기` (preserving `완료 기록`) on the right. | Keep the queue header strip as its own container outside the `<ul role="list">` card. |

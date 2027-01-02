@@ -63,6 +63,10 @@ struct Attempt {
     halted: watch::Sender<bool>,
     finished: watch::Sender<()>,
     publishing: AtomicBool,
+    /// 모두 재개로 돌아왔지만 이전 시도가 아직 멈추지 않아 자기 자리 하나를
+    /// 맡아 둔 시도인지. 이 시도가 `state.running`에서 사라지면 표시도 함께
+    /// 사라지므로 별도로 지울 필요가 없다.
+    reserved: AtomicBool,
 }
 
 impl Attempt {
@@ -77,6 +81,7 @@ impl Attempt {
                 halted,
                 finished,
                 publishing: AtomicBool::new(publishing),
+                reserved: AtomicBool::new(false),
             }),
             worker_done,
         )
@@ -131,6 +136,18 @@ impl Attempt {
 
     fn is_publishing(&self) -> bool {
         self.publishing.load(Ordering::SeqCst)
+    }
+
+    fn reserve_seat(&self) {
+        self.reserved.store(true, Ordering::SeqCst);
+    }
+
+    fn release_seat(&self) {
+        self.reserved.store(false, Ordering::SeqCst);
+    }
+
+    fn reserves_seat(&self) -> bool {
+        self.reserved.load(Ordering::SeqCst)
     }
 
     async fn wait_finished(&self) {
@@ -432,6 +449,8 @@ impl Drop for ActiveDbOpGuard {
 
 struct State {
     revision: u64,
+    /// 이 엔진을 연 뒤 실제로 `Completed`가 적용된 완료 횟수.
+    completed_count: u64,
     jobs: Vec<DownloadJob>,
     /// 작업을 추가할 때 캡처한 저장 설정 네 항목. `DownloadJob`의 UI 계약에는
     /// 넣지 않고 여기서만 추적한다. 앱 전체의 현재 동시 처리 한도는 여기에
@@ -468,6 +487,9 @@ struct State {
     listing_covers: HashMap<u64, Url>,
     /// 새로 시작한 시도의 첫 요청 차례. 시도를 등록한 순서대로 티켓이 쌓인다.
     first_requests: Arc<FirstRequestOrder>,
+    /// 모두 일시정지로 멈춘 작업 id. `status == Paused`인 작업에만 있을 수
+    /// 있으며, 개별 재개·취소·종료나 모두 재개가 지운다.
+    paused_by_all: HashSet<String>,
 }
 
 impl DownloaderEngine {
@@ -564,6 +586,7 @@ impl DownloaderEngine {
             jobs: loaded_jobs,
             job_settings,
             settings,
+            paused_by_all,
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
@@ -644,6 +667,7 @@ impl DownloaderEngine {
             system_proxy_reader,
             state: Mutex::new(State {
                 revision: 0,
+                completed_count: 0,
                 jobs: loaded_jobs,
                 job_settings,
                 settings,
@@ -658,6 +682,7 @@ impl DownloaderEngine {
                 published_progress,
                 listing_covers: HashMap::new(),
                 first_requests: FirstRequestOrder::new(),
+                paused_by_all,
             }),
             snapshot_tx,
             updates_tx,
@@ -927,6 +952,15 @@ impl DownloaderEngine {
         self.inner.completed_history().await
     }
 
+    /// 이 엔진을 연 뒤 실제로 `Completed`가 적용된 완료 횟수를 돌려준다.
+    pub fn completed_count(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .completed_count
+    }
+
     /// **Completed History** 전체를 지운다. 작업 목록과 파일은 바꾸지 않는다.
     pub async fn reset_completed_history(&self) -> Result<(), EngineError> {
         if self.inner.shutdown_requested.load(Ordering::SeqCst)
@@ -1132,7 +1166,7 @@ impl Inner {
                 Vec::new()
             } else {
                 let max_active_jobs = state.settings.max_concurrent_jobs;
-                self::queue::plan_claims(&state, None, max_active_jobs)
+                self::queue::plan_claims(&state, &[], max_active_jobs)
             }
         };
         let started = self.persist_and_apply_claims(&mut connection, &claimed);
@@ -1304,6 +1338,7 @@ struct StartupState {
     jobs: Vec<DownloadJob>,
     job_settings: HashMap<String, JobSettings>,
     settings: Settings,
+    paused_by_all: HashSet<String>,
 }
 
 fn load_startup_state(
@@ -1327,13 +1362,18 @@ fn load_startup_state(
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
+    let mut paused_by_all = HashSet::new();
     for LoadedJob {
         job,
         settings: captured,
         backups: _,
         final_folder: _,
+        paused_by_all: job_paused_by_all,
     } in loaded
     {
+        if job_paused_by_all && job.status == JobStatus::Paused {
+            paused_by_all.insert(job.id.clone());
+        }
         job_settings.insert(job.id.clone(), captured);
         jobs.push(job);
     }
@@ -1341,6 +1381,7 @@ fn load_startup_state(
         jobs,
         job_settings,
         settings,
+        paused_by_all,
     })
 }
 

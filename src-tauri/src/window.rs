@@ -1,15 +1,20 @@
-//! 메인 창·인증 창의 공통 창 기하와 메인 창 종료 처리.
+//! 메인 창·인증 창의 공통 창 기하와 메인 창 닫기·트레이 복귀·종료 처리.
 //!
 //! 인증 창 자체의 빌더와 이벤트 처리는 `clearance` 모듈에 둔다. 이 모듈은 두 창이
-//! 같이 쓰는 순수 계산(배치)과 메인 창의 생성·종료만 맡는다.
+//! 같이 쓰는 순수 계산(배치)과 메인 창의 생성·표시·종료만 맡는다.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tauri::{
     App, AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
 };
+
+use crate::commands::AppState;
+use crate::lifecycle::{begin_shutdown, close_action, has_active_jobs, AppLifecycle, CloseAction};
+use crate::notifications::Notifications;
+use crate::tray::tray_icon_is_registered;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const MAIN_WINDOW_TITLE: &str = "HentaiPaw Downloader";
@@ -26,7 +31,16 @@ pub const CLEARANCE_WINDOW_MIN_WIDTH: f64 = 420.0;
 pub const CLEARANCE_WINDOW_MIN_HEIGHT: f64 = 480.0;
 
 /// 메인 창을 Rust로 만든다. WebView2 user-data 디렉터리는 `<data_root>\ui`다.
-pub fn build_main_window(app: &App, webview_data_dir: &Path) -> tauri::Result<()> {
+///
+/// 닫기 버튼은 그 순간의 엔진 스냅샷과 알림 영역에 등록된 트레이 아이콘 여부로
+/// 숨기기·최소화·종료를 고른다. 아이콘이 없으면 숨기지 않고 최소화한다.
+/// Destroyed는 예상 밖의 파괴를 포함해 항상 앱 종료로 이어진다.
+pub fn build_main_window(
+    app: &App,
+    webview_data_dir: &Path,
+    lifecycle: Arc<AppLifecycle>,
+    notifications: Arc<Notifications>,
+) -> tauri::Result<()> {
     let window =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
             .title(MAIN_WINDOW_TITLE)
@@ -43,44 +57,126 @@ pub fn build_main_window(app: &App, webview_data_dir: &Path) -> tauri::Result<()
             // `WindowBuilder::drag_and_drop` setting is not this flag.)
             .disable_drag_drop_handler()
             .build()?;
-
-    // 메인 창이 닫히거나 파괴되면 인증 창이 남아 있어도 앱 전체를 끝낸다.
-    let app_handle = window.app_handle().clone();
-    let exiting = AtomicBool::new(false);
-    window.on_window_event(move |event| {
-        if main_window_event_exits(event) {
-            exit_application(&app_handle, &exiting);
+    #[cfg(windows)]
+    match window.hwnd() {
+        Ok(hwnd) => notifications.set_main_window(hwnd.0 as isize),
+        Err(error) => {
+            eprintln!("HentaiPaw Downloader: could not read the main window handle: {error}")
         }
+    }
+    #[cfg(not(windows))]
+    let _ = &notifications;
+
+    let app_handle = window.app_handle().clone();
+    let event_window = window.clone();
+    let event_lifecycle = Arc::clone(&lifecycle);
+    let event_notifications = Arc::clone(&notifications);
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let snapshot = event_window
+                .app_handle()
+                .state::<AppState>()
+                .engine
+                .snapshot();
+            let active_jobs = has_active_jobs(&snapshot);
+            let tray_registered = active_jobs && tray_icon_is_registered(event_window.app_handle());
+            match close_action(active_jobs, tray_registered) {
+                CloseAction::Exit => {
+                    // 창은 평소처럼 바로 닫히고, 엔진 마무리가 끝난 뒤에만
+                    // 프로세스가 끝난다.
+                    request_exit(&app_handle, &event_lifecycle, false);
+                }
+                CloseAction::Hide => {
+                    api.prevent_close();
+                    match event_window.hide() {
+                        Ok(()) => event_notifications.on_main_window_hidden(),
+                        Err(error) => {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not hide the main window: {error}"
+                            );
+                        }
+                    }
+                }
+                CloseAction::Minimize => {
+                    api.prevent_close();
+                    if let Err(error) = event_window.minimize() {
+                        eprintln!(
+                            "HentaiPaw Downloader: could not minimize the main window: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        WindowEvent::Destroyed => {
+            // 메인 창이 예상 밖으로 파괴돼도 트레이만 남기지 않고 앱을 끝낸다.
+            request_exit(&app_handle, &event_lifecycle, false);
+        }
+        _ => {}
     });
     Ok(())
 }
 
-/// 메인 창의 CloseRequested와 Destroyed만 앱 종료를 요청한다. 크기·위치·초점
-/// 변화 같은 다른 이벤트는 무시한다.
-fn main_window_event_exits(event: &WindowEvent) -> bool {
-    matches!(
-        event,
-        WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-    )
+/// 트레이 클릭·메뉴의 `열기`·다른 인스턴스의 재실행으로 메인 창을 앞에 낸다.
+/// 최소화돼 있으면 되돌리고, 숨어 있으면 보여 준 뒤 초점을 준다.
+pub fn show_main_window(app: &AppHandle, lifecycle: &AppLifecycle) {
+    if !lifecycle.allows_show() {
+        return;
+    }
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if window.is_minimized().unwrap_or(false) {
+        if let Err(error) = window.unminimize() {
+            eprintln!("HentaiPaw Downloader: could not restore the main window: {error}");
+        }
+    }
+    if let Err(error) = window.show() {
+        eprintln!("HentaiPaw Downloader: could not show the main window: {error}");
+        return;
+    }
+    if let Err(error) = window.set_focus() {
+        eprintln!("HentaiPaw Downloader: could not focus the main window: {error}");
+    }
 }
 
-/// 인증 창이 열려 있어도 프로세스를 끝낸다.
+/// 앱 종료를 한 번만 시작한다.
 ///
-/// `destroy()`와 `app.exit()`는 모두 이벤트 루프 프록시에 메시지를 보내므로 메인
-/// 스레드의 창 이벤트 핸들러 안에서 호출해도 안전하다. 메인 창의 종료 요청과
-/// 뒤이은 Destroyed가 겹쳐도 `exiting`으로 한 번만 처리한다.
-fn exit_application(app: &AppHandle, exiting: &AtomicBool) {
-    if exiting.swap(true, Ordering::SeqCst) {
-        return;
+/// 메인 스레드는 여기서 엔진 마무리를 기다리지 않는다. `engine.shutdown()`은
+/// 비동기 작업이 맡고, 그 future가 끝난 뒤에만 `app.exit(0)`으로 프로세스를
+/// 끝낸다. 인증 창이 열려 있어도 먼저 없애고, 숨어 있던 메인 창은 `hide_main`일
+/// 때 메뉴의 `종료` 경로에서 바로 숨긴다.
+pub fn request_exit(app: &AppHandle, lifecycle: &Arc<AppLifecycle>, hide_main: bool) {
+    let engine = app.state::<AppState>().engine.clone();
+    let prepare_app = app.clone();
+    let finish_app = app.clone();
+    begin_shutdown(
+        lifecycle,
+        move || prepare_exit_windows(&prepare_app, hide_main),
+        async move {
+            engine.shutdown().await;
+        },
+        move || {
+            finish_app.exit(0);
+        },
+        |task| {
+            tauri::async_runtime::spawn(task);
+        },
+    );
+}
+
+fn prepare_exit_windows(app: &AppHandle, hide_main: bool) {
+    if hide_main {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if let Err(error) = window.hide() {
+                eprintln!("HentaiPaw Downloader: could not hide the main window: {error}");
+            }
+        }
     }
     if let Some(clearance_window) = app.get_webview_window(CLEARANCE_WINDOW_LABEL) {
         if let Err(error) = clearance_window.destroy() {
             eprintln!("HentaiPaw Downloader: could not destroy the clearance window: {error}");
         }
     }
-    // `AppHandle::exit`은 RunEvent::ExitRequested/Exit를 거쳐 이벤트 루프를 끝낸다.
-    // 다른 창이 남아 있어도 프로세스가 종료된다.
-    app.exit(0);
 }
 
 /// 논리 픽셀(DIP) 사각형. 모니터 작업 영역과 메인 창 외곽을 비교할 때 쓴다.
@@ -271,12 +367,5 @@ mod tests {
         let work = rect(0.0, 0.0, 1280.0, 680.0);
         let nan_main = rect(f64::NAN, 0.0, 860.0, 620.0);
         assert_eq!(clearance_position(Some(nan_main), work), (360.0, 40.0));
-    }
-
-    #[test]
-    fn main_window_close_events_request_an_app_exit() {
-        assert!(main_window_event_exits(&WindowEvent::Destroyed));
-        assert!(!main_window_event_exits(&WindowEvent::Focused(true)));
-        assert!(!main_window_event_exits(&WindowEvent::Focused(false)));
     }
 }

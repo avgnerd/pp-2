@@ -920,7 +920,7 @@ PRAGMA user_version = 8;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read migrated schema version");
-        assert_eq!(version, 10, "schema 8 database migrates to schema 10");
+        assert_eq!(version, 11, "schema 8 database migrates to schema 11");
     }
     harness.close().await;
 }
@@ -1272,7 +1272,267 @@ PRAGMA user_version = 9;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read migrated schema version");
-        assert_eq!(version, 10, "schema 9 database migrates to schema 10");
+        assert_eq!(version, 11, "schema 9 database migrates to schema 11");
+    }
+    harness.close().await;
+}
+
+#[tokio::test]
+async fn opening_a_schema_ten_database_keeps_existing_data_and_treats_paused_jobs_as_individually_paused(
+) {
+    const SCHEMA_V10: &str = r#"
+CREATE TABLE jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    article_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'resolving', 'downloading', 'paused', 'completed', 'failed', 'cancelled')),
+    progress_completed INTEGER NOT NULL DEFAULT 0 CHECK (progress_completed >= 0),
+    progress_total INTEGER CHECK (progress_total IS NULL OR progress_total >= 0),
+    metadata_json TEXT,
+    output_folder TEXT,
+    error_json TEXT,
+    download_root TEXT NOT NULL,
+    staging_folder TEXT,
+    final_folder TEXT,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '{id}',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    output_archive TEXT,
+    is_replacement INTEGER NOT NULL DEFAULT 0 CHECK (is_replacement IN (0, 1)),
+    replacement_backup_folder TEXT,
+    replacement_backup_archive TEXT
+);
+CREATE INDEX jobs_article_id ON jobs (article_id);
+CREATE TABLE job_slides (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    slide_index INTEGER NOT NULL CHECK (slide_index >= 1),
+    url TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    byte_count INTEGER CHECK (byte_count IS NULL OR byte_count >= 0),
+    crc32 INTEGER CHECK (crc32 IS NULL OR (crc32 >= 0 AND crc32 <= 4294967295)),
+    PRIMARY KEY (job_id, slide_index)
+);
+CREATE TABLE settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    download_root TEXT NOT NULL,
+    metadata_sidecars INTEGER NOT NULL DEFAULT 1 CHECK (metadata_sidecars IN (0, 1)),
+    output_template TEXT NOT NULL DEFAULT '[{artist}] {title} ({id})',
+    output_mode TEXT NOT NULL DEFAULT 'folder'
+        CHECK (output_mode IN ('folder', 'cbz', 'folderAndCbz')),
+    max_concurrent_jobs INTEGER NOT NULL DEFAULT 2
+        CHECK (max_concurrent_jobs BETWEEN 1 AND 5),
+    max_concurrent_slides_per_job INTEGER NOT NULL DEFAULT 4
+        CHECK (max_concurrent_slides_per_job BETWEEN 1 AND 10),
+    max_concurrent_requests INTEGER NOT NULL DEFAULT 8
+        CHECK (max_concurrent_requests BETWEEN 8 AND 12),
+    listing_batch_pages INTEGER NOT NULL DEFAULT 10
+        CHECK (listing_batch_pages BETWEEN 1 AND 50),
+    proxy_mode TEXT NOT NULL DEFAULT 'system'
+        CHECK (proxy_mode IN ('system', 'direct', 'http', 'socks5')),
+    proxy_address TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE completed_history (
+    article_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    output_folder TEXT,
+    output_archive TEXT,
+    slide_count INTEGER NOT NULL CHECK (slide_count >= 0),
+    completed_at TEXT NOT NULL
+);
+CREATE TABLE pending_cleanup (
+    path TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    download_root TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('backup_folder', 'backup_archive', 'staging_folder'))
+);
+PRAGMA user_version = 10;
+"#;
+    let mut harness = DurableHarness::start_pristine().await;
+    let root = harness.default_download_root.clone();
+    let paused_article = 9_440_001u64;
+    let completed_article = 9_440_002u64;
+    let old_archive = root.join("9440002.cbz");
+    let staging = root.join(".hentaipaw-staging").join("job-1-schema10");
+    std::fs::create_dir_all(&staging).expect("create schema 10 staging folder");
+    std::fs::write(staging.join("001.webp"), VALID_WEBP).expect("write verified schema 10 Slide");
+    let metadata_json = json!({
+        "articleId": paused_article,
+        "title": "Schema 10 Paused",
+        "artists": [{"id": 1, "name": "작가"}],
+        "groups": [],
+        "parodies": [],
+        "characters": [],
+        "tags": [],
+        "language": {"kind": "missing"},
+        "category": null,
+        "coverUrl": harness.site.url(&format!("/covers/{paused_article}.webp")),
+    })
+    .to_string();
+    {
+        std::fs::create_dir_all(&harness.data_root).expect("create data root for schema 10");
+        let connection =
+            Connection::open(harness.database_path()).expect("create schema 10 database");
+        connection
+            .execute_batch(SCHEMA_V10)
+            .expect("apply schema 10 SQL");
+        connection
+            .execute(
+                "INSERT INTO settings
+                     (id, download_root, metadata_sidecars, output_template, output_mode,
+                      max_concurrent_jobs, max_concurrent_slides_per_job, max_concurrent_requests,
+                      listing_batch_pages, proxy_mode, proxy_address)
+                 VALUES (1, ?1, 0, '{title}', 'cbz', 3, 6, 10, 37, 'direct', '')",
+                [root.to_string_lossy().into_owned()],
+            )
+            .expect("insert schema 10 settings");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode, is_replacement,
+                                    replacement_backup_folder, replacement_backup_archive)
+                 VALUES ('job-1', ?1, 'https://hentaipaw.com/articles/9440001', 'paused', 1, 2,
+                         ?2, NULL, NULL, NULL, ?3, ?4, NULL, 0, '{title}', 'folderAndCbz', 0,
+                         NULL, NULL)",
+                rusqlite::params![
+                    paused_article as i64,
+                    metadata_json,
+                    root.to_string_lossy().into_owned(),
+                    staging.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert schema 10 paused job");
+        connection
+            .execute(
+                "INSERT INTO job_slides (job_id, slide_index, url, filename, byte_count, crc32)
+                 VALUES ('job-1', 1, 'https://cdn.example.invalid/9440001/1.webp', '001.webp', ?1, ?2),
+                        ('job-1', 2, 'https://cdn.example.invalid/9440001/2.webp', '002.webp', NULL, NULL)",
+                rusqlite::params![
+                    VALID_WEBP.len() as i64,
+                    i64::from(crc32fast::hash(VALID_WEBP)),
+                ],
+            )
+            .expect("insert schema 10 Slide records");
+        connection
+            .execute(
+                "INSERT INTO jobs (id, article_id, source_url, status, progress_completed,
+                                    progress_total, metadata_json, output_folder, output_archive,
+                                    error_json, download_root, staging_folder, final_folder,
+                                    metadata_sidecars, output_template, output_mode, is_replacement)
+                 VALUES ('job-2', ?1, 'https://hentaipaw.com/articles/9440002', 'completed', 2, 2,
+                         NULL, NULL, ?2, NULL, ?3, NULL, NULL, 0, '{title}', 'cbz', 0)",
+                rusqlite::params![
+                    completed_article as i64,
+                    old_archive.to_string_lossy().into_owned(),
+                    root.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert schema 10 completed job");
+        connection
+            .execute(
+                "INSERT INTO completed_history
+                     (article_id, title, source_url, output_folder, output_archive,
+                      slide_count, completed_at)
+                 VALUES (?1, 'Schema 10 Completed', 'https://hentaipaw.com/articles/9440002',
+                         NULL, ?2, 2, '2026-01-02T03:04:05Z')",
+                rusqlite::params![
+                    completed_article as i64,
+                    old_archive.to_string_lossy().into_owned(),
+                ],
+            )
+            .expect("insert schema 10 history");
+    }
+
+    harness.open().await;
+    let settings = harness.engine().settings();
+    assert_eq!(settings.download_root, root);
+    assert!(!settings.metadata_sidecars);
+    assert_eq!(settings.output_template, "{title}");
+    assert_eq!(settings.output_mode, OutputMode::Cbz);
+    assert_eq!(settings.max_concurrent_jobs, 3);
+    assert_eq!(settings.max_concurrent_slides_per_job, 6);
+    assert_eq!(settings.max_concurrent_requests, 10);
+    assert_eq!(settings.listing_batch_pages, 37);
+    assert_eq!(
+        settings.proxy,
+        ProxySettings {
+            mode: ProxyMode::Direct,
+            address: String::new(),
+        }
+    );
+
+    let snapshot = harness.engine().snapshot();
+    assert_eq!(snapshot.jobs.len(), 2);
+    let paused = &snapshot.jobs[0];
+    assert_eq!(paused.id, "job-1");
+    assert_eq!(paused.article_id, paused_article);
+    assert_eq!(paused.status, JobStatus::Paused);
+    assert_eq!(paused.progress.completed, 1);
+    assert_eq!(paused.progress.total, Some(2));
+    assert_eq!(
+        paused
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.title.as_str()),
+        Some("Schema 10 Paused")
+    );
+    let completed = &snapshot.jobs[1];
+    assert_eq!(completed.id, "job-2");
+    assert_eq!(completed.article_id, completed_article);
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(completed.progress.completed, 2);
+    assert_eq!(completed.progress.total, Some(2));
+    assert_eq!(
+        completed.output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+
+    let history = harness
+        .engine()
+        .completed_history()
+        .await
+        .expect("read schema 10 Completed History");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].article_id, completed_article);
+    assert_eq!(history[0].title, "Schema 10 Completed");
+    assert_eq!(history[0].slide_count, 2);
+    assert_eq!(
+        history[0].output_archive.as_deref(),
+        Some(old_archive.as_path())
+    );
+
+    assert!(!harness.engine().can_pause_all());
+    assert!(!harness.engine().can_resume_all());
+    let before_resume_all = harness.engine().snapshot();
+    let after_resume_all = harness
+        .engine()
+        .resume_all_jobs()
+        .await
+        .expect("resume all is a quiet no-op for individually paused jobs");
+    assert_eq!(after_resume_all, before_resume_all);
+    assert_eq!(job_status(&after_resume_all, "job-1"), JobStatus::Paused);
+
+    {
+        let connection = Connection::open(harness.database_path()).expect("open migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read migrated schema version");
+        assert_eq!(version, 11, "schema 10 database migrates to schema 11");
+        let paused_by_all: bool = connection
+            .query_row(
+                "SELECT paused_by_all FROM jobs WHERE id = 'job-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated pause origin");
+        assert!(
+            !paused_by_all,
+            "a job paused before schema 11 must be treated as individually paused"
+        );
     }
     harness.close().await;
 }

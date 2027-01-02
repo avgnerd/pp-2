@@ -115,8 +115,9 @@ the built executable with isolated child-process environment and verifies:
 - an inherited `WEBVIEW2_USER_DATA_FOLDER` pointing at a conflicting directory
   is neutralized at process start, so the conflicting profile is never created
   and the profile stays under the data root;
-- a second instance on the same data root exits with code `2`
-  (`EXIT_ALREADY_RUNNING`) in under 20 s and leaves the first window untouched;
+- 같은 데이터 폴더로 시작한 두 번째 프로세스는 20초 안에 종료 코드 `2`
+  (`EXIT_ALREADY_RUNNING`)로 끝나며, 그 뒤에도 첫 프로세스와 메인 창이 계속
+  살아 있음;
 - an instance on a different data root starts alongside the first and both
   windows stay alive until the second is closed;
 - a remote `HENTAIPAW_SITE_BASE_URL`, a loopback URL that is not an origin
@@ -190,9 +191,19 @@ locked data root.
   reach the page. With Tauri's handler disabled, Chrome/Edge link and text
   drops arrive as HTML5 drop events for the frontend to handle; native Tauri
   file-drop events are disabled as a consequence.
-- **Single instance**: an exclusive share-mode-0 open of
-  `<data root>\.instance.lock`; the OS releases it on process exit. A second
-  instance on the same data root exits with code `2` before opening a WebView.
+- **Single instance**: `<data root>\.instance.lock`을 단독 잠금(share mode 0)으로
+  열고 프로세스가 끝나면 OS가 잠금을 푼다. 같은 데이터 폴더로 앱을 다시
+  실행하면 두 번째 프로세스는 WebView를 열기 전에 먼저 실행 중이던 앱의 창을
+  앞에 띄우도록 알린 뒤 종료 코드 `2`로 끝난다.
+- **창 닫기·트레이·종료**: 진행 중인 **Download Job**(`queued`, `resolving`,
+  `downloading`)이 있을 때 메인 창의 `[X]`를 누르면 창만 시스템 트레이로 숨기고
+  다운로드를 계속하며, 데이터 폴더마다 처음 숨길 때만 Windows 알림으로 안내한다.
+  진행 중인 작업이 없으면 앱을 끝내고, 트레이 아이콘이 없으면 되돌릴 방법 없이
+  숨기지 않고 최소화한다. 트레이 아이콘 왼쪽 클릭이나 메뉴의 `열기`로 숨어
+  있거나 최소화된 창을 앞에 띄우며, 메뉴의 `종료`나 작업이 없을 때의 `[X]`는
+  열려 있는 인증 창을 닫고 이미 시작한 파일·DB 쓰기를 마무리한 뒤 프로세스를
+  끝낸다. 메인 창이 활성 창이 아닐 때 다운로드가 완료되면 작품 제목 없이
+  개수만 담은 Windows 알림을 띄우고, 첫 알림 뒤로는 30초 간격으로 묶어 알린다.
 - **시작 오류 표시**: `AlreadyRunning`과 거부된 설정(`Config`)을 제외한 모든
   `StartupError`는 종료 전에 제목 `HentaiPaw Downloader`의 네이티브 오류 메시지
   상자를 띄운다. 저장소 오류는 데이터베이스 파일 경로·원인·잠금 해제 안내를
@@ -383,6 +394,15 @@ record has `articleId`, `title`, `sourceUrl`, `outputFolder`, `outputArchive`,
 `outputArchive`는 그 완료가 실제로 만든 결과물만 담고 나머지는 `null`이다.
 There is one record per Article id; a later completion updates it.
 
+**모두 일시정지와 모두 재개**는 트레이 메뉴가 쓰는 엔진 동작이며 각각 SQLite
+트랜잭션 하나로 처리한다(저장하지 못하면 어느 작업의 상태도 바뀌지 않는다).
+`모두 일시정지`는 진행 중인 **Download Job**(`queued`, `resolving`,
+`downloading`)을 모두 일시정지하며, 그 과정에서 기다리던 작업이 새로 시작되지
+않고 이미 결과물을 옮기기 시작한 작업은 개별 일시정지와 같이 끝까지 마친다.
+`모두 재개`는 `모두 일시정지`로 멈춘 작업만 원래 대기 순서로 되돌리고 사용자가
+하나씩 일시정지한 작업은 그대로 두며, 이 구분은 앱을 다시 시작한 뒤에도
+유지된다.
+
 ## Persistence and durability
 
 - **Database**: `<data root>\hentaipaw.db` directly under the data root, using
@@ -401,19 +421,19 @@ There is one record per Article id; a later completion updates it.
 - **Journal mode**: `WAL` when the data root is on a local disk, `DELETE` when
   it is a UNC path or on a mapped network drive (`GetDriveTypeW` reports
   `DRIVE_REMOTE`).
-- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `9`)
+- **Migrations**: 스키마 버전은 `PRAGMA user_version`에 저장하며(현재 `11`)
   `crates/engine/src/storage.rs`의 순서 있는 트랜잭션 마이그레이션 목록으로만
   바꾼다. 더 새 버전(또는 음수·알 수 없는 버전)의 데이터베이스는 SQLite가
   쓰기용으로 열기 전에 분명한 시작 오류로 거부하고 바이트를 수정하지 않는다.
   checkpoint되지 않은 WAL에만 커밋된 버전은 격리된 복사본으로 확인해 원본
   파일을 복구하거나 checkpoint하지 않는다.
-- **Schema v9**: 현재 스키마의 테이블·열·제약은
+- **Schema v11**: 현재 스키마의 테이블·열·제약은
   `crates/engine/src/storage.rs`의 `MIGRATION_*`와 `CURRENT_SCHEMA_VERSION`을
   기준으로 한다. 스키마 1의 `jobs`·`settings`·`completed_history`는
-  마이그레이션 2–9에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
+  마이그레이션 2–11에서 staging·검증 기록·**Metadata Sidecar** 설정·이름
   규칙·Output Mode·`outputArchive`·`job_slides`·**Force Re-download** 교체
   작업과 백업 기록(`pending_cleanup` 포함)·동시 처리 한도 세 설정·한 묶음의
-  **Listing** 쪽 수 설정을 더한다.
+  **Listing** 쪽 수 설정·프록시 설정·모두 일시정지로 멈췄는지 구분을 더한다.
 - **Write serialization and publication order**: 모든 내구성 변경은 단일 SQLite
   연결 뮤텍스를 먼저 잡고 끝까지 유지한다. 두 락을 함께 잡을 때는 항상 SQLite
   연결 뮤텍스가 먼저고 엔진 상태 뮤텍스가 나중이며, 상태 뮤텍스는 계획 단계와
@@ -491,9 +511,10 @@ There is one record per Article id; a later completion updates it.
 **Listing**의 여러 쪽이나 쪽 범위를 모아 작품을 골라 추가하기, 언어로 거르기와 모르는
 언어 확인, 설정한 수까지 **Download Job**과 **Slide**를 함께 받고 앱 전체 요청 수를
 제한하는 스케줄링, SQLite 저장, 설정, **Completed History**, 위의 복구·종료
-규칙을 따르는 제출과 종료의 트랜잭션.
+규칙을 따르는 제출과 종료의 트랜잭션, 시스템 트레이(닫기 보호·모두 일시정지·모두
+재개)와 완료 알림.
 
-아직 구현하지 않은 것: 시스템 트레이(#20).
+아직 구현하지 않은 것: 클립보드 감시(#66).
 
 작업은 `<캡처한 저장 폴더>\.hentaipaw-staging\<무작위 이름>`에 **Slide**를
 `.part`로 써서 검증한 뒤 이름을 바꾸고, 완료되면 캡처한 Output Mode에 따라

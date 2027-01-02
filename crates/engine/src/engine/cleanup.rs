@@ -498,6 +498,7 @@ impl Inner {
             state.job_settings.remove(job_id);
             state.running.remove(job_id);
             state.post_processing.remove(job_id);
+            state.paused_by_all.remove(job_id);
         }
         self.publish_snapshot_locked(&mut state)
     }

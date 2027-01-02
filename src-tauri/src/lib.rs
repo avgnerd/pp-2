@@ -15,7 +15,10 @@ mod commands;
 mod config;
 mod events;
 mod instance_lock;
+mod lifecycle;
+mod notifications;
 mod output;
+mod tray;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -33,7 +36,10 @@ use commands::AppState;
 use config::{AppConfig, ConfigInputs};
 use events::{emit_to_main_window, JobsBridge};
 use instance_lock::{InstanceLock, InstanceLockError};
-use window::build_main_window;
+use lifecycle::AppLifecycle;
+use notifications::Notifications;
+use tray::build_tray;
+use window::{build_main_window, show_main_window};
 
 /// Exit code used when a second instance targets a data root that is already locked.
 pub const EXIT_ALREADY_RUNNING: i32 = 2;
@@ -227,6 +233,8 @@ fn start() -> Result<(), StartupError> {
         engine,
         _instance_lock: instance_lock,
     };
+    let lifecycle = Arc::new(AppLifecycle::default());
+    let notifications = Arc::new(Notifications::new(config.data_root.clone()));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -241,6 +249,7 @@ fn start() -> Result<(), StartupError> {
             // 때가 아니라 여기서 동기적으로 만든다.
             let mut updates = app.state::<AppState>().engine.subscribe_updates();
             let engine = app.state::<AppState>().engine.clone();
+            let completion_engine = engine.clone();
             let mut bridge = JobsBridge::new();
             bridge.send_snapshot(
                 || engine.snapshot(),
@@ -266,11 +275,43 @@ fn start() -> Result<(), StartupError> {
                     }
                 }
             });
-            if let Err(error) = build_main_window(app, &webview_data_dir) {
+            // 같은 데이터 폴더로 다시 실행된 프로세스가 이벤트를 보내면 메인 창을
+            // 앞에 낸다. 종료가 시작된 뒤에는 show_main_window가 표시를 거절한다.
+            let activation_waiter = app.state::<AppState>()._instance_lock.activation_waiter();
+            let activation_app = app.handle().clone();
+            let activation_lifecycle = Arc::clone(&lifecycle);
+            std::thread::spawn(move || loop {
+                if activation_waiter.wait().is_err() {
+                    break;
+                }
+                if !activation_lifecycle.allows_show() {
+                    continue;
+                }
+                let show_app = activation_app.clone();
+                let show_lifecycle = Arc::clone(&activation_lifecycle);
+                if activation_app
+                    .run_on_main_thread(move || {
+                        show_main_window(&show_app, &show_lifecycle);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            });
+            build_tray(app, Arc::clone(&lifecycle), Arc::clone(&notifications));
+            if let Err(error) = build_main_window(
+                app,
+                &webview_data_dir,
+                Arc::clone(&lifecycle),
+                Arc::clone(&notifications),
+            ) {
                 return Err(
                     Box::new(StartupError::Window(error.to_string())) as Box<dyn std::error::Error>
                 );
             }
+            // 완료 감시는 트레이 아이콘과 메인 창이 준비된 뒤에 시작해야
+            // 시작 중 완료된 작업의 개수를 알림 전에 소비하지 않는다.
+            notifications::spawn_completion_watcher(completion_engine, Arc::clone(&notifications));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -301,8 +342,20 @@ fn start() -> Result<(), StartupError> {
             commands::get_clearance_status,
             commands::open_clearance_window
         ])
-        .run(tauri::generate_context!())
-        .map_err(|error| StartupError::Tauri(error.to_string()))
+        .build(tauri::generate_context!())
+        .map_err(|error| StartupError::Tauri(error.to_string()))?
+        .run(|_app_handle, event| {
+            // 마지막 창이 사라져도 엔진 마무리가 끝나기 전에는 이벤트 루프를
+            // 끝내지 않는다. 종료 작업이 engine.shutdown() 뒤에 부르는
+            // app.exit(0)은 코드가 Some(0)이라 그대로 통과한다.
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
+    Ok(())
 }
 
 fn ensure_dir(path: &Path) -> Result<(), StartupError> {
