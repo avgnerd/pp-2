@@ -959,3 +959,152 @@ async fn pause_all_then_immediate_resume_all_never_runs_the_same_job_twice() {
     assert!(!staging.exists());
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn resume_all_after_pause_all_reserves_the_earlier_seat_before_later_and_new_jobs() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let site = &harness.site;
+    let engine = &harness.engine;
+    save_slide_limit(engine, 1).await;
+    save_job_limit(engine, 1).await;
+    let (a, b, c) = (9_851_001u64, 9_851_002, 9_851_003);
+    let a_paths = publish_article(site, a, 2);
+    publish_article(site, b, 1);
+    publish_article(site, c, 1);
+    let a_gate = site.hold_response(&a_paths[0]);
+    let job_ids = submit_ids(engine, site, &[a, b]).await;
+    let (a_id, b_id) = (job_ids[0].clone(), job_ids[1].clone());
+    wait_for_downloading(engine, &a_id, 0, 2).await;
+    let staging = staging_folder(&harness.database_path(), &a_id);
+    wait_for_condition("staging 폴더가 만들어지면", || staging.is_dir()).await;
+    std::fs::write(staging.join("001.webp"), VALID_WEBP).expect("쓰던 Slide 파일을 만든다");
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    a_gate.release();
+    wait_for_condition(
+        "A의 Slide 1 쓰기가 이름 바꾸기에서 막히면",
+        || staging.join("001.webp.part").exists(),
+    )
+    .await;
+
+    let pause_engine = engine.clone();
+    let mut pause_task = tokio::spawn(async move { pause_engine.pause_all_jobs().await });
+    wait_for_job(engine, &a_id, |job| job.status == JobStatus::Paused).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pause_task)
+            .await
+            .is_err(),
+        "모두 일시정지는 이전 시도가 파일 쓰기를 끝낼 때까지 기다린다"
+    );
+
+    let resumed = engine
+        .resume_all_jobs()
+        .await
+        .expect("이전 시도가 멈추는 중에도 모두 재개를 받아들인다");
+    assert_eq!(status_of(&resumed, &a_id), JobStatus::Queued);
+    assert_eq!(
+        status_of(&resumed, &b_id),
+        JobStatus::Queued,
+        "A의 이전 시도가 자리를 맡아 둔 동안 B는 기다린다"
+    );
+    assert_eq!(request_count(site, &format!("/articles/{b}")), 0);
+
+    let c_job = submit_one_article(engine, &article_url(site, c)).await;
+    let c_id = c_job.id;
+    let with_c = engine.snapshot();
+    assert_eq!(status_of(&with_c, &a_id), JobStatus::Queued);
+    assert_eq!(status_of(&with_c, &b_id), JobStatus::Queued);
+    assert_eq!(status_of(&with_c, &c_id), JobStatus::Queued);
+    assert_eq!(request_count(site, &format!("/articles/{b}")), 0);
+    assert_eq!(request_count(site, &format!("/articles/{c}")), 0);
+
+    let a_next_gate = site.hold_response(&a_paths[0]);
+    drop(handle);
+    pause_task
+        .await
+        .expect("모두 일시정지 작업을 기다린다")
+        .expect("모두 일시정지가 성공한다");
+    wait_for_downloading(engine, &a_id, 0, 2).await;
+    let while_a_runs = engine.snapshot();
+    assert_eq!(status_of(&while_a_runs, &b_id), JobStatus::Queued);
+    assert_eq!(status_of(&while_a_runs, &c_id), JobStatus::Queued);
+    assert_eq!(request_count(site, &format!("/articles/{b}")), 0);
+    assert_eq!(request_count(site, &format!("/articles/{c}")), 0);
+
+    a_next_gate.release();
+    for (job_id, label) in [(&a_id, "A"), (&b_id, "B"), (&c_id, "C")] {
+        let completed = wait_for_terminal(engine, job_id).await;
+        assert_eq!(
+            completed.status,
+            JobStatus::Completed,
+            "{label}: {:?}",
+            completed.error
+        );
+    }
+    assert_eq!(request_count(site, &format!("/articles/{b}")), 1);
+    assert_eq!(request_count(site, &format!("/articles/{c}")), 1);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_job_holding_a_reserved_seat_frees_it_for_the_next_job_immediately() {
+    let harness = EngineHarness::start().await;
+    harness.use_id_template().await;
+    let site = &harness.site;
+    let engine = &harness.engine;
+    save_slide_limit(engine, 1).await;
+    save_job_limit(engine, 1).await;
+    let (a, b) = (9_851_101u64, 9_851_102u64);
+    let a_paths = publish_article(site, a, 2);
+    publish_article(site, b, 1);
+    let a_gate = site.hold_response(&a_paths[0]);
+    let job_ids = submit_ids(engine, site, &[a, b]).await;
+    let (a_id, b_id) = (job_ids[0].clone(), job_ids[1].clone());
+    wait_for_downloading(engine, &a_id, 0, 2).await;
+    let staging = staging_folder(&harness.database_path(), &a_id);
+    wait_for_condition("staging 폴더가 만들어지면", || staging.is_dir()).await;
+    std::fs::write(staging.join("001.webp"), VALID_WEBP).expect("쓰던 Slide 파일을 만든다");
+    let handle = open_handle_blocking_rename(&staging.join("001.webp"));
+    a_gate.release();
+    wait_for_condition(
+        "A의 Slide 1 쓰기가 이름 바꾸기에서 막히면",
+        || staging.join("001.webp.part").exists(),
+    )
+    .await;
+
+    let pause_engine = engine.clone();
+    let pause_task = tokio::spawn(async move { pause_engine.pause_all_jobs().await });
+    wait_for_job(engine, &a_id, |job| job.status == JobStatus::Paused).await;
+    let resumed = engine
+        .resume_all_jobs()
+        .await
+        .expect("이전 시도가 멈추는 중에도 모두 재개를 받아들인다");
+    assert_eq!(status_of(&resumed, &a_id), JobStatus::Queued);
+    assert_eq!(status_of(&resumed, &b_id), JobStatus::Queued);
+
+    let cancel_engine = engine.clone();
+    let cancel_id = a_id.clone();
+    let cancel_task = tokio::spawn(async move { cancel_engine.cancel_job(&cancel_id).await });
+    wait_for_job(engine, &a_id, |job| job.status == JobStatus::Cancelled).await;
+    let completed_b = wait_for_terminal(engine, &b_id).await;
+    assert_eq!(
+        completed_b.status,
+        JobStatus::Completed,
+        "{:?}",
+        completed_b.error
+    );
+    assert_eq!(request_count(site, &format!("/articles/{b}")), 1);
+    assert_eq!(status_of(&engine.snapshot(), &a_id), JobStatus::Cancelled);
+
+    drop(handle);
+    let cancelled = cancel_task
+        .await
+        .expect("취소 작업을 기다린다")
+        .expect("취소가 성공한다");
+    assert_eq!(status_of(&cancelled, &a_id), JobStatus::Cancelled);
+    pause_task
+        .await
+        .expect("모두 일시정지 작업을 기다린다")
+        .expect("모두 일시정지가 성공한다");
+    engine.shutdown().await;
+}

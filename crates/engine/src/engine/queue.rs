@@ -21,21 +21,26 @@ use crate::model::{
 use crate::request_slots::FirstRequestGuard;
 use crate::storage::{self, EndingOutcome, EndingPersistence};
 
-/// 대기열 후보 하나. `running`은 이 작업의 이전 시도가 아직 완전히 멈추지 않았다는 뜻이다.
+/// 대기열 후보 하나. `running`은 이 작업의 이전 시도가 아직 완전히 멈추지 않았다는
+/// 뜻이고, `reserved`는 모두 재개로 돌아온 그 시도가 자기 자리 하나를 맡아 두었다는
+/// 뜻이다.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClaimCandidate {
     status: JobStatus,
     article_id: u64,
     running: bool,
+    reserved: bool,
 }
 
 /// 대기 중인 작업에 빈 활성 슬롯을 배정하는 유일한 판단 지점이다.
 ///
-/// `jobs`는 대기 순서대로 후보를 담는다. 활성 작업은 `max_active_jobs`개를
-/// 넘을 수 없고, 같은 Article에 이미 활성(또는 이번에 배정하려는) 작업이 있으면
-/// 해당 대기 작업은 건너뛴다. 이전 시도가 아직 멈추지 않은 작업도 건너뛴다.
-/// 일시정지된 작업은 활성 슬롯을 차지하지 않는다. 반환된 인덱스는 대기 순서대로
-/// 클레임된다.
+/// `jobs`는 대기 순서대로 후보를 담는다. 이미 받는 중인 작업은 먼저 세고,
+/// 자리를 맡아 둔 작업은 대기 순서에서 만날 때 자기 자리 하나를 차지한다.
+/// 활성 작업과 자리를 맡아 둔 작업은 `max_active_jobs`개를 넘을 수 없고, 같은
+/// Article에 이미 활성(또는 이번에 배정하려는) 작업이 있으면 해당 대기 작업은
+/// 건너뛴다. 자리를 맡아 둔 작업은 새로 클레임되지 않는다. 이전 시도가 아직
+/// 멈추지 않은 작업도 건너뛴다. 일시정지된 작업은 활성 슬롯을 차지하지 않는다.
+/// 반환된 인덱스는 대기 순서대로 클레임된다.
 fn plan_claim_indices(jobs: &[ClaimCandidate], max_active_jobs: u32) -> Vec<usize> {
     let mut active_articles: HashSet<u64> = HashSet::new();
     let mut active = 0u32;
@@ -50,6 +55,11 @@ fn plan_claim_indices(jobs: &[ClaimCandidate], max_active_jobs: u32) -> Vec<usiz
     }
     let mut claimed = Vec::new();
     for (index, candidate) in jobs.iter().enumerate() {
+        if candidate.reserved {
+            active += 1;
+            active_articles.insert(candidate.article_id);
+            continue;
+        }
         if active >= max_active_jobs {
             break;
         }
@@ -69,10 +79,15 @@ fn claim_candidates(state: &State) -> Vec<ClaimCandidate> {
     state
         .jobs
         .iter()
-        .map(|job| ClaimCandidate {
-            status: job.status,
-            article_id: job.article_id,
-            running: state.running.contains_key(&job.id),
+        .map(|job| {
+            let running = state.running.get(&job.id);
+            ClaimCandidate {
+                status: job.status,
+                article_id: job.article_id,
+                running: running.is_some(),
+                reserved: job.status == JobStatus::Queued
+                    && running.is_some_and(|attempt| attempt.reserves_seat()),
+            }
         })
         .collect()
 }
@@ -519,6 +534,7 @@ impl Inner {
                         status: JobStatus::Queued,
                         article_id: *article_id,
                         running: false,
+                        reserved: false,
                     }),
             );
             let mut claimed_existing: Vec<DownloadJob> = Vec::new();
@@ -804,6 +820,7 @@ impl Inner {
                                 status: requested.status,
                                 article_id: requested.article_id,
                                 running: false,
+                                reserved: false,
                             },
                         )]
                     })
@@ -1016,6 +1033,7 @@ impl Inner {
                         status: target.status,
                         article_id: target.article_id,
                         running: state.running.contains_key(job_id),
+                        reserved: false,
                     },
                 )],
                 state.settings.max_concurrent_jobs,
@@ -1054,8 +1072,9 @@ impl Inner {
             }
             // 개별 제어 명령 뒤의 일시정지는 언제나 개별 일시정지(또는 없음)다.
             state.paused_by_all.remove(&target.id);
-            if command.stops_attempt() {
-                if let Some(running) = &old_running {
+            if let Some(running) = &old_running {
+                running.release_seat();
+                if command.stops_attempt() {
                     running.cancel();
                 }
             }
@@ -1137,6 +1156,7 @@ impl Inner {
                 state.paused_by_all.insert(target.id.clone());
             }
             for attempt in &old_attempts {
+                attempt.release_seat();
                 attempt.cancel();
             }
             wait_for.extend(old_attempts);
@@ -1158,6 +1178,7 @@ impl Inner {
             let mut overrides = Vec::new();
             for (index, job) in state.jobs.iter().enumerate() {
                 if job.status == JobStatus::Paused && state.paused_by_all.contains(&job.id) {
+                    let running = state.running.contains_key(&job.id);
                     let mut target = job.clone();
                     target.status = JobStatus::Queued;
                     target.error = None;
@@ -1168,7 +1189,8 @@ impl Inner {
                         ClaimCandidate {
                             status: JobStatus::Queued,
                             article_id: job.article_id,
-                            running: state.running.contains_key(&job.id),
+                            running,
+                            reserved: running,
                         },
                     ));
                     targets.push(target);
@@ -1204,6 +1226,11 @@ impl Inner {
                     current.output_archive = None;
                 }
                 state.paused_by_all.remove(&target.id);
+                if target.status == JobStatus::Queued {
+                    if let Some(attempt) = state.running.get(&target.id) {
+                        attempt.reserve_seat();
+                    }
+                }
             }
             let started = Self::apply_claims_locked(&mut state, &claimed_jobs);
             self.publish_locked(&mut state);
@@ -1305,5 +1332,65 @@ async fn start_recovered_jobs(inner: Arc<Inner>) {
         Err(error) => {
             eprintln!("HentaiPaw Downloader: could not start recovered Download Jobs: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(
+        status: JobStatus,
+        article_id: u64,
+        running: bool,
+        reserved: bool,
+    ) -> ClaimCandidate {
+        ClaimCandidate {
+            status,
+            article_id,
+            running,
+            reserved,
+        }
+    }
+
+    #[test]
+    fn reserved_resumed_job_holds_only_its_own_seat_in_queue_order() {
+        let claimed = plan_claim_indices(
+            &[
+                candidate(JobStatus::Queued, 1, true, true),
+                candidate(JobStatus::Queued, 2, false, false),
+                candidate(JobStatus::Queued, 3, false, false),
+            ],
+            2,
+        );
+        assert_eq!(claimed, vec![1], "B는 빈 자리에서 시작하고 C는 기다린다");
+
+        let claimed = plan_claim_indices(
+            &[
+                candidate(JobStatus::Queued, 2, false, false),
+                candidate(JobStatus::Queued, 1, true, true),
+                candidate(JobStatus::Queued, 3, false, false),
+            ],
+            1,
+        );
+        assert_eq!(
+            claimed,
+            vec![0],
+            "자리를 맡아 둔 작업보다 앞서 기다리던 작업이 한도 1에서도 자리를 먼저 받는다"
+        );
+
+        let claimed = plan_claim_indices(
+            &[
+                candidate(JobStatus::Queued, 1, true, true),
+                candidate(JobStatus::Queued, 1, false, false),
+                candidate(JobStatus::Queued, 3, false, false),
+            ],
+            2,
+        );
+        assert_eq!(
+            claimed,
+            vec![2],
+            "자리를 맡아 둔 작업과 같은 Article의 작업은 그 Article이 풀릴 때까지 기다린다"
+        );
     }
 }

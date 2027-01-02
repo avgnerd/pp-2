@@ -63,6 +63,10 @@ struct Attempt {
     halted: watch::Sender<bool>,
     finished: watch::Sender<()>,
     publishing: AtomicBool,
+    /// 모두 재개로 돌아왔지만 이전 시도가 아직 멈추지 않아 자기 자리 하나를
+    /// 맡아 둔 시도인지. 이 시도가 `state.running`에서 사라지면 표시도 함께
+    /// 사라지므로 별도로 지울 필요가 없다.
+    reserved: AtomicBool,
 }
 
 impl Attempt {
@@ -77,6 +81,7 @@ impl Attempt {
                 halted,
                 finished,
                 publishing: AtomicBool::new(publishing),
+                reserved: AtomicBool::new(false),
             }),
             worker_done,
         )
@@ -131,6 +136,18 @@ impl Attempt {
 
     fn is_publishing(&self) -> bool {
         self.publishing.load(Ordering::SeqCst)
+    }
+
+    fn reserve_seat(&self) {
+        self.reserved.store(true, Ordering::SeqCst);
+    }
+
+    fn release_seat(&self) {
+        self.reserved.store(false, Ordering::SeqCst);
+    }
+
+    fn reserves_seat(&self) -> bool {
+        self.reserved.load(Ordering::SeqCst)
     }
 
     async fn wait_finished(&self) {
