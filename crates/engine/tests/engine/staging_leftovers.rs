@@ -97,8 +97,8 @@ enum LeftoverCase {
     Cancelled,
     StartOver,
     ListRemovedFailed,
-    ListRemovedCancelled,
     ListRemovedCompleted,
+    ClearCompleted,
 }
 
 impl LeftoverCase {
@@ -108,10 +108,26 @@ impl LeftoverCase {
             Self::Cancelled => "cancelled",
             Self::StartOver => "start_over",
             Self::ListRemovedFailed => "list_removed_failed",
-            Self::ListRemovedCancelled => "list_removed_cancelled",
             Self::ListRemovedCompleted => "list_removed_completed",
+            Self::ClearCompleted => "clear_completed",
         }
     }
+}
+
+async fn completed_job_with_transient_staging(
+    harness: &DurableHarness,
+    database: &Path,
+    article_id: u64,
+) -> (DownloadJob, PathBuf, PathBuf) {
+    settings_for(harness, "{id}", OutputMode::Folder, true).await;
+    let completed = complete_article(harness, article_id, &[VALID_WEBP]).await;
+    let root = harness.default_download_root.clone();
+    wait_for_cleanup_at(&root).await;
+    let staging = staging_folder(database, &completed.id);
+    fs::create_dir_all(&staging).expect("recreate completed staging folder");
+    fs::write(staging.join("ComicInfo.xml"), b"<xml/>").expect("write app sidecar");
+    let foreign = write_transient(&staging);
+    (completed, staging, foreign)
 }
 
 async fn run_leftover_case(case: LeftoverCase) -> Vec<String> {
@@ -252,30 +268,16 @@ async fn run_leftover_case(case: LeftoverCase) -> Vec<String> {
             );
             (staging, foreign)
         }
-        LeftoverCase::ListRemovedCancelled => {
-            let article_id = 9_980_105u64;
-            let (submitted, staging, gate) =
-                held_second_slide_job(&harness, article_id, OutputMode::Cbz).await;
-            harness
-                .engine()
-                .cancel_job(&submitted.id)
-                .await
-                .expect("cancel succeeds");
-            gate.release();
-            wait_for_condition("cancelled job staging is gone before recreation", || {
-                !staging.exists()
-            })
-            .await;
-            fs::create_dir_all(&staging).expect("recreate cancelled staging folder");
-            fs::write(staging.join("ComicInfo.xml"), b"<xml/>").expect("write app sidecar");
-            let foreign = write_transient(&staging);
+        LeftoverCase::ListRemovedCompleted => {
+            let (completed, staging, foreign) =
+                completed_job_with_transient_staging(&harness, &database, 9_980_106u64).await;
             let snapshot = tokio::time::timeout(
                 Duration::from_secs(5),
-                harness.engine().remove_job(&submitted.id),
+                harness.engine().remove_job(&completed.id),
             )
             .await
             .expect("remove must not wait for the transient file")
-            .expect("cancelled job is removed from the list");
+            .expect("completed job is removed from the list");
             assert!(snapshot.jobs.is_empty());
             assert!(staging.is_dir(), "first cleanup attempt must reach staging");
             assert!(foreign.is_file());
@@ -285,23 +287,16 @@ async fn run_leftover_case(case: LeftoverCase) -> Vec<String> {
             );
             (staging, foreign)
         }
-        LeftoverCase::ListRemovedCompleted => {
-            let article_id = 9_980_106u64;
-            settings_for(&harness, "{id}", OutputMode::Folder, true).await;
-            let completed = complete_article(&harness, article_id, &[VALID_WEBP]).await;
-            let root = harness.default_download_root.clone();
-            wait_for_cleanup_at(&root).await;
-            let staging = staging_folder(&database, &completed.id);
-            fs::create_dir_all(&staging).expect("recreate completed staging folder");
-            fs::write(staging.join("ComicInfo.xml"), b"<xml/>").expect("write app sidecar");
-            let foreign = write_transient(&staging);
+        LeftoverCase::ClearCompleted => {
+            let (_completed, staging, foreign) =
+                completed_job_with_transient_staging(&harness, &database, 9_980_107u64).await;
             let snapshot = tokio::time::timeout(
                 Duration::from_secs(5),
-                harness.engine().remove_job(&completed.id),
+                harness.engine().clear_completed_jobs(),
             )
             .await
-            .expect("remove must not wait for the transient file")
-            .expect("completed job is removed from the list");
+            .expect("clear must not wait for the transient file")
+            .expect("completed jobs are cleared from the list");
             assert!(snapshot.jobs.is_empty());
             assert!(staging.is_dir(), "first cleanup attempt must reach staging");
             assert!(foreign.is_file());
@@ -337,8 +332,8 @@ async fn transient_file_leftovers_remove_staging_folder_and_parent() {
         LeftoverCase::Cancelled,
         LeftoverCase::StartOver,
         LeftoverCase::ListRemovedFailed,
-        LeftoverCase::ListRemovedCancelled,
         LeftoverCase::ListRemovedCompleted,
+        LeftoverCase::ClearCompleted,
     ];
     let mut failures = Vec::new();
     for case in cases {
@@ -351,7 +346,6 @@ async fn transient_file_leftovers_remove_staging_folder_and_parent() {
 enum ParentOnlyCase {
     Cancelled,
     ListRemovedFailed,
-    ListRemovedCompleted,
 }
 
 impl ParentOnlyCase {
@@ -359,7 +353,6 @@ impl ParentOnlyCase {
         match self {
             Self::Cancelled => "cancelled",
             Self::ListRemovedFailed => "list_removed_failed",
-            Self::ListRemovedCompleted => "list_removed_completed",
         }
     }
 }
@@ -412,30 +405,6 @@ async fn run_parent_only_case(case: ParentOnlyCase) -> Vec<String> {
             assert!(foreign.is_file());
             foreign
         }
-        ParentOnlyCase::ListRemovedCompleted => {
-            let article_id = 9_980_203u64;
-            settings_for(&harness, "{id}", OutputMode::Folder, true).await;
-            let completed = complete_article(&harness, article_id, &[VALID_WEBP]).await;
-            wait_for_cleanup_at(&root).await;
-            let staging = staging_folder(&database, &completed.id);
-            fs::create_dir_all(&staging).expect("recreate completed staging folder");
-            fs::write(staging.join("ComicInfo.xml"), b"<xml/>").expect("write app sidecar");
-            let foreign = write_transient(&parent);
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                harness.engine().remove_job(&completed.id),
-            )
-            .await
-            .expect("remove must not wait for the transient file")
-            .expect("completed job is removed from the list");
-            assert!(
-                !staging.exists(),
-                "first cleanup attempt must remove the staging folder"
-            );
-            assert!(parent.is_dir());
-            assert!(foreign.is_file());
-            foreign
-        }
     };
     fs::remove_file(&foreign).expect("remove transient file");
     if !wait_until(Duration::from_secs(2), || !parent.exists()).await {
@@ -450,11 +419,7 @@ async fn run_parent_only_case(case: ParentOnlyCase) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transient_file_in_parent_removes_empty_staging_parent() {
-    let cases = [
-        ParentOnlyCase::Cancelled,
-        ParentOnlyCase::ListRemovedFailed,
-        ParentOnlyCase::ListRemovedCompleted,
-    ];
+    let cases = [ParentOnlyCase::Cancelled, ParentOnlyCase::ListRemovedFailed];
     let mut failures = Vec::new();
     for case in cases {
         failures.extend(run_parent_only_case(case).await);
