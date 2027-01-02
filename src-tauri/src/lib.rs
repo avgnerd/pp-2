@@ -249,7 +249,7 @@ fn start() -> Result<(), StartupError> {
             // 때가 아니라 여기서 동기적으로 만든다.
             let mut updates = app.state::<AppState>().engine.subscribe_updates();
             let engine = app.state::<AppState>().engine.clone();
-            notifications::spawn_completion_watcher(engine.clone(), Arc::clone(&notifications));
+            let completion_engine = engine.clone();
             let mut bridge = JobsBridge::new();
             bridge.send_snapshot(
                 || engine.snapshot(),
@@ -309,6 +309,9 @@ fn start() -> Result<(), StartupError> {
                     Box::new(StartupError::Window(error.to_string())) as Box<dyn std::error::Error>
                 );
             }
+            // 완료 감시는 트레이 아이콘과 메인 창이 준비된 뒤에 시작해야
+            // 시작 중 완료된 작업의 개수를 알림 전에 소비하지 않는다.
+            notifications::spawn_completion_watcher(completion_engine, Arc::clone(&notifications));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

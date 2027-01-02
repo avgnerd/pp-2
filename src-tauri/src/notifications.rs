@@ -14,33 +14,70 @@ use std::time::Duration;
 use hentaipaw_engine::DownloaderEngine;
 use tauri::async_runtime::{self, spawn_blocking};
 
-pub(crate) const COMPLETION_TITLE: &str = "다운로드 완료";
-pub(crate) const HIDE_HINT_TITLE: &str = "다운로드를 계속합니다";
-pub(crate) const HIDE_HINT_BODY: &str =
+const COMPLETION_TITLE: &str = "다운로드 완료";
+const HIDE_HINT_TITLE: &str = "다운로드를 계속합니다";
+const HIDE_HINT_BODY: &str =
     "창을 닫아도 트레이에서 계속 받습니다. 앱을 끝내려면 트레이 메뉴에서 종료를 눌러 주세요.";
 
 const COMPLETION_INTERVAL: Duration = Duration::from_secs(30);
 const HIDE_HINT_MARKER_FILE_NAME: &str = ".hide-hint-shown";
 
-/// `tray-icon` 0.27.0의 `TrayIcon::new`가 전역 카운터(1부터 시작)에서 받는
-/// 알림 영역 아이콘 식별자다. 공개 API가 아니므로 이 앱이
-/// `TrayIconBuilder::with_id`로 트레이 아이콘을 하나만 만들고 다른 아이콘을
-/// 먼저 만들지 않는다는 전제 위에 쓴다. 전제가 깨지면
-/// `Shell_NotifyIconW(NIM_MODIFY)`가 실패를 반환하고 호출 경로가 로그를 남긴다.
 #[cfg(windows)]
-const TRAY_ICON_UID: u32 = 1;
+const TRAY_ICON_UID_SEARCH_LIMIT: u32 = 64;
 
-pub(crate) fn completion_body(count: u64) -> String {
+#[cfg(windows)]
+const TRAY_ICON_UID_SEARCH_BUDGET: Duration = Duration::from_secs(2);
+
+/// 이 트레이 창에 실제로 등록된 알림 영역 아이콘의 `uID`를 찾는다.
+///
+/// `tray-icon`의 번호는 공개 API가 아니고, 내부 카운터를 소비하는 순서나
+/// 횟수가 바뀌면 달라진다. 번호를 계산하지 않고 같은 창에 등록된 아이콘을
+/// `NIM_MODIFY`(`uFlags = 0`)로 찾는다. 이 요청은 어떤 필드도 바꾸지 않고
+/// 등록된 `(hWnd, uID)`에만 성공한다. 라이브러리가 번호를 더 소비해도
+/// 찾도록 1..=64를 확인하되, 정상 상태에서는 실제 번호에서 바로 멈춘다.
+/// 탐색기가 응답하지 않으면 첫 호출이 끝난 뒤 예산을 넘겨 더 시도하지
+/// 않는다. 탐색기가 다시 시작돼 `TaskbarCreated`로 다시 등록된 뒤에도 같은
+/// 방법으로 찾는다.
+#[cfg(windows)]
+fn tray_notification_uid(hwnd: isize) -> Result<u32, String> {
+    use std::time::Instant;
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_MODIFY, NOTIFYICONDATAW};
+
+    if hwnd == 0 {
+        return Err("the tray icon window is not available".to_string());
+    }
+    let started = Instant::now();
+    for uid in 1..=TRAY_ICON_UID_SEARCH_LIMIT {
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        data.uID = uid;
+        // SAFETY: data는 유효한 NOTIFYICONDATAW이고 uFlags가 0이라 아무 필드도
+        // 바꾸지 않는 NIM_MODIFY 질의다.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            return Ok(uid);
+        }
+        if started.elapsed() >= TRAY_ICON_UID_SEARCH_BUDGET {
+            break;
+        }
+    }
+    Err(format!(
+        "no registered tray icon was found for the tray window (searched uID 1..={TRAY_ICON_UID_SEARCH_LIMIT} within {} ms)",
+        TRAY_ICON_UID_SEARCH_BUDGET.as_millis()
+    ))
+}
+
+fn completion_body(count: u64) -> String {
     format!("작품 {count}개를 다운로드했습니다.")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CompletionNotification {
-    pub(crate) count: u64,
+struct CompletionNotification {
+    count: u64,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct CompletionNotifier {
+struct CompletionNotifier {
     pending: u64,
     last_shown: Option<Duration>,
     deadline: Option<Duration>,
@@ -48,7 +85,7 @@ pub(crate) struct CompletionNotifier {
 
 impl CompletionNotifier {
     /// 완료를 알게 된 순간의 판단. 메인 창이 활성 창이면 그 완료는 버린다.
-    pub(crate) fn on_completions(
+    fn on_completions(
         &mut self,
         now: Duration,
         count: u64,
@@ -62,15 +99,11 @@ impl CompletionNotifier {
     }
 
     /// 묶어 둔 알림을 띄울 차례의 판단. 메인 창이 활성 창이면 묶음을 버린다.
-    pub(crate) fn on_timer(
-        &mut self,
-        now: Duration,
-        window_active: bool,
-    ) -> Option<CompletionNotification> {
+    fn on_timer(&mut self, now: Duration, window_active: bool) -> Option<CompletionNotification> {
         self.show_if_due(now, window_active)
     }
 
-    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+    fn next_deadline(&self) -> Option<Duration> {
         self.deadline
     }
 
@@ -105,7 +138,7 @@ impl CompletionNotifier {
     }
 }
 
-pub(crate) fn observe_completed_count(last_seen: &mut u64, observed: u64) -> u64 {
+fn observe_completed_count(last_seen: &mut u64, observed: u64) -> u64 {
     let delta = observed.saturating_sub(*last_seen);
     *last_seen = observed;
     delta
@@ -136,7 +169,7 @@ impl Notifications {
         self.main_hwnd.store(hwnd, Ordering::SeqCst);
     }
 
-    pub(crate) fn main_window_is_active(&self) -> bool {
+    fn main_window_is_active(&self) -> bool {
         #[cfg(windows)]
         {
             let hwnd = self.main_hwnd.load(Ordering::SeqCst);
@@ -187,7 +220,7 @@ impl Notifications {
         }
     }
 
-    pub(crate) fn show_completion(&self, count: u64) {
+    fn show_completion(&self, count: u64) {
         let body = completion_body(count);
         if let Err(error) = self.show_tray(COMPLETION_TITLE, &body) {
             eprintln!("HentaiPaw Downloader: could not show the completion notification: {error}");
@@ -210,15 +243,13 @@ fn show_tray_notification(hwnd: isize, title: &str, body: &str) -> Result<(), St
         Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
     };
 
-    if hwnd == 0 {
-        return Err("the tray icon window is not available".to_string());
-    }
+    let uid = tray_notification_uid(hwnd)?;
     // SAFETY: 모든 필드를 0으로 초기화한 뒤 아래에서 크기와 사용하는 필드만
     // 채운다. 문자열 배열은 0으로 끝나고, 구조체는 호출 동안 유효하다.
     let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd as windows_sys::Win32::Foundation::HWND;
-    data.uID = TRAY_ICON_UID;
+    data.uID = uid;
     data.uFlags = NIF_INFO;
     copy_utf16(&mut data.szInfoTitle, title);
     copy_utf16(&mut data.szInfo, body);

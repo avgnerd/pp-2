@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hentaipaw_engine::{EngineSnapshot, JobStatus};
+use hentaipaw_engine::EngineSnapshot;
 
 /// 메인 창의 `[X]`를 눌렀을 때 할 일.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,12 +22,7 @@ pub enum CloseAction {
 ///
 /// 계약의 진행 중 작업은 `queued`, `resolving`, `downloading`이다.
 pub fn has_active_jobs(snapshot: &EngineSnapshot) -> bool {
-    snapshot.jobs.iter().any(|job| {
-        matches!(
-            job.status,
-            JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
-        )
-    })
+    snapshot.jobs.iter().any(|job| job.status.is_in_progress())
 }
 
 /// `[X]`를 눌렀을 때의 판단. 진행 중인 작업이 그 순간 없으면 끝낸다.
