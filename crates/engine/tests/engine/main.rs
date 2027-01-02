@@ -4,6 +4,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod all_jobs_control;
 mod article_metadata;
 mod cleanup;
 mod clearance;

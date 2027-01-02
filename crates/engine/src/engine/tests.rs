@@ -631,6 +631,7 @@ async fn test_inner_with_transport(
             published_progress: HashMap::new(),
             listing_covers: HashMap::new(),
             first_requests: FirstRequestOrder::new(),
+            paused_by_all: HashSet::new(),
         }),
         snapshot_tx,
         updates_tx,

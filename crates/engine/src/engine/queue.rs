@@ -85,8 +85,23 @@ pub(super) fn plan_claims(
     ending: Option<(usize, ClaimCandidate)>,
     max_active_jobs: u32,
 ) -> Vec<DownloadJob> {
+    match ending {
+        Some((index, candidate)) => {
+            plan_claims_with_overrides(state, &[(index, candidate)], max_active_jobs)
+        }
+        None => plan_claims_with_overrides(state, &[], max_active_jobs),
+    }
+}
+
+/// 여러 작업의 상태를 바꾼 뒤의 후보 목록으로 빈 활성 슬롯을 배정한다.
+/// `overrides`는 아직 상태에 반영하지 않은 전이 결과다.
+fn plan_claims_with_overrides(
+    state: &State,
+    overrides: &[(usize, ClaimCandidate)],
+    max_active_jobs: u32,
+) -> Vec<DownloadJob> {
     let mut candidates = claim_candidates(state);
-    if let Some((index, candidate)) = ending {
+    for &(index, candidate) in overrides {
         candidates[index] = candidate;
     }
     plan_claim_indices(&candidates, max_active_jobs)
@@ -98,6 +113,22 @@ pub(super) fn plan_claims(
             job
         })
         .collect()
+}
+
+/// 모두 일시정지·모두 재개 명령.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllJobsCommand {
+    Pause,
+    Resume,
+}
+
+/// 모두 일시정지·모두 재개가 남긴 뒤처리. 개별 명령과 달리 임시 폴더 정리는
+/// 없다.
+struct AllJobsControlPlan {
+    started: Vec<StartedAttempt>,
+    /// 이전 시도가 끝나기를 기다릴 작업들. 일시정지는 멈추기로 한 시도와
+    /// 결과물을 옮기던 시도를 모두 기다린다.
+    wait_for: Vec<Arc<Attempt>>,
 }
 
 /// 한 **Download Job**에 내릴 수 있는 제어 명령.
@@ -296,6 +327,90 @@ impl DownloaderEngine {
     /// 실패한 Download Job의 저장된 진행과 임시 파일을 버리고 처음부터 다시 받는다.
     pub async fn start_over_job(&self, job_id: &str) -> Result<EngineSnapshot, EngineError> {
         self.control_job(job_id, JobCommand::StartOver).await
+    }
+
+    /// 진행 중인 **Download Job**을 모두 한 전이로 일시정지한다.
+    ///
+    /// `queued`, `resolving`, `downloading` 작업이 모두 `paused`가 되며,
+    /// 대기하던 작업은 이 전이에서 새로 시작되지 않는다. 결과물을 옮기기
+    /// 시작한 작업은 개별 일시정지처럼 끝까지 마치고 완료된다. 이미 일시정지
+    /// 중이거나 끝난 작업은 건드리지 않는다. 저장하지 못하면 상태를 바꾸지
+    /// 않고 오류를 돌려준다.
+    pub async fn pause_all_jobs(&self) -> Result<EngineSnapshot, EngineError> {
+        self.control_all_jobs(AllJobsCommand::Pause).await
+    }
+
+    /// 모두 일시정지로 멈춘 작업만 원래 대기 순서로 대기열에 돌려보낸다.
+    ///
+    /// 개별 일시정지한 작업은 그대로 두며 동시 작업 한도 안에서 시작한다.
+    /// 저장하지 못하면 상태를 바꾸지 않고 오류를 돌려준다.
+    pub async fn resume_all_jobs(&self) -> Result<EngineSnapshot, EngineError> {
+        self.control_all_jobs(AllJobsCommand::Resume).await
+    }
+
+    /// 지금 모두 일시정지할 수 있는지. 진행 중인 작업이 하나라도 있으면 참이다.
+    pub fn can_pause_all(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned")
+            .jobs
+            .iter()
+            .any(|job| {
+                matches!(
+                    job.status,
+                    JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
+                )
+            })
+    }
+
+    /// 지금 모두 재개할 수 있는지. 모두 일시정지로 멈춘 작업이 하나라도 있으면
+    /// 참이며, 개별 일시정지한 작업만 있어도 거짓이다.
+    pub fn can_resume_all(&self) -> bool {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("engine state mutex poisoned");
+        state
+            .jobs
+            .iter()
+            .any(|job| job.status == JobStatus::Paused && state.paused_by_all.contains(&job.id))
+    }
+
+    async fn control_all_jobs(
+        &self,
+        command: AllJobsCommand,
+    ) -> Result<EngineSnapshot, EngineError> {
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(shutting_down_error());
+        }
+        let lifecycle = Arc::clone(&self.inner.lifecycle).read_owned().await;
+        if self.inner.shutdown_requested.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(shutting_down_error());
+        }
+        let inner = Arc::clone(&self.inner);
+        let plan = inner
+            .run_db_op(move |inner| match command {
+                AllJobsCommand::Pause => inner.pause_all_blocking(),
+                AllJobsCommand::Resume => inner.resume_all_blocking(),
+            })
+            .await?;
+        let Some(AllJobsControlPlan { started, wait_for }) = plan else {
+            return Ok(self.snapshot());
+        };
+        inner.spawn_attempts(started);
+        // 이전 worker가 끝나기를 기다리는 동안 shutdown이 lifecycle write를
+        // 기다리지 않도록 read gate를 먼저 놓는다.
+        drop(lifecycle);
+        for attempt in wait_for {
+            attempt.wait_finished().await;
+        }
+        Ok(self.snapshot())
     }
 
     async fn control_job(
@@ -832,7 +947,9 @@ impl Inner {
         for job_id in superseded_jobs {
             state.jobs.retain(|job| job.id != job_id);
             state.job_settings.remove(&job_id);
+            state.paused_by_all.remove(&job_id);
         }
+        state.paused_by_all.remove(&final_ending.id);
         let started = Self::apply_claims_locked(&mut state, &claimed);
         self.publish_locked(&mut state);
         started
@@ -957,6 +1074,8 @@ impl Inner {
                     current.metadata = None;
                 }
             }
+            // 개별 제어 명령 뒤의 일시정지는 언제나 개별 일시정지(또는 없음)다.
+            state.paused_by_all.remove(&target.id);
             if command.stops_attempt() {
                 if let Some(running) = &old_running {
                     running.cancel();
@@ -975,6 +1094,177 @@ impl Inner {
             started,
             wait_for,
             cleanup,
+        }))
+    }
+
+    /// 모두 일시정지 전이를 계획하고 한 트랜잭션으로 저장한 뒤 상태에 적용한다.
+    /// 저장하지 못하면 시도를 취소하지 않고 오류를 돌려준다.
+    fn pause_all_blocking(&self) -> Result<Option<AllJobsControlPlan>, EngineError> {
+        let mut connection = self.db.lock();
+
+        let (targets, old_attempts, publishing_attempts) = {
+            let state = self.state.lock().expect("engine state mutex poisoned");
+            let mut targets = Vec::new();
+            let mut old_attempts = Vec::new();
+            let mut publishing_attempts = Vec::new();
+            for job in &state.jobs {
+                if !matches!(
+                    job.status,
+                    JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
+                ) {
+                    continue;
+                }
+                if let Some(attempt) = state
+                    .running
+                    .get(&job.id)
+                    .filter(|attempt| attempt.is_publishing())
+                {
+                    publishing_attempts.push(Arc::clone(attempt));
+                    continue;
+                }
+                let mut target = job.clone();
+                target.status = JobStatus::Paused;
+                target.error = None;
+                target.output_folder = None;
+                target.output_archive = None;
+                targets.push(target);
+                if let Some(attempt) = state.running.get(&job.id) {
+                    old_attempts.push(Arc::clone(attempt));
+                }
+            }
+            (targets, old_attempts, publishing_attempts)
+        };
+        if targets.is_empty() {
+            if publishing_attempts.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(AllJobsControlPlan {
+                started: Vec::new(),
+                wait_for: publishing_attempts,
+            }));
+        }
+
+        for target in &targets {
+            if let Some(loaded) =
+                storage::load_job_for_recovery(&connection, self.db.path(), &target.id)?
+            {
+                if !loaded.backups.is_empty() {
+                    match rollback_replacement_for_job(
+                        &connection,
+                        self.db.path(),
+                        Some(self),
+                        &target.id,
+                    )? {
+                        RollbackOutcome::Failed(error) => return Err(error),
+                        RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
+                    }
+                }
+            }
+        }
+
+        storage::persist_pause_all(&mut connection, self.db.path(), &targets)?;
+        let mut wait_for = publishing_attempts;
+        {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            for target in &targets {
+                if let Some(current) = state.jobs.iter_mut().find(|job| job.id == target.id) {
+                    current.status = JobStatus::Paused;
+                    current.error = None;
+                    current.output_folder = None;
+                    current.output_archive = None;
+                }
+                state.paused_by_all.insert(target.id.clone());
+            }
+            for attempt in &old_attempts {
+                attempt.cancel();
+            }
+            wait_for.extend(old_attempts);
+            self.publish_locked(&mut state);
+        }
+        Ok(Some(AllJobsControlPlan {
+            started: Vec::new(),
+            wait_for,
+        }))
+    }
+
+    /// 모두 재개 전이를 계획하고 한 트랜잭션으로 저장한 뒤 상태에 적용한다.
+    /// 개별 일시정지로 남은 작업은 건드리지 않는다.
+    fn resume_all_blocking(&self) -> Result<Option<AllJobsControlPlan>, EngineError> {
+        let mut connection = self.db.lock();
+        let (targets, claimed_jobs) = {
+            let state = self.state.lock().expect("engine state mutex poisoned");
+            let mut targets = Vec::new();
+            let mut overrides = Vec::new();
+            for (index, job) in state.jobs.iter().enumerate() {
+                if job.status == JobStatus::Paused && state.paused_by_all.contains(&job.id) {
+                    let mut target = job.clone();
+                    target.status = JobStatus::Queued;
+                    target.error = None;
+                    target.output_folder = None;
+                    target.output_archive = None;
+                    overrides.push((
+                        index,
+                        ClaimCandidate {
+                            status: JobStatus::Queued,
+                            article_id: job.article_id,
+                            running: state.running.contains_key(&job.id),
+                        },
+                    ));
+                    targets.push(target);
+                }
+            }
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            let mut claimed_jobs =
+                plan_claims_with_overrides(&state, &overrides, state.settings.max_concurrent_jobs);
+            for target in &mut targets {
+                if let Some(position) = claimed_jobs.iter().position(|job| job.id == target.id) {
+                    target.status = JobStatus::Resolving;
+                    target.error = None;
+                    claimed_jobs[position] = target.clone();
+                }
+            }
+            (targets, claimed_jobs)
+        };
+
+        for target in &targets {
+            if let Some(loaded) =
+                storage::load_job_for_recovery(&connection, self.db.path(), &target.id)?
+            {
+                if !loaded.backups.is_empty() {
+                    match rollback_replacement_for_job(
+                        &connection,
+                        self.db.path(),
+                        Some(self),
+                        &target.id,
+                    )? {
+                        RollbackOutcome::Failed(error) => return Err(error),
+                        RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
+                    }
+                }
+            }
+        }
+
+        storage::persist_resume_all(&mut connection, self.db.path(), &targets, &claimed_jobs)?;
+        let started = {
+            let mut state = self.state.lock().expect("engine state mutex poisoned");
+            for target in &targets {
+                if let Some(current) = state.jobs.iter_mut().find(|job| job.id == target.id) {
+                    current.status = target.status;
+                    current.error = target.error.clone();
+                    current.output_folder = None;
+                    current.output_archive = None;
+                }
+                state.paused_by_all.remove(&target.id);
+            }
+            let started = Self::apply_claims_locked(&mut state, &claimed_jobs);
+            self.publish_locked(&mut state);
+            started
+        };
+        Ok(Some(AllJobsControlPlan {
+            started,
+            wait_for: Vec::new(),
         }))
     }
 

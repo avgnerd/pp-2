@@ -468,6 +468,9 @@ struct State {
     listing_covers: HashMap<u64, Url>,
     /// 새로 시작한 시도의 첫 요청 차례. 시도를 등록한 순서대로 티켓이 쌓인다.
     first_requests: Arc<FirstRequestOrder>,
+    /// 모두 일시정지로 멈춘 작업 id. `status == Paused`인 작업에만 있을 수
+    /// 있으며, 개별 재개·취소·종료나 모두 재개가 지운다.
+    paused_by_all: HashSet<String>,
 }
 
 impl DownloaderEngine {
@@ -564,6 +567,7 @@ impl DownloaderEngine {
             jobs: loaded_jobs,
             job_settings,
             settings,
+            paused_by_all,
         } = {
             let database = Arc::clone(&database);
             tokio::task::spawn_blocking(move || {
@@ -658,6 +662,7 @@ impl DownloaderEngine {
                 published_progress,
                 listing_covers: HashMap::new(),
                 first_requests: FirstRequestOrder::new(),
+                paused_by_all,
             }),
             snapshot_tx,
             updates_tx,
@@ -1304,6 +1309,7 @@ struct StartupState {
     jobs: Vec<DownloadJob>,
     job_settings: HashMap<String, JobSettings>,
     settings: Settings,
+    paused_by_all: HashSet<String>,
 }
 
 fn load_startup_state(
@@ -1327,13 +1333,18 @@ fn load_startup_state(
     let loaded = storage::load_and_recover_jobs(&mut connection, database_path)?;
     let mut jobs = Vec::with_capacity(loaded.len());
     let mut job_settings = HashMap::with_capacity(loaded.len());
+    let mut paused_by_all = HashSet::new();
     for LoadedJob {
         job,
         settings: captured,
         backups: _,
         final_folder: _,
+        paused_by_all: job_paused_by_all,
     } in loaded
     {
+        if job_paused_by_all && job.status == JobStatus::Paused {
+            paused_by_all.insert(job.id.clone());
+        }
         job_settings.insert(job.id.clone(), captured);
         jobs.push(job);
     }
@@ -1341,6 +1352,7 @@ fn load_startup_state(
         jobs,
         job_settings,
         settings,
+        paused_by_all,
     })
 }
 
