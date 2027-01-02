@@ -129,18 +129,9 @@ impl JobCommand {
     /// 명령이 통하는 현재 상태인지. 계약의 상태 표와 같다.
     fn applies_to(self, status: JobStatus) -> bool {
         match self {
-            Self::Pause => matches!(
-                status,
-                JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
-            ),
+            Self::Pause => status.is_in_progress(),
             Self::Resume => status == JobStatus::Paused,
-            Self::Cancel => matches!(
-                status,
-                JobStatus::Queued
-                    | JobStatus::Resolving
-                    | JobStatus::Downloading
-                    | JobStatus::Paused
-            ),
+            Self::Cancel => status.is_in_progress() || status == JobStatus::Paused,
             Self::Retry | Self::StartOver => status == JobStatus::Failed,
         }
     }
@@ -340,12 +331,7 @@ impl DownloaderEngine {
             .expect("engine state mutex poisoned")
             .jobs
             .iter()
-            .any(|job| {
-                matches!(
-                    job.status,
-                    JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
-                )
-            })
+            .any(|job| job.status.is_in_progress())
     }
 
     /// 지금 모두 재개할 수 있는지. 모두 일시정지로 멈춘 작업이 하나라도 있으면
@@ -949,16 +935,10 @@ impl Inner {
         connection: &Connection,
         job_id: &str,
     ) -> Result<(), EngineError> {
-        if let Some(loaded) = storage::load_job_for_recovery(connection, self.db.path(), job_id)? {
-            if !loaded.backups.is_empty() {
-                match rollback_replacement_for_job(connection, self.db.path(), Some(self), job_id)?
-                {
-                    RollbackOutcome::Failed(error) => return Err(error),
-                    RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => {}
-                }
-            }
+        match rollback_replacement_for_job(connection, self.db.path(), Some(self), job_id)? {
+            RollbackOutcome::Failed(error) => Err(error),
+            RollbackOutcome::Restored { .. } | RollbackOutcome::NotNeeded => Ok(()),
         }
-        Ok(())
     }
 
     /// 제어 명령 하나의 전이를 계획하고, 한 Immediate 트랜잭션으로 저장한 뒤
@@ -1106,10 +1086,7 @@ impl Inner {
             let mut old_attempts = Vec::new();
             let mut publishing_attempts = Vec::new();
             for job in &state.jobs {
-                if !matches!(
-                    job.status,
-                    JobStatus::Queued | JobStatus::Resolving | JobStatus::Downloading
-                ) {
+                if !job.status.is_in_progress() {
                     continue;
                 }
                 if let Some(attempt) = state

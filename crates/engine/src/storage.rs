@@ -2283,8 +2283,8 @@ pub(crate) fn persist_resume_all(
     Ok(())
 }
 
-/// Persist every mutable field of a Download Job. `download_root` is immutable
-/// after creation and is intentionally not updated here. `paused_by_all`도
+/// **Download Job**의 바뀔 수 있는 필드를 모두 저장한다. `download_root`는
+/// 작업을 만든 뒤 바뀌지 않으므로 여기서 갱신하지 않는다. `paused_by_all`도
 /// 여기서는 바꾸지 않는다. 진행률·종료 기록 갱신이 일시정지 주인을 덮어쓰지
 /// 않도록, 그 값은 상태 전이를 저장하는 함수가 같은 트랜잭션에서 따로 정한다.
 pub(crate) fn update_job_row(

@@ -110,6 +110,18 @@ fn db_statuses(db_path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+fn db_paused_by_all(db_path: &Path) -> Vec<(String, bool)> {
+    let connection = Connection::open(db_path).expect("open database");
+    let mut statement = connection
+        .prepare("SELECT id, paused_by_all FROM jobs ORDER BY seq")
+        .expect("prepare paused_by_all query");
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)))
+        .expect("query paused_by_all")
+        .map(|row| row.expect("read paused_by_all"))
+        .collect()
+}
+
 fn memory_statuses(snapshot: &EngineSnapshot) -> Vec<(String, JobStatus)> {
     snapshot
         .jobs
@@ -542,6 +554,7 @@ async fn pause_all_storage_failure_changes_no_job_and_downloads_continue() {
     );
     let before_memory = memory_statuses(&engine.snapshot());
     let before_db = db_statuses(&harness.database_path());
+    let before_paused_by_all = db_paused_by_all(&harness.database_path());
     let error = engine
         .pause_all_jobs()
         .await
@@ -549,6 +562,11 @@ async fn pause_all_storage_failure_changes_no_job_and_downloads_continue() {
     assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
     assert_eq!(memory_statuses(&engine.snapshot()), before_memory);
     assert_eq!(db_statuses(&harness.database_path()), before_db);
+    assert_eq!(
+        db_paused_by_all(&harness.database_path()),
+        before_paused_by_all,
+        "저장에 실패한 모두 일시정지는 paused_by_all도 바꾸지 않는다"
+    );
     assert!(engine.can_pause_all());
     assert_eq!(request_count(site, &paths[0][0]), 1);
     assert_eq!(request_count(site, &paths[1][0]), 1);
@@ -608,6 +626,7 @@ async fn resume_all_storage_failure_keeps_every_job_paused_and_a_later_attempt_r
     );
     let before_memory = memory_statuses(&engine.snapshot());
     let before_db = db_statuses(&harness.database_path());
+    let before_paused_by_all = db_paused_by_all(&harness.database_path());
     let error = engine
         .resume_all_jobs()
         .await
@@ -615,6 +634,11 @@ async fn resume_all_storage_failure_keeps_every_job_paused_and_a_later_attempt_r
     assert_eq!(error.code, ErrorCode::StorageError, "{error:?}");
     assert_eq!(memory_statuses(&engine.snapshot()), before_memory);
     assert_eq!(db_statuses(&harness.database_path()), before_db);
+    assert_eq!(
+        db_paused_by_all(&harness.database_path()),
+        before_paused_by_all,
+        "저장에 실패한 모두 재개는 paused_by_all도 바꾸지 않는다"
+    );
     assert!(engine.can_resume_all());
     assert_eq!(request_count(site, &paths[0][0]), 1);
     assert_eq!(request_count(site, &paths[1][0]), 0);
