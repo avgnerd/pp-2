@@ -46,17 +46,40 @@ fn tray_command(id: &str) -> Option<TrayCommand> {
     }
 }
 
-/// 트레이 아이콘과 메뉴를 만든다. 만들지 못하면 로그만 남기고 거짓을 돌려줘
-/// `[X]`가 창을 숨기지 않고 최소화하게 한다.
-pub(crate) fn build_tray(app: &App, lifecycle: Arc<AppLifecycle>) -> bool {
+/// 트레이 아이콘과 메뉴를 만든다. 만들지 못하면 로그만 남기고 앱은 그대로
+/// 쓸 수 있게 둔다. 아이콘이 없으면 `[X]`는 창을 숨기지 않고 최소화한다.
+pub(crate) fn build_tray(app: &App, lifecycle: Arc<AppLifecycle>) {
     let Some(icon) = app.default_window_icon().cloned() else {
         eprintln!("HentaiPaw Downloader: could not create the tray icon: no window icon");
-        return false;
+        return;
     };
     match create_tray(app, lifecycle, icon) {
-        Ok(()) => true,
+        Ok(()) => {}
         Err(error) => {
             eprintln!("HentaiPaw Downloader: could not create the tray icon: {error}");
+        }
+    }
+}
+
+/// 지금 이 프로세스의 트레이 아이콘이 알림 영역에 등록돼 있는지.
+///
+/// `tray-icon`의 `TrayIcon::new`는 탐색기가 준비되지 않아 `NIM_ADD`가 실패해도
+/// `Ok`를 돌려주고, 탐색기가 다시 시작되면 `TaskbarCreated`에서 재등록한다.
+/// `TrayIcon::rect()`는 숨은 아이콘 모음이 닫혀 있을 때도 실패하므로 쓰지 않는다.
+/// `set_tooltip`은 기존과 같은 문구로 `NIM_MODIFY`를 보내므로, 아이콘이 숨은
+/// 아이콘 모음에 있어도 등록돼 있으면 성공하고 등록되지 않았으면 오류를
+/// 돌려준다. Tauri의 `with_inner_blocking`은 메인 스레드에서 부르면
+/// `run_on_main_thread_blocking`이 그 자리에서 실행하므로 교착되지 않는다.
+pub(crate) fn tray_icon_is_registered(app: &AppHandle) -> bool {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return false;
+    };
+    match tray.set_tooltip(Some(MAIN_WINDOW_TITLE)) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "HentaiPaw Downloader: tray icon is not registered in the notification area: {error}"
+            );
             false
         }
     }

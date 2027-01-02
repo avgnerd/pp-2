@@ -31,12 +31,12 @@ pub fn has_active_jobs(snapshot: &EngineSnapshot) -> bool {
 }
 
 /// `[X]`를 눌렀을 때의 판단. 진행 중인 작업이 그 순간 없으면 끝낸다.
-/// 진행 중인 작업이 있으면 트레이가 있을 때만 숨기고, 트레이를 만들지
-/// 못했으면 최소화한다.
-pub fn close_action(has_active_jobs: bool, tray_available: bool) -> CloseAction {
+/// 진행 중인 작업이 있으면 그 순간 알림 영역에 등록된 트레이 아이콘이 있을
+/// 때만 숨기고, 없으면 최소화한다.
+pub fn close_action(has_active_jobs: bool, tray_icon_registered: bool) -> CloseAction {
     if !has_active_jobs {
         CloseAction::Exit
-    } else if tray_available {
+    } else if tray_icon_registered {
         CloseAction::Hide
     } else {
         CloseAction::Minimize

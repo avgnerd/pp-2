@@ -45,7 +45,7 @@ pub enum InstanceLockError {
 pub struct InstanceLock {
     _file: File,
     #[cfg(windows)]
-    activation: Arc<ActivationEvent>,
+    activation: Option<Arc<ActivationEvent>>,
 }
 
 impl InstanceLock {
@@ -55,8 +55,15 @@ impl InstanceLock {
         // 실행한 프로세스가 잠금 충돌을 본 뒤 알릴 대상이 항상 존재한다.
         #[cfg(windows)]
         let activation = match ActivationEvent::create(data_root) {
-            Ok(event) => Arc::new(event),
-            Err(source) => return Err(InstanceLockError::Open { path, source }),
+            Ok(event) => Some(Arc::new(event)),
+            Err(error) => {
+                // 이벤트를 만들지 못해도 잠금 판정은 바꾸지 않는다. 재실행 시
+                // 창을 띄우는 기능만 빠진다.
+                eprintln!(
+                    "HentaiPaw Downloader: could not create the instance activation event: {error}"
+                );
+                None
+            }
         };
         match open_exclusive(&path) {
             Ok(file) => Ok(Self {
@@ -67,10 +74,12 @@ impl InstanceLock {
             Err(source) => {
                 if is_already_locked(&source) {
                     #[cfg(windows)]
-                    if let Err(error) = activation.signal() {
-                        eprintln!(
-                            "HentaiPaw Downloader: could not notify the running instance: {error}"
-                        );
+                    if let Some(activation) = &activation {
+                        if let Err(error) = activation.signal() {
+                            eprintln!(
+                                "HentaiPaw Downloader: could not notify the running instance: {error}"
+                            );
+                        }
                     }
                     Err(InstanceLockError::AlreadyRunning)
                 } else {
@@ -84,7 +93,7 @@ impl InstanceLock {
     pub fn activation_waiter(&self) -> ActivationWaiter {
         ActivationWaiter {
             #[cfg(windows)]
-            event: Arc::clone(&self.activation),
+            event: self.activation.clone(),
         }
     }
 }
@@ -93,7 +102,7 @@ impl InstanceLock {
 #[derive(Clone)]
 pub struct ActivationWaiter {
     #[cfg(windows)]
-    event: Arc<ActivationEvent>,
+    event: Option<Arc<ActivationEvent>>,
 }
 
 impl ActivationWaiter {
@@ -101,7 +110,13 @@ impl ActivationWaiter {
     pub fn wait(&self) -> std::io::Result<()> {
         #[cfg(windows)]
         {
-            self.event.wait()
+            match &self.event {
+                Some(event) => event.wait(),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "instance activation event is unavailable",
+                )),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -233,12 +248,66 @@ fn is_already_locked(error: &std::io::Error) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
     use super::*;
+
+    struct NamedMutex {
+        handle: HANDLE,
+    }
+
+    impl NamedMutex {
+        fn lock(name: &[u16]) -> Self {
+            // SAFETY: UTF-16 이름은 NUL로 끝나며 호출 동안 살아 있다.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            assert!(
+                !handle.is_null(),
+                "could not create collision mutex: {}",
+                std::io::Error::last_os_error()
+            );
+            Self { handle }
+        }
+    }
+
+    impl Drop for NamedMutex {
+        fn drop(&mut self) {
+            // SAFETY: handle은 이 구조체가 소유하며 여기서 마지막으로 쓴다.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
 
     fn root(temp: &tempfile::TempDir, name: &str) -> PathBuf {
         let path = temp.path().join(name);
         std::fs::create_dir_all(&path).expect("create data root");
         path
+    }
+
+    #[test]
+    fn event_creation_failure_does_not_prevent_starting() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = root(&temp, "free");
+        let _collision = NamedMutex::lock(&activation_event_name(&root));
+        let lock = InstanceLock::acquire(&root)
+            .expect("event creation failure must not be reported as a lock failure");
+        assert!(
+            lock.activation_waiter().wait().is_err(),
+            "without an activation event, waiting for reactivation is unavailable"
+        );
+    }
+
+    #[test]
+    fn event_creation_failure_still_reports_already_running() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = root(&temp, "locked");
+        let _collision = NamedMutex::lock(&activation_event_name(&root));
+        let _held =
+            open_exclusive(&root.join(LOCK_FILE_NAME)).expect("hold the instance lock file");
+        assert!(matches!(
+            InstanceLock::acquire(&root),
+            Err(InstanceLockError::AlreadyRunning)
+        ));
     }
 
     #[test]
@@ -253,6 +322,8 @@ mod tests {
         assert!(
             first
                 .activation
+                .as_ref()
+                .expect("activation event")
                 .wait_for(Duration::from_secs(1))
                 .expect("wait"),
             "same data root re-launch must signal the first instance"
@@ -273,6 +344,8 @@ mod tests {
         assert!(
             !first
                 .activation
+                .as_ref()
+                .expect("activation event")
                 .wait_for(Duration::ZERO)
                 .expect("poll first"),
             "another data root must not wake the first instance"
@@ -280,6 +353,8 @@ mod tests {
         assert!(
             other
                 .activation
+                .as_ref()
+                .expect("activation event")
                 .wait_for(Duration::from_secs(1))
                 .expect("wait other"),
             "the holder for the same data root must be woken"

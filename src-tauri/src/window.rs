@@ -13,6 +13,7 @@ use tauri::{
 
 use crate::commands::AppState;
 use crate::lifecycle::{begin_shutdown, close_action, has_active_jobs, AppLifecycle, CloseAction};
+use crate::tray::tray_icon_is_registered;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const MAIN_WINDOW_TITLE: &str = "HentaiPaw Downloader";
@@ -30,13 +31,12 @@ pub const CLEARANCE_WINDOW_MIN_HEIGHT: f64 = 480.0;
 
 /// 메인 창을 Rust로 만든다. WebView2 user-data 디렉터리는 `<data_root>\ui`다.
 ///
-/// 닫기 버튼은 그 순간의 엔진 스냅샷으로 숨기기·최소화·종료를 고른다. 트레이를
-/// 만들지 못했으면 숨기지 않고 최소화한다. Destroyed는 예상 밖의 파괴를 포함해
-/// 항상 앱 종료로 이어진다.
+/// 닫기 버튼은 그 순간의 엔진 스냅샷과 알림 영역에 등록된 트레이 아이콘 여부로
+/// 숨기기·최소화·종료를 고른다. 아이콘이 없으면 숨기지 않고 최소화한다.
+/// Destroyed는 예상 밖의 파괴를 포함해 항상 앱 종료로 이어진다.
 pub fn build_main_window(
     app: &App,
     webview_data_dir: &Path,
-    tray_available: bool,
     lifecycle: Arc<AppLifecycle>,
 ) -> tauri::Result<()> {
     let window =
@@ -66,7 +66,9 @@ pub fn build_main_window(
                 .state::<AppState>()
                 .engine
                 .snapshot();
-            match close_action(has_active_jobs(&snapshot), tray_available) {
+            let active_jobs = has_active_jobs(&snapshot);
+            let tray_registered = active_jobs && tray_icon_is_registered(event_window.app_handle());
+            match close_action(active_jobs, tray_registered) {
                 CloseAction::Exit => {
                     // 창은 평소처럼 바로 닫히고, 엔진 마무리가 끝난 뒤에만
                     // 프로세스가 끝난다.

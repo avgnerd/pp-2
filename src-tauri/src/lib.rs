@@ -294,13 +294,8 @@ fn start() -> Result<(), StartupError> {
                     break;
                 }
             });
-            let tray_available = build_tray(app, Arc::clone(&lifecycle));
-            if let Err(error) = build_main_window(
-                app,
-                &webview_data_dir,
-                tray_available,
-                Arc::clone(&lifecycle),
-            ) {
+            build_tray(app, Arc::clone(&lifecycle));
+            if let Err(error) = build_main_window(app, &webview_data_dir, Arc::clone(&lifecycle)) {
                 return Err(
                     Box::new(StartupError::Window(error.to_string())) as Box<dyn std::error::Error>
                 );
